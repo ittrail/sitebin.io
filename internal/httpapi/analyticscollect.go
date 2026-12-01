@@ -37,8 +37,11 @@ const formEventName = "sitebin:form"
 // recorder runs off the request path.
 //
 // addr is the address authz matched and mount its path; a path view counts
-// under the site's generated address.
+// under the site's generated address. A cluster follower records nothing.
 func (a *API) recordPageView(r *http.Request, site *store.Site, addr, mount string, pathMode bool) {
+	if a.follower() {
+		return
+	}
 	s := site.Meta.Analytics
 	// The site's own switch first: most sites have none, and authz stays
 	// as cheap for them as it was.

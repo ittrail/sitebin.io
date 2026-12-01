@@ -318,6 +318,9 @@ func asAPIError(err error, target **apiError) bool {
 // viewer sites get their wrapper (re)generated, webserver sites get raw
 // files restored. Persists the effective entry file when it changed.
 func (a *API) syncViewerLayout(site *store.Site) error {
+	// The wrapper and the moved files are written outside the site lock, so
+	// the layout marks the site's unit itself, once it is done.
+	defer a.st.MarkChanged(store.SiteUnit(site.ViewID), true)
 	spaOn := site.Meta.Mode == store.ModeWebserver && site.Meta.SPAFallback
 	// Clear the SPA marker before any viewer move so it isn't swept into _raw.
 	if !spaOn {

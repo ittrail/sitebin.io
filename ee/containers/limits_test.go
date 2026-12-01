@@ -3,11 +3,14 @@
 package containers
 
 import (
+	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/ittrail/sitebin.io/internal/ext"
+	"github.com/ittrail/sitebin.io/internal/store"
 )
 
 var envLimits = ext.ContainerLimits{MemoryMB: 512, CPUs: 0.5, Pids: 256}
@@ -133,5 +136,58 @@ func TestForFitsTheHost(t *testing.T) {
 	}
 	if b.Saved().CPUs != 8 {
 		t.Errorf("the admin's saved value was rewritten: %+v", b.Saved())
+	}
+}
+
+func TestLimitBookOnChange(t *testing.T) {
+	b := NewLimitBook(t.TempDir(), envLimits)
+	var n int
+	b.OnChange(func() { n++ })
+	if err := b.SetDefaults(ext.ContainerLimits{MemoryMB: 1024}); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("SetDefaults fired %d times, want 1", n)
+	}
+	if err := b.SetDefaults(ext.ContainerLimits{MemoryMB: 1}); err == nil {
+		t.Fatal("an out-of-bounds value was saved")
+	}
+	if n != 1 {
+		t.Fatalf("a refused value fired: %d", n)
+	}
+	if err := b.SetDefaults(ext.ContainerLimits{}); err != nil { // removes the file
+		t.Fatal(err)
+	}
+	if n != 2 {
+		t.Fatalf("removing the file fired %d times in all, want 2", n)
+	}
+}
+
+// A read-only book (a demoted cluster writer) neither writes nor removes the
+// defaults file, and keeps the defaults it had.
+func TestLimitBookReadOnly(t *testing.T) {
+	dir := t.TempDir()
+	b := NewLimitBook(dir, envLimits)
+	if err := b.SetDefaults(ext.ContainerLimits{MemoryMB: 1024}); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "containers", "limits.json")
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	b.OnChange(func() { n++ })
+	b.SetReadOnly(true)
+	for _, l := range []ext.ContainerLimits{{MemoryMB: 2048}, {}} {
+		if err := b.SetDefaults(l); !errors.Is(err, store.ErrFollower) {
+			t.Fatalf("SetDefaults(%+v) on a read-only book: %v", l, err)
+		}
+	}
+	if after, err := os.ReadFile(path); err != nil || !bytes.Equal(after, before) {
+		t.Fatalf("the defaults file changed: %v", err)
+	}
+	if n != 0 || b.Saved().MemoryMB != 1024 {
+		t.Fatalf("fired %d, saved %+v", n, b.Saved())
 	}
 }

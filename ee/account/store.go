@@ -10,19 +10,30 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/ittrail/sitebin.io/ee/cluster/units"
 	"github.com/ittrail/sitebin.io/internal/ids"
+	"github.com/ittrail/sitebin.io/internal/store"
 )
+
+// ErrFollower is what every writing method of a store in follower mode
+// answers, before it touches disk. It matches store.ErrFollower with
+// errors.Is, so one check serves every store.
+var ErrFollower = fmt.Errorf("account: %w", store.ErrFollower)
 
 // Store persists accounts under the data root. Indexes (email, oauth) are
 // small files containing the target account id — only the backend reads them,
 // so no symlinks are needed. Safe for concurrent use.
 type Store struct {
-	root string
+	root     string
+	follower atomic.Bool // set by NewFollower or SetFollower: every writing method refuses
 
 	mu    sync.Mutex
 	locks map[string]*sync.Mutex
+
+	observer atomic.Pointer[func(unit string, fast bool)]
 }
 
 // New opens/creates the account store rooted at dataDir.
@@ -36,6 +47,81 @@ func New(dataDir string) (*Store, error) {
 	return s, nil
 }
 
+// NewFollower opens the account store over dataDir for a cluster follower:
+// it creates nothing, and every writing method answers ErrFollower before it
+// writes a byte. Only the replication applier changes a follower's tree.
+func NewFollower(dataDir string) (*Store, error) {
+	s := &Store{root: dataDir, locks: map[string]*sync.Mutex{}}
+	s.follower.Store(true)
+	return s, nil
+}
+
+// SetFollower turns follower mode on or off at run time (a demotion or a
+// promotion). Writes already running finish.
+func (s *Store) SetFollower(on bool) { s.follower.Store(on) }
+
+// Follower reports whether the store refuses writes.
+func (s *Store) Follower() bool { return s.follower.Load() }
+
+// writable is nil on a writer and ErrFollower on a follower.
+func (s *Store) writable() error {
+	if s.follower.Load() {
+		return ErrFollower
+	}
+	return nil
+}
+
+// OnChange sets the change observer, or none with nil: it is told which unit
+// each write touched (account/<id>, account-index/<kind>/<key>), so a
+// follower knows what to fetch. Call it before the first write. The observer
+// is called on the write path and must neither block nor take a store lock.
+// A failed write marks too, which costs a follower one needless fetch.
+func (s *Store) OnChange(fn func(unit string, fast bool)) {
+	if fn == nil {
+		s.observer.Store(nil)
+		return
+	}
+	s.observer.Store(&fn)
+}
+
+func (s *Store) mark(unit string) {
+	if p := s.observer.Load(); p != nil {
+		(*p)(unit, true)
+	}
+}
+
+func (s *Store) markAccount(id string) { s.mark(units.AccountName(id)) }
+
+// markedLock is an account's lock whose release marks account/<id>.
+type markedLock struct {
+	s  *Store
+	mu *sync.Mutex
+	id string
+}
+
+func (l *markedLock) Lock() { l.mu.Lock() }
+
+// Unlock releases the lock, and then marks the account.
+func (l *markedLock) Unlock() {
+	l.mu.Unlock()
+	l.s.markAccount(l.id)
+}
+
+// WithLock runs fn while holding the account's lock, the one every writer of
+// the account takes, and marks nothing: it is for code that must exclude the
+// store's writers without being one (the replication of an account's unit).
+// fn must not call a method of this store for the same account. It is not
+// refused on a follower: it writes nothing itself.
+func (s *Store) WithLock(accountID string, fn func() error) error {
+	if !ids.ValidID(accountID) {
+		return ErrNotFound // no lock entry for a name that is no account
+	}
+	l := s.lockQuiet(accountID)
+	l.Lock()
+	defer l.Unlock()
+	return fn()
+}
+
 func (s *Store) accountsDir() string         { return filepath.Join(s.root, "accounts") }
 func (s *Store) indexDir(kind string) string { return filepath.Join(s.root, "account-index", kind) }
 func (s *Store) accountDir(id string) string { return filepath.Join(s.accountsDir(), id) }
@@ -45,7 +131,13 @@ func hashKey(v string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func (s *Store) lock(id string) *sync.Mutex {
+// lock is the account's exclusive lock for a write: its release marks the
+// account's unit. Reads take lockQuiet.
+func (s *Store) lock(id string) *markedLock {
+	return &markedLock{s: s, mu: s.lockQuiet(id), id: id}
+}
+
+func (s *Store) lockQuiet(id string) *sync.Mutex {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	l, ok := s.locks[id]
@@ -63,13 +155,20 @@ func (s *Store) claimIndex(kind, key, accountID string, taken error) error {
 	f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 	if err != nil {
 		if os.IsExist(err) {
-			return taken
+			return taken // nothing was written
 		}
 		return err
 	}
 	defer f.Close()
 	_, err = f.WriteString(accountID)
+	s.mark(units.AccountIndexName(kind, key))
 	return err
+}
+
+// dropIndex removes an index entry (none is no error) and marks its unit.
+func (s *Store) dropIndex(kind, key string) {
+	os.Remove(filepath.Join(s.indexDir(kind), key))
+	s.mark(units.AccountIndexName(kind, key))
 }
 
 func (s *Store) resolveIndex(kind, key string) (string, error) {
@@ -85,6 +184,9 @@ func (s *Store) resolveIndex(kind, key string) (string, error) {
 
 // CreateLocal registers a local (email+password) account.
 func (s *Store) CreateLocal(email, passwordHash, tier string) (*Account, error) {
+	if err := s.writable(); err != nil {
+		return nil, err
+	}
 	norm, err := normalizeEmail(email)
 	if err != nil {
 		return nil, err
@@ -94,8 +196,10 @@ func (s *Store) CreateLocal(email, passwordHash, tier string) (*Account, error) 
 	if err := s.claimIndex("email", hashKey(norm), a.ID, ErrEmailTaken); err != nil {
 		return nil, err
 	}
-	if err := s.persist(a); err != nil {
-		os.Remove(filepath.Join(s.indexDir("email"), hashKey(norm)))
+	err = s.persist(a)
+	s.markAccount(a.ID)
+	if err != nil {
+		s.dropIndex("email", hashKey(norm))
 		return nil, err
 	}
 	return a, nil
@@ -108,6 +212,9 @@ func (s *Store) CreateLocal(email, passwordHash, tier string) (*Account, error) 
 // not verify emails (Keycloak, unless the realm insists) would otherwise let
 // anyone register someone else's address first and lock the real owner out.
 func (s *Store) CreateOAuth(provider Provider, subject, email string, emailVerified bool, tier string) (*Account, error) {
+	if err := s.writable(); err != nil {
+		return nil, err
+	}
 	norm := ""
 	if email != "" {
 		var err error
@@ -126,14 +233,16 @@ func (s *Store) CreateOAuth(provider Provider, subject, email string, emailVerif
 	}
 	if claimEmail {
 		if err := s.claimIndex("email", hashKey(norm), a.ID, ErrEmailTaken); err != nil {
-			os.Remove(filepath.Join(s.indexDir("oauth"), oauthKey))
+			s.dropIndex("oauth", oauthKey)
 			return nil, err
 		}
 	}
-	if err := s.persist(a); err != nil {
-		os.Remove(filepath.Join(s.indexDir("oauth"), oauthKey))
+	err := s.persist(a)
+	s.markAccount(a.ID)
+	if err != nil {
+		s.dropIndex("oauth", oauthKey)
 		if claimEmail {
-			os.Remove(filepath.Join(s.indexDir("email"), hashKey(norm)))
+			s.dropIndex("email", hashKey(norm))
 		}
 		return nil, err
 	}
@@ -195,6 +304,9 @@ func (s *Store) ByOAuth(provider Provider, subject string) (*Account, error) {
 
 // Update atomically mutates an account under its lock.
 func (s *Store) Update(a *Account, mutate func(*Account) error) error {
+	if err := s.writable(); err != nil {
+		return err
+	}
 	l := s.lock(a.ID)
 	l.Lock()
 	defer l.Unlock()
@@ -233,6 +345,9 @@ func (s *Store) persist(a *Account) error {
 
 // LinkSite records that the account owns viewID (a marker file named by the id).
 func (s *Store) LinkSite(a *Account, viewID string) error {
+	if err := s.writable(); err != nil {
+		return err
+	}
 	if !ids.ValidID(viewID) {
 		return fmt.Errorf("invalid site id")
 	}
@@ -290,10 +405,14 @@ func (s *Store) SiteMarkers(a *Account) ([]SiteMarker, error) {
 
 // UnlinkSite removes the ownership marker (no error if already gone).
 func (s *Store) UnlinkSite(a *Account, viewID string) error {
+	if err := s.writable(); err != nil {
+		return err
+	}
 	if !ids.ValidID(viewID) {
 		return fmt.Errorf("invalid site id")
 	}
 	err := os.Remove(filepath.Join(s.accountDir(a.ID), "sites", viewID))
+	s.markAccount(a.ID) // this one takes no lock
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
@@ -303,11 +422,16 @@ func (s *Store) UnlinkSite(a *Account, viewID string) error {
 // LinkBilling records a provider customer → account mapping so future webhooks
 // (which carry only the customer id) resolve to this account.
 func (s *Store) LinkBilling(a *Account, provider, customer string) error {
+	if err := s.writable(); err != nil {
+		return err
+	}
 	if customer == "" {
 		return nil
 	}
-	p := filepath.Join(s.indexDir("billing"), hashKey(provider+":"+customer))
-	return os.WriteFile(p, []byte(a.ID), 0o644)
+	key := hashKey(provider + ":" + customer)
+	err := os.WriteFile(filepath.Join(s.indexDir("billing"), key), []byte(a.ID), 0o644)
+	s.mark(units.AccountIndexName("billing", key))
+	return err
 }
 
 // ByBilling resolves an account by provider + customer id.
@@ -340,6 +464,9 @@ func (s *Store) ListSiteIDs(a *Account) ([]string, error) {
 // Delete removes the account, its index entries, and (via deleteSite) each
 // owned site. deleteSite may be nil to leave sites ownerless.
 func (s *Store) Delete(a *Account, deleteSite func(viewID string) error) error {
+	if err := s.writable(); err != nil {
+		return err
+	}
 	l := s.lock(a.ID)
 	l.Lock()
 	defer l.Unlock()
@@ -357,14 +484,14 @@ func (s *Store) Delete(a *Account, deleteSite func(viewID string) error) error {
 	// for that address may belong to the person who actually owns it.
 	if a.Email != "" {
 		if id, err := s.resolveIndex("email", hashKey(a.Email)); err == nil && id == a.ID {
-			os.Remove(filepath.Join(s.indexDir("email"), hashKey(a.Email)))
+			s.dropIndex("email", hashKey(a.Email))
 		}
 	}
 	if a.OAuthSubject != "" {
-		os.Remove(filepath.Join(s.indexDir("oauth"), hashKey(string(a.Provider)+":"+a.OAuthSubject)))
+		s.dropIndex("oauth", hashKey(string(a.Provider)+":"+a.OAuthSubject))
 	}
 	if a.Billing != nil && a.Billing.Customer != "" {
-		os.Remove(filepath.Join(s.indexDir("billing"), hashKey(a.Billing.Provider+":"+a.Billing.Customer)))
+		s.dropIndex("billing", hashKey(a.Billing.Provider+":"+a.Billing.Customer))
 	}
 	if err := os.RemoveAll(s.accountDir(a.ID)); err != nil {
 		return err
@@ -397,13 +524,12 @@ func (s *Store) dropTokenIndex(accountID string) {
 		if e.IsDir() {
 			continue
 		}
-		p := filepath.Join(dir, e.Name())
-		b, err := os.ReadFile(p)
+		b, err := os.ReadFile(filepath.Join(dir, e.Name()))
 		if err != nil {
 			continue
 		}
 		if len(b) > len(prefix) && string(b[:len(prefix)]) == prefix {
-			os.Remove(p)
+			s.dropIndex("token", e.Name())
 		}
 	}
 }

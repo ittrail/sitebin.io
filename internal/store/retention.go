@@ -93,6 +93,9 @@ var errNotDue = errors.New("lock purge no longer due")
 // edit-index and domain-index links. Stopping a container project first is
 // the caller's, as for an expired site.
 func (s *Store) PurgeLocked(site *Site, now time.Time) (bool, error) {
+	if err := s.writable(); err != nil {
+		return false, err
+	}
 	r := s.lockRetention
 	var gone Meta
 	err := s.deleteChecked(site, func(m *Meta) error {

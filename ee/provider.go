@@ -102,6 +102,12 @@ type provider struct {
 	secret     []byte
 	// cluster is this node in its cluster; nil on a single instance.
 	cluster *cluster.Node
+	// clusterCtx is the context Boot ran in: the writer's container timer
+	// runs until it ends.
+	clusterCtx context.Context
+	// clusterOptions tune the cluster node (tests only; Version is always
+	// this build's).
+	clusterOptions cluster.Options
 }
 
 func newProvider() *provider { return &provider{} }
@@ -129,11 +135,22 @@ func (p *provider) Init(h ext.Host) error {
 		return fmt.Errorf("enterprise config: %w", err)
 	}
 
+	// A cluster follower changes nothing but what the writer's replication
+	// brings: its stores are read-only and it starts nothing that writes,
+	// asks the stack or runs containers. The writer does all of that.
+	follower := p.Follower()
+
 	// Licensing. It NEVER fails the start: an absent, malformed, unverifiable
 	// or expired key is logged and surfaced in the account UI, and the only
 	// thing any of it can do is stop NEW sites and drops being created — see
 	// license.go. Circumventing the check is prohibited by ee/LICENSE.
-	p.initLicensing()
+	//
+	// A follower has no licence manager at all: loading one writes the trial
+	// marker and may write cluster/id, both the writer's. Its licence state
+	// reads as unknown, which restricts nothing (licenseStatus).
+	if !follower {
+		p.initLicensing()
+	}
 
 	// Safety: serving user content on /v/<id> paths puts it on the SAME origin
 	// as the account dashboard and API. Combined with accounts, a malicious
@@ -143,23 +160,36 @@ func (p *provider) Init(h ext.Host) error {
 		return fmt.Errorf("SITEBIN_VIEW_ACCESS=path/both cannot be combined with accounts (SITEBIN_ACCOUNT_MODE=%s): serving user content on the main-domain origin alongside the account session is an account-takeover risk. Use subdomain view access with accounts, or run without accounts", cfg.Mode)
 	}
 
-	store, err := account.New(h.DataDir())
+	newAccounts, newOwnership, newEvents := account.New, ownership.New, newSeenEvents
+	if follower {
+		newAccounts, newOwnership, newEvents = account.NewFollower, ownership.NewFollower, newFollowerSeenEvents
+	}
+	store, err := newAccounts(h.DataDir())
 	if err != nil {
 		return fmt.Errorf("account store: %w", err)
 	}
 	p.accounts = store
-	own, err := ownership.New(h.DataDir())
+	own, err := newOwnership(h.DataDir())
 	if err != nil {
 		return fmt.Errorf("ownership store: %w", err)
 	}
 	p.owner = own
-	if err := p.initContainers(); err != nil {
-		return fmt.Errorf("containers: %w", err)
+	p.events = newEvents(h.DataDir())
+	// The writer journals every change of its stores, from their first
+	// write on: each observer is set right after the store is built.
+	if p.clusterWriter() {
+		store.OnChange(p.UnitChanged)
+		own.OnChange(p.UnitChanged)
+		p.events.OnChange(p.UnitChanged)
+	}
+	if !follower {
+		if err := p.initContainers(); err != nil {
+			return fmt.Errorf("containers: %w", err)
+		}
 	}
 	p.sessions = session.New(h.Secret(), !h.HTTPOnly(), session.DefaultTTL)
 	p.local = authn.NewLocal(store)
 	p.limits = newAuthLimiters()
-	p.events = newSeenEvents(h.DataDir())
 	p.oidc = authn.NewOIDC(cfg, p.baseURL())
 	// MCP OAuth is inert unless an issuer is configured. Sitebin validates
 	// tokens that issuer signed; it never issues any.
@@ -183,8 +213,10 @@ func (p *provider) Init(h ext.Host) error {
 	}
 	// Announce this instance to the stack. Convergent and non-blocking: the
 	// declaration is made true on every start, and a stack that is down does
-	// not stop Sitebin from serving.
-	p.registerWithStack()
+	// not stop Sitebin from serving. Only the writer speaks for the cluster.
+	if !follower {
+		p.registerWithStack()
+	}
 	// Exactly one backend is built, so an unselected provider is not merely
 	// unrouted but absent.
 	switch cfg.BillingBackend {
@@ -221,9 +253,16 @@ func (p *provider) Init(h ext.Host) error {
 			slog.Warn("Stripe/Paddle credentials are configured but inert; SITEBIN_BILLING selects paygate")
 		}
 	}
+	if p.clusterWriter() {
+		if err := p.wireClusterWriter(h); err != nil {
+			return err
+		}
+	}
 	// The background loop of site ownership: expiry, pauses, mail and the
-	// marker reconciliation (ownership_loop.go).
-	p.startOwnershipLoop()
+	// marker reconciliation (ownership_loop.go). The writer's alone.
+	if !follower {
+		p.startOwnershipLoop()
+	}
 	return nil
 }
 

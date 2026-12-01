@@ -165,10 +165,13 @@ func ValidVolumeFolder(name string) bool {
 // runtime mounts it: Docker resolves a bind source on the host, so a folder a
 // container had swapped for a link to / would mount the host's root.
 func (s *Store) PrepareVolume(site *Site, name string) (string, error) {
+	if err := s.writable(); err != nil {
+		return "", err
+	}
 	if !ValidVolumeFolder(name) {
 		return "", fmt.Errorf("%w: %q is not a folder name", ErrBadPath, name)
 	}
-	root, err := openContent(site)
+	root, err := s.openContent(site)
 	if err != nil {
 		return "", err
 	}
@@ -195,6 +198,10 @@ func (s *Store) PrepareVolume(site *Site, name string) (string, error) {
 // are gone: Caddy's file server follows links, and only containers can have
 // made one.
 func (s *Store) PurgeSymlinks(site *Site) (int, error) {
+	if err := s.writable(); err != nil {
+		return 0, err
+	}
+	defer s.MarkChanged(SiteUnit(site.ViewID), true)
 	n := 0
 	err := filepath.WalkDir(site.FilesDir(), func(p string, d fs.DirEntry, err error) error {
 		if err != nil {

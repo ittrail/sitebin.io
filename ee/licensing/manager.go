@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -58,6 +59,37 @@ type Manager struct {
 	// on it instead of sleeping.
 	fetched chan struct{}
 	once    sync.Once
+
+	// onChange is called after any file the manager writes or removes under
+	// license/; it must neither block nor take a lock.
+	onChange atomic.Pointer[func()]
+	// readOnly: nothing under license/ is written or removed (SetReadOnly).
+	readOnly atomic.Bool
+}
+
+// errReadOnly is what a write of a read-only manager answers.
+var errReadOnly = errors.New("license: this node is no longer the cluster's writer; license files are left as they are")
+
+// SetReadOnly stops (or allows again) every write and removal under
+// license/: a cluster writer that became a follower must not change a
+// replicated file. The state in memory still moves; only the files stay.
+func (m *Manager) SetReadOnly(on bool) { m.readOnly.Store(on) }
+
+// OnChange sets the observer called after the manager changes a file under
+// license/ (the cached key, the trial marker, the bound-elsewhere marker),
+// or none with nil. Call it before Load.
+func (m *Manager) OnChange(fn func()) {
+	if fn == nil {
+		m.onChange.Store(nil)
+		return
+	}
+	m.onChange.Store(&fn)
+}
+
+func (m *Manager) changed() {
+	if p := m.onChange.Load(); p != nil {
+		(*p)()
+	}
 }
 
 // NewManager builds a manager storing its trial marker and licence cache under
@@ -204,8 +236,9 @@ func (m *Manager) Start(f Fetcher) {
 	}()
 }
 
-// Stop ends the refresh loop. Used by tests; the running server keeps it for
-// the process lifetime.
+// Stop ends the refresh loop. Used by tests and by a cluster writer that
+// became a follower (with SetReadOnly); otherwise the running server keeps
+// it for the process lifetime. A refresh already running finishes.
 func (m *Manager) Stop() { m.stopOnce.Do(func() { close(m.stopc) }) }
 
 // Waitc is closed once the first refresh attempt has finished. Test helper.
@@ -330,8 +363,14 @@ func (m *Manager) hasBoundMarker() bool {
 // clearBoundMarker removes the refusal marker and the flag; called on any
 // successful renewal.
 func (m *Manager) clearBoundMarker() {
-	if err := os.Remove(filepath.Join(m.dir, boundMarkerFile)); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		slog.Warn("license: could not remove the bound-elsewhere marker", "err", err)
+	// A read-only manager leaves the file; the flag in memory still lifts.
+	if !m.readOnly.Load() {
+		err := os.Remove(filepath.Join(m.dir, boundMarkerFile))
+		if err == nil {
+			m.changed()
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			slog.Warn("license: could not remove the bound-elsewhere marker", "err", err)
+		}
 	}
 	m.mu.Lock()
 	m.snap.BoundElsewhere = false
@@ -352,6 +391,9 @@ func (m *Manager) readCache() (string, error) {
 func (m *Manager) writeCache(key string) error { return m.write(cacheFile, []byte(key)) }
 
 func (m *Manager) write(name string, data []byte) error {
+	if m.readOnly.Load() {
+		return errReadOnly
+	}
 	if err := os.MkdirAll(m.dir, 0o700); err != nil {
 		return err
 	}
@@ -359,7 +401,9 @@ func (m *Manager) write(name string, data []byte) error {
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, filepath.Join(m.dir, name))
+	err := os.Rename(tmp, filepath.Join(m.dir, name))
+	m.changed()
+	return err
 }
 
 // ErrOtherCluster is returned for a key that verifies but is bound to a

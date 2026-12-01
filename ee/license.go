@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/ittrail/sitebin.io/ee/cluster"
+	"github.com/ittrail/sitebin.io/ee/cluster/units"
 	"github.com/ittrail/sitebin.io/ee/licensing"
 	"github.com/ittrail/sitebin.io/internal/ext"
 )
@@ -66,6 +67,11 @@ func (p *provider) initLicensing() {
 			"trusted_roots", 0)
 	}
 	p.license = licensing.NewManager(p.host.DataDir(), roots, licensing.AppID, nil)
+	// A cluster writer journals the licence files from the first one Load
+	// writes (the trial marker) on.
+	if mark := p.markUnit(units.NameLicense); mark != nil {
+		p.license.OnChange(mark)
+	}
 	// A cluster id file that exists but is invalid is never regenerated; the
 	// licence path then runs without an id (an unbound licence still works).
 	clusterID, err := cluster.LoadOrCreateID(p.host.DataDir())

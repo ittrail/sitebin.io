@@ -25,6 +25,8 @@ type Engine struct {
 	max int64
 	now func() time.Time // says which days are closed
 
+	readOnly func() bool // set before first use; true: no summary is written
+
 	mu      sync.Mutex
 	used    int64
 	lru     list.List                // of *cacheEntry, most recent first
@@ -38,6 +40,11 @@ func NewEngine(maxBytes int64) *Engine {
 	return &Engine{max: maxBytes, now: time.Now, items: map[string]*list.Element{}, loading: map[string]*dayLoad{}}
 }
 
+// SetReadOnly makes the engine compute day summaries without ever writing
+// them while readOnly says so (a cluster follower). Call it before the first
+// query.
+func (e *Engine) SetReadOnly(readOnly func() bool) { e.readOnly = readOnly }
+
 // Invalidate drops a day's parse and deletes its summary, for a writer that
 // rewrites a day file (an import): a rewrite could keep the size and land in
 // the same mtime tick, and both are keyed by them. Deleting is best effort;
@@ -45,6 +52,9 @@ func NewEngine(maxBytes int64) *Engine {
 // differs.
 func (e *Engine) Invalidate(siteDir, date string) {
 	e.drop(DayFile(siteDir, date))
+	if e.readOnly != nil && e.readOnly() {
+		return
+	}
 	os.Remove(summaryFile(siteDir, date))
 }
 

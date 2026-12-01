@@ -45,6 +45,9 @@ func (s *Store) tokensDir(accountID string) string {
 // with the secret. The secret is returned exactly once; after this call the
 // only thing that survives is its hash.
 func (s *Store) CreateToken(a *Account, name string) (Token, string, error) {
+	if err := s.writable(); err != nil {
+		return Token{}, "", err
+	}
 	l := s.lock(a.ID)
 	l.Lock()
 	defer l.Unlock()
@@ -79,7 +82,7 @@ func (s *Store) CreateToken(a *Account, name string) (Token, string, error) {
 		return Token{}, "", err
 	}
 	if err := os.WriteFile(filepath.Join(s.tokensDir(a.ID), tok.ID+".json"), b, 0o600); err != nil {
-		os.Remove(filepath.Join(s.indexDir("token"), hashKey(secret)))
+		s.dropIndex("token", hashKey(secret))
 		return Token{}, "", err
 	}
 	return tok, secret, nil
@@ -114,7 +117,7 @@ func (s *Store) ByToken(secret string) (*Account, bool) {
 
 // ListTokens returns the account's tokens, newest first.
 func (s *Store) ListTokens(a *Account) ([]Token, error) {
-	l := s.lock(a.ID)
+	l := s.lockQuiet(a.ID)
 	l.Lock()
 	defer l.Unlock()
 	return s.listTokensLocked(a.ID)
@@ -150,6 +153,9 @@ func (s *Store) listTokensLocked(accountID string) ([]Token, error) {
 // credential (ByToken treats a missing record as "no such token"), and so does
 // the index entry, because a row that names an account is still a row.
 func (s *Store) DeleteToken(a *Account, tokenID string) error {
+	if err := s.writable(); err != nil {
+		return err
+	}
 	if !ids.ValidID(tokenID) {
 		return fmt.Errorf("invalid token id")
 	}
@@ -160,7 +166,7 @@ func (s *Store) DeleteToken(a *Account, tokenID string) error {
 	if b, err := os.ReadFile(rec); err == nil {
 		var t Token
 		if json.Unmarshal(b, &t) == nil && t.Hash != "" {
-			os.Remove(filepath.Join(s.indexDir("token"), t.Hash))
+			s.dropIndex("token", t.Hash)
 		}
 	}
 	err := os.Remove(rec)

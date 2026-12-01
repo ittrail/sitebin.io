@@ -4,12 +4,12 @@ package cluster
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"strconv"
 	"time"
 
 	"github.com/ittrail/sitebin.io/ee/cluster/pki"
+	"github.com/ittrail/sitebin.io/ee/cluster/wire"
 )
 
 // refusalDrain is how long net/http may keep reading the body of a refused
@@ -26,10 +26,7 @@ func PeerFrom(ctx context.Context) (NodeEntry, bool) {
 
 // writeError answers {"error":"CODE","message":"..."}.
 func writeError(w http.ResponseWriter, status int, code, msg string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(map[string]string{"error": code, "message": msg})
+	wire.WriteError(w, status, code, msg)
 }
 
 func (n *Node) withProtocolHeader(next http.Handler) http.Handler {

@@ -5,7 +5,9 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"strconv"
 	"strings"
@@ -31,6 +33,24 @@ func LoadOrCreateSecret(path string) ([]byte, error) {
 	}
 	if err := os.WriteFile(path, b, 0o600); err != nil {
 		return nil, fmt.Errorf("persist secret: %w", err)
+	}
+	return b, nil
+}
+
+// LoadSecret reads the instance secret at path and never creates anything,
+// for a node that must not write (a cluster follower). A missing file wraps
+// fs.ErrNotExist; a file that is not 32 bytes is refused as
+// LoadOrCreateSecret refuses it.
+func LoadSecret(path string) ([]byte, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("instance secret %s: %w", path, err)
+		}
+		return nil, fmt.Errorf("read secret: %w", err)
+	}
+	if len(b) != 32 {
+		return nil, fmt.Errorf("%s holds %d bytes, not the 32 of an instance secret; refusing it", path, len(b))
 	}
 	return b, nil
 }

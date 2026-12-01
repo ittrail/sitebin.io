@@ -55,6 +55,9 @@ func (s *Store) renewExpiryLocked(site *Site) error {
 // outside the store's own methods — the WebDAV handler, which writes through
 // its own filesystem. It must not be called while holding the site lock.
 func (s *Store) RenewExpiry(site *Site) error {
+	if err := s.writable(); err != nil {
+		return err
+	}
 	l := s.lockSite(site.ViewID)
 	l.Lock()
 	defer l.Unlock()
@@ -118,6 +121,9 @@ type Quota struct {
 // An expiry the owner chose is never lifted and never extended, only clamped
 // when the cap shrinks below it — and it stays owner-chosen even then.
 func (s *Store) ApplyQuota(site *Site, q Quota, grace time.Duration) error {
+	if err := s.writable(); err != nil {
+		return err
+	}
 	return s.Update(site, func(m *Meta) error {
 		oldDays := m.QuotaExpiryDays // the cap this site is stamped with, before it is overwritten
 		m.QuotaBytes = q.Bytes

@@ -119,10 +119,19 @@ func (p *provider) webhookHandler(wr billing.WebhookReceiver) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 		u, err := wr.VerifyWebhook(r.Header.Get(wr.SignatureHeader()), body, time.Now())
-		if err == nil && u.EventID != "" && !p.events.first(u.Provider, u.EventID) {
-			slog.Warn("billing webhook: duplicate delivery ignored", "provider", u.Provider, "event", u.EventID)
-			w.WriteHeader(200)
-			return
+		if err == nil && u.EventID != "" {
+			first, ferr := p.events.first(u.Provider, u.EventID)
+			if ferr != nil {
+				// A follower records and applies nothing; 503 makes the
+				// provider retry, against the writer.
+				http.Error(w, "not the writer", http.StatusServiceUnavailable)
+				return
+			}
+			if !first {
+				slog.Warn("billing webhook: duplicate delivery ignored", "provider", u.Provider, "event", u.EventID)
+				w.WriteHeader(200)
+				return
+			}
 		}
 		p.finishWebhook(w, u, err)
 	})

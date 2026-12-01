@@ -44,7 +44,7 @@ func (s *Store) ListDir(site *Site, relDir string) ([]DirEntry, bool, error) {
 	if rel != "" {
 		dir = filepath.FromSlash(rel)
 	}
-	root, err := openContent(site)
+	root, err := s.openContent(site)
 	if err != nil {
 		return nil, false, err
 	}

@@ -18,6 +18,11 @@
 //	sitebin backup [file]       write a tar.gz of the data dir
 //	sitebin restore <file>      restore the data dir from a backup
 //	sitebin cluster …           cluster mode (Enterprise)
+//
+// On a cluster follower the writing commands (writingCommand) refuse before
+// they touch anything, and the reading ones open the store read-only; on
+// the writer the writing ones hand what they changed to the running server
+// (runWriting).
 package main
 
 import (
@@ -35,7 +40,6 @@ import (
 	"time"
 
 	"github.com/ittrail/sitebin.io/internal/analytics"
-	"github.com/ittrail/sitebin.io/internal/auth"
 	"github.com/ittrail/sitebin.io/internal/caddygen"
 	"github.com/ittrail/sitebin.io/internal/cleanup"
 	"github.com/ittrail/sitebin.io/internal/config"
@@ -62,21 +66,14 @@ func main() {
 		cfg := mustConfig()
 		fmt.Print(caddygen.Generate(cfg))
 	case "cleanup":
-		cfg := mustConfig()
-		st := mustStore(cfg)
-		// No git collection here: this one-shot runs apart from a serving
-		// process, whose push registry it cannot see, so a gc could race a
-		// push or a delete. The serving process collects in cleanup.Run.
-		// The analytics retention and the salts' end apply here as there.
-		// The enterprise extension is not running here either (Init would
-		// start its loops and register with the stack): an owned site's
-		// plan is unknown, so it is kept, never deleted or restamped.
-		n, err := cleanup.Sweep(st, time.Now(), sweepOptions(cfg, analytics.NewSalts(cfg.DataDir)))
-		if err != nil {
-			slog.Error("cleanup", "err", err)
-			os.Exit(1)
-		}
-		fmt.Printf("removed %d site(s): expired, or locked past the lock retention\n", n)
+		os.Exit(runWriting(cmd, func(observe func(string, bool)) error {
+			n, err := sweepOnce(mustConfig(), observe, time.Now())
+			if err != nil {
+				return err
+			}
+			fmt.Printf("removed %d site(s): expired, or locked past the lock retention\n", n)
+			return nil
+		}))
 	case "healthcheck":
 		cfg := mustConfig()
 		if err := healthcheck(cfg); err != nil {
@@ -90,45 +87,40 @@ func main() {
 			fmt.Fprintln(os.Stderr, "usage: sitebin delete [--force] <view-id|edit-id|domain>")
 			os.Exit(2)
 		}
-		if err := deleteSite(mustStore(mustConfig()), os.Stdout, args[0], force); err != nil {
-			fmt.Fprintln(os.Stderr, "delete failed:", err)
-			os.Exit(1)
-		}
+		os.Exit(runWriting(cmd, func(observe func(string, bool)) error {
+			return deleteSite(writeStore(mustConfig(), observe), os.Stdout, args[0], force)
+		}))
 	case "lock":
 		if len(os.Args) < 3 {
 			fmt.Fprintln(os.Stderr, "usage: sitebin lock <view-id|edit-id|domain> [reason…]")
 			os.Exit(2)
 		}
-		if err := lockSite(mustStore(mustConfig()), os.Stdout, os.Args[2], strings.Join(os.Args[3:], " ")); err != nil {
-			fmt.Fprintln(os.Stderr, "lock failed:", err)
-			os.Exit(1)
-		}
+		os.Exit(runWriting(cmd, func(observe func(string, bool)) error {
+			return lockSite(writeStore(mustConfig(), observe), os.Stdout, os.Args[2], strings.Join(os.Args[3:], " "))
+		}))
 	case "unlock":
 		if len(os.Args) != 3 {
 			fmt.Fprintln(os.Stderr, "usage: sitebin unlock <view-id|edit-id|domain>")
 			os.Exit(2)
 		}
-		if err := unlockSite(mustStore(mustConfig()), os.Stdout, os.Args[2]); err != nil {
-			fmt.Fprintln(os.Stderr, "unlock failed:", err)
-			os.Exit(1)
-		}
+		os.Exit(runWriting(cmd, func(observe func(string, bool)) error {
+			return unlockSite(writeStore(mustConfig(), observe), os.Stdout, os.Args[2])
+		}))
 	case "hold", "unhold":
 		if len(os.Args) != 3 {
 			fmt.Fprintf(os.Stderr, "usage: sitebin %s <view-id|edit-id|domain>\n", cmd)
 			os.Exit(2)
 		}
-		if err := holdSite(mustStore(mustConfig()), os.Stdout, os.Args[2], cmd == "hold", time.Now()); err != nil {
-			fmt.Fprintln(os.Stderr, cmd+" failed:", err)
-			os.Exit(1)
-		}
+		os.Exit(runWriting(cmd, func(observe func(string, bool)) error {
+			return holdSite(writeStore(mustConfig(), observe), os.Stdout, os.Args[2], cmd == "hold", time.Now())
+		}))
 	case "scan":
-		all, lock, key := false, false, ""
+		all, key := false, ""
 		for _, a := range os.Args[2:] {
 			switch a {
 			case "--all":
 				all = true
-			case "--lock":
-				lock = true
+			case "--lock": // writingCommand: it records and holds
 			default:
 				key = a
 			}
@@ -138,7 +130,12 @@ func main() {
 			fmt.Fprintln(os.Stderr, "       sitebin scan --all [--lock]")
 			os.Exit(2)
 		}
-		if err := scanSites(mustStore(mustConfig()), os.Stdout, key, all, lock); err != nil {
+		if writingCommand(cmd, os.Args[2:]) {
+			os.Exit(runWriting(cmd, func(observe func(string, bool)) error {
+				return scanSites(writeStore(mustConfig(), observe), os.Stdout, key, all, true)
+			}))
+		}
+		if err := scanSites(readStore(mustConfig()), os.Stdout, key, all, false); err != nil {
 			fmt.Fprintln(os.Stderr, "scan failed:", err)
 			os.Exit(1)
 		}
@@ -154,7 +151,7 @@ func main() {
 			os.Exit(1)
 		}
 	case "list":
-		if err := listSites(mustStore(mustConfig()), os.Stdout); err != nil {
+		if err := listSites(readStore(mustConfig()), os.Stdout); err != nil {
 			fmt.Fprintln(os.Stderr, "list failed:", err)
 			os.Exit(1)
 		}
@@ -163,12 +160,12 @@ func main() {
 			fmt.Fprintln(os.Stderr, "usage: sitebin provenance <view-id|edit-id|domain|ip|cidr>")
 			os.Exit(2)
 		}
-		if err := showProvenance(mustStore(mustConfig()), os.Stdout, os.Args[2]); err != nil {
+		if err := showProvenance(readStore(mustConfig()), os.Stdout, os.Args[2]); err != nil {
 			fmt.Fprintln(os.Stderr, "provenance failed:", err)
 			os.Exit(1)
 		}
 	case "reports":
-		if err := listReports(); err != nil {
+		if err := listReports(readStore(mustConfig()), os.Stdout); err != nil {
 			fmt.Fprintln(os.Stderr, "reports failed:", err)
 			os.Exit(1)
 		}
@@ -249,30 +246,117 @@ func mustStore(cfg config.Config) *store.Store {
 		fmt.Fprintln(os.Stderr, "data dir error:", err)
 		os.Exit(1)
 	}
-	// Nobody may claim a custom domain under the view namespace.
-	st.ReserveDomains(cfg.ViewDomain)
-	// A custom domain is attached only once its DNS proves it belongs to the
-	// site — unless the operator switched that off for a trusted instance.
-	// The CNAME route needs the view host, which only exists with subdomain
-	// views.
-	viewDomain := ""
-	if cfg.SubdomainViews() {
-		viewDomain = cfg.ViewDomain
-	}
-	if cfg.DomainVerification == config.DomainVerifyOff {
-		st.SetDomainVerifier(store.TrustingVerifier{}, viewDomain)
-	} else {
-		st.SetDomainVerifier(store.NewDNSVerifier(), viewDomain)
-	}
-	st.SetOperatorZones(cfg.OperatorDomains)
-	// Every command that reads or sweeps locks agrees on when one expires:
-	// the server's sweep, `sitebin cleanup`, `sitebin list`, `sitebin hold`.
-	st.SetLockRetention(cfg.LockRetention)
+	configureStore(st, cfg)
 	return st
 }
 
+// writeStore is mustStore for a writing command, which runWriting has
+// already let through: the store tells observe (none on a single instance)
+// every core unit it changes.
+func writeStore(cfg config.Config, observe func(unit string, fast bool)) *store.Store {
+	st := mustStore(cfg)
+	st.OnUnitChanged(observe)
+	return st
+}
+
+// readStore opens the store for a command that only reads: list,
+// provenance, reports, and scan without --lock. Where the CLI write gate
+// refuses writes (a cluster follower, or cluster files it cannot read), the
+// store opens in follower mode, which creates nothing: store.New would make
+// the index folders a follower's copy lacks (its applier makes a folder only
+// as the parent of an entry), and a follower's only writer is the applier.
+// Elsewhere it is mustStore, as before cluster mode.
+func readStore(cfg config.Config) *store.Store {
+	if _, _, err := cliWrites(cfg.DataDir); err == nil {
+		return mustStore(cfg)
+	}
+	st, err := store.NewFollower(cfg.DataDir, cfg.BaseDomain, cfg.MaxSiteBytes, cfg.MaxFiles)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "data dir error:", err)
+		os.Exit(1)
+	}
+	configureStore(st, cfg)
+	return st
+}
+
+// finishWarning is what a writing command says when it could not hand its
+// changes to the running writer. Nothing is undone: replication's
+// reconciliation finds them all the same.
+const finishWarning = "the change is made; the cluster's followers pick it up at their next reconciliation"
+
+// gated runs one writing command behind the cluster's CLI write gate, which
+// reads the role from dataDir's cluster files:
+//
+//   - the gate asks first, before anything opens or touches dataDir, and its
+//     refusal (a follower, or cluster files it cannot read) is the result:
+//     run never runs;
+//   - run gets observe (nil on a single instance) to hear every unit it
+//     changes;
+//   - finish then hands what was heard to the running writer, also after a
+//     failed run, whose partial change is a change too. A finish error only
+//     warns on warn: the change is never undone, and the result stays run's.
+func gated(dataDir string, warn io.Writer, run func(observe func(unit string, fast bool)) error) error {
+	observe, finish, err := cliWrites(dataDir)
+	if err != nil {
+		return err
+	}
+	err = run(observe)
+	if finish != nil {
+		if ferr := finish(); ferr != nil {
+			fmt.Fprintf(warn, "warning: %s (%v)\n", finishWarning, ferr)
+		}
+	}
+	return err
+}
+
+// runWriting is gated for a writing command of the switch, on the data
+// folder SITEBIN_DATA_DIR names (else /data, as config.Load reads it): the
+// gate comes before the configuration and the store. It prints a refusal or
+// a failure as "<cmd> failed: …" and returns the exit code. backup and
+// restore are gated by their own entry functions, as they read nothing but
+// that folder.
+func runWriting(cmd string, run func(observe func(unit string, fast bool)) error) int {
+	if err := gated(dataDirFromEnv(), os.Stderr, run); err != nil {
+		fmt.Fprintln(os.Stderr, cmd+" failed:", err)
+		return 1
+	}
+	return 0
+}
+
+// sweepOnce is `sitebin cleanup`: one sweep, with the store and the salts
+// telling observe what they change.
+//
+// No git collection here: this one-shot runs apart from a serving process,
+// whose push registry it cannot see, so a gc could race a push or a delete.
+// The serving process collects in cleanup.Run. The analytics retention and
+// the salts' end apply here as there. The enterprise extension is not
+// running here either (Init would start its loops and register with the
+// stack): an owned site's plan is unknown, so it is kept, never deleted or
+// restamped.
+func sweepOnce(cfg config.Config, observe func(unit string, fast bool), now time.Time) (int, error) {
+	st := writeStore(cfg, observe)
+	salts := analytics.NewSalts(cfg.DataDir)
+	if observe != nil {
+		salts.OnChange(func() { observe(store.UnitSalts, true) })
+	}
+	return cleanup.Sweep(st, now, sweepOptions(cfg, salts))
+}
+
+// clusterNode is the node the serving gate asks: the provider's, when it is
+// an ext.ClusterProvider whose Boot started one; nil otherwise (a single
+// instance, whose handlers stay exactly as they were).
+func clusterNode(p ext.Provider) ext.ClusterNode {
+	cp, ok := p.(ext.ClusterProvider)
+	if !ok {
+		return nil
+	}
+	return cp.Cluster()
+}
+
 // serve runs the backend, the cleanup sweep and a supervised Caddy child:
-// the one shape Sitebin ships in.
+// the one shape Sitebin ships in. A cluster follower runs the same backend
+// and Caddy over a read-only store, with the salts prune as its one job
+// (prepareData, loopsFor).
 func serve() error {
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stdout, nil)))
 	cfg := mustConfig()
@@ -285,7 +369,13 @@ func serve() error {
 	if ctx.Err() != nil { // a Boot that blocked until the signal started nothing else
 		return nil
 	}
-	st := mustStore(cfg)
+	// A cluster node, when Boot started one; nil on a single instance. A
+	// follower's store opens in follower mode here, before anything else.
+	cb := clusterBooter()
+	st, secret, err := prepareData(cfg, cb)
+	if err != nil {
+		return err
+	}
 
 	// Caddy is a child on the same host and reaches the backend over
 	// 127.0.0.1, so the backend listeners are bound to loopback unless the
@@ -298,10 +388,6 @@ func serve() error {
 		cfg.InternalAddr = "127.0.0.1:9000"
 	}
 
-	secret, err := auth.LoadOrCreateSecret(filepath.Join(cfg.DataDir, ".secret"))
-	if err != nil {
-		return err
-	}
 	// Session origins and the front door ride on cross-origin embedding, an
 	// enterprise feature: the community build warns once and ignores them,
 	// before the server is built from cfg.
@@ -315,12 +401,24 @@ func serve() error {
 	if err != nil {
 		return err
 	}
+	if cb != nil {
+		// A follower makes no salt and writes no day summary; it reads the
+		// writer's. The store's mode decides, so a demoted writer follows.
+		// Without a node the store is never a follower, and neither is set.
+		api.AnalyticsSalts().SetReadOnly(st.Follower)
+		api.AnalyticsEngine().SetReadOnly(st.Follower)
+	}
 
 	// Initialize the premium extension when this is an enterprise build with a
 	// provider registered; the community build has none and stays fully open.
 	if p, ok := ext.Get(); ok {
-		if err := p.Init(extHost{cfg: cfg, secret: secret, sites: api.SiteService()}); err != nil {
+		if err := p.Init(extHost{cfg: cfg, secret: secret, sites: api.SiteService(), st: st}); err != nil {
 			return fmt.Errorf("init %s extension: %w", p.Name(), err)
+		}
+		// The serving gate asks the node, when Boot started one, before the
+		// listeners' handlers are built below.
+		if n := clusterNode(p); n != nil {
+			api.SetCluster(n)
 		}
 		if err := cfg.CheckFrontDoor(p.EmbedOriginsAllowed(), p.AccountsEnabled()); err != nil {
 			return err
@@ -379,29 +477,44 @@ func serve() error {
 		slog.Warn("SITEBIN_EMBED_ORIGINS is set, but cross-origin embedding is an enterprise feature; ignoring it in this edition")
 	}
 
+	// The background jobs: the writer and a single instance run the sweep,
+	// the analytics writer and FTP; a follower only the salts prune.
+	run := loopsFor(cfg, st.Follower())
 	public := newPublicServer(cfg.PublicAddr, api.Public())
 	internal := newInternalServer(cfg.InternalAddr, api.Internal())
 	errs := make(chan error, 4)
 	go func() { errs <- fmt.Errorf("public listener: %w", public.ListenAndServe()) }()
 	go func() { errs <- fmt.Errorf("internal listener: %w", internal.ListenAndServe()) }()
-	go cleanup.Run(ctx, st, cfg.CleanupInterval, api.GitRunner(), sweepOptions(cfg, api.AnalyticsSalts()))
-	// The account storage cap's figures, measured once now; every sweep
-	// measures them again, and every write keeps its own site's current.
-	go func() {
-		if err := st.MeasureAccounts(); err != nil {
-			slog.Error("measure account storage", "err", err)
-		}
-	}()
+	if run.Sweep {
+		go cleanup.Run(ctx, st, cfg.CleanupInterval, api.GitRunner(), sweepOptions(cfg, api.AnalyticsSalts()))
+		// The account storage cap's figures, measured once now; every sweep
+		// measures them again, and every write keeps its own site's current.
+		// A follower takes no writes and runs no sweep, so nothing would keep
+		// its figures current: it measures none (a low figure never refuses).
+		go func() {
+			if err := st.MeasureAccounts(); err != nil {
+				slog.Error("measure account storage", "err", err)
+			}
+		}()
+	}
+	if run.SaltsPrune {
+		// It needs no contact with the writer: a salt past its two days goes
+		// on every node, whatever replication is doing.
+		go analytics.RunPrune(ctx, api.AnalyticsSalts(), analytics.PruneCheckEvery, time.Now)
+	}
 	// The analytics writer. It stops after the listeners (below), so a page
 	// view authz admits while they shut down is still written, and it drains
 	// its queue for at most 2 seconds before it returns.
 	analyticsCtx, stopAnalytics := context.WithCancel(context.Background())
 	defer stopAnalytics()
-	analyticsDone := make(chan struct{})
-	go func() {
-		defer close(analyticsDone)
-		api.AnalyticsRecorder().Run(analyticsCtx)
-	}()
+	var analyticsDone chan struct{} // nil: no writer to wait for
+	if run.Recorder {
+		analyticsDone = make(chan struct{})
+		go func() {
+			defer close(analyticsDone)
+			api.AnalyticsRecorder().Run(analyticsCtx)
+		}()
+	}
 	// What authz answered "Site not found" to, and what it could not look
 	// up, once a minute. It stops after the listeners too, so its last line
 	// covers what was answered while they shut down.
@@ -416,7 +529,10 @@ func serve() error {
 	// Optional FTP server (off by default). Login is the edit UUID + edit
 	// password; each session is confined to that site's files.
 	var ftpSrv *ftp.Server
-	if cfg.FTPEnabled {
+	if cfg.FTPEnabled && !run.FTP {
+		slog.Info("FTP is not started on a cluster follower: only the writer takes writes")
+	}
+	if run.FTP {
 		ftpSrv, err = ftp.New(cfg, api)
 		if err != nil {
 			return fmt.Errorf("ftp server: %w", err)
@@ -455,6 +571,12 @@ func serve() error {
 	}
 	slog.Info("caddy started", "caddyfile", caddyfile, "https", !cfg.HTTPOnly)
 
+	// The node's end (it left, was removed, or its role changed) ends the
+	// run; without a node the channel is nil and never ready.
+	var ended <-chan error
+	if cb != nil {
+		ended = cb.Ended()
+	}
 	var runErr error
 	select {
 	case <-ctx.Done():
@@ -463,9 +585,14 @@ func serve() error {
 		runErr = err
 	case err := <-caddyDone:
 		runErr = fmt.Errorf("caddy exited: %w", err)
+	case err := <-ended:
+		if err == nil {
+			err = errors.New("the cluster node ended")
+		}
+		runErr = err
 	}
 
-	stop() // also asks the caddy child to terminate via ctx
+	stop() // also asks the caddy child and the cluster node to stop via ctx
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	public.Shutdown(shutdownCtx)
@@ -473,10 +600,15 @@ func serve() error {
 	if ftpSrv != nil {
 		ftpSrv.Stop()
 	}
+	if cb != nil {
+		cb.Drain(5 * time.Second) // the cluster listener's in-flight requests
+	}
 	stopAnalytics()
-	select { // the analytics writer's last records
-	case <-analyticsDone:
-	case <-time.After(3 * time.Second):
+	if analyticsDone != nil {
+		select { // the analytics writer's last records
+		case <-analyticsDone:
+		case <-time.After(3 * time.Second):
+		}
 	}
 	stopReport()
 	select { // the authz report's last line
@@ -581,15 +713,13 @@ func reasonSuffix(reason string) string {
 }
 
 // listReports prints filed abuse reports (`sitebin reports`).
-func listReports() error {
-	cfg := mustConfig()
-	st := mustStore(cfg)
+func listReports(st *store.Store, out io.Writer) error {
 	reports, err := st.ListReports()
 	if err != nil {
 		return err
 	}
 	if len(reports) == 0 {
-		fmt.Println("No reports.")
+		fmt.Fprintln(out, "No reports.")
 		return nil
 	}
 	for _, r := range reports {
@@ -597,16 +727,16 @@ func listReports() error {
 		if via == "" {
 			via = store.ReportViaAPI // before the report page, the API was the only way in
 		}
-		fmt.Printf("%s  target=%s  site=%s  source=%s  via=%s\n  reason: %s\n",
+		fmt.Fprintf(out, "%s  target=%s  site=%s  source=%s  via=%s\n  reason: %s\n",
 			r.Time.Format("2006-01-02 15:04:05"), r.Target, r.ViewID, r.Source, via, r.Reason)
 		if r.Contact != "" {
-			fmt.Printf("  contact: %s\n", r.Contact)
+			fmt.Fprintf(out, "  contact: %s\n", r.Contact)
 		}
 		if r.Details != "" {
-			fmt.Printf("  details: %s\n", r.Details)
+			fmt.Fprintf(out, "  details: %s\n", r.Details)
 		}
 	}
-	fmt.Printf("\n%d report(s). Hold a site as evidence with: sitebin lock <view-id|domain> <reason>; take one down with: sitebin delete <view-id|domain>\n", len(reports))
+	fmt.Fprintf(out, "\n%d report(s). Hold a site as evidence with: sitebin lock <view-id|domain> <reason>; take one down with: sitebin delete <view-id|domain>\n", len(reports))
 	return nil
 }
 

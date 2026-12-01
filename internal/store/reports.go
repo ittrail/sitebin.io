@@ -76,6 +76,10 @@ func (s *Store) reportsDir() string { return filepath.Join(s.root, "reports") }
 // memory after that, so a flood of reports costs one file each, not one
 // directory listing each.
 func (s *Store) AddReport(r Report) error {
+	if err := s.writable(); err != nil {
+		return err
+	}
+	defer s.MarkChanged(UnitReports, true)
 	if err := os.MkdirAll(s.reportsDir(), 0o755); err != nil {
 		return err
 	}
@@ -155,6 +159,9 @@ func (s *Store) evictReports(keep int) {
 // PurgeReports deletes reports filed before the given time and returns how
 // many went.
 func (s *Store) PurgeReports(before time.Time) (int, error) {
+	if err := s.writable(); err != nil {
+		return 0, err
+	}
 	entries, err := os.ReadDir(s.reportsDir())
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -163,11 +170,19 @@ func (s *Store) PurgeReports(before time.Time) (int, error) {
 		return 0, err
 	}
 	n := 0
+	tried := false
+	// The sweep calls this every round: mark only when it touched a file.
+	defer func() {
+		if tried {
+			s.MarkChanged(UnitReports, true)
+		}
+	}()
 	for _, e := range entries {
 		if e.IsDir() {
 			continue
 		}
 		if t, ok := reportTime(e.Name()); ok && t.Before(before) {
+			tried = true
 			if os.Remove(filepath.Join(s.reportsDir(), e.Name())) == nil {
 				n++
 			}

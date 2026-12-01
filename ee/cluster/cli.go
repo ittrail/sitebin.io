@@ -173,6 +173,13 @@ func cliInit(version, dataDir string, getenv func(string) string, out io.Writer,
 }
 
 func cliToken(dataDir string, out io.Writer) error {
+	// No cluster.json: there is no cluster to join, and the node lock would
+	// create cluster/ on a plain instance. Asked before it.
+	if _, err := os.Stat(abs(dataDir, StateFile)); errors.Is(err, os.ErrNotExist) {
+		return ErrNoCluster
+	} else if err != nil {
+		return err
+	}
 	tok, expires, err := CreateToken(dataDir, time.Now())
 	if err != nil {
 		return mapNoCluster(err)

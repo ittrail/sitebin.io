@@ -431,7 +431,7 @@ func (s *Store) scanContent(site *Site, rs *abuse.RuleSet, maxFiles int, maxByte
 // every other file surface.
 func (s *Store) walkContent(site *Site, rs *abuse.RuleSet, maxFiles int, maxBytes int64, found func(abuse.Result) bool) error {
 	dir := site.ContentDir()
-	root, err := openContent(site)
+	root, err := s.openContent(site)
 	if err != nil {
 		return err
 	}
@@ -499,6 +499,9 @@ func feed(sc *abuse.Scan, r io.Reader) (int64, error) { return io.Copy(sc, r) }
 // lockable, the site is held. With no referencing file the event is
 // DecisionUnverified and nothing is recorded.
 func (s *Store) CheckExfil(site *Site, d abuse.Destination, blocked string) (ScanEvent, error) {
+	if err := s.writable(); err != nil {
+		return ScanEvent{}, err
+	}
 	results, err := s.scanContent(site, abuse.DestinationRules(d), exfilMaxFiles, exfilMaxBytes)
 	if err != nil {
 		return ScanEvent{}, err
@@ -553,6 +556,9 @@ func (s *Store) ApplyScan(site *Site, results []abuse.Result) (ScanEvent, error)
 }
 
 func (s *Store) applyScan(site *Site, results []abuse.Result, asServed bool) (ScanEvent, error) {
+	if err := s.writable(); err != nil {
+		return ScanEvent{}, err
+	}
 	l := s.lockSite(site.ViewID)
 	l.Lock()
 	defer l.Unlock()
@@ -571,6 +577,9 @@ func (s *Store) applyScan(site *Site, results []abuse.Result, asServed bool) (Sc
 // *HeldError when the site is now held; the caller must not switch the mode
 // then (the site is locked either way).
 func (s *Store) ScanBeforeServing(site *Site) error {
+	if err := s.writable(); err != nil {
+		return err
+	}
 	results, err := s.ScanSite(site)
 	if err != nil || len(results) == 0 {
 		return err

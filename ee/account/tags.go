@@ -202,7 +202,7 @@ func (s *Store) Tags(accountID string) (TagRegistry, error) {
 	if !ids.ValidID(accountID) {
 		return TagRegistry{}, ErrNotFound
 	}
-	l := s.lock(accountID)
+	l := s.lockQuiet(accountID)
 	l.Lock()
 	defer l.Unlock()
 	return s.readTags(accountID)
@@ -213,6 +213,9 @@ func (s *Store) Tags(accountID string) (TagRegistry, error) {
 // validation fails. Like RecordProvenance it refuses an account whose record
 // is gone, so a deleted account's folder is never recreated.
 func (s *Store) UpdateTags(accountID string, mutate func(*TagRegistry) error) error {
+	if err := s.writable(); err != nil {
+		return err
+	}
 	if !ids.ValidID(accountID) {
 		return ErrNotFound
 	}

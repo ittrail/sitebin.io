@@ -9,8 +9,10 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 
 	"github.com/ittrail/sitebin.io/internal/ext"
+	"github.com/ittrail/sitebin.io/internal/store"
 )
 
 // Bounds of a container's limits. The floors are the environment variables'
@@ -40,6 +42,27 @@ type LimitBook struct {
 	err   error // the saved defaults could not be read: unknown
 	cpus  int   // the host's, 0 = not known
 	mem   int64
+
+	// onChange is called after SetDefaults changed the file; it must neither
+	// block nor take a lock.
+	onChange atomic.Pointer[func()]
+	// readOnly: SetDefaults refuses (SetReadOnly).
+	readOnly atomic.Bool
+}
+
+// SetReadOnly makes SetDefaults refuse (or accept again) before it touches
+// the file: a cluster writer that became a follower must not change a
+// replicated file.
+func (b *LimitBook) SetReadOnly(on bool) { b.readOnly.Store(on) }
+
+// OnChange sets the observer called after SetDefaults wrote or removed the
+// defaults file, or none with nil.
+func (b *LimitBook) OnChange(fn func()) {
+	if fn == nil {
+		b.onChange.Store(nil)
+		return
+	}
+	b.onChange.Store(&fn)
 }
 
 // limitsJSON is the file's form; a field absent or 0 is the environment's.
@@ -174,15 +197,25 @@ func (b *LimitBook) Check(l ext.ContainerLimits) error {
 // SetDefaults saves the admin's defaults (a zero field is the
 // environment's; all zero removes the file) and makes them known.
 func (b *LimitBook) SetDefaults(l ext.ContainerLimits) error {
+	if b.readOnly.Load() {
+		return fmt.Errorf("containers: the default limits: %w", store.ErrFollower)
+	}
 	if err := b.Check(l); err != nil {
 		return err
 	}
+	var werr error
 	if l == (ext.ContainerLimits{}) {
 		if err := os.Remove(b.path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
+			werr = err
 		}
-	} else if err := writeFileAtomic(b.path, limitsJSON{MemoryMB: l.MemoryMB, CPUs: l.CPUs, Pids: l.Pids}); err != nil {
-		return err
+	} else {
+		werr = writeFileAtomic(b.path, limitsJSON{MemoryMB: l.MemoryMB, CPUs: l.CPUs, Pids: l.Pids})
+	}
+	if p := b.onChange.Load(); p != nil {
+		(*p)() // a failed write marks too
+	}
+	if werr != nil {
+		return werr
 	}
 	b.mu.Lock()
 	b.saved, b.err = l, nil

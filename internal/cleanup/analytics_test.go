@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -170,6 +172,69 @@ func TestPurgeAnalyticsRetentionZeroKeepsEverything(t *testing.T) {
 	sort.Strings(files)
 	if got := eventNames(t, site); !reflect.DeepEqual(got, files) {
 		t.Errorf("kept %v, want %v", got, files)
+	}
+}
+
+// A purge marks the site's
+// stats unit only when it deleted something, so the sweep does not make every
+// follower fetch every site's statistics every round. The mark follows the
+// stats lock's release.
+func TestPurgeAnalyticsMarksOnlyAPurge(t *testing.T) {
+	ext.Reset()
+	st, _ := store.New(t.TempDir(), "sitebin.example", 1<<20, 100)
+	now := time.Date(2026, 11, 5, 12, 0, 0, 0, time.UTC)
+	site, _, _ := st.Create()
+	stats := store.SiteStatsUnit(site.ViewID)
+	var mu sync.Mutex
+	var marks []string
+	var checking atomic.Bool
+	held := false
+	st.OnUnitChanged(func(unit string, _ bool) {
+		if unit != stats || checking.Load() {
+			return // not the unit, or the probe's own mark
+		}
+		// The stats lock is free at the mark: the probe takes it.
+		checking.Store(true)
+		defer checking.Store(false)
+		done := make(chan struct{})
+		go func() {
+			st.WithStatsLock(site.ViewID, func(string) error { return nil })
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			held = true
+		}
+		mu.Lock()
+		marks = append(marks, unit)
+		mu.Unlock()
+	})
+	taken := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		n := 0
+		for _, u := range marks {
+			if u == stats {
+				n++
+			}
+		}
+		marks = nil
+		return n
+	}
+	dayFiles(t, site, now, "2026-11-05.jsonl")
+	if n, err := PurgeAnalytics(st, site, now, 10, "UTC"); err != nil || n != 0 {
+		t.Fatalf("purged %d, %v", n, err)
+	}
+	if n := taken(); n != 0 {
+		t.Errorf("a purge of nothing marked the stats unit %d times", n)
+	}
+	dayFiles(t, site, now, "2020-01-01.jsonl")
+	if n, err := PurgeAnalytics(st, site, now, 10, "UTC"); err != nil || n != 1 {
+		t.Fatalf("purged %d, %v", n, err)
+	}
+	if n := taken(); n < 1 || held {
+		t.Errorf("a purge marked the stats unit %d times (held: %v), want after its release", n, held)
 	}
 }
 

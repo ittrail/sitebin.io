@@ -35,11 +35,19 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ittrail/sitebin.io/ee/account"
+	"github.com/ittrail/sitebin.io/ee/cluster/units"
 	"github.com/ittrail/sitebin.io/internal/ids"
+	"github.com/ittrail/sitebin.io/internal/store"
 )
+
+// ErrFollower is what every writing method of a store in follower mode
+// answers, before it touches disk. It matches store.ErrFollower with
+// errors.Is.
+var ErrFollower = fmt.Errorf("ownership: %w", store.ErrFollower)
 
 // The states of an offer or an invitation. An invitation uses open, accepted,
 // declined, expired and cancelled; an offer also paused, accepting and ended.
@@ -121,8 +129,74 @@ type Invite struct {
 // Store is the ownership store. Safe for concurrent use: one mutex covers
 // every read-modify-write, which is what makes the one-open-offer rule hold.
 type Store struct {
-	root string
-	mu   sync.Mutex
+	root     string
+	follower atomic.Bool // set by NewFollower or SetFollower: every writing method refuses
+	mu       sync.Mutex
+
+	observer atomic.Pointer[func(unit string, fast bool)]
+}
+
+// NewFollower opens the store over dataDir for a cluster follower: it
+// creates nothing, and every writing method answers ErrFollower before it
+// writes a byte. Only the replication applier changes a follower's tree.
+func NewFollower(dataDir string) (*Store, error) {
+	s := &Store{root: filepath.Join(dataDir, "ownership")}
+	s.follower.Store(true)
+	return s, nil
+}
+
+// SetFollower turns follower mode on or off at run time (a demotion or a
+// promotion). Writes already running finish.
+func (s *Store) SetFollower(on bool) { s.follower.Store(on) }
+
+// Follower reports whether the store refuses writes.
+func (s *Store) Follower() bool { return s.follower.Load() }
+
+func (s *Store) writable() error {
+	if s.follower.Load() {
+		return ErrFollower
+	}
+	return nil
+}
+
+// OnChange sets the change observer, or none with nil: it is told "ownership"
+// after every write, whatever came of it (a failed write marks too, which
+// costs a follower one needless fetch). Call it before the first write. The
+// observer is called on the write path and must neither block nor take a
+// store lock.
+func (s *Store) OnChange(fn func(unit string, fast bool)) {
+	if fn == nil {
+		s.observer.Store(nil)
+		return
+	}
+	s.observer.Store(&fn)
+}
+
+func (s *Store) mark() {
+	if p := s.observer.Load(); p != nil {
+		(*p)(units.NameOwnership, true)
+	}
+}
+
+// lockW takes the store's mutex for a write; the returned function releases
+// it and then marks the unit. Reads lock s.mu directly and mark nothing.
+func (s *Store) lockW() (unlock func()) {
+	s.mu.Lock()
+	return func() {
+		s.mu.Unlock()
+		s.mark()
+	}
+}
+
+// WithLock runs fn while holding the store's mutex, the one every writer
+// takes, and marks nothing: it is for code that must exclude the store's
+// writers without being one (the replication of the ownership unit). fn must
+// not call a method of this store. It is not refused on a follower: it
+// writes nothing itself.
+func (s *Store) WithLock(fn func() error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return fn()
 }
 
 // New opens (creating) the store under dataDir/ownership.
@@ -169,9 +243,12 @@ func readJSON(path string, v any) error {
 // records reads every "<id>.json" in dir into a T. Anything else (a crashed
 // temporary file) is ignored; an unreadable record is logged and skipped, so
 // one damaged file cannot take the listing down.
-func records[T any](dir string) ([]T, error) {
+func records[T any](dir string, missingOK bool) ([]T, error) {
 	ents, err := os.ReadDir(dir)
 	if err != nil {
+		if os.IsNotExist(err) && missingOK {
+			return nil, nil // a follower that has replicated nothing yet
+		}
 		return nil, err
 	}
 	var out []T
@@ -215,7 +292,7 @@ func sortInvites(is []Invite) {
 // checkSitesFree refuses (ErrSiteOffered) any of sites that an offer other
 // than self, still not final, holds. The caller holds s.mu.
 func (s *Store) checkSitesFree(self string, sites []string) error {
-	all, err := records[Offer](s.offersDir())
+	all, err := records[Offer](s.offersDir(), s.follower.Load())
 	if err != nil {
 		return err
 	}
@@ -241,6 +318,9 @@ func (s *Store) checkSitesFree(self string, sites []string) error {
 // another non-final offer holds with ErrSiteOffered, and writes nothing then.
 // The stored offer is returned.
 func (s *Store) CreateOffer(o Offer, dailyLimit int) (Offer, error) {
+	if err := s.writable(); err != nil {
+		return Offer{}, err
+	}
 	if len(o.Sites) == 0 {
 		return Offer{}, errors.New("an offer needs at least one site")
 	}
@@ -253,8 +333,8 @@ func (s *Store) CreateOffer(o Offer, dailyLimit int) (Offer, error) {
 		o.Created = time.Now().UTC()
 	}
 	stampEnded(&o.EndedAt, o.State)
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock := s.lockW()
+	defer unlock()
 	if err := s.checkDailyLimit(o.From, o.Created, dailyLimit); err != nil {
 		return Offer{}, err
 	}
@@ -289,11 +369,14 @@ func (s *Store) GetOffer(id string) (Offer, error) {
 // that is what refuses adding a site that is already offered. The stored
 // offer is returned.
 func (s *Store) UpdateOffer(id string, mutate func(*Offer) error) (Offer, error) {
+	if err := s.writable(); err != nil {
+		return Offer{}, err
+	}
 	if !ids.ValidID(id) {
 		return Offer{}, ErrNotFound
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock := s.lockW()
+	defer unlock()
 	path := filepath.Join(s.offersDir(), id+".json")
 	var o Offer
 	if err := readJSON(path, &o); err != nil {
@@ -318,7 +401,7 @@ func (s *Store) UpdateOffer(id string, mutate func(*Offer) error) (Offer, error)
 
 func (s *Store) offersWhere(keep func(Offer) bool) ([]Offer, error) {
 	s.mu.Lock()
-	all, err := records[Offer](s.offersDir())
+	all, err := records[Offer](s.offersDir(), s.follower.Load())
 	s.mu.Unlock()
 	if err != nil {
 		return nil, err
@@ -369,6 +452,9 @@ func (s *Store) OpenOffers() ([]Offer, error) {
 
 // CreateInvite stores i under a fresh id; the same normalising as CreateOffer.
 func (s *Store) CreateInvite(i Invite, dailyLimit int) (Invite, error) {
+	if err := s.writable(); err != nil {
+		return Invite{}, err
+	}
 	i.ID = ids.New()
 	i.ToEmail = NormEmail(i.ToEmail)
 	if i.State == "" {
@@ -378,8 +464,8 @@ func (s *Store) CreateInvite(i Invite, dailyLimit int) (Invite, error) {
 		i.Created = time.Now().UTC()
 	}
 	stampEnded(&i.EndedAt, i.State)
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock := s.lockW()
+	defer unlock()
 	if err := s.checkDailyLimit(i.From, i.Created, dailyLimit); err != nil {
 		return Invite{}, err
 	}
@@ -403,11 +489,14 @@ func (s *Store) GetInvite(id string) (Invite, error) {
 
 // UpdateInvite is UpdateOffer for an invitation (no site rule).
 func (s *Store) UpdateInvite(id string, mutate func(*Invite) error) (Invite, error) {
+	if err := s.writable(); err != nil {
+		return Invite{}, err
+	}
 	if !ids.ValidID(id) {
 		return Invite{}, ErrNotFound
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock := s.lockW()
+	defer unlock()
 	path := filepath.Join(s.invitesDir(), id+".json")
 	var i Invite
 	if err := readJSON(path, &i); err != nil {
@@ -427,7 +516,7 @@ func (s *Store) UpdateInvite(id string, mutate func(*Invite) error) (Invite, err
 
 func (s *Store) invitesWhere(keep func(Invite) bool) ([]Invite, error) {
 	s.mu.Lock()
-	all, err := records[Invite](s.invitesDir())
+	all, err := records[Invite](s.invitesDir(), s.follower.Load())
 	s.mu.Unlock()
 	if err != nil {
 		return nil, err
@@ -557,11 +646,14 @@ func (s *Store) shareDir(accountID string) string {
 // LinkShare records that the site is shared with the account (an empty
 // marker, like account.LinkSite). Idempotent.
 func (s *Store) LinkShare(accountID, viewID string) error {
+	if err := s.writable(); err != nil {
+		return err
+	}
 	if !ids.ValidID(accountID) || !ids.ValidID(viewID) {
 		return errors.New("invalid account or site id")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock := s.lockW()
+	defer unlock()
 	if err := os.MkdirAll(s.shareDir(accountID), 0o755); err != nil {
 		return err
 	}
@@ -582,11 +674,14 @@ func (s *Store) LinkShare(accountID, viewID string) error {
 
 // UnlinkShare removes the marker; no error if it is already gone.
 func (s *Store) UnlinkShare(accountID, viewID string) error {
+	if err := s.writable(); err != nil {
+		return err
+	}
 	if !ids.ValidID(accountID) || !ids.ValidID(viewID) {
 		return errors.New("invalid account or site id")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock := s.lockW()
+	defer unlock()
 	err := os.Remove(filepath.Join(s.shareDir(accountID), viewID))
 	if err != nil && !os.IsNotExist(err) {
 		return err
@@ -678,11 +773,14 @@ func (s *Store) SharingAccounts() ([]string, error) {
 // is being erased, and the folder is its data. A folder that is not there is
 // no error.
 func (s *Store) RemoveShares(accountID string) error {
+	if err := s.writable(); err != nil {
+		return err
+	}
 	if !ids.ValidID(accountID) {
 		return errors.New("invalid account id")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock := s.lockW()
+	defer unlock()
 	if err := os.RemoveAll(s.shareDir(accountID)); err != nil {
 		return err
 	}
@@ -712,8 +810,11 @@ func stampEnded(at **time.Time, state string) {
 // time. A record that cannot be read or stat'ed, and any that is not final,
 // stays; so does the rest of the pass after a failed removal.
 func (s *Store) PruneFinal(before time.Time) (offers, invites int, err error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	if err := s.writable(); err != nil {
+		return 0, 0, err
+	}
+	unlock := s.lockW()
+	defer unlock()
 	// A failure in one pass must not skip the other: both run, both errors are
 	// reported.
 	offers, oerr := pruneDir[Offer](s.offersDir(), before, func(o Offer) (string, *time.Time) { return o.State, o.EndedAt })

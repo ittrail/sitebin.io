@@ -368,6 +368,9 @@ func claimIndex(m *Meta, d string) int {
 // A verified domain with no claim record predates verification and is left
 // alone: there is no token to check it against.
 func (s *Store) ReconcileDomains(ctx context.Context, site *Site, now time.Time) error {
+	if err := s.writable(); err != nil {
+		return err
+	}
 	// Read the claims under the lock, look them up outside it — DNS is slow
 	// and the site lock serializes uploads — then apply each answer through
 	// its own locked write.
@@ -382,7 +385,7 @@ func (s *Store) ReconcileDomains(ctx context.Context, site *Site, now time.Time)
 				slog.Info("custom domain: dropped a claim that never verified", "site", site.ViewID, "domain", c.Domain)
 				continue
 			}
-			if got, err := s.ByDomain(c.Domain); err == nil && got.ViewID != site.ViewID {
+			if got, err := s.siteAtLink(c.Domain); err == nil && got.ViewID != site.ViewID {
 				// Another site proved control; this claim can never verify
 				// and only occupies a cap slot.
 				s.dropClaim(site, c.Domain)

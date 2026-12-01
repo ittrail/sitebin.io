@@ -124,6 +124,9 @@ func (s *Store) AddForm(site *Site, spec Form, limit int) (Form, error) {
 // AddFormKnown is AddForm for a recipient the owner's account already holds:
 // with a shortcut that applies, the form is active at once.
 func (s *Store) AddFormKnown(site *Site, spec Form, limit int, sc *FormShortcut) (Form, error) {
+	if err := s.writable(); err != nil {
+		return Form{}, err
+	}
 	var out Form
 	err := s.Update(site, func(m *Meta) error {
 		if len(m.Forms) >= limit {
@@ -162,6 +165,9 @@ func newFormKey(existing []Form) string {
 // tells the caller to send a fresh one — unless p.Shortcut applies, which
 // makes the form active at once (the seq moves all the same).
 func (s *Store) UpdateForm(site *Site, key string, p FormPatch) (f Form, recipientChanged bool, err error) {
+	if err := s.writable(); err != nil {
+		return Form{}, false, err
+	}
 	err = s.Update(site, func(m *Meta) error {
 		_, i, ok := FindForm(*m, key)
 		if !ok {
@@ -198,6 +204,9 @@ func (s *Store) UpdateForm(site *Site, key string, p FormPatch) (f Form, recipie
 
 // DeleteForm removes a form. Its outstanding links find nothing afterwards.
 func (s *Store) DeleteForm(site *Site, key string) error {
+	if err := s.writable(); err != nil {
+		return err
+	}
 	return s.Update(site, func(m *Meta) error {
 		_, i, ok := FindForm(*m, key)
 		if !ok {
@@ -213,6 +222,9 @@ func (s *Store) DeleteForm(site *Site, key string) error {
 // change or a stop and is refused. Confirming an active form again is not an
 // error. A confirmation ends a stop that stood on the form.
 func (s *Store) ConfirmForm(site *Site, key, recipient string, seq int) (Form, error) {
+	if err := s.writable(); err != nil {
+		return Form{}, err
+	}
 	var out Form
 	err := s.Update(site, func(m *Meta) error {
 		_, i, ok := FindForm(*m, key)
@@ -244,6 +256,9 @@ func (s *Store) ConfirmForm(site *Site, key, recipient string, seq int) (Form, e
 // changes nothing. changed is false then, and when the form was already
 // stopped.
 func (s *Store) StopForm(site *Site, key, recipient string) (f Form, changed bool, err error) {
+	if err := s.writable(); err != nil {
+		return Form{}, false, err
+	}
 	err = s.Update(site, func(m *Meta) error {
 		_, i, ok := FindForm(*m, key)
 		if !ok {
@@ -278,6 +293,9 @@ func (s *Store) RequestConfirmation(site *Site, key string) (Form, error) {
 // once when sc applies. A stopped form never is, on this resend or a later
 // one, until its recipient confirms.
 func (s *Store) RequestConfirmationKnown(site *Site, key string, sc *FormShortcut) (Form, error) {
+	if err := s.writable(); err != nil {
+		return Form{}, err
+	}
 	var out Form
 	err := s.Update(site, func(m *Meta) error {
 		_, i, ok := FindForm(*m, key)

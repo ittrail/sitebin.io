@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -14,19 +15,25 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ittrail/sitebin.io/ee/cluster/journal"
 	"github.com/ittrail/sitebin.io/ee/cluster/pki"
+	"github.com/ittrail/sitebin.io/ee/cluster/repl"
+	"github.com/ittrail/sitebin.io/ee/cluster/wire"
 )
 
 // Protocol is the cluster wire protocol version; every response carries it in
 // ProtocolHeader.
-const Protocol = 1
+const Protocol = wire.Protocol
 
 // ProtocolHeader names the protocol version header.
-const ProtocolHeader = "Sitebin-Cluster-Protocol"
+const ProtocolHeader = wire.ProtocolHeader
 
 var (
 	ErrNoAddress = errors.New("cluster: that node has no cluster address")
 	ErrNotListed = errors.New("cluster: the peer's certificate is not the one the cluster state lists")
+	// ErrIDMismatch: the node's identity and the instance's id file name
+	// different clusters.
+	ErrIDMismatch = errors.New("cluster: cluster/node/node.json and cluster/id name different clusters")
 )
 
 // Options tune a node; the zero value is usable.
@@ -37,8 +44,20 @@ type Options struct {
 	// ReadTimeout bounds reading a whole request on the cluster listener
 	// (default 30 s). A route may extend it through ResponseController.
 	ReadTimeout time.Duration
-	Now         func() time.Time
-	Logger      *slog.Logger // default slog.Default()
+	// StaleAfter: a follower with no answer from the writer for longer
+	// leaves the rotation (default DefaultStaleAfter, 1 h).
+	StaleAfter time.Duration
+	Now        func() time.Time
+	Logger     *slog.Logger // default slog.Default()
+	// OnListen is for tests only: called once the cluster listener is
+	// bound, before it serves.
+	OnListen func(addr net.Addr)
+
+	// For this package's tests only: they adjust the replication options
+	// prepareReplication builds (a writer's stream cap and chunk hook, a
+	// follower's reconciliation period and commit hook).
+	tuneWriter   func(*repl.WriterOptions)
+	tuneFollower func(*repl.FollowerOptions)
 }
 
 // Role is what a node does in its cluster.
@@ -79,6 +98,49 @@ type Node struct {
 	removeOnce sync.Once
 	refusals   int // consecutive rounds the writer refused this node
 	wasWriter  atomic.Bool
+
+	// cur is the cluster state the hot paths read (InRotation): set at
+	// Open, by every write of this node's StateStore, and from the file
+	// after every poll round (a change by the CLI, another process).
+	cur atomic.Pointer[State]
+	// progress is the follower's replication progress; prepareReplication
+	// sets it on a follower before Start. Nil reads as no progress at all.
+	progress func() repl.Progress
+	// decided is the hot paths' Currency, decided at most decideEvery ago
+	// against the cur it holds; decideMu lets one caller decide afresh.
+	decided  atomic.Pointer[decision]
+	decideMu sync.Mutex
+
+	// follower is the role at Open, fixed for the process: a role change
+	// ends the node (Ended) and the process starts again in its new role.
+	follower bool
+	// The replication side, set by prepareReplication before Start: the
+	// writer's journal and routes, or a follower's replicator. Closed once
+	// everything Start and spawn ran has ended.
+	journal    *journal.Journal
+	replWriter *repl.Writer
+	replica    *repl.Follower
+	prepared   bool
+	// replStarted: startReplication ran, so the core has (or is about to
+	// have) read .secret; a replaced one then ends the node.
+	replStarted atomic.Bool
+
+	// runCtx is Start's context (under mu); spawn runs tasks on it, counted
+	// in bg, and Done waits for them. bgClosed (under mu) refuses new ones
+	// once the node is ending.
+	runCtx   context.Context
+	bg       sync.WaitGroup
+	bgClosed bool
+
+	// ended yields why this node ended in its role, once, then closes.
+	ended   chan error
+	endOnce sync.Once
+	// roleMu guards the demotion: onDemote, and whether the role changed
+	// and this writer was demoted.
+	roleMu      sync.Mutex
+	onDemote    func()
+	roleChanged bool
+	demoted     bool
 }
 
 // Open loads the node's identity and CA and checks that the state lists this
@@ -92,6 +154,9 @@ func Open(dataDir string, cfg Config, o Options) (*Node, error) {
 	}
 	if o.ReadTimeout <= 0 {
 		o.ReadTimeout = 30 * time.Second
+	}
+	if o.StaleAfter <= 0 {
+		o.StaleAfter = DefaultStaleAfter
 	}
 	if o.Now == nil {
 		o.Now = time.Now
@@ -110,6 +175,18 @@ func Open(dataDir string, cfg Config, o Options) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The cluster id names the instance to its licence: an id file of
+	// another cluster is foreign data, never overwritten here.
+	haveID := false
+	switch cid, err := ReadID(dataDir); {
+	case err == nil:
+		if cid != id.ClusterID {
+			return nil, ErrIDMismatch
+		}
+		haveID = true
+	case !errors.Is(err, os.ErrNotExist):
+		return nil, err
+	}
 	ca, err := LoadCA(dataDir)
 	if err != nil {
 		return nil, err
@@ -126,9 +203,17 @@ func Open(dataDir string, cfg Config, o Options) (*Node, error) {
 	if !st.Lists(id.NodeID, pki.Fingerprint(id.Cert)) {
 		return nil, ErrNotMember
 	}
+	follower := st.Writer != id.NodeID
+	// A follower gets the id from the writer (SyncUnits). A writer never
+	// makes one: a new id would orphan the licence bound to the old one.
+	if !follower && !haveID {
+		return nil, fmt.Errorf("cluster: %s is missing; restore it from a backup", IDFile)
+	}
 	store.self = &selfRef{id: id.NodeID, fingerprint: pki.Fingerprint(id.Cert)}
 	n := &Node{dir: dataDir, cfg: cfg, o: o, id: id, ca: ca, store: store, mux: http.NewServeMux(),
-		done: make(chan struct{}), polled: make(chan struct{})}
+		done: make(chan struct{}), polled: make(chan struct{}), follower: follower, ended: make(chan error, 1)}
+	n.setCur(st)
+	store.onStored = n.setCur
 	n.cli = n.newClient()
 	n.mux.Handle("POST "+PollPath, http.HandlerFunc(n.handlePoll))
 	n.mux.Handle("POST "+LeavePath, http.HandlerFunc(n.handleLeave))
@@ -262,6 +347,7 @@ func (n *Node) removed() {
 		} else {
 			n.o.Logger.Info("this node is no longer a member of the cluster; the cluster listener is closing")
 		}
+		n.end(fmt.Errorf("this node left cluster %s", n.id.ClusterID))
 	})
 }
 
@@ -306,13 +392,122 @@ func (n *Node) start(ctx context.Context, bind func() (net.Listener, error)) {
 	ctx, cancel := context.WithCancel(ctx)
 	n.mu.Lock()
 	n.cancel = cancel
+	n.runCtx = ctx
 	n.mu.Unlock()
 	n.recordSelf()
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() { defer wg.Done(); n.listenLoop(ctx, bind) }()
 	go func() { defer wg.Done(); n.pollLoop(ctx) }()
-	go func() { wg.Wait(); cancel(); close(n.done) }()
+	go func() {
+		wg.Wait()
+		cancel()
+		// What spawn started ends with ctx; only then is the replication
+		// side closed, and Done closed after it.
+		n.mu.Lock()
+		n.bgClosed = true
+		n.mu.Unlock()
+		n.bg.Wait()
+		n.closeReplication()
+		close(n.done)
+	}()
+}
+
+// spawn runs fn in the background on Start's context; Done waits for it. It
+// reports false, and runs nothing, before Start or once the node is ending.
+func (n *Node) spawn(fn func(ctx context.Context)) bool {
+	n.mu.Lock()
+	ctx := n.runCtx
+	if ctx == nil || n.bgClosed {
+		n.mu.Unlock()
+		return false
+	}
+	n.bg.Add(1)
+	n.mu.Unlock()
+	go func() {
+		defer n.bg.Done()
+		fn(ctx)
+	}()
+	return true
+}
+
+// Ended yields why this node ended in its role, once, then closes: it left
+// the cluster or was removed, or the cluster's writer changed so that this
+// node's role is no longer the one it opened with. It yields nothing when
+// the run's context ends.
+func (n *Node) Ended() <-chan error { return n.ended }
+
+func (n *Node) end(err error) {
+	n.endOnce.Do(func() {
+		n.ended <- err
+		close(n.ended)
+	})
+}
+
+// Drain waits up to d for the node to be done after the run's context
+// ended: the cluster listener's in-flight requests answered, the poll loop
+// and the replication stopped, the journal closed.
+func (n *Node) Drain(d time.Duration) {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-n.done:
+	case <-t.C:
+	}
+}
+
+// Follower reports whether this node opened as a follower: the role at
+// Open, fixed for the process. With InRotation, *Node is what the core's
+// serving gate asks (ext.ClusterNode).
+func (n *Node) Follower() bool { return n.follower }
+
+// Serves reports whether this node may serve the site viewID from its own
+// copy (ext.ClusterNode): the writer serves every site, a follower none
+// whose unit keeps failing to apply. O(1), memory
+// only.
+func (n *Node) Serves(viewID string) bool {
+	return n.replica == nil || n.replica.Serves(viewID)
+}
+
+// SetOnDemote sets what runs when this writer finds itself a follower,
+// before Ended yields: it stops every writer of the process. Set after the
+// demotion was seen, it runs at once.
+func (n *Node) SetOnDemote(fn func()) {
+	n.roleMu.Lock()
+	n.onDemote = fn
+	demoted := n.demoted
+	n.roleMu.Unlock()
+	if demoted && fn != nil {
+		fn()
+	}
+}
+
+// checkRole ends the node once the state in memory gives it another role
+// than the one it opened with. A writer that became a follower runs
+// onDemote first, so nothing writes a replicated unit any more.
+func (n *Node) checkRole() {
+	st := n.cur.Load()
+	if isWriter := st != nil && st.Writer == n.id.NodeID; st == nil || isWriter == !n.follower {
+		return // the role it opened with
+	}
+	n.roleMu.Lock()
+	if n.roleChanged {
+		n.roleMu.Unlock()
+		return
+	}
+	n.roleChanged = true
+	n.demoted = !n.follower
+	demote := n.onDemote
+	n.roleMu.Unlock()
+	if !n.follower && demote != nil {
+		demote()
+	}
+	name := st.Writer
+	if e, ok := st.Node(st.Writer); ok {
+		name = e.Name
+	}
+	n.o.Logger.Warn("cluster: this node's role changed; it ends to start again", "writer", name, "epoch", st.Epoch)
+	n.end(fmt.Errorf("the cluster's writer is now %s (epoch %d); this node ends to start again in its new role", name, st.Epoch))
 }
 
 func (n *Node) listenLoop(ctx context.Context, bind func() (net.Listener, error)) {
@@ -320,6 +515,9 @@ func (n *Node) listenLoop(ctx context.Context, bind func() (net.Listener, error)
 		ln, err := bind()
 		if err == nil {
 			n.setListenError("")
+			if n.o.OnListen != nil {
+				n.o.OnListen(ln.Addr())
+			}
 			err = n.Serve(ctx, ln)
 			// Serve returns nil only after a shutdown, which only the
 			// context starts.
@@ -355,6 +553,10 @@ func (n *Node) pollLoop(ctx context.Context) {
 			return
 		case err != nil:
 			n.o.Logger.Warn("cluster poll failed", "error", err)
+		}
+		// A removal within the round ended the node already.
+		if ctx.Err() == nil {
+			n.checkRole()
 		}
 		select {
 		case <-ctx.Done():

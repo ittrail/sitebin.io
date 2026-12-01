@@ -249,6 +249,9 @@ func (m Meta) AnalyticsZone(defaultName string) *time.Location {
 
 // SetAnalytics replaces the site's analytics settings; nil clears them.
 func (s *Store) SetAnalytics(site *Site, a *Analytics) error {
+	if err := s.writable(); err != nil {
+		return err
+	}
 	return s.Update(site, func(m *Meta) error {
 		if a == nil {
 			m.Analytics = nil
@@ -263,6 +266,9 @@ func (s *Store) SetAnalytics(site *Site, a *Analytics) error {
 // SetQuotaAnalytics writes the site's analytics stamp and nothing else, like
 // SetQuotaGit.
 func (s *Store) SetQuotaAnalytics(site *Site, v *bool) error {
+	if err := s.writable(); err != nil {
+		return err
+	}
 	return s.Update(site, func(m *Meta) error {
 		if v == nil {
 			m.QuotaAnalytics = nil
@@ -280,6 +286,9 @@ func (s *Store) SetQuotaAnalytics(site *Site, v *bool) error {
 // writer racing a delete cannot recreate the folder (Delete takes the site
 // lock, then this one).
 func (s *Store) WithStatsLock(viewID string, fn func(siteDir string) error) (bool, error) {
+	if err := s.writable(); err != nil {
+		return false, err
+	}
 	if !ids.ValidID(viewID) {
 		return false, nil
 	}
@@ -294,4 +303,35 @@ func (s *Store) WithStatsLock(viewID string, fn func(siteDir string) error) (boo
 		return false, err
 	}
 	return true, fn(dir)
+}
+
+// WithStatsLockIfChanged is WithStatsLock whose release marks site/<id>/stats
+// only when fn reports it changed something, or fails (which may have): for a
+// sweep that visits every site every round and mostly changes nothing, where
+// a mark would make every follower fetch the unit for nothing.
+func (s *Store) WithStatsLockIfChanged(viewID string, fn func(siteDir string) (changed bool, err error)) (bool, error) {
+	if err := s.writable(); err != nil {
+		return false, err
+	}
+	if !ids.ValidID(viewID) {
+		return false, nil
+	}
+	changed, found, err := func() (bool, bool, error) {
+		l := s.lockStatsQuiet(viewID)
+		l.Lock()
+		defer l.Unlock()
+		dir := filepath.Join(s.sitesDir(), viewID)
+		if _, err := os.Stat(metaPath(dir)); err != nil {
+			if os.IsNotExist(err) {
+				return false, false, nil
+			}
+			return false, false, err
+		}
+		changed, err := fn(dir)
+		return changed, true, err
+	}()
+	if changed || found && err != nil {
+		s.MarkChanged(SiteStatsUnit(viewID), false)
+	}
+	return found, err
 }

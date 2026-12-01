@@ -196,6 +196,47 @@ func TestVerifyNodeRequiresBothUsages(t *testing.T) {
 	}
 }
 
+// x509 reads a certificate with no extended key usage as good
+// for any, so the check must look at the certificate's own list.
+func TestVerifyNodeRequiresBothEKUs(t *testing.T) {
+	ca := newCA(t)
+	id := ids.New()
+	mint := func(ekus []x509.ExtKeyUsage) *x509.Certificate {
+		t.Helper()
+		key, _ := NewKey()
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(9),
+			Subject:      pkix.Name{CommonName: id},
+			DNSNames:     []string{ServerName(id)},
+			NotBefore:    t0.Add(-time.Hour),
+			NotAfter:     t0.Add(NodeValidity),
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  ekus,
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.Cert, &key.PublicKey, ca.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, err := x509.ParseCertificate(der)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	if err := VerifyNode(mint(nil), ca.Cert, t0); err == nil {
+		t.Fatal("a CA-signed certificate with no extended key usage verified")
+	}
+	if err := VerifyNode(mint([]x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}), ca.Cert, t0); err == nil {
+		t.Fatal("a server-only certificate verified")
+	}
+	if err := VerifyNode(mint([]x509.ExtKeyUsage{x509.ExtKeyUsageAny}), ca.Cert, t0); err == nil {
+		t.Fatal("a certificate good for any usage, but naming neither, verified")
+	}
+	if err := VerifyNode(mint([]x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth}), ca.Cert, t0); err != nil {
+		t.Fatalf("both usages: %v", err)
+	}
+}
+
 func TestVerifyNodeNilInputs(t *testing.T) {
 	ca := newCA(t)
 	cert, _ := issue(t, ca, ids.New(), t0)

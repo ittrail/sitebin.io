@@ -108,7 +108,7 @@ func rootName(name string) string {
 // withRoot runs fn against the site's content directory as an os.Root. It is
 // opened per call: files opened through it stay valid after it is closed.
 func (f *siteFS) withRoot(fn func(*os.Root) error) error {
-	r, err := store.OpenContentRoot(f.site)
+	r, err := f.st.OpenContentRoot(f.site)
 	if err != nil {
 		return err
 	}

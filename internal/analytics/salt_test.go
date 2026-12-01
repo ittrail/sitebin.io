@@ -179,3 +179,38 @@ func TestSaltsPruneRemovesStaleTempFiles(t *testing.T) {
 		t.Error("today's salt removed")
 	}
 }
+
+func TestSaltsOnChange(t *testing.T) {
+	dir := t.TempDir()
+	s := NewSalts(dir)
+	n := 0
+	s.OnChange(func() { n++ })
+	if _, err := s.For("2026-11-04"); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("a new salt fired %d times, want 1", n)
+	}
+	if _, err := s.For("2026-11-04"); err != nil || n != 1 {
+		t.Fatalf("a cached salt fired: n=%d err=%v", n, err)
+	}
+	// A second Salts over the same folder reads the existing file: no change.
+	s2 := NewSalts(dir)
+	m := 0
+	s2.OnChange(func() { m++ })
+	if _, err := s2.For("2026-11-04"); err != nil || m != 0 {
+		t.Fatalf("an existing salt fired: m=%d err=%v", m, err)
+	}
+	// A Prune that removes a salt fires once; an idle one does not.
+	n = 0
+	late := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
+	if err := s.Prune(late); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("Prune removing a salt fired %d times, want 1", n)
+	}
+	if err := s.Prune(late); err != nil || n != 1 {
+		t.Fatalf("an idle Prune fired: n=%d err=%v", n, err)
+	}
+}

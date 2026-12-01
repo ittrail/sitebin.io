@@ -172,6 +172,7 @@ func (s *Store) readPending(zone, accountID string) (*Zone, error) {
 // Callers hold s.zones.mu.
 func (s *Store) writeZone(z *Zone) error {
 	path := s.zonePath(z)
+	defer s.MarkChanged(UnitZones, true)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
@@ -295,6 +296,9 @@ func overlaps(a, b string) bool {
 // name that overlaps something it may not, ErrTooManyZones over the plan.
 // Calling again re-checks with the same token.
 func (s *Store) ClaimZone(ctx context.Context, accountID, zone string) (Zone, error) {
+	if err := s.writable(); err != nil {
+		return Zone{}, err
+	}
 	if accountID == "" {
 		return Zone{}, fmt.Errorf("%w: only an account can hold a zone", ErrBadDomain)
 	}
@@ -458,7 +462,7 @@ func (s *Store) zoneDomains(zone string) []ZoneDomain {
 		if d != zone && !strings.HasSuffix(d, "."+zone) {
 			continue
 		}
-		site, err := s.ByDomain(d)
+		site, err := s.siteAtLink(d)
 		if err != nil {
 			continue // dangling; the sweep prunes it
 		}
@@ -506,7 +510,7 @@ func (s *Store) recordZoneCheck(zone, accountID string, ok bool, conflicts []str
 	}
 	for _, o := range all {
 		if o.Verified() && overlaps(o.Zone, z.Zone) {
-			os.Remove(s.zonePath(z))
+			s.removeZoneFile(s.zonePath(z))
 			return nil
 		}
 	}
@@ -518,13 +522,16 @@ func (s *Store) recordZoneCheck(zone, accountID string, ok bool, conflicts []str
 		z.VerifiedAt = nil
 		return z
 	}
-	os.Remove(pendingPath)
+	s.removeZoneFile(pendingPath)
 	return z
 }
 
 // ReleaseZone removes the account's zone. Names that relied on it fall back
 // to per-name proof (see ReconcileDomains); nothing is detached on the spot.
 func (s *Store) ReleaseZone(accountID, zone string) error {
+	if err := s.writable(); err != nil {
+		return err
+	}
 	d, err := normalizeDomain(strings.TrimPrefix(strings.TrimSpace(zone), "*."))
 	if err != nil {
 		return err
@@ -533,13 +540,13 @@ func (s *Store) ReleaseZone(accountID, zone string) error {
 	defer s.zones.mu.Unlock()
 	found := false
 	if z, err := s.readZone(d); err == nil && z.AccountID == accountID {
-		if err := os.Remove(s.zonePath(z)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := s.removeZoneFile(s.zonePath(z)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		found = true
 	}
 	if z, err := s.readPending(d, accountID); err == nil {
-		if err := os.Remove(s.zonePath(z)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := s.removeZoneFile(s.zonePath(z)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		found = true
@@ -553,6 +560,9 @@ func (s *Store) ReleaseZone(accountID, zone string) error {
 
 // ReleaseZones removes every zone of the account: account deletion.
 func (s *Store) ReleaseZones(accountID string) error {
+	if err := s.writable(); err != nil {
+		return err
+	}
 	zs, err := s.Zones(accountID)
 	if err != nil {
 		return err
@@ -573,6 +583,9 @@ func (s *Store) ReleaseZones(accountID string) error {
 // every reverifyEvery and released only after their proof has been
 // definitively absent for revokeAfter. A lookup error changes nothing.
 func (s *Store) ReconcileZones(ctx context.Context, now time.Time) {
+	if s.writable() != nil {
+		return
+	}
 	all, err := s.allZones()
 	if err != nil {
 		slog.Error("zones: could not list zones", "err", err)
@@ -626,7 +639,7 @@ func (s *Store) ReconcileZones(ctx context.Context, now time.Time) {
 			cur.FailingSince = &t
 			slog.Warn("zone: proof is gone; the zone is released if it stays gone", "zone", cur.Zone, "account", cur.AccountID, "after", revokeAfter)
 		case now.Sub(*cur.FailingSince) >= revokeAfter:
-			if err := os.Remove(s.zonePath(cur)); err != nil {
+			if err := s.removeZoneFile(s.zonePath(cur)); err != nil {
 				slog.Error("zone: could not release", "zone", cur.Zone, "err", err)
 			} else {
 				slog.Warn("zone released; its proof has been gone for longer than the revocation window", "zone", cur.Zone, "account", cur.AccountID)
@@ -658,7 +671,7 @@ func (s *Store) dropZone(z *Zone, why string) {
 	if err != nil {
 		return
 	}
-	if err := os.Remove(s.zonePath(cur)); err == nil {
+	if err := s.removeZoneFile(s.zonePath(cur)); err == nil {
 		slog.Info("zones: dropped "+why, "zone", z.Zone, "account", z.AccountID)
 	}
 }

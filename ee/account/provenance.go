@@ -24,6 +24,9 @@ func (s *Store) provenancePath(id string) string {
 // lock. Delete holds that lock too, and the record refuses an account whose
 // record is gone, so it can never recreate a deleted account's folder.
 func (s *Store) RecordProvenance(id string, e provenance.Entry) error {
+	if err := s.writable(); err != nil {
+		return err
+	}
 	if !ids.ValidID(id) {
 		return ErrNotFound
 	}
@@ -44,7 +47,7 @@ func (s *Store) Provenance(id string) ([]provenance.Entry, error) {
 	if !ids.ValidID(id) {
 		return nil, ErrNotFound
 	}
-	l := s.lock(id)
+	l := s.lockQuiet(id)
 	l.Lock()
 	defer l.Unlock()
 	return provenance.Read(s.provenancePath(id))
@@ -52,6 +55,9 @@ func (s *Store) Provenance(id string) ([]provenance.Entry, error) {
 
 // PurgeProvenance drops the account's entries older than before.
 func (s *Store) PurgeProvenance(id string, before time.Time) (int, error) {
+	if err := s.writable(); err != nil {
+		return 0, err
+	}
 	if !ids.ValidID(id) {
 		return 0, ErrNotFound
 	}
@@ -66,6 +72,9 @@ func (s *Store) PurgeProvenance(id string, before time.Time) (int, error) {
 func (s *Store) ListIDs() ([]string, error) {
 	entries, err := os.ReadDir(s.accountsDir())
 	if err != nil {
+		if os.IsNotExist(err) && s.follower.Load() {
+			return nil, nil // a follower that has replicated nothing yet
+		}
 		return nil, err
 	}
 	out := make([]string, 0, len(entries))

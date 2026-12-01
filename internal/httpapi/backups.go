@@ -493,7 +493,7 @@ func (a *API) startAfterRestore(site *store.Site, kick func(string)) {
 // version restored is the current one again. Best effort: a time that cannot
 // be set only costs the "current" mark.
 func (a *API) keepTimes(site *store.Site, times map[string]time.Time) {
-	root, err := store.OpenContentRoot(site)
+	root, err := a.st.OpenContentRoot(site)
 	if err != nil {
 		return
 	}

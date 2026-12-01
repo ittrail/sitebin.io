@@ -5,6 +5,9 @@ package store
 // file caps and the expiry, which the sweep does not own for a site without
 // an expiry.
 func (s *Store) SetQuotaGit(site *Site, v *bool) error {
+	if err := s.writable(); err != nil {
+		return err
+	}
 	return s.Update(site, func(m *Meta) error {
 		if v == nil {
 			m.QuotaGit = nil

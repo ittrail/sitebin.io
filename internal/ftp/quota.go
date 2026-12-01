@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/spf13/afero"
 
@@ -180,6 +181,22 @@ func (q *quotaFs) RemoveAll(path string) error {
 		return err
 	}
 	return q.done(provenance.ActionDeleteFile, path, q.Fs.RemoveAll(path))
+}
+
+// Chmod (SITE CHMOD) and Chtimes (MFMT) change the tree, so they report like
+// any write; the trail shows them as a property change, as WebDAV's do.
+func (q *quotaFs) Chmod(name string, mode os.FileMode) error {
+	if _, err := cleanName(name); err != nil {
+		return err
+	}
+	return q.done(provenance.ActionProps, name, q.Fs.Chmod(name, mode))
+}
+
+func (q *quotaFs) Chtimes(name string, atime, mtime time.Time) error {
+	if _, err := cleanName(name); err != nil {
+		return err
+	}
+	return q.done(provenance.ActionProps, name, q.Fs.Chtimes(name, atime, mtime))
 }
 
 // done reports a write to onWrite when it succeeded — or happened and held

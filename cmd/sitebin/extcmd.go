@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/ittrail/sitebin.io/internal/ext"
 )
@@ -53,6 +54,55 @@ func bootExtension(ctx context.Context, dataDir string) error {
 		return fmt.Errorf("extension boot: %w", err)
 	}
 	return nil
+}
+
+// clusterBooter is the provider's cluster node, asked right after Boot
+// returned nil. It is nil without a provider, without the seam, or when Boot
+// started no node (a single instance), so every use of it is guarded.
+func clusterBooter() ext.ClusterBooter {
+	p, ok := ext.Get()
+	if !ok {
+		return nil
+	}
+	cb, ok := p.(ext.ClusterBooter)
+	if !ok || !cb.Clustered() {
+		return nil
+	}
+	return cb
+}
+
+// cliWrites asks the provider's CLI write gate about the data folder dataDir:
+// on a cluster follower it refuses, on the writer observe hears every unit
+// the command changes and finish hands them to the running server. Without
+// a provider or without the seam it is nil, nil, nil: a single instance,
+// exactly as before cluster mode.
+func cliWrites(dataDir string) (observe func(string, bool), finish func() error, err error) {
+	p, ok := ext.Get()
+	if !ok {
+		return nil, nil, nil
+	}
+	g, ok := p.(ext.CLIWriteGate)
+	if !ok {
+		return nil, nil, nil
+	}
+	return g.CLIWrites(dataDir)
+}
+
+// writingCommand reports whether the command changes the data folder from
+// its own process, and so must ask the CLI write gate before anything else:
+// only a cluster's writer changes data, and only the writer backs up. scan
+// writes only with --lock. Every other command reads (list, provenance,
+// reports, scan), goes through the running server (analytics), touches no
+// data (caddyfile, healthcheck, version), is the server itself (run), or
+// minds its own role (cluster, and agent, the host's daemon).
+func writingCommand(cmd string, args []string) bool {
+	switch cmd {
+	case "delete", "lock", "unlock", "hold", "unhold", "cleanup", "restore", "backup":
+		return true
+	case "scan":
+		return slices.Contains(args, "--lock")
+	}
+	return false
 }
 
 // communityHint is what a build with no such group says about one that

@@ -23,6 +23,9 @@ import (
 // 5,000 entries decompressing to 100 MB each cost 5,000 directory walks and
 // 500 GB of zeros, all inside the site lock.
 func (s *Store) ExtractZip(site *Site, r io.ReaderAt, size int64) error {
+	if err := s.writable(); err != nil {
+		return err
+	}
 	maxFiles := s.EffMaxFiles(site)
 	entries, err := zipEntries(r, size, maxFiles)
 	if err != nil {
@@ -40,7 +43,7 @@ func (s *Store) ExtractZip(site *Site, r io.ReaderAt, size int64) error {
 		return err
 	}
 	maxBytes, account := s.ByteCap(site)
-	root, err := openContent(site)
+	root, err := s.openContent(site)
 	if err != nil {
 		return err
 	}

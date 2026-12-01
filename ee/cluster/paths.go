@@ -15,4 +15,11 @@ const (
 	PeersFile    = "cluster/node/peers.json"
 	LockFile     = "cluster/lock"
 	LeftFile     = "cluster/left"
+	// SecretFile is the instance secret, the writer's, which a follower
+	// holds as the secret unit.
+	SecretFile = ".secret"
 )
+
+// bootstrapFiles are what a follower must hold before the core starts: the
+// instance secret, the CA key (with its certificate) and the cluster id.
+var bootstrapFiles = []string{SecretFile, CAKeyFile, IDFile}

@@ -4,6 +4,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Every successful write is reported for the site's provenance log; a read,
@@ -41,6 +42,35 @@ func TestWritesAreReported(t *testing.T) {
 	want := "upload a.txt|mkdir dir|move a.txt → dir/b.txt|delete-file dir/b.txt"
 	if strings.Join(got, "|") != want {
 		t.Fatalf("reported %q\nwant     %q", strings.Join(got, "|"), want)
+	}
+}
+
+// SITE CHMOD and MFMT change the tree, so they are reported like a write; a
+// refused one (a reserved name, a missing file) is not.
+func TestChmodAndChtimesAreReported(t *testing.T) {
+	q := newQuotaFs(t.TempDir(), 1000, 3)
+	var got []string
+	q.onWrite = func(action, path string) { got = append(got, action+" "+path) }
+	f, err := q.Create("/a.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	got = nil
+	if err := q.Chmod("/a.txt", 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Chtimes("/a.txt", time.Now(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if q.Chmod("/missing.txt", 0o644) == nil {
+		t.Fatal("chmod of a missing file succeeded")
+	}
+	if q.Chtimes("/_sitebin/x", time.Now(), time.Now()) == nil {
+		t.Fatal("chtimes of a reserved name succeeded")
+	}
+	if want := "proppatch a.txt|proppatch a.txt"; strings.Join(got, "|") != want {
+		t.Fatalf("reported %q, want %q", strings.Join(got, "|"), want)
 	}
 }
 

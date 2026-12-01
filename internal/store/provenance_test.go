@@ -37,6 +37,47 @@ func TestSiteProvenanceRecordReadPurge(t *testing.T) {
 	}
 }
 
+// The sweep purges every site's
+// log every round, and a follower fetches every unit marked. A purge marks
+// site/<id>/stats only when it removed something, and then after its lock's
+// release, as every mark does.
+func TestPurgeProvenanceMarksOnlyAPurge(t *testing.T) {
+	st, r := observed(t)
+	site, _, err := st.Create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stats := SiteStatsUnit(site.ViewID)
+	statsMu := st.lockStatsQuiet(site.ViewID)
+	held := false
+	r.each = func(unit string, _ bool) {
+		if unit == stats && !statsMu.TryLock() {
+			held = true
+		} else if unit == stats {
+			statsMu.Unlock()
+		}
+	}
+	if err := st.RecordProvenance(site, provenance.Entry{Action: provenance.ActionUpload, IP: "198.51.100.1"}); err != nil {
+		t.Fatal(err)
+	}
+	r.take()
+	if n, err := st.PurgeProvenance(site, time.Now().Add(-provenance.Retention)); err != nil || n != 0 {
+		t.Fatalf("purged %d, %v", n, err)
+	}
+	sameSet(t, "a purge of nothing", r.take(), nil)
+	if err := st.RecordProvenance(site, provenance.Entry{Time: time.Now().Add(-100 * 24 * time.Hour).UTC(), Action: provenance.ActionCreate, IP: "203.0.113.7"}); err != nil {
+		t.Fatal(err)
+	}
+	r.take()
+	if n, err := st.PurgeProvenance(site, time.Now().Add(-provenance.Retention)); err != nil || n != 1 {
+		t.Fatalf("purged %d, %v", n, err)
+	}
+	sameSet(t, "a purge", r.take(), want(stats+"!slow"))
+	if held {
+		t.Error("the purge marked while it held the stats lock")
+	}
+}
+
 // The log is the site's record, not the site's content: it is never listed,
 // counted against the quota, or served.
 func TestProvenanceIsNotASiteFile(t *testing.T) {

@@ -100,7 +100,6 @@ type Recorder struct {
 	batches     map[batchKey][]batchLine
 	pending     int
 	days        map[string]dayCount // viewID → the day whose lines are counted
-	prunedDay   string              // the UTC date salts were last pruned on
 	loggedDrops int64
 	lastDropLog time.Time
 
@@ -498,12 +497,8 @@ func (r *Recorder) appendDay(viewID, siteDir, date string, lines []batchLine) er
 // are over everywhere (once per UTC day; the sweep does it too) and logs
 // drops at most once a minute.
 func (r *Recorder) housekeeping() {
-	now := r.c.Now()
-	if day := now.UTC().Format("2006-01-02"); day != r.prunedDay {
-		r.prunedDay = day
-		if err := r.c.Salts.Prune(now); err != nil {
-			r.c.Log.Warn("analytics: pruning salts", "err", err)
-		}
+	if err := r.c.Salts.PruneDue(r.c.Now()); err != nil {
+		r.c.Log.Warn("analytics: pruning salts", "err", err)
 	}
 	if d := r.dropped.Load(); d != r.loggedDrops && time.Since(r.lastDropLog) >= dropLogEvery {
 		r.c.Log.Warn("analytics: queue full, hits dropped", "dropped", d-r.loggedDrops, "total", d)

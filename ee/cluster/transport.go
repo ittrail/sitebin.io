@@ -6,42 +6,23 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/ittrail/sitebin.io/ee/cluster/pki"
+	"github.com/ittrail/sitebin.io/ee/cluster/wire"
 )
 
 // PeerError is a refusal another node answered.
-type PeerError struct {
-	Status        int
-	Code, Message string
-}
-
-func (e *PeerError) Error() string { return e.Code + ": " + e.Message }
+type PeerError = wire.PeerError
 
 // decodePeerError turns an error response into a *PeerError and closes its
 // body. A body that is not the cluster's error shape still yields an error
 // carrying the status.
-func decodePeerError(resp *http.Response) error {
-	defer resp.Body.Close()
-	var body struct {
-		Error   string `json:"error"`
-		Message string `json:"message"`
-	}
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
-	if json.Unmarshal(b, &body) != nil || body.Error == "" {
-		body.Error = fmt.Sprintf("HTTP_%d", resp.StatusCode)
-		body.Message = http.StatusText(resp.StatusCode)
-	}
-	return &PeerError{Status: resp.StatusCode, Code: body.Error, Message: body.Message}
-}
+func decodePeerError(resp *http.Response) error { return wire.DecodePeerError(resp) }
 
 // NodeURL is the URL of path on the node with the given id; the Client dials
 // the address the cluster state lists for it.

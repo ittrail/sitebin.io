@@ -65,13 +65,27 @@ var writeCensus = map[string]string{
 	"internal/viewer/viewer.go:generate:WriteFile":            "the viewer's own wrapper page",
 	"internal/viewer/viewer.go:Apply:Rename":                  "a mode switch moving files into _raw/ under their own names; scanned when written",
 	"internal/viewer/viewer.go:Remove:Rename":                 "a mode switch moving files out of _raw/ under their own names; scanned when written",
+	// the replication applier, the only writer on a cluster follower
+	"internal/store/apply.go:Staged.File:OpenFile":         applierWrite,
+	"internal/store/apply.go:Staged.Adopt:applyRename":     applierWrite,
+	"internal/store/apply.go:Staged.Adopt:OpenFile":        applierWrite,
+	"internal/store/apply.go:Staged.writeTemp:OpenFile":    applierWrite,
+	"internal/store/apply.go:Staged.writePlan:applyRename": applierWrite,
+	"internal/store/apply.go:Staged.writeMeta:applyRename": applierWrite,
+	"internal/store/apply.go:Staged.place:applyRename":     applierWrite,
+	"internal/store/apply.go:Staged.place:Symlink":         applierWrite,
+	"internal/store/apply.go:Staged.createTrust:OpenFile":  applierWrite,
+	"internal/store/apply.go:syncFile:OpenFile":            applierWrite,
 }
 
+const applierWrite = "the replication applier: bytes the writer already scanned; confined to the data root, never through a link"
+
 // writeCalls are the calls the census looks for: by method or package
-// function name, and the store's own swappable rename.
+// function name, and the store's own swappable renames.
 var writeCalls = map[string]bool{
 	"OpenFile": true, "Create": true, "WriteFile": true, "Rename": true,
 	"Symlink": true, "Link": true, "CreateTemp": true, "commitRename": true,
+	"applyRename": true,
 }
 
 func TestWritePathCensus(t *testing.T) {

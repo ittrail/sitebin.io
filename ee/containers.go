@@ -8,6 +8,7 @@ import (
 	"log/slog"
 
 	"github.com/ittrail/sitebin.io/ee/account"
+	"github.com/ittrail/sitebin.io/ee/cluster/units"
 	"github.com/ittrail/sitebin.io/ee/containers"
 	"github.com/ittrail/sitebin.io/internal/ext"
 )
@@ -43,6 +44,10 @@ func (p *provider) initContainers() error {
 	p.containerLimits = m.Limits()
 	p.containerUsage = m.Usage
 	p.servicesOf = m.ServicesOfErr
+	// A cluster writer journals the console's saved defaults.
+	if mark := p.markUnit(units.NameContainerLimits); mark != nil {
+		m.Limits().OnChange(mark)
+	}
 	if err := m.Limits().Err(); err != nil {
 		slog.Error("containers: the saved default limits could not be read; running containers keep theirs until defaults are saved again", "err", err)
 	}

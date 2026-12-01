@@ -117,6 +117,9 @@ func CleanLockReason(s string) string {
 // only callers — and it is also their review: the abuse guard's findings
 // become reviewed fingerprints, so the same content is not held again.
 func (s *Store) SetLock(site *Site, lock *SiteLock) (changed bool, err error) {
+	if err := s.writable(); err != nil {
+		return false, err
+	}
 	err = s.Update(site, func(m *Meta) error {
 		changed = false
 		if lock == nil {
@@ -171,6 +174,9 @@ func (s *Store) SetLock(site *Site, lock *SiteLock) (changed bool, err error) {
 // the site, hand it back to its owner and its expiry, and let the account's
 // deletion through while the case is still open.
 func (s *Store) ReleaseLock(site *Site, by string) (released bool, err error) {
+	if err := s.writable(); err != nil {
+		return false, err
+	}
 	err = s.Update(site, func(m *Meta) error {
 		released = false
 		if m.Locked == nil || m.Locked.By != by {
@@ -205,6 +211,9 @@ func (s *Store) ReleaseLock(site *Site, by string) (released bool, err error) {
 // not locked is ErrNotLocked. A second hold keeps the first one's date and
 // author: the case has been open since then.
 func (s *Store) SetHold(site *Site, hold *LockHold) (changed bool, err error) {
+	if err := s.writable(); err != nil {
+		return false, err
+	}
 	err = s.Update(site, func(m *Meta) error {
 		changed = false
 		if m.Locked == nil {

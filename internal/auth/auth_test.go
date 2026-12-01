@@ -1,6 +1,9 @@
 package auth
 
 import (
+	"bytes"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -123,5 +126,30 @@ func TestLimiter(t *testing.T) {
 	}
 	if l.Allow("ip1") {
 		t.Error("second request after single refill allowed")
+	}
+}
+
+func TestLoadSecretNeverCreates(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, ".secret")
+	if _, err := LoadSecret(p); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("missing file: want fs.ErrNotExist, got %v", err)
+	}
+	if es, _ := os.ReadDir(dir); len(es) != 0 {
+		t.Fatalf("LoadSecret created %d entries", len(es))
+	}
+	if err := os.WriteFile(p, make([]byte, 31), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadSecret(p); err == nil {
+		t.Fatal("a 31-byte secret was accepted")
+	}
+	want := bytes.Repeat([]byte{7}, 32)
+	if err := os.WriteFile(p, want, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadSecret(p)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("got %v, %v", got, err)
 	}
 }

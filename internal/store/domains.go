@@ -40,6 +40,9 @@ func normalizeDomain(domain string) (string, error) {
 // the claim, with the records to create, is then in site.Meta.DomainClaims.
 // Calling again re-checks with the same token.
 func (s *Store) AddDomain(site *Site, domain string) error {
+	if err := s.writable(); err != nil {
+		return err
+	}
 	d, err := normalizeAddress(domain)
 	if err != nil {
 		return err
@@ -56,7 +59,7 @@ func (s *Store) AddDomain(site *Site, domain string) error {
 		return err
 	}
 	if slices.Contains(site.Meta.CustomDomains, d) {
-		if got, err := s.ByDomain(d); err == nil && got.ViewID == site.ViewID {
+		if got, err := s.siteAtLink(d); err == nil && got.ViewID == site.ViewID {
 			// Already ours, idempotent — and for an address held through the
 			// host, the owner's "check now" for a record of its own.
 			s.recheckOwnProof(site, d, now)
@@ -66,7 +69,7 @@ func (s *Store) AddDomain(site *Site, domain string) error {
 	// Attached elsewhere: someone else proved control. A pending claim on
 	// another site is not that, and is not a reason to refuse.
 	if linkExists(s.addrLink(d)) {
-		if got, err := s.ByDomain(d); err == nil && got.ViewID != site.ViewID {
+		if got, err := s.siteAtLink(d); err == nil && got.ViewID != site.ViewID {
 			return ErrDomainTaken
 		}
 	}
@@ -142,25 +145,29 @@ func (s *Store) attach(site *Site, d string, now time.Time, viaHost bool) error 
 		return ErrDomainTaken
 	}
 	link := s.addrLink(d)
+	rel, err := s.relOf(link)
+	if err != nil {
+		return fmt.Errorf("index domain: %w", err)
+	}
 	if linkExists(link) {
-		got, err := s.ByDomain(d)
+		got, err := s.siteAtLink(d)
 		if err != nil || got.ViewID != site.ViewID {
 			if err == nil {
 				return ErrDomainTaken
 			}
 			// dangling: the sweep would prune it; take it now
-			os.Remove(link)
+			s.unlink(rel)
 		}
 	}
 	if !linkExists(link) {
 		if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
 			return fmt.Errorf("index domain: %w", err)
 		}
-		if err := makeLink(link, linkTarget(d, site.ViewID), site.dir); err != nil {
+		if err := s.link(rel, site.ViewID); err != nil {
 			return fmt.Errorf("index domain: %w", err)
 		}
 	}
-	err := s.Update(site, func(m *Meta) error {
+	err = s.Update(site, func(m *Meta) error {
 		if !slices.Contains(m.CustomDomains, d) {
 			m.CustomDomains = append(m.CustomDomains, d)
 		}
@@ -190,7 +197,11 @@ func (s *Store) attach(site *Site, d string, now time.Time, viaHost bool) error 
 // address's host folder goes with its last link.
 func (s *Store) removeLink(d string) error {
 	link := s.addrLink(d)
-	if err := os.Remove(link); err != nil && !os.IsNotExist(err) {
+	rel, err := s.relOf(link)
+	if err != nil {
+		return err
+	}
+	if err := s.unlink(rel); err != nil {
 		return err
 	}
 	if pathOf(d) != "" {
@@ -201,6 +212,9 @@ func (s *Store) removeLink(d string) error {
 
 // RemoveDomain detaches a verified domain, or forgets a pending claim.
 func (s *Store) RemoveDomain(site *Site, domain string) error {
+	if err := s.writable(); err != nil {
+		return err
+	}
 	d, err := normalizeAddress(domain)
 	if err != nil {
 		return err
@@ -238,7 +252,7 @@ func (s *Store) removeDomainLocked(site *Site, m *Meta, d string) error {
 	}
 	// The link is this site's, or nobody's (dangling): a pending claim here
 	// says nothing about the site another claim attached on the address.
-	if got, err := s.ByDomain(d); err != nil || got.ViewID == site.ViewID {
+	if got, err := s.siteAtLink(d); err != nil || got.ViewID == site.ViewID {
 		if err := s.removeLink(d); err != nil {
 			return err
 		}

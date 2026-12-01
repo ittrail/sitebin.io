@@ -84,6 +84,8 @@ type API struct {
 	snap            *snapshots.Client // nil: no snapshots agent (SITEBIN_SNAPSHOTS_AGENT)
 	backupRestores  *auth.Limiter     // restores per site: each snapshots the whole instance first
 	backupDownloads *auth.Limiter     // backup downloads per site: each reads the repository
+
+	cluster ext.ClusterNode // nil: a single instance (SetCluster, clustergate.go)
 }
 
 // New wires the API. secret signs view-session cookies; webFS provides the
@@ -139,6 +141,8 @@ func New(cfg config.Config, st *store.Store, secret []byte, webFS fs.FS) (*API, 
 	a.backupRestores = auth.NewLimiter(6, 3)
 	a.backupDownloads = auth.NewLimiter(30, 10)
 	a.analyticsSalts = analytics.NewSalts(cfg.DataDir)
+	// A new salt, and a prune that removed one, are changes of the salts unit.
+	a.analyticsSalts.OnChange(func() { st.MarkChanged(store.UnitSalts, true) })
 	a.analyticsGeo = openAnalyticsGeo(cfg, a.log)
 	a.analytics = newAnalyticsRecorder(cfg, st, a.analyticsSalts, a.analyticsGeo, a.log)
 	a.engine = analytics.NewEngine(64 << 20)
@@ -314,7 +318,9 @@ func (a *API) Public() http.Handler {
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		a.notFoundPage(w, r)
 	})
-	return a.logMiddleware(a.viewApexGuard(mux))
+	// The serving gate (clustergate.go) sits inside the log, so a refusal is
+	// logged like any answer; without a cluster node it is no handler at all.
+	return a.logMiddleware(a.gatePublic(a.viewApexGuard(mux)))
 }
 
 // Internal returns the handler for Caddy's subrequests plus health checks,
@@ -326,7 +332,7 @@ func (a *API) Internal() http.Handler {
 	mux.HandleFunc("GET /internal/tls-check", a.tlsCheck)
 	mux.HandleFunc("GET /internal/health", a.health)
 	mux.HandleFunc("POST /internal/analytics/import", a.analyticsImport)
-	return mux
+	return a.gateInternal(mux)
 }
 
 func (a *API) logMiddleware(next http.Handler) http.Handler {
@@ -772,7 +778,7 @@ func (a *API) editAuth(next func(http.ResponseWriter, *http.Request, *store.Site
 		// The owner or an admin, signed in, on Sitebin's own edit page: the
 		// same standing, through the browser session. It is asked before the
 		// edit password the page may send beside it, so a signed-in admin who
-		// also holds the password is still an admin (R16).
+		// also holds the password is still an admin.
 		account, st, err = a.sessionStanding(r, site)
 		if err != nil {
 			respondErr(w, err)

@@ -67,6 +67,11 @@ func (a *API) unlock(w http.ResponseWriter, r *http.Request) {
 		a.msgPage(w, 404, "Site not found", "There is no site at this address.")
 		return
 	}
+	// Its hash on a follower may be one the writer no longer holds.
+	if !a.followerServes(site.ViewID) {
+		a.unavailable(w)
+		return
+	}
 	gateSite := r.PostFormValue("site")
 	if !site.Meta.ViewPasswordProtected {
 		http.Redirect(w, r, redirect, http.StatusSeeOther)

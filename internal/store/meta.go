@@ -1,7 +1,6 @@
 package store
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -145,31 +144,25 @@ func (m Meta) Expired(now time.Time) bool {
 func metaPath(siteDir string) string { return filepath.Join(siteDir, "meta.json") }
 
 func readMeta(siteDir string) (Meta, error) {
-	var m Meta
 	b, err := os.ReadFile(metaPath(siteDir))
 	if err != nil {
-		return m, err
+		return Meta{}, err
 	}
-	if err := json.Unmarshal(b, &m); err != nil {
-		return m, fmt.Errorf("parse %s: %w", metaPath(siteDir), err)
-	}
-	if m.CustomDomains == nil {
-		m.CustomDomains = []string{}
-	}
-	if m.Forms == nil {
-		m.Forms = []Form{}
+	m, err := DecodeMeta(b)
+	if err != nil {
+		return Meta{}, fmt.Errorf("parse %s: %w", metaPath(siteDir), err)
 	}
 	return m, nil
 }
 
 // writeMeta writes meta.json atomically (tmp file + rename).
 func writeMeta(siteDir string, m Meta) error {
-	b, err := json.MarshalIndent(m, "", "  ")
+	b, err := EncodeMeta(m)
 	if err != nil {
 		return err
 	}
 	tmp := metaPath(siteDir) + ".tmp"
-	if err := os.WriteFile(tmp, append(b, '\n'), 0o644); err != nil {
+	if err := os.WriteFile(tmp, b, 0o644); err != nil {
 		return fmt.Errorf("write meta: %w", err)
 	}
 	if err := os.Rename(tmp, metaPath(siteDir)); err != nil {

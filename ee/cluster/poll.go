@@ -108,8 +108,11 @@ func (n *Node) handlePoll(w http.ResponseWriter, r *http.Request) {
 // PollOnce polls every other member that has an address, in parallel, and
 // adopts a newer state an answer carries. A peer that fails is recorded in
 // peers.json, not returned; the error is for a node that cannot poll at all
-// (no readable state, or it has left).
+// (no readable state, or it has left). After every round the state in
+// memory (cur) is set from the file, so a change another process made (the
+// CLI's serving switch) reaches the hot paths within one round.
 func (n *Node) PollOnce(ctx context.Context) error {
+	defer n.refreshCur()
 	st, err := n.store.Current()
 	if err != nil {
 		return err

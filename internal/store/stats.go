@@ -47,6 +47,9 @@ func (s *Store) Stats(site *Site) Stats {
 // to MaxBlockedURIs; the count always moves, so volume stays visible after
 // the list is full; the source count keeps its maximum.
 func (s *Store) RecordCSPViolation(site *Site, n int, blocked []string, sources int) {
+	if s.writable() != nil {
+		return
+	}
 	l := s.lockStats(site.ViewID)
 	l.Lock()
 	defer l.Unlock()
@@ -89,6 +92,9 @@ func (s *Store) writeStats(site *Site, st Stats) {
 // counts a view on every page navigation. With a lock of its own the counter
 // neither makes a visitor wait for an upload nor drops the view.
 func (s *Store) RecordView(site *Site) {
+	if s.writable() != nil {
+		return
+	}
 	l := s.lockStats(site.ViewID)
 	l.Lock()
 	defer l.Unlock()

@@ -44,7 +44,10 @@ type StagedFile struct {
 // site lock (the WebDAV handler does for its mutating methods), so Close
 // must not take it again.
 func (s *Store) OpenStaged(site *Site, rel string, flag int, perm os.FileMode, lockHeld bool) (*StagedFile, error) {
-	root, err := openContent(site)
+	if err := s.writable(); err != nil {
+		return nil, err
+	}
+	root, err := s.openContent(site)
 	if err != nil {
 		return nil, err
 	}
@@ -95,7 +98,7 @@ func (f *StagedFile) fill() error {
 		return f.fillErr
 	}
 	f.pending = false
-	root, err := openContent(f.site)
+	root, err := f.s.openContent(f.site)
 	if err == nil {
 		var src *os.File
 		if src, err = root.Open(f.rel); err == nil {
@@ -201,7 +204,7 @@ func (f *StagedFile) Close() error {
 }
 
 func (f *StagedFile) discard() {
-	if root, err := openContent(f.site); err == nil {
+	if root, err := f.s.openContent(f.site); err == nil {
 		root.Remove(f.tmp)
 		root.Close()
 	}
@@ -210,7 +213,7 @@ func (f *StagedFile) discard() {
 // commitStagedLocked scans tmp as the file rel, settles the verdict and
 // renames tmp to rel. The caller holds the site lock.
 func (s *Store) commitStagedLocked(site *Site, tmp, rel string) error {
-	root, err := openContent(site)
+	root, err := s.openContent(site)
 	if err != nil {
 		return err
 	}
@@ -282,6 +285,9 @@ func (s *Store) checkLocked(site *Site, root *os.Root, src, dst string) (*HeldEr
 // extension, are renamed as they are: their content was scanned under a
 // name of the same kind when it was written.
 func (s *Store) RenameChecked(site *Site, oldRel, newRel string, lockHeld bool) error {
+	if err := s.writable(); err != nil {
+		return err
+	}
 	if !lockHeld {
 		l := s.lockSite(site.ViewID)
 		l.Lock()
@@ -292,7 +298,7 @@ func (s *Store) RenameChecked(site *Site, oldRel, newRel string, lockHeld bool) 
 	if err := s.CheckUnlocked(site); err != nil {
 		return err
 	}
-	root, err := openContent(site)
+	root, err := s.openContent(site)
 	if err != nil {
 		return err
 	}

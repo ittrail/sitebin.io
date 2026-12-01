@@ -5,6 +5,7 @@ import (
 
 	"github.com/ittrail/sitebin.io/internal/config"
 	"github.com/ittrail/sitebin.io/internal/ext"
+	"github.com/ittrail/sitebin.io/internal/store"
 )
 
 // extHost adapts the running instance to the ext.Host interface handed to the
@@ -13,6 +14,17 @@ type extHost struct {
 	cfg    config.Config
 	secret []byte
 	sites  ext.SiteService
+	st     *store.Store // the store serve() opened; ext.ClusterHost acts on it
+}
+
+// ClusterHost implements ext.ClusterHost: the store's follower mode and
+// unit locks, for the provider of a cluster node.
+var _ ext.ClusterHost = extHost{}
+
+func (h extHost) SetFollower(on bool) { h.st.SetFollower(on) }
+
+func (h extHost) ReadUnit(unit string, fn func() error) (bool, error) {
+	return h.st.ReadUnit(unit, fn)
 }
 
 func (h extHost) DataDir() string        { return h.cfg.DataDir }

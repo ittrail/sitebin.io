@@ -27,7 +27,13 @@ func (a *API) authz(w http.ResponseWriter, r *http.Request) {
 	// domain the host with the path it matched — and mount that path.
 	addr, mount, reqPath := host, "", "/"
 	if viewID := r.Header.Get("X-Sitebin-View"); viewID != "" {
-		// /v/<id> path view — Caddy passes the id explicitly.
+		// /v/<id> path view — Caddy passes the id explicitly. It is the base
+		// domain's, and so the writer's: a follower serves none, open or
+		// protected.
+		if a.follower() {
+			a.unavailable(w)
+			return
+		}
 		pathMode = true
 		site, err = a.st.ByViewID(viewID)
 	} else {
@@ -36,6 +42,13 @@ func (a *API) authz(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		a.authzLookupFailed(w, host, pathMode || a.onViewDomain(host), err)
+		return
+	}
+	// A follower serves no site its replication cannot apply:
+	// its copy may be looser than the writer's, so none of the site's
+	// addresses, routes or files are answered from it.
+	if !a.followerServes(site.ViewID) {
+		a.unavailable(w)
 		return
 	}
 	// <mount>/_sitebin/* is Sitebin's own, as /_sitebin/* is at the root,
@@ -117,6 +130,11 @@ func (a *API) admit(w http.ResponseWriter, r *http.Request, site *store.Site, pa
 	if site.Meta.Mode == store.ModeContainer {
 		if pathMode {
 			a.msgPage(w, 404, "Not available here", "This app is served on its own address, not under a path.")
+			return
+		}
+		// A follower runs no container and names no upstream.
+		if a.follower() {
+			a.unavailable(w)
 			return
 		}
 		// The address names a port — a generated address its own, a custom
@@ -202,7 +220,8 @@ func composeRequested(rawURI, prefix string) bool {
 
 // tlsCheck is Caddy's on-demand TLS ask endpoint: 200 only for domains that
 // exist in the domain index. Mandatory — it prevents certificate-issuance
-// DoS via arbitrary domains pointed at this host.
+// DoS via arbitrary domains pointed at this host. A cluster node out of
+// rotation is refused before it (gateInternal).
 func (a *API) tlsCheck(w http.ResponseWriter, r *http.Request) {
 	domain := r.URL.Query().Get("domain")
 	if domain == "" {
@@ -241,7 +260,11 @@ func (a *API) health(w http.ResponseWriter, r *http.Request) {
 
 // countView records a page view when tracking is on and the request looks like
 // a browser navigation (Accept: text/html), so asset fetches aren't counted.
+// A cluster follower counts nothing.
 func (a *API) countView(r *http.Request, site *store.Site) {
+	if a.follower() {
+		return
+	}
 	if a.cfg.TrackViews && strings.Contains(r.Header.Get("Accept"), "text/html") {
 		a.st.RecordView(site)
 	}

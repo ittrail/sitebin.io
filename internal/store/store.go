@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ittrail/sitebin.io/internal/abuse"
@@ -80,6 +81,10 @@ func (s *Store) ReserveDomains(domains ...string) {
 
 // WriteSPAMarker creates the SPA-fallback marker in the site's files/ dir.
 func (s *Store) WriteSPAMarker(site *Site) error {
+	if err := s.writable(); err != nil {
+		return err
+	}
+	defer s.MarkChanged(SiteUnit(site.ViewID), true)
 	f, err := os.OpenFile(filepath.Join(site.FilesDir(), SPAMarker), os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {
 		return err
@@ -90,6 +95,10 @@ func (s *Store) WriteSPAMarker(site *Site) error {
 // RemoveSPAMarker removes the SPA marker from files/ and _raw/ (the latter in
 // case a mode switch swept it there).
 func (s *Store) RemoveSPAMarker(site *Site) {
+	if s.writable() != nil {
+		return
+	}
+	defer s.MarkChanged(SiteUnit(site.ViewID), true)
 	os.Remove(filepath.Join(site.FilesDir(), SPAMarker))
 	os.Remove(filepath.Join(site.FilesDir(), rawDirName, SPAMarker))
 }
@@ -98,6 +107,10 @@ func (s *Store) RemoveSPAMarker(site *Site) {
 // without (or with) the strict content-security headers. Removal also clears a
 // copy under _raw/, which a viewer-mode switch can have swept there.
 func (s *Store) SetTrusted(site *Site, trusted bool) error {
+	if err := s.writable(); err != nil {
+		return err
+	}
+	defer s.MarkChanged(SiteUnit(site.ViewID), true)
 	path := filepath.Join(site.FilesDir(), TrustedMarker)
 	if !trusted {
 		os.Remove(path)
@@ -173,6 +186,13 @@ type Store struct {
 	lockRetention time.Duration
 	purgeHook     func(LockPurge)
 
+	// follower is cluster follower mode: every writing method refuses. See
+	// follower.go.
+	follower atomic.Bool
+
+	// observer hears which unit every write touched. See changes.go.
+	observer atomic.Pointer[func(unit string, fast bool)]
+
 	// acct is what each owned site holds, for the account storage cap. See
 	// accountusage.go.
 	acct accountIndex
@@ -210,7 +230,18 @@ func (s *Site) ContentDir() string {
 
 // New opens (creating if needed) a store rooted at dataDir.
 func New(dataDir, baseDomain string, maxSiteBytes int64, maxFiles int) (*Store, error) {
-	s := &Store{
+	s := newStore(dataDir, baseDomain, maxSiteBytes, maxFiles)
+	for _, d := range []string{s.sitesDir(), s.editIndexDir(), s.domainIndexDir(), s.pathIndexDir(), s.addressIndexDir()} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			return nil, fmt.Errorf("init data dir: %w", err)
+		}
+	}
+	return s, nil
+}
+
+// newStore builds the in-memory store and touches no disk.
+func newStore(dataDir, baseDomain string, maxSiteBytes int64, maxFiles int) *Store {
+	return &Store{
 		root:         dataDir,
 		baseDomain:   baseDomain,
 		reserved:     []string{baseDomain},
@@ -224,12 +255,6 @@ func New(dataDir, baseDomain string, maxSiteBytes int64, maxFiles int) (*Store, 
 		gitBarred:    make(map[string]error),
 		scanner:      abuse.NewLoader(filepath.Join(dataDir, AbuseRulesFile)),
 	}
-	for _, d := range []string{s.sitesDir(), s.editIndexDir(), s.domainIndexDir(), s.pathIndexDir(), s.addressIndexDir()} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			return nil, fmt.Errorf("init data dir: %w", err)
-		}
-	}
-	return s, nil
 }
 
 func (s *Store) Root() string            { return s.root }
@@ -238,33 +263,14 @@ func (s *Store) editIndexDir() string    { return filepath.Join(s.root, editInde
 func (s *Store) domainIndexDir() string  { return filepath.Join(s.root, domainIndex) }
 func (s *Store) addressIndexDir() string { return filepath.Join(s.root, addressIndex) }
 
-func (s *Store) lockSite(viewID string) *sync.Mutex {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	l, ok := s.locks[viewID]
-	if !ok {
-		l = &sync.Mutex{}
-		s.locks[viewID] = l
-	}
-	return l
-}
-
-func (s *Store) lockStats(viewID string) *sync.Mutex {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	l, ok := s.statsLocks[viewID]
-	if !ok {
-		l = &sync.Mutex{}
-		s.statsLocks[viewID] = l
-	}
-	return l
-}
-
 // WithLock runs fn while holding the site's exclusive lock — the same lock
 // used by SaveFile/Update/Delete. Callers that mutate a site's files outside
 // the store's own methods (e.g. the WebDAV handler) use this to serialize
 // with API writes.
 func (s *Store) WithLock(viewID string, fn func() error) error {
+	if err := s.writable(); err != nil {
+		return err
+	}
 	l := s.lockSite(viewID)
 	l.Lock()
 	defer l.Unlock()
@@ -274,6 +280,9 @@ func (s *Store) WithLock(viewID string, fn func() error) error {
 // Create makes a new empty site and returns it with the plaintext edit
 // password — the only time it is ever available.
 func (s *Store) Create() (*Site, string, error) {
+	if err := s.writable(); err != nil {
+		return nil, "", err
+	}
 	var dir, viewID string
 	for try := 0; ; try++ {
 		viewID = ids.NewViewID()
@@ -305,11 +314,12 @@ func (s *Store) Create() (*Site, string, error) {
 		os.RemoveAll(dir)
 		return nil, "", err
 	}
-	link := filepath.Join(s.editIndexDir(), editID)
-	if err := makeLink(link, filepath.Join("..", sitesDirName, viewID), dir); err != nil {
+	if err := s.link(editIndexName+"/"+editID, viewID); err != nil {
 		os.RemoveAll(dir)
 		return nil, "", fmt.Errorf("index edit id: %w", err)
 	}
+	// Create takes no lock, so it marks the site's unit itself.
+	s.MarkChanged(SiteUnit(viewID), true)
 	return &Site{ViewID: viewID, EditID: editID, Meta: meta, dir: dir}, pw, nil
 }
 
@@ -318,6 +328,9 @@ func (s *Store) Create() (*Site, string, error) {
 // "reset edit password" (ownership proves identity, so the old password is not
 // required). The edit URL/id is unchanged.
 func (s *Store) SetEditPassword(site *Site) (string, error) {
+	if err := s.writable(); err != nil {
+		return "", err
+	}
 	pw := ids.NewEditPassword()
 	hash := auth.HashPassword(pw)
 	if err := s.Update(site, func(m *Meta) error {
@@ -342,18 +355,50 @@ func (s *Store) ByEditID(editID string) (*Site, error) {
 	if !ids.ValidID(editID) {
 		return nil, ErrNotFound
 	}
-	return s.load(filepath.Join(s.editIndexDir(), editID))
+	site, err := s.load(filepath.Join(s.editIndexDir(), editID))
+	if err != nil {
+		return nil, err
+	}
+	// The link only finds a candidate; the site's own meta decides. A link
+	// whose site names another edit id serves nothing.
+	if site.Meta.EditID != editID {
+		return nil, ErrNotFound
+	}
+	return site, nil
 }
 
 // ByDomain resolves a custom domain — a host, or a host with a path, exactly
 // as attached — and loads the site. A request's path is resolved by
-// ResolveAddress, which walks its prefixes.
+// ResolveAddress, which walks its prefixes. The index link only finds a
+// candidate: the address is served only while the site's meta.json lists it
+// in CustomDomains (ErrNotFound otherwise). Code inside the store that asks
+// "is this address reserved" uses siteAtLink, for which a link alone counts.
 func (s *Store) ByDomain(domain string) (*Site, error) {
 	addr, err := normalizeAddress(domain)
 	if err != nil {
 		return nil, ErrNotFound
 	}
+	return s.servedAt(addr)
+}
+
+// siteAtLink loads the site the address's index link points at, without
+// asking its meta whether it lists the address: a link alone reserves an
+// address, so two concurrent attaches cannot both win in the window between
+// a link and its meta.
+func (s *Store) siteAtLink(addr string) (*Site, error) {
 	return s.load(s.addrLink(addr))
+}
+
+// servedAt is siteAtLink plus the meta check: the site must list addr.
+func (s *Store) servedAt(addr string) (*Site, error) {
+	site, err := s.siteAtLink(addr)
+	if err != nil {
+		return nil, err
+	}
+	if !slices.Contains(site.Meta.CustomDomains, addr) {
+		return nil, ErrNotFound
+	}
+	return site, nil
 }
 
 // load reads meta.json under dir (following index links) and returns a Site
@@ -395,6 +440,9 @@ func (s *Store) UpdateObserved(site *Site, mutate func(*Meta) error) error {
 }
 
 func (s *Store) update(site *Site, mutate func(*Meta) error, touch bool) error {
+	if err := s.writable(); err != nil {
+		return err
+	}
 	l := s.lockSite(site.ViewID)
 	l.Lock()
 	defer l.Unlock()
@@ -475,6 +523,9 @@ func (s *Store) DeleteIfOwner(site *Site, owner string) error {
 // deleteChecked removes the site once check, handed the meta.json read
 // under the site lock (nil when it cannot be read), allows it.
 func (s *Store) deleteChecked(site *Site, check func(*Meta) error) error {
+	if err := s.writable(); err != nil {
+		return err
+	}
 	l := s.lockSite(site.ViewID)
 	l.Lock()
 	defer l.Unlock()
@@ -507,9 +558,12 @@ func (s *Store) deleteChecked(site *Site, check func(*Meta) error) error {
 		}
 		s.unlinkAddresses(meta)
 	}
-	os.Remove(filepath.Join(s.editIndexDir(), site.EditID))
-	if err := os.RemoveAll(site.dir); err != nil {
-		return fmt.Errorf("delete site: %w", err)
+	s.unlink(editIndexName + "/" + site.EditID)
+	rmErr := os.RemoveAll(site.dir)
+	// The repository goes with the folder, and nothing else marks its unit.
+	s.MarkChanged(SiteGitUnit(site.ViewID), true)
+	if rmErr != nil {
+		return fmt.Errorf("delete site: %w", rmErr)
 	}
 	s.acct.drop(site.ViewID)
 	s.mu.Lock()

@@ -50,20 +50,21 @@ func PurgeAnalytics(st *store.Store, site *store.Site, now time.Time, retentionD
 		return 0, nil
 	}
 	n := 0
-	_, err := st.WithStatsLock(site.ViewID, func(siteDir string) error {
+	// The stats unit is marked only when a day went: the sweep visits every site every round.
+	_, err := st.WithStatsLockIfChanged(site.ViewID, func(siteDir string) (bool, error) {
 		fresh, err := st.ByViewID(site.ViewID)
 		if errors.Is(err, store.ErrNotFound) {
-			return nil
+			return false, nil
 		}
 		if err != nil {
-			return err
+			return false, err
 		}
 		if fresh.Meta.IsLocked() {
-			return nil
+			return false, nil
 		}
 		start := analytics.RetentionStart(now, fresh.Meta.AnalyticsZone(defaultZone), retentionDays)
 		n, err = analytics.PurgeDays(siteDir, start, now)
-		return err
+		return n > 0, err
 	})
 	return n, err
 }

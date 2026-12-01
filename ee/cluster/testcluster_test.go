@@ -4,17 +4,20 @@ package cluster
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"encoding/json"
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/ittrail/sitebin.io/ee/cluster/pki"
+	"github.com/ittrail/sitebin.io/internal/httpapi"
 	"github.com/ittrail/sitebin.io/internal/ids"
 )
 
@@ -27,6 +30,15 @@ type testNode struct {
 	addr string
 	node *Node
 	stop func()
+
+	// Set by bootNode (replication_test.go): the end of the node's run
+	// without waiting for it, and the node's log.
+	cancel func()
+	logs   *syncBuf
+	// Set by bootCluster: the core's API over the node's store, with the
+	// node handed to its serving gate, and the API's two handlers.
+	api              *httpapi.API
+	public, internal http.Handler
 }
 
 func listenLoopback(t *testing.T) net.Listener {
@@ -38,8 +50,10 @@ func listenLoopback(t *testing.T) net.Listener {
 	return ln
 }
 
-// startNode opens the node in dir and serves it on ln until cleanup. Later
-// tasks extend this helper; nobody writes a second one.
+// startNode opens the node in dir, prepares its replication (the writer's
+// journal and routes, or a follower's replicator, not started) and serves it
+// on ln until cleanup. Later tasks extend this helper; nobody
+// writes a second one.
 func startNode(t *testing.T, dir string, ln net.Listener, o Options) *testNode {
 	t.Helper()
 	addr := ln.Addr().String()
@@ -49,6 +63,11 @@ func startNode(t *testing.T, dir string, ln net.Listener, o Options) *testNode {
 	n, err := Open(dir, Config{Listen: addr}, o)
 	if err != nil {
 		ln.Close()
+		t.Fatal(err)
+	}
+	if err := n.prepareReplication(); err != nil {
+		ln.Close()
+		n.closeReplication()
 		t.Fatal(err)
 	}
 	// The node reports the address the state lists for it ("" for a member
@@ -71,7 +90,8 @@ func startNode(t *testing.T, dir string, ln net.Listener, o Options) *testNode {
 	return tn
 }
 
-// newWriter makes a one-node cluster and serves it.
+// newWriter makes a one-node cluster with an instance secret, as a writer's
+// first start leaves it, and serves it.
 func newWriter(t *testing.T, name string, o Options) *testNode {
 	t.Helper()
 	dir := t.TempDir()
@@ -80,7 +100,22 @@ func newWriter(t *testing.T, name string, o Options) *testNode {
 		ln.Close()
 		t.Fatal(err)
 	}
+	writeSecret(t, dir)
 	return startNode(t, dir, ln, o)
+}
+
+// writeSecret gives dir a fresh instance secret (.secret, 32 bytes) and
+// returns it.
+func writeSecret(t *testing.T, dir string) []byte {
+	t.Helper()
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(abs(dir, ".secret"), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return b
 }
 
 // provision issues an identity from w's CA and builds a node folder holding

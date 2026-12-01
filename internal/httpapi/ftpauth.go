@@ -15,8 +15,12 @@ import (
 // caps and its write guard. It reuses the same rate limiting and
 // verification cache as the HTTP edit-auth path. Implements
 // ftp.Authenticator.
+//
+// A cluster node out of rotation (a writer switched off: a follower runs no
+// FTP server) refuses every login as an instance without FTP does, before
+// any password work.
 func (a *API) FTPAuth(editID, password, clientIP string) (ftp.Session, error) {
-	if !a.cfg.FTPEnabled {
+	if !a.cfg.FTPEnabled || a.cluster != nil && !a.cluster.InRotation() {
 		return ftp.Session{}, errors.New("ftp is disabled on this instance")
 	}
 	site, err := a.st.ByEditID(editID)
@@ -75,6 +79,10 @@ func (a *API) FTPWrote(editID, clientIP, action, path string) {
 	if err != nil {
 		return
 	}
+	// FTP deletes, mkdirs and property changes run without the site lock and
+	// call nothing else in the store, so this is the one place the site's unit
+	// learns of them. Marked last, after the record's own marks.
+	defer a.st.MarkChanged(store.SiteUnit(site.ViewID), true)
 	e := provenance.Entry{
 		Time:    time.Now().UTC(),
 		Action:  action,

@@ -19,11 +19,31 @@ import (
 
 // backup writes a gzip-compressed tar of the data directory SITEBIN_DATA_DIR
 // names (else /data) to outPath; like restore it reads nothing else of the
-// configuration.
-func backup(outPath string) error { return backupData(dataDirFromEnv(), outPath) }
+// configuration. Only a cluster's writer backs up: the CLI write gate
+// refuses on a follower before anything is read or written, and on the
+// writer the backup mark the backup wrote is handed to the running server.
+func backup(outPath string) error {
+	root := dataDirFromEnv()
+	return gated(root, os.Stderr, func(observe func(string, bool)) error {
+		if err := backupData(root, outPath); err != nil {
+			return err
+		}
+		if observe != nil {
+			observe(store.UnitBackupMark, true)
+		}
+		return nil
+	})
+}
 
-// restore extracts a backup into the data directory.
-func restore(inPath string) error { return restoreData(dataDirFromEnv(), inPath) }
+// restore extracts a backup into the data directory. The CLI write gate
+// refuses on a cluster follower before anything is touched. On the writer
+// nothing is observed: a restore runs with the server stopped, and the
+// server's next start opens a new journal boot id, which makes every
+// follower reconcile fully.
+func restore(inPath string) error {
+	root := dataDirFromEnv()
+	return gated(root, os.Stderr, func(func(string, bool)) error { return restoreData(root, inPath) })
+}
 
 // openForBackup opens the file name of root for reading, never blocking on a
 // FIFO where the platform can (see openInRoot). Swappable so a test can change

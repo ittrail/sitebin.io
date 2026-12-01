@@ -18,7 +18,15 @@ import (
 //  1. A left marker is an error wrapping ErrLeft.
 //  2. A joining node (no cluster.json, JOIN set) joins first; its error
 //     carries the writer's code and message, never the token.
-//  3. A member opens, starts its listener and poll loop, and is returned.
+//  3. A member opens (its cluster id checked against its identity) and
+//     prepares its replication: every route is registered before Start.
+//  4. It starts its listener and poll loop.
+//  5. A follower without the instance secret, the CA key or the cluster id
+//     syncs them from the writer first, asking every second; a signal
+//     meanwhile returns nil, nil once the node is done.
+//  6. The writer drains the CLI's change notes and a follower runs its
+//     replicator, in the background, and the node is returned. A role
+//     change, a removal or a leave is reported on Ended from then on.
 func Boot(ctx context.Context, dataDir string, getenv func(string) string, o Options) (*Node, error) {
 	if has, err := fileExists(abs(dataDir, LeftFile)); err != nil {
 		return nil, err
@@ -69,7 +77,29 @@ func Boot(ctx context.Context, dataDir string, getenv func(string) string, o Opt
 		}
 		return nil, err
 	}
+	if err := n.prepareReplication(); err != nil {
+		n.closeReplication()
+		return nil, fmt.Errorf("cluster replication: %w", err)
+	}
 	n.Start(ctx)
+	if n.Follower() && !n.holdsBootstrap() {
+		log.Info("this node does not hold the cluster's instance secret, CA key and id yet; it syncs them from the writer before it starts")
+		if err := n.syncBootstrap(); err != nil {
+			<-n.Done()
+			if ctx.Err() != nil {
+				return nil, nil // a signal: nothing else starts
+			}
+			select {
+			case why, ok := <-n.Ended():
+				if ok && why != nil {
+					return nil, why
+				}
+			default:
+			}
+			return nil, fmt.Errorf("cluster: the initial sync ended: %w", err)
+		}
+	}
+	n.startReplication()
 	return n, nil
 }
 

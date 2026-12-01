@@ -3,13 +3,24 @@
 package cluster
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/ittrail/sitebin.io/ee/cluster/pki"
+	"github.com/ittrail/sitebin.io/ee/cluster/repl"
+	"github.com/ittrail/sitebin.io/internal/ids"
 )
 
 func freeAddr(t *testing.T) string {
@@ -97,6 +108,8 @@ func TestBootJoinsFromEnvironment(t *testing.T) {
 	if e, ok := st.Find("node-b"); !ok || e.ID != n.Self().NodeID {
 		t.Fatalf("the writer does not list the node: %+v", st.Nodes)
 	}
+	// Boot returned once the bootstrap units were synced from the writer.
+	sameFile(t, w.dir, dir, ".secret")
 }
 
 func TestBootIgnoresJoinWhenMember(t *testing.T) {
@@ -122,6 +135,7 @@ func TestBootIgnoresJoinWhenMember(t *testing.T) {
 	if _, err := Join(context.Background(), t.TempDir(), joinCfg(w, tok, "node-c", ""), ""); err != nil {
 		t.Fatalf("the token was spent: %v", err)
 	}
+	sameFile(t, w.dir, dir, ".secret")
 }
 
 func TestBootJoinFailureAborts(t *testing.T) {
@@ -153,5 +167,359 @@ func TestBootMalformedConfigAborts(t *testing.T) {
 	n, err := Boot(context.Background(), dir, envOf(map[string]string{"SITEBIN_CLUSTER_LISTEN": "bad"}), Options{})
 	if n != nil || err == nil || !strings.Contains(err.Error(), "SITEBIN_CLUSTER_LISTEN") {
 		t.Fatalf("Boot = %v, %v", n, err)
+	}
+}
+
+// sameFile requires rel to hold the same bytes below both folders.
+func sameFile(t *testing.T, aDir, bDir, rel string) {
+	t.Helper()
+	a, err := os.ReadFile(abs(aDir, rel))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(abs(bDir, rel))
+	if err != nil {
+		t.Fatalf("%s: %v", rel, err)
+	}
+	if !bytes.Equal(a, b) {
+		t.Fatalf("%s differs from the writer's", rel)
+	}
+}
+
+// copyFile copies rel from one folder to the other.
+func copyFile(t *testing.T, fromDir, toDir, rel string) {
+	t.Helper()
+	b, err := os.ReadFile(abs(fromDir, rel))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(abs(toDir, rel)), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(abs(toDir, rel), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type bootResult struct {
+	n   *Node
+	err error
+}
+
+// bootJoiner runs the Boot of a fresh node joining w through the
+// environment, in the background.
+func bootJoiner(ctx context.Context, t *testing.T, w *testNode, name string) (dir, addr string, res <-chan bootResult) {
+	t.Helper()
+	dir, addr = t.TempDir(), freeAddr(t)
+	env := envOf(map[string]string{
+		"SITEBIN_CLUSTER_JOIN": w.addr, "SITEBIN_CLUSTER_JOIN_TOKEN": newToken(t, w),
+		"SITEBIN_CLUSTER_NAME": name, "SITEBIN_CLUSTER_LISTEN": addr, "SITEBIN_CLUSTER_ADDRESS": addr,
+	})
+	ch := make(chan bootResult, 1)
+	go func() {
+		n, err := Boot(ctx, dir, env, Options{Logger: quietLogger(), PollEvery: 100 * time.Millisecond})
+		ch <- bootResult{n, err}
+	}()
+	return dir, addr, ch
+}
+
+// A follower holds the cluster's secret, CA key and id before Boot returns:
+// the core loads .secret right after, and never makes one on a follower.
+func TestBootFollowerSyncsSecretAndCAKeyFirst(t *testing.T) {
+	w := newWriter(t, "node-a", Options{})
+	secret, err := os.ReadFile(abs(w.dir, ".secret"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(abs(w.dir, ".secret")); err != nil {
+		t.Fatal(err)
+	}
+
+	ctxB, cancelB := context.WithCancel(context.Background())
+	defer cancelB()
+	dirB, _, resB := bootJoiner(ctxB, t, w, "node-b")
+	ctxC, cancelC := context.WithCancel(context.Background())
+	defer cancelC()
+	_, addrC, resC := bootJoiner(ctxC, t, w, "node-c")
+
+	// The writer answers the secret as absent: both keep waiting.
+	select {
+	case r := <-resB:
+		t.Fatalf("Boot returned while the writer has no .secret: %v, %v", r.n, r.err)
+	case r := <-resC:
+		t.Fatalf("Boot returned while the writer has no .secret: %v, %v", r.n, r.err)
+	case <-time.After(1500 * time.Millisecond):
+	}
+	if has, _ := fileExists(abs(dirB, ".secret")); has {
+		t.Fatal("the follower has a .secret the writer does not")
+	}
+
+	// A signal during the initial sync: Boot returns nil, nil once the node
+	// is done.
+	cancelC()
+	select {
+	case r := <-resC:
+		if r.n != nil || r.err != nil {
+			t.Fatalf("Boot after cancel = %v, %v", r.n, r.err)
+		}
+	case <-time.After(6 * time.Second):
+		t.Fatal("Boot did not return within 6 s of the cancel")
+	}
+	if c, err := net.DialTimeout("tcp", addrC, time.Second); err == nil {
+		c.Close()
+		t.Fatal("the cancelled node's listener is still open")
+	}
+
+	if err := os.WriteFile(abs(w.dir, ".secret"), secret, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var n *Node
+	select {
+	case r := <-resB:
+		if r.err != nil || r.n == nil {
+			t.Fatalf("Boot = %v, %v", r.n, r.err)
+		}
+		n = r.n
+	case <-time.After(2 * time.Second):
+		t.Fatal("Boot did not return within 2 s of the writer's .secret coming back")
+	}
+	t.Cleanup(func() { cancelB(); <-n.Done() })
+	if !n.Follower() || n.Journal() != nil || n.ReplWriter() != nil || n.Replica() == nil {
+		t.Fatalf("follower %v, journal %v, writer %v, replica %v", n.Follower(), n.Journal(), n.ReplWriter(), n.Replica())
+	}
+	for _, f := range []string{".secret", CAKeyFile, CACertFile, IDFile} {
+		sameFile(t, w.dir, dirB, f)
+	}
+}
+
+// A follower that already holds the three files does not wait for the
+// writer.
+func TestBootFollowerWithFilesReturnsAtOnce(t *testing.T) {
+	w := newWriter(t, "node-a", Options{})
+	dir := t.TempDir()
+	if _, err := Join(context.Background(), dir, joinCfg(w, newToken(t, w), "node-b", ""), ""); err != nil {
+		t.Fatal(err)
+	}
+	copyFile(t, w.dir, dir, ".secret")
+	copyFile(t, w.dir, dir, CAKeyFile)
+	w.stop()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	start := time.Now()
+	n, err := Boot(ctx, dir, envOf(map[string]string{"SITEBIN_CLUSTER_LISTEN": freeAddr(t)}), Options{Logger: quietLogger()})
+	if err != nil || n == nil {
+		t.Fatalf("Boot = %v, %v", n, err)
+	}
+	t.Cleanup(func() { cancel(); <-n.Done() })
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("Boot took %s with the writer down and the files present", d)
+	}
+	if !n.Follower() {
+		t.Fatal("not a follower")
+	}
+}
+
+// The writer's replication routes are registered before the listener is
+// bound: a request that arrives the moment it is never answers 404.
+func TestBootRegistersRoutesBeforeStart(t *testing.T) {
+	dir := t.TempDir()
+	addr := freeAddr(t)
+	if _, err := Init(dir, InitOptions{Name: "node-a", Address: addr, Now: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	writeSecret(t, dir)
+	id, err := LoadIdentity(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca, err := LoadCA(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := &http.Transport{TLSClientConfig: &tls.Config{
+		RootCAs: ca.Pool(), ServerName: pki.ServerName(id.NodeID), MinVersion: tls.VersionTLS13,
+		Certificates: []tls.Certificate{id.TLSCertificate(ca.Cert)},
+	}}
+	t.Cleanup(tr.CloseIdleConnections)
+	client := &http.Client{Transport: tr, Timeout: 5 * time.Second}
+	status := make(chan int, 1)
+	o := Options{Logger: quietLogger(), OnListen: func(a net.Addr) {
+		go func() {
+			code := -1
+			resp, err := client.Get("https://" + a.String() + repl.JournalPath + "?after=1.0&wait=0s")
+			if err == nil {
+				code = resp.StatusCode
+				resp.Body.Close()
+			}
+			select {
+			case status <- code:
+			default:
+			}
+		}()
+	}}
+	ctx, cancel := context.WithCancel(context.Background())
+	n, err := Boot(ctx, dir, envOf(map[string]string{"SITEBIN_CLUSTER_LISTEN": addr}), o)
+	if err != nil || n == nil {
+		cancel()
+		t.Fatalf("Boot = %v, %v", n, err)
+	}
+	t.Cleanup(func() { cancel(); <-n.Done() })
+	select {
+	case code := <-status:
+		if code == http.StatusNotFound || code == -1 {
+			t.Fatalf("the journal route answered %d at the listener's first moment", code)
+		}
+	case <-time.After(6 * time.Second):
+		t.Fatal("OnListen was never called")
+	}
+	if n.Follower() || n.Journal() == nil || n.ReplWriter() == nil || n.Replica() != nil {
+		t.Fatalf("writer: follower %v, journal %v, writer %v, replica %v", n.Follower(), n.Journal(), n.ReplWriter(), n.Replica())
+	}
+}
+
+func TestOpenRefusesClusterIDMismatch(t *testing.T) {
+	w := newWriter(t, "node-a", Options{})
+	fdir, _ := listMember(t, w, "node-b", "")
+	w.stop()
+	for _, dir := range []string{fdir, w.dir} {
+		if err := writeDurable(abs(dir, IDFile), []byte(ids.New()+"\n")); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := Open(dir, Config{}, Options{Logger: quietLogger()}); !errors.Is(err, ErrIDMismatch) {
+			t.Fatalf("Open = %v, %v", n, err)
+		}
+	}
+}
+
+func TestOpenWriterWithoutID(t *testing.T) {
+	w := newWriter(t, "node-a", Options{})
+	fdir, _ := listMember(t, w, "node-b", "")
+	w.stop()
+	for _, dir := range []string{fdir, w.dir} {
+		if err := os.Remove(abs(dir, IDFile)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err := Open(w.dir, Config{}, Options{Logger: quietLogger()})
+	if err == nil || !strings.Contains(err.Error(), "cluster/id is missing; restore it from a backup") {
+		t.Fatalf("a writer without cluster/id: %v", err)
+	}
+	// A follower gets it from the writer.
+	n, err := Open(fdir, Config{}, Options{Logger: quietLogger()})
+	if err != nil || !n.Follower() {
+		t.Fatalf("a follower without cluster/id: %v, %v", n, err)
+	}
+	for _, dir := range []string{fdir, w.dir} {
+		if has, _ := fileExists(abs(dir, IDFile)); has {
+			t.Fatal("Open wrote a cluster/id")
+		}
+	}
+}
+
+// A writer that adopts a state naming another writer stops its writers
+// (onDemote) and then ends, so the process starts again as a follower.
+func TestRoleChangeEndsTheNode(t *testing.T) {
+	w := newWriter(t, "node-w", Options{PollEvery: 50 * time.Millisecond})
+	we, _ := mustState(t, w).Node(w.node.Self().NodeID)
+	cid := mustState(t, w).ClusterID
+	var demotes atomic.Int32
+	w.node.SetOnDemote(func() { demotes.Add(1) })
+	fakeMember(t, w, w, func(d NodeEntry) PollResponse {
+		return PollResponse{Protocol: Protocol, NodeID: d.ID, State: State{Format: StateFormat,
+			ClusterID: cid, Epoch: 2, Revision: 1, Writer: d.ID,
+			Nodes: []NodeEntry{we, d}, UpdatedAt: time.Now()}}
+	})
+	select {
+	case err := <-w.node.Ended():
+		if demotes.Load() != 1 {
+			t.Fatalf("onDemote ran %d times before Ended yielded", demotes.Load())
+		}
+		want := "the cluster's writer is now node-d (epoch 2); this node ends to start again in its new role"
+		if err == nil || err.Error() != want {
+			t.Fatalf("Ended = %v, want %q", err, want)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Ended never yielded")
+	}
+	select {
+	case _, open := <-w.node.Ended():
+		if open {
+			t.Fatal("Ended yielded twice")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Ended did not close after its one error")
+	}
+	if demotes.Load() != 1 {
+		t.Fatalf("onDemote ran %d times", demotes.Load())
+	}
+}
+
+// Drain waits for a request the cluster listener is still answering.
+func TestDrainWaitsForInFlight(t *testing.T) {
+	dir := t.TempDir()
+	addr := freeAddr(t)
+	if _, err := Init(dir, InitOptions{Name: "node-a", Address: addr, Now: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	writeSecret(t, dir)
+	ctx, cancel := context.WithCancel(context.Background())
+	n, err := Boot(ctx, dir, envOf(map[string]string{"SITEBIN_CLUSTER_LISTEN": addr}), Options{Logger: quietLogger()})
+	if err != nil || n == nil {
+		cancel()
+		t.Fatalf("Boot = %v, %v", n, err)
+	}
+	t.Cleanup(func() { cancel(); <-n.Done() })
+	// The listener binds in the background after Start.
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		c, err := net.DialTimeout("tcp", addr, time.Second)
+		if err == nil {
+			c.Close()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no listener at %s: %v", addr, err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	started := make(chan struct{})
+	var wrote atomic.Bool
+	n.Handle("GET /test/slow", http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		close(started)
+		time.Sleep(300 * time.Millisecond)
+		fmt.Fprint(rw, "ok")
+		wrote.Store(true)
+	}))
+	answered := make(chan string, 1)
+	go func() {
+		req, _ := http.NewRequest(http.MethodGet, NodeURL(n.Self().NodeID, "/test/slow"), nil)
+		resp, err := n.Client().Do(req)
+		if err != nil {
+			answered <- err.Error()
+			return
+		}
+		defer resp.Body.Close()
+		var b bytes.Buffer
+		b.ReadFrom(resp.Body)
+		answered <- b.String()
+	}()
+	select {
+	case <-started:
+	case got := <-answered:
+		t.Fatalf("the request never reached the handler: %s", got)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the request never reached the handler")
+	}
+	cancel()
+	t0 := time.Now()
+	n.Drain(2 * time.Second)
+	if !wrote.Load() {
+		t.Fatal("Drain returned before the handler wrote its answer")
+	}
+	if d := time.Since(t0); d >= 2*time.Second {
+		t.Fatalf("Drain waited its whole bound (%s)", d)
+	}
+	if got := <-answered; got != "ok" {
+		t.Fatalf("the in-flight request got %q", got)
 	}
 }

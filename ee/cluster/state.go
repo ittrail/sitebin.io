@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/ittrail/sitebin.io/internal/ids"
@@ -230,6 +231,11 @@ type StateStore struct {
 	writeLeft func(path string, data []byte) error
 	// self, when set, makes Offer decide removal: see offer.
 	self *selfRef
+	// onStored, when set, is called with every state Update or Offer wrote
+	// durably, under the node lock: it must not take that lock.
+	onStored func(State)
+	// reads counts the reads of the file, for tests.
+	reads atomic.Int64
 }
 
 // selfRef names the node this store belongs to.
@@ -258,6 +264,7 @@ func encodeState(st State) ([]byte, error) {
 }
 
 func (s *StateStore) read() (State, error) {
+	s.reads.Add(1)
 	b, err := os.ReadFile(s.path())
 	if errors.Is(err, os.ErrNotExist) {
 		return State{}, ErrNoCluster
@@ -339,7 +346,15 @@ func (s *StateStore) updateLocked(self string, fn func(*State) error) (State, er
 	if err := writeDurable(s.path(), b); err != nil {
 		return State{}, err
 	}
+	s.stored(next)
 	return next, nil
+}
+
+// stored hands a state just written to onStored.
+func (s *StateStore) stored(st State) {
+	if s.onStored != nil {
+		s.onStored(st)
+	}
 }
 
 // Offer adopts remote (received from member from) when Adopt says so, writing
@@ -402,6 +417,7 @@ func (s *StateStore) offer(remote State, from string) (adopted, removed bool, er
 		if err := writeDurable(s.path(), b); err != nil {
 			return err
 		}
+		s.stored(remote)
 		adopted = true
 		return nil
 	})

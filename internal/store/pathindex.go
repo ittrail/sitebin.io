@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -26,15 +27,6 @@ func (s *Store) addrLink(addr string) string {
 		return filepath.Join(s.domainIndexDir(), host)
 	}
 	return filepath.Join(s.pathIndexDir(), host, strings.ReplaceAll(path[1:], "/", "+"))
-}
-
-// linkTarget is the relative target of addr's index link: one level deeper
-// for a path address, whose link sits in its host's folder.
-func linkTarget(addr, viewID string) string {
-	if pathOf(addr) == "" {
-		return filepath.Join("..", sitesDirName, viewID)
-	}
-	return filepath.Join("..", "..", sitesDirName, viewID)
 }
 
 // ResolveAddress finds the site serving reqPath on host: the attached address
@@ -64,28 +56,29 @@ func (s *Store) ResolveAddress(host, reqPath string) (*Site, string, error) {
 	}
 	for k := n; k > 0; k-- {
 		addr := h + "/" + strings.Join(segs[:k], "/")
-		link := s.addrLink(addr)
-		if !linkExists(link) {
+		if !linkExists(s.addrLink(addr)) {
 			continue
 		}
-		site, err := s.load(link)
+		site, err := s.servedAt(addr)
 		if err == nil {
 			return site, addr, nil
 		}
 		if !errors.Is(err, ErrNotFound) {
 			return nil, "", fmt.Errorf("address %s: %w", addr, err)
 		}
-		// A dangling path link (its site is gone): what a shorter path or
-		// the host serves applies, as if the link were not there.
+		// A dangling path link (its site is gone, or its meta.json no longer
+		// names the address): what a shorter path or the host serves
+		// applies, as if the link were not there.
 	}
 	link := s.addrLink(h)
-	site, err := s.load(link)
+	site, err := s.servedAt(h)
 	switch {
 	case err == nil:
 		return site, h, nil
 	case !errors.Is(err, ErrNotFound):
 		return nil, "", fmt.Errorf("address %s: %w", h, err)
 	case linkExists(link):
+		// Its site is gone, or its meta.json no longer names the host.
 		return nil, "", fmt.Errorf("%w: the index link of %s leads to no site", ErrNotFound, h)
 	default:
 		return nil, "", fmt.Errorf("%w: nothing is attached at %s", ErrNotFound, h)
@@ -146,9 +139,17 @@ func (s *Store) HostAddressesStrict(host string) ([]HostAddress, error) {
 	return out, errors.Join(failed...)
 }
 
-// HostKnown reports whether any address is attached on host, which is what
-// Caddy's on-demand TLS asks before issuing its certificate.
-func (s *Store) HostKnown(host string) bool { return len(s.HostAddresses(host)) > 0 }
+// HostKnown reports whether any address on host is served: its index link
+// exists AND its site's meta.json lists it. This is what Caddy's on-demand
+// TLS asks before issuing its certificate.
+func (s *Store) HostKnown(host string) bool {
+	for _, ha := range s.HostAddresses(host) {
+		if slices.Contains(ha.Site.Meta.CustomDomains, ha.Addr) {
+			return true
+		}
+	}
+	return false
+}
 
 // pathLinks lists every link in the path index, for counting and pruning.
 func (s *Store) pathLinks() []string {

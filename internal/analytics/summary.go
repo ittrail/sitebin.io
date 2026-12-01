@@ -309,7 +309,9 @@ func (e *Engine) summary(siteDir, date string, loc *time.Location) (*Summary, er
 	}
 	s := summarize(d, loc)
 	s.Size, s.Mtime = key.size, key.mtime
-	_ = writeSummary(siteDir, date, &s)
+	if e.readOnly == nil || !e.readOnly() {
+		_ = writeSummary(siteDir, date, &s)
+	}
 	return &s, nil
 }
 

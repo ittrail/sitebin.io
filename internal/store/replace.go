@@ -147,6 +147,9 @@ func (s *Store) BeginMerge(site *Site) (*Replacement, error) {
 }
 
 func (s *Store) beginStaged(site *Site, merge bool) (*Replacement, error) {
+	if err := s.writable(); err != nil {
+		return nil, err
+	}
 	if !s.claimReplace(site.ViewID) {
 		return nil, ErrReplaceBusy
 	}

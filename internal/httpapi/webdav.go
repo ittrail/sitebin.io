@@ -172,7 +172,12 @@ func (a *API) webdav(w http.ResponseWriter, r *http.Request) {
 	if davMutating[r.Method] {
 		// serialize with API writes / mode switches on the same site
 		sw := &statusWriter{ResponseWriter: hw, code: 200}
-		a.st.WithLock(site.ViewID, func() error { h.ServeHTTP(sw, r); return nil })
+		if err := a.st.WithLock(site.ViewID, func() error { h.ServeHTTP(sw, r); return nil }); err != nil {
+			// fn never ran (a cluster follower): nothing was written, so
+			// there is nothing to record, renew or regenerate.
+			writeError(w, http.StatusServiceUnavailable, msgFollowerReadOnly)
+			return
+		}
 		if sw.code < 300 {
 			a.recordDAV(r, site, act, sub)
 		}
@@ -193,6 +198,9 @@ func (a *API) webdav(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// msgFollowerReadOnly answers a write sent to a cluster follower.
+const msgFollowerReadOnly = "this node is a read-only cluster follower; send writes to the writer"
+
 // davExists reports whether sub names an existing regular file in the site's
 // content root. A name the store would refuse is reported as absent.
 func (a *API) davExists(site *store.Site, sub string) bool {
@@ -200,7 +208,7 @@ func (a *API) davExists(site *store.Site, sub string) bool {
 	if err != nil {
 		return false
 	}
-	root, err := store.OpenContentRoot(site)
+	root, err := a.st.OpenContentRoot(site)
 	if err != nil {
 		return false
 	}

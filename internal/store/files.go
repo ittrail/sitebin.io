@@ -82,32 +82,6 @@ func HumanBytes(n int64) string {
 	return fmt.Sprintf("%.1f %cB", f, units[i])
 }
 
-// openContent opens the site's content directory as an os.Root, creating it
-// if it is missing. Every file operation on a site's content goes through one.
-//
-// The reason is containers: a container site mounts the project's folders
-// into code Sitebin does not control, and that code can create a symlink such
-// as app/x -> /data. Resolving through an os.Root confines every path to the
-// content directory with openat, so a link that leaves it is an error rather
-// than a way into the instance's secret or another customer's site — and,
-// unlike checking each component with Lstat first, it cannot be raced by a
-// container swapping a directory for a link between the check and the use.
-func openContent(site *Site) (*os.Root, error) {
-	dir := site.ContentDir()
-	r, err := os.OpenRoot(dir)
-	if err != nil && os.IsNotExist(err) {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return nil, err
-		}
-		r, err = os.OpenRoot(dir)
-	}
-	return r, err
-}
-
-// OpenContentRoot is openContent for the file surfaces outside the store
-// (WebDAV, FTP). The caller closes it.
-func OpenContentRoot(site *Site) (*os.Root, error) { return openContent(site) }
-
 // OpenServedRoot opens the folder the file server serves — files/, which in
 // viewer mode holds the generated wrapper beside _raw/ — as an os.Root. Unlike
 // OpenContentRoot it never creates the folder: it is for a reader that may run
@@ -175,6 +149,9 @@ func (s *Store) EffMaxFiles(site *Site) int {
 // SaveFile stores one file at relPath inside the site's content root,
 // enforcing the per-site byte and file-count limits.
 func (s *Store) SaveFile(site *Site, relPath string, r io.Reader) error {
+	if err := s.writable(); err != nil {
+		return err
+	}
 	rel, err := CleanRelPath(relPath)
 	if err != nil {
 		return err
@@ -212,7 +189,7 @@ func (s *Store) saveFileLocked(site *Site, rel string, r io.Reader) error {
 // lock, which is what lets the abuse guard settle its verdict in meta.json
 // before the file is renamed into place.
 func (s *Store) writeFileLocked(site *Site, rel string, r io.Reader, used int64, count int, maxBytes int64, maxFiles int) (written, existing int64, err error) {
-	root, err := openContent(site)
+	root, err := s.openContent(site)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -311,6 +288,9 @@ func writeFileIn(root *os.Root, rel string, r io.Reader, used int64, count int, 
 
 // DeleteFile removes one file and prunes now-empty parent directories.
 func (s *Store) DeleteFile(site *Site, relPath string) error {
+	if err := s.writable(); err != nil {
+		return err
+	}
 	rel, err := CleanRelPath(relPath)
 	if err != nil {
 		return err
@@ -322,7 +302,7 @@ func (s *Store) DeleteFile(site *Site, relPath string) error {
 		return err
 	}
 
-	root, err := openContent(site)
+	root, err := s.openContent(site)
 	if err != nil {
 		return err
 	}
@@ -349,6 +329,9 @@ func (s *Store) DeleteFile(site *Site, relPath string) error {
 
 // ClearFiles wipes the site's content root.
 func (s *Store) ClearFiles(site *Site) error {
+	if err := s.writable(); err != nil {
+		return err
+	}
 	l := s.lockSite(site.ViewID)
 	l.Lock()
 	defer l.Unlock()
@@ -393,7 +376,7 @@ func (s *Store) ReadContentFile(site *Site, relPath string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	root, err := openContent(site)
+	root, err := s.openContent(site)
 	if err != nil {
 		return nil, err
 	}
@@ -420,7 +403,7 @@ func (s *Store) ReadContentFile(site *Site, relPath string) ([]byte, error) {
 // time kept). Nothing is spooled; a client that stops reading stops the walk.
 func (s *Store) ZipContent(site *Site, w io.Writer) error {
 	dir := site.ContentDir()
-	root, err := openContent(site)
+	root, err := s.openContent(site)
 	if err != nil {
 		return err
 	}

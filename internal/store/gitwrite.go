@@ -49,6 +49,9 @@ type gitWrite struct {
 // lock: a delete or a lock waits for it while holding the site lock. So
 // nothing between BeginGitWrite and end may take the site lock either.
 func (s *Store) BeginGitWrite(site *Site, cancel context.CancelFunc) (end func(), err error) {
+	if err := s.writable(); err != nil {
+		return nil, err
+	}
 	if cancel == nil {
 		cancel = func() {}
 	}
@@ -74,6 +77,8 @@ func (s *Store) BeginGitWrite(site *Site, cancel context.CancelFunc) (end func()
 			}
 			s.gitMu.Unlock()
 			close(w.done)
+			// The push wrote the repository without any store lock.
+			s.MarkChanged(SiteGitUnit(site.ViewID), true)
 		})
 	}
 	// Registered first, meta.json read second. A lock writes meta.json and
@@ -152,6 +157,9 @@ func (s *Store) stopGitWriteIfLocked(site *Site) {
 // repository is evidence — and a running push is cancelled and waited for
 // first. A site with no repository is not an error.
 func (s *Store) DeleteGitRepo(site *Site) error {
+	if err := s.writable(); err != nil {
+		return err
+	}
 	l := s.lockSite(site.ViewID)
 	l.Lock()
 	defer l.Unlock()
@@ -161,8 +169,10 @@ func (s *Store) DeleteGitRepo(site *Site) error {
 	unbar := s.barGitWrites(site.ViewID, ErrGitBusy)
 	defer unbar()
 	s.stopGitWrite(site.ViewID)
-	if err := os.RemoveAll(site.GitDir()); err != nil {
-		return fmt.Errorf("delete repository: %w", err)
+	rmErr := os.RemoveAll(site.GitDir())
+	s.MarkChanged(SiteGitUnit(site.ViewID), true)
+	if rmErr != nil {
+		return fmt.Errorf("delete repository: %w", rmErr)
 	}
 	return nil
 }

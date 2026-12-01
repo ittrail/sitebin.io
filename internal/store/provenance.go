@@ -22,6 +22,12 @@ func provenancePath(siteDir string) string { return filepath.Join(siteDir, prove
 // takes the stats lock too, and the record refuses a site whose meta.json is
 // gone, so a record racing a delete cannot recreate the deleted folder.
 func (s *Store) RecordProvenance(site *Site, e provenance.Entry) error {
+	if err := s.writable(); err != nil {
+		return err
+	}
+	// Registered first, so it runs after the lock's release: the entry is also
+	// a fast mark, since a follower shows it without waiting.
+	defer s.MarkChanged(SiteStatsUnit(site.ViewID), true)
 	l := s.lockStats(site.ViewID)
 	l.Lock()
 	defer l.Unlock()
@@ -36,7 +42,7 @@ func (s *Store) RecordProvenance(site *Site, e provenance.Entry) error {
 
 // Provenance returns the site's log, oldest first.
 func (s *Store) Provenance(site *Site) ([]provenance.Entry, error) {
-	l := s.lockStats(site.ViewID)
+	l := s.lockStatsQuiet(site.ViewID) // a read: its release marks nothing
 	l.Lock()
 	defer l.Unlock()
 	return provenance.Read(provenancePath(site.dir))
@@ -44,9 +50,21 @@ func (s *Store) Provenance(site *Site) ([]provenance.Entry, error) {
 
 // PurgeProvenance drops the site's entries older than before (the cleanup
 // sweep passes now - provenance.Retention) and reports how many went.
+//
+// The sweep calls it for every site every round, so it marks site/<id>/stats
+// only when it removed something (or failed, which may have): a follower
+// fetches every unit marked. The mark follows the lock's release, as every
+// mark does.
 func (s *Store) PurgeProvenance(site *Site, before time.Time) (int, error) {
-	l := s.lockStats(site.ViewID)
+	if err := s.writable(); err != nil {
+		return 0, err
+	}
+	l := s.lockStatsQuiet(site.ViewID)
 	l.Lock()
-	defer l.Unlock()
-	return provenance.Purge(provenancePath(site.dir), before)
+	n, err := provenance.Purge(provenancePath(site.dir), before)
+	l.Unlock()
+	if n > 0 || err != nil {
+		s.MarkChanged(SiteStatsUnit(site.ViewID), false)
+	}
+	return n, err
 }

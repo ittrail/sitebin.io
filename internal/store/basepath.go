@@ -33,7 +33,7 @@ func (s *Store) BasePathWarning(site *Site, addr string) string {
 	if path == "" || site.Meta.Mode == ModeContainer || site.Meta.Mode == ModeViewer {
 		return ""
 	}
-	root, err := OpenContentRoot(site)
+	root, err := s.openContent(site)
 	if err != nil {
 		return ""
 	}

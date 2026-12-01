@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 	"time"
 
 	"github.com/ittrail/sitebin.io/internal/ids"
@@ -159,6 +160,11 @@ func VerifyNode(cert, caCert *x509.Certificate, now time.Time) error {
 	id, ok := NodeIDOf(cert)
 	if !ok {
 		return errors.New("pki: not a node certificate")
+	}
+	// x509 takes a certificate that lists no extended key usage as good for
+	// any, so the certificate's own list must name both.
+	if !slices.Contains(cert.ExtKeyUsage, x509.ExtKeyUsageServerAuth) || !slices.Contains(cert.ExtKeyUsage, x509.ExtKeyUsageClientAuth) {
+		return errors.New("pki: a node certificate must name both server and client authentication")
 	}
 	roots := x509.NewCertPool()
 	roots.AddCert(caCert)

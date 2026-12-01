@@ -143,6 +143,26 @@ func TestCLITokenOnWriterOnly(t *testing.T) {
 	}
 }
 
+// On an instance with no cluster.json, `token` says there is no cluster
+// before it takes the node lock, so it creates nothing.
+func TestTokenOnPlainInstanceCreatesNothing(t *testing.T) {
+	empty := t.TempDir()
+	if _, err := runCLI(t, empty, nil, "token"); !errors.Is(err, ErrNoCluster) {
+		t.Fatalf("token on an empty folder: err = %v, want ErrNoCluster", err)
+	}
+	if ents, _ := os.ReadDir(empty); len(ents) != 0 {
+		t.Fatalf("token on an empty folder made %v", ents)
+	}
+	dir := preClusterFolder(t)
+	before := treeSnapshot(t, dir)
+	if _, err := runCLI(t, dir, nil, "token"); !errors.Is(err, ErrNoCluster) {
+		t.Fatalf("token on a single instance: err = %v, want ErrNoCluster", err)
+	}
+	if after := treeSnapshot(t, dir); after != before {
+		t.Fatalf("token on a single instance changed the folder:\nbefore:\n%s\nafter:\n%s", before, after)
+	}
+}
+
 func TestCLIJoinTokenSources(t *testing.T) {
 	w := newWriter(t, "node-a", Options{})
 	tokenFile := func() string {

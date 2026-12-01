@@ -93,6 +93,9 @@ func (s *Store) applyMarker(site *Site, trusted bool) {
 // The password is hashed before the lock is taken: argon2id takes 64 MiB and
 // real time, and nothing else on the site should wait for it.
 func (s *Store) TransferOwner(site *Site, from, to string, detach func(m *Meta) ([]string, error), stamp func(*Meta, time.Time) bool) (newPassword string, err error) {
+	if err := s.writable(); err != nil {
+		return "", err
+	}
 	if to == "" || from == "" {
 		return "", ErrNotOwner
 	}
@@ -157,6 +160,9 @@ func (s *Store) TransferOwner(site *Site, from, to string, detach func(m *Meta) 
 // (ErrLocked). Checked anywhere earlier, a transfer that committed in
 // between would leave the old owner holding the new owner's password.
 func (s *Store) SetEditPasswordIfOwner(site *Site, owner string) (string, error) {
+	if err := s.writable(); err != nil {
+		return "", err
+	}
 	if owner == "" {
 		return "", ErrNotOwner
 	}
@@ -181,6 +187,9 @@ func (s *Store) SetEditPasswordIfOwner(site *Site, owner string) (string, error)
 // ownerless, not locked and not expired (ErrNotAdoptable otherwise). stamp
 // restamps the caps and says whether the site is trusted.
 func (s *Store) AdoptOwner(site *Site, to string, stamp func(*Meta, time.Time) bool) error {
+	if err := s.writable(); err != nil {
+		return err
+	}
 	l := s.lockSite(site.ViewID)
 	l.Lock()
 	defer l.Unlock()
@@ -214,6 +223,9 @@ func (s *Store) AdoptOwner(site *Site, to string, stamp func(*Meta, time.Time) b
 // transfer that landed after the caller looked must not leave an admin on the
 // new owner's site. A running push is cancelled when an admin stops standing.
 func (s *Store) UpdateAdmins(site *Site, expectedOwner string, edit func([]SiteAdmin) ([]SiteAdmin, error)) error {
+	if err := s.writable(); err != nil {
+		return err
+	}
 	l := s.lockSite(site.ViewID)
 	l.Lock()
 	defer l.Unlock()
