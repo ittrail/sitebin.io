@@ -319,6 +319,32 @@ func TestDownloadLinksAreBounded(t *testing.T) {
 	}
 }
 
+// Links minted within one clock tick (Windows' clock moves in steps of up to
+// 15.6 ms) carry the same issue time; the one evicted is still the one minted
+// first, never a newer one picked by map order.
+func TestDownloadLinksEvictTheOldestWithinOneClockTick(t *testing.T) {
+	tick := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	for round := 0; round < 50; round++ {
+		d := newDownloadLinks(func() time.Time { return tick })
+		secrets := make([]string, downloadLinksPerSite+1)
+		for i := range secrets {
+			s, _, err := d.issue("view", "edit", "/download", actor{}, "")
+			if err != nil {
+				t.Fatalf("round %d: issue %d: %v", round, i, err)
+			}
+			secrets[i] = s
+		}
+		if _, ok := d.take(secrets[0], "edit", "/download"); ok {
+			t.Fatalf("round %d: the first of %d links minted in one tick is still open", round, len(secrets))
+		}
+		for i, s := range secrets[1:] {
+			if _, ok := d.take(s, "edit", "/download"); !ok {
+				t.Fatalf("round %d: link %d was evicted instead of the first", round, i+1)
+			}
+		}
+	}
+}
+
 // A download that fails halfway is cut off, never ended as if complete: a
 // browser would keep a broken archive as a finished file.
 func TestSiteDownloadThatFailsIsAborted(t *testing.T) {

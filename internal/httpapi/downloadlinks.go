@@ -77,6 +77,9 @@ type downloadLink struct {
 	// authenticated against (openerStands).
 	pwHash string
 	issued time.Time
+	// seq orders links by minting, which issued cannot: links minted within
+	// one clock tick share it (Windows' clock moves in steps of up to 15.6 ms).
+	seq uint64
 }
 
 // downloadLinks is the registry, keyed by sha256(secret); it never holds a
@@ -87,6 +90,7 @@ type downloadLinks struct {
 	perSite int
 	max     int
 	m       map[string]*downloadLink
+	seq     uint64 // the last link's seq
 }
 
 func newDownloadLinks(now func() time.Time) *downloadLinks {
@@ -105,7 +109,7 @@ func (d *downloadLinks) issue(viewID, editID, request string, act actor, pwHash 
 	defer d.mu.Unlock()
 	now := d.now()
 	count, oldestKey := 0, ""
-	var oldest time.Time
+	var oldest uint64
 	for k, l := range d.m {
 		if !now.Before(l.issued.Add(downloadLinkTTL)) {
 			delete(d.m, k)
@@ -115,8 +119,8 @@ func (d *downloadLinks) issue(viewID, editID, request string, act actor, pwHash 
 			continue
 		}
 		count++
-		if oldestKey == "" || l.issued.Before(oldest) {
-			oldestKey, oldest = k, l.issued
+		if oldestKey == "" || l.seq < oldest {
+			oldestKey, oldest = k, l.seq
 		}
 	}
 	if count >= d.perSite {
@@ -126,7 +130,8 @@ func (d *downloadLinks) issue(viewID, editID, request string, act actor, pwHash 
 		return "", time.Time{}, errTooManyDownloads
 	}
 	secret := ids.NewDownloadTicket()
-	d.m[hashTicket(secret)] = &downloadLink{viewID: viewID, editID: editID, request: request, act: act, pwHash: pwHash, issued: now}
+	d.seq++
+	d.m[hashTicket(secret)] = &downloadLink{viewID: viewID, editID: editID, request: request, act: act, pwHash: pwHash, issued: now, seq: d.seq}
 	return secret, now.Add(downloadLinkTTL), nil
 }
 

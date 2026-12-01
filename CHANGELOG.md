@@ -14,6 +14,12 @@ edition) and a GitHub release carrying this section as its notes.
   MCP tool `set_domain_redirect`'s description, use reserved example domains
   (`example.net` → `example.com`) instead of real ones.
 
+### Fixed
+
+- A site's sixth download link always evicts its oldest one. Links opened
+  within one clock tick (Windows' clock moves in steps of up to 15.6 ms) could
+  evict a newer link and keep the oldest open.
+
 ## [1.0.0] - 2026-12-01
 
 The first public release of Sitebin: drop files, get a website, on a server of
