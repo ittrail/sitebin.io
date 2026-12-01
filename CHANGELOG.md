@@ -8,6 +8,12 @@ edition) and a GitHub release carrying this section as its notes.
 
 ## [Unreleased]
 
+### Changed
+
+- The redirect examples in the edit page's and the workspace's help, and in the
+  MCP tool `set_domain_redirect`'s description, use reserved example domains
+  (`example.net` → `example.com`) instead of real ones.
+
 ## [1.0.0] - 2026-12-01
 
 The first public release of Sitebin: drop files, get a website, on a server of

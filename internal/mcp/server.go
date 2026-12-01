@@ -272,7 +272,7 @@ func newServer(ops Ops, info Info, auth Auth) *sdk.Server {
 	addTool(s, auth, &sdk.Tool{
 		Name: "set_domain_redirect",
 		Description: "Make one of a site's verified custom domains redirect to another of its verified custom domains — " +
-			"example.de to example.at, www.example.com to example.com — keeping the path and query. The instance " +
+			"example.net to example.com, www.example.com to example.com — keeping the path and query. The instance " +
 			"answers the redirect itself, on the domain's own certificate. code is 301 (the default), 302, 307 or 308. " +
 			"An empty to makes the domain serve the site again. A redirect is one hop: its target must serve the site " +
 			"itself. Enterprise instances only.",
