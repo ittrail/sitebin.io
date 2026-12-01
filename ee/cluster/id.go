@@ -112,3 +112,9 @@ func readID(path string) (string, error) {
 	}
 	return id, nil
 }
+
+// ReadID returns the cluster id without creating it: os.ErrNotExist when the
+// instance has none yet, ErrInvalidID when the file is not an id.
+func ReadID(dataDir string) (string, error) {
+	return readID(filepath.Join(dataDir, filepath.FromSlash(IDFile)))
+}

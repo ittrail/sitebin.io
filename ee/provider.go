@@ -23,6 +23,7 @@ import (
 	"github.com/ittrail/sitebin.io/ee/account"
 	"github.com/ittrail/sitebin.io/ee/authn"
 	"github.com/ittrail/sitebin.io/ee/billing"
+	"github.com/ittrail/sitebin.io/ee/cluster"
 	"github.com/ittrail/sitebin.io/ee/containers"
 	"github.com/ittrail/sitebin.io/ee/eeconfig"
 	"github.com/ittrail/sitebin.io/ee/licensing"
@@ -99,6 +100,8 @@ type provider struct {
 	// containers are off.
 	servicesOf func(owner string) (int, error)
 	secret     []byte
+	// cluster is this node in its cluster; nil on a single instance.
+	cluster *cluster.Node
 }
 
 func newProvider() *provider { return &provider{} }

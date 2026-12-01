@@ -17,6 +17,7 @@
 //	                            import a site's Umami history through the running server
 //	sitebin backup [file]       write a tar.gz of the data dir
 //	sitebin restore <file>      restore the data dir from a backup
+//	sitebin cluster …           cluster mode (Enterprise)
 package main
 
 import (
@@ -197,7 +198,26 @@ func main() {
 	case "version", "--version", "-v":
 		fmt.Printf("sitebin %s (%s edition%s)\n", version, edition, editionDetail())
 	default:
-		fmt.Fprintf(os.Stderr, "unknown command %q\n", cmd)
+		if c, ok := extCommand(cmd); ok {
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			env := ext.CommandEnv{
+				// Like backup and restore: a cluster command (role, id) must
+				// not fail on unrelated server configuration.
+				DataDir: dataDirFromEnv(),
+				Getenv:  os.Getenv,
+				Stdin:   os.Stdin,
+				Stdout:  os.Stdout,
+				Stderr:  os.Stderr,
+			}
+			code := runExtCommand(ctx, cmd, c, env, os.Args[2:])
+			stop()
+			os.Exit(code)
+		}
+		if hint := communityHint(cmd); hint != "" {
+			fmt.Fprintln(os.Stderr, hint)
+		} else {
+			fmt.Fprintf(os.Stderr, "unknown command %q\n", cmd)
+		}
 		os.Exit(2)
 	}
 }
@@ -256,6 +276,15 @@ func mustStore(cfg config.Config) *store.Store {
 func serve() error {
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stdout, nil)))
 	cfg := mustConfig()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	// The extension acts first: before the store, .secret or any listener.
+	if err := bootExtension(ctx, cfg.DataDir); err != nil {
+		return err
+	}
+	if ctx.Err() != nil { // a Boot that blocked until the signal started nothing else
+		return nil
+	}
 	st := mustStore(cfg)
 
 	// Caddy is a child on the same host and reaches the backend over
@@ -349,9 +378,6 @@ func serve() error {
 	if p, ok := ext.Get(); len(cfg.EmbedOrigins) > 0 && (!ok || !p.EmbedOriginsAllowed()) {
 		slog.Warn("SITEBIN_EMBED_ORIGINS is set, but cross-origin embedding is an enterprise feature; ignoring it in this edition")
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	public := newPublicServer(cfg.PublicAddr, api.Public())
 	internal := newInternalServer(cfg.InternalAddr, api.Internal())

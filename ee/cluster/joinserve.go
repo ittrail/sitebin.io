@@ -1,0 +1,203 @@
+//go:build ee
+
+package cluster
+
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/ittrail/sitebin.io/ee/cluster/pki"
+	"github.com/ittrail/sitebin.io/internal/ids"
+)
+
+// JoinPath is the one route served without a member certificate: the joiner
+// has none yet. Everything else sits behind the peer gate.
+const JoinPath = "/cluster/v1/join"
+
+const (
+	maxJoinBody     = 64 << 10
+	joinReadTimeout = 30 * time.Second
+)
+
+// printable reports whether s is at most max bytes with no control character.
+func printable(s string, max int) bool {
+	if len(s) > max {
+		return false
+	}
+	for _, r := range s {
+		if unicode.IsControl(r) || r == utf8.RuneError {
+			return false
+		}
+	}
+	return true
+}
+
+type joinRequest struct {
+	Protocol int    `json:"protocol"`
+	Name     string `json:"name"`
+	Address  string `json:"address"`
+	Version  string `json:"version"`
+	CSR      string `json:"csr"`
+}
+
+type joinResponse struct {
+	NodeID        string `json:"node_id"`
+	ClusterID     string `json:"cluster_id"`
+	Certificate   string `json:"certificate"`
+	CACertificate string `json:"ca_certificate"`
+	State         State  `json:"state"`
+}
+
+// handler is what Serve serves: the join route as is, everything else behind
+// the peer gate. The split is here, not a path exemption inside the gate.
+func (n *Node) handler() http.Handler {
+	top := http.NewServeMux()
+	top.Handle("POST "+JoinPath, http.HandlerFunc(n.handleJoin))
+	top.Handle("/", n.gate(n.mux))
+	return n.withProtocolHeader(top)
+}
+
+func bearer(r *http.Request) string {
+	h := r.Header.Get("Authorization")
+	if len(h) > 7 && strings.EqualFold(h[:7], "bearer ") {
+		return strings.TrimSpace(h[7:])
+	}
+	return ""
+}
+
+// handleJoin admits a new node on the writer. The token is spent, the node
+// listed (serving off) and its certificate issued under one node lock, so two
+// joins with one token cannot both succeed and no concurrent state or token
+// change is lost.
+func (n *Node) handleJoin(w http.ResponseWriter, r *http.Request) {
+	// The route is open to anyone: a trickled body must not hold the
+	// connection, so the deadline comes first. An error means the connection
+	// cannot set one; harmless.
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(joinReadTimeout))
+	st, err := n.store.Current()
+	if err != nil {
+		n.refuse(w, r, http.StatusServiceUnavailable, "STATE_UNAVAILABLE", "the cluster state cannot be read")
+		return
+	}
+	if st.Writer != n.id.NodeID {
+		n.refuse(w, r, http.StatusConflict, "NOT_WRITER", "only the writer admits new nodes")
+		return
+	}
+	tok, err := ParseToken(bearer(r))
+	if err != nil || tok.CAFingerprint != pki.Fingerprint(n.ca.Cert) {
+		n.refuse(w, r, http.StatusUnauthorized, "TOKEN_INVALID", "the join token is unknown, used or expired")
+		return
+	}
+	var req joinRequest
+	body := http.MaxBytesReader(w, r.Body, maxJoinBody)
+	if json.NewDecoder(body).Decode(&req) != nil || req.Protocol != Protocol ||
+		ValidName(req.Name) != nil || !printable(req.Version, 64) {
+		n.refuse(w, r, http.StatusBadRequest, "BAD_REQUEST", "the join request is not valid")
+		return
+	}
+	if req.Address != "" && ValidAddress(req.Address) != nil {
+		n.refuse(w, r, http.StatusBadRequest, "BAD_REQUEST", "the join request is not valid")
+		return
+	}
+	block, _ := pem.Decode([]byte(req.CSR))
+	if block == nil || block.Type != "CERTIFICATE REQUEST" {
+		n.refuse(w, r, http.StatusBadRequest, "BAD_REQUEST", "the join request is not valid")
+		return
+	}
+	csr, err := x509.ParseCertificateRequest(block.Bytes)
+	if err != nil || csr.CheckSignature() != nil {
+		n.refuse(w, r, http.StatusBadRequest, "BAD_REQUEST", "the join request is not valid")
+		return
+	}
+	// Refuse a key IssueNode would refuse now, before the token is spent.
+	if pub, ok := csr.PublicKey.(*ecdsa.PublicKey); !ok || pub.Curve != elliptic.P256() {
+		n.refuse(w, r, http.StatusBadRequest, "BAD_REQUEST", "the join request key must be ECDSA P-256")
+		return
+	}
+	if n.ca.Key == nil {
+		n.refuse(w, r, http.StatusServiceUnavailable, "CA_KEY_MISSING", "this node holds no CA key")
+		return
+	}
+
+	var (
+		out   joinResponse
+		fail  func()
+		nowAt = n.o.Now()
+	)
+	refuse := func(status int, code, msg string) error {
+		fail = func() { n.refuse(w, r, status, code, msg) }
+		return errors.New(code)
+	}
+	err = withNodeLock(n.dir, func() error {
+		ok, err := tokenValidLocked(n.dir, tok.Secret, nowAt)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return refuse(http.StatusUnauthorized, "TOKEN_INVALID", "the join token is unknown, used or expired")
+		}
+		cur, err := n.store.readMember()
+		if err != nil {
+			return err
+		}
+		if cur.Writer != n.id.NodeID {
+			return refuse(http.StatusConflict, "NOT_WRITER", "only the writer admits new nodes")
+		}
+		if _, taken := cur.Find(req.Name); taken {
+			// The token is kept: the joiner can retry under another name.
+			return refuse(http.StatusConflict, "NAME_TAKEN", fmt.Sprintf(
+				"a node named %s is already a member; if it is this node from an earlier attempt, remove it on the writer with: sitebin cluster remove %s",
+				req.Name, req.Name))
+		}
+		// Issue before the token is spent: signing has no side effect and an
+		// unlisted certificate grants nothing, so only the durable writes can
+		// fail after the consume.
+		nodeID := ids.New()
+		cert, err := n.ca.IssueNode(block.Bytes, nodeID, nowAt)
+		if err != nil {
+			return err
+		}
+		entry := NodeEntry{
+			ID: nodeID, Name: req.Name, Address: req.Address, Serving: false,
+			Fingerprint: pki.Fingerprint(cert), JoinedAt: nowAt, Version: req.Version,
+		}
+		if err := consumeTokenLocked(n.dir, tok.Secret, nowAt); err != nil {
+			return err
+		}
+		next, err := n.store.updateLocked(n.id.NodeID, func(s *State) error {
+			s.Nodes = append(s.Nodes, entry)
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		out = joinResponse{
+			NodeID: nodeID, ClusterID: next.ClusterID, Certificate: string(pki.EncodeCert(cert)),
+			CACertificate: string(pki.EncodeCert(n.ca.Cert)), State: next,
+		}
+		return nil
+	})
+	if fail != nil {
+		fail()
+		return
+	}
+	if err != nil {
+		n.o.Logger.Error("cluster join failed", "remote", r.RemoteAddr, "error", err)
+		writeError(w, http.StatusInternalServerError, "INTERNAL", "the join could not be completed")
+		return
+	}
+	n.o.Logger.Info("node joined", "id", out.NodeID, "name", req.Name, "address", req.Address)
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	json.NewEncoder(w).Encode(out)
+}
