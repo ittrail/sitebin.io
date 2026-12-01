@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"os"
 	"time"
 
 	"github.com/ittrail/sitebin.io/internal/analytics"
@@ -157,6 +156,11 @@ type Options struct {
 	// AnalyticsSalts is the salt store visitor ids are hashed with, pruned
 	// once per sweep; nil prunes nothing.
 	AnalyticsSalts *analytics.Salts
+	// Writer says whether this node is the cluster's writer now: Run's pass
+	// (the sweep and the git gc) runs only while it answers true, since a
+	// follower's store refuses every write the pass would make. Nil is
+	// always.
+	Writer func() bool
 }
 
 // Sweep removes sites expired for longer than the grace period and locked
@@ -280,16 +284,8 @@ func Sweep(st *store.Store, now time.Time, opts Options) (int, error) {
 	} else if n > 0 {
 		slog.Info("cleanup: purged reports past retention", "count", n)
 	}
-	dangling, err := st.DanglingIndexLinks()
-	if err != nil {
+	if _, err := st.PruneDanglingLinks(); err != nil {
 		return removed, err
-	}
-	for _, link := range dangling {
-		if err := os.Remove(link); err != nil {
-			slog.Error("cleanup: prune link", "link", link, "err", err)
-		} else {
-			slog.Info("cleanup: pruned dangling link", "link", link)
-		}
 	}
 	return removed, nil
 }
@@ -448,21 +444,43 @@ func collectOne(ctx context.Context, st *store.Store, git *gitrepo.Runner, site 
 	}
 }
 
+// newTicker is time.NewTicker as Run reads it: the channel and the stop. A
+// test drives Run's ticks through it.
+var newTicker = func(d time.Duration) (<-chan time.Time, func()) {
+	t := time.NewTicker(d)
+	return t.C, t.Stop
+}
+
+// afterPass, when set, is told after each tick whether its pass ran.
+var afterPass func(ran bool)
+
 // Run sweeps on the given interval until ctx is cancelled, with opts. With a
 // non-nil git runner (the one the API pushes through) each sweep is followed
-// by a garbage collection of the changed repositories.
+// by a garbage collection of the changed repositories. A tick while
+// opts.Writer answers false runs no pass; the first one skipped after a pass
+// ran says so in one Debug line.
 func Run(ctx context.Context, st *store.Store, interval time.Duration, git *gitrepo.Runner, opts Options) {
-	t := time.NewTicker(interval)
-	defer t.Stop()
+	ticks, stop := newTicker(interval)
+	defer stop()
+	ranLast := false
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
-			if _, err := Sweep(st, time.Now(), opts); err != nil {
-				slog.Error("cleanup sweep", "err", err)
+		case <-ticks:
+			ran := opts.Writer == nil || opts.Writer()
+			if ran {
+				if _, err := Sweep(st, time.Now(), opts); err != nil {
+					slog.Error("cleanup sweep", "err", err)
+				}
+				CollectGit(ctx, st, git)
+			} else if ranLast {
+				slog.Debug("cleanup: the sweep is skipped while this node is not the cluster's writer")
 			}
-			CollectGit(ctx, st, git)
+			ranLast = ran
+			if afterPass != nil {
+				afterPass(ran)
+			}
 		}
 	}
 }

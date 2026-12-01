@@ -314,6 +314,7 @@ func TestReadsMarkNothing(t *testing.T) {
 		"SetPurgeHook":        func() { s.SetPurgeHook(nil) },
 		"SetScanHook":         func() { s.SetScanHook(nil) },
 		"SetScanner":          func() { s.SetScanner(nil) },
+		"SetWriteCheck":       func() { s.SetWriteCheck(nil) },
 		"SetZoneCheck":        func() { s.SetZoneCheck(nil) },
 		"SetZoneNamesPerHour": func() { s.SetZoneNamesPerHour(1) },
 	}

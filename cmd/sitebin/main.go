@@ -60,15 +60,16 @@ func main() {
 	switch cmd {
 	case "run":
 		if err := serve(); err != nil {
-			slog.Error("fatal", "err", err)
+			lvl, msg := exitLog(err)
+			slog.Log(context.Background(), lvl, msg, "err", err)
 			os.Exit(1)
 		}
 	case "caddyfile":
 		cfg := mustConfig()
 		fmt.Print(caddygen.Generate(cfg))
 	case "cleanup":
-		os.Exit(runWriting(cmd, func(observe func(string, bool)) error {
-			n, err := sweepOnce(mustConfig(), observe, time.Now())
+		os.Exit(runWriting(cmd, func(w ext.CLIWrites) error {
+			n, err := sweepOnce(mustConfig(), w, time.Now())
 			if err != nil {
 				return err
 			}
@@ -88,32 +89,32 @@ func main() {
 			fmt.Fprintln(os.Stderr, "usage: sitebin delete [--force] <view-id|edit-id|domain>")
 			os.Exit(2)
 		}
-		os.Exit(runWriting(cmd, func(observe func(string, bool)) error {
-			return deleteSite(writeStore(mustConfig(), observe), os.Stdout, args[0], force)
+		os.Exit(runWriting(cmd, func(w ext.CLIWrites) error {
+			return deleteSite(writeStore(mustConfig(), w), os.Stdout, args[0], force)
 		}))
 	case "lock":
 		if len(os.Args) < 3 {
 			fmt.Fprintln(os.Stderr, "usage: sitebin lock <view-id|edit-id|domain> [reason…]")
 			os.Exit(2)
 		}
-		os.Exit(runWriting(cmd, func(observe func(string, bool)) error {
-			return lockSite(writeStore(mustConfig(), observe), os.Stdout, os.Args[2], strings.Join(os.Args[3:], " "))
+		os.Exit(runWriting(cmd, func(w ext.CLIWrites) error {
+			return lockSite(writeStore(mustConfig(), w), os.Stdout, os.Args[2], strings.Join(os.Args[3:], " "))
 		}))
 	case "unlock":
 		if len(os.Args) != 3 {
 			fmt.Fprintln(os.Stderr, "usage: sitebin unlock <view-id|edit-id|domain>")
 			os.Exit(2)
 		}
-		os.Exit(runWriting(cmd, func(observe func(string, bool)) error {
-			return unlockSite(writeStore(mustConfig(), observe), os.Stdout, os.Args[2])
+		os.Exit(runWriting(cmd, func(w ext.CLIWrites) error {
+			return unlockSite(writeStore(mustConfig(), w), os.Stdout, os.Args[2])
 		}))
 	case "hold", "unhold":
 		if len(os.Args) != 3 {
 			fmt.Fprintf(os.Stderr, "usage: sitebin %s <view-id|edit-id|domain>\n", cmd)
 			os.Exit(2)
 		}
-		os.Exit(runWriting(cmd, func(observe func(string, bool)) error {
-			return holdSite(writeStore(mustConfig(), observe), os.Stdout, os.Args[2], cmd == "hold", time.Now())
+		os.Exit(runWriting(cmd, func(w ext.CLIWrites) error {
+			return holdSite(writeStore(mustConfig(), w), os.Stdout, os.Args[2], cmd == "hold", time.Now())
 		}))
 	case "scan":
 		all, key := false, ""
@@ -132,8 +133,8 @@ func main() {
 			os.Exit(2)
 		}
 		if writingCommand(cmd, os.Args[2:]) {
-			os.Exit(runWriting(cmd, func(observe func(string, bool)) error {
-				return scanSites(writeStore(mustConfig(), observe), os.Stdout, key, all, true)
+			os.Exit(runWriting(cmd, func(w ext.CLIWrites) error {
+				return scanSites(writeStore(mustConfig(), w), os.Stdout, key, all, true)
 			}))
 		}
 		if err := scanSites(readStore(mustConfig()), os.Stdout, key, all, false); err != nil {
@@ -241,6 +242,35 @@ func sweepOptions(cfg config.Config, salts *analytics.Salts) cleanup.Options {
 	}
 }
 
+// sweepGate is the sweep's writer gate in a cluster: the node's own Writer
+// (ext.ClusterWriter), asked on every tick, so that only the writer of the
+// current epoch sweeps and a writer handing over does not. nil without a
+// node, or with a node that offers no gate: the sweep runs as ever.
+func sweepGate(node ext.ClusterNode) func() bool {
+	if node == nil {
+		return nil
+	}
+	cw, ok := node.(ext.ClusterWriter)
+	if !ok {
+		return nil
+	}
+	return cw.Writer
+}
+
+// roleChangedLine is what a run that ended because the node's role changed
+// logs: it ends on purpose, and only a restart policy starts it again.
+const roleChangedLine = "cluster: this node's role changed; it ends to start again (needs a restart policy such as unless-stopped)"
+
+// exitLog is how the run's end is logged: a role change
+// (ext.ErrRoleChanged) at WARN with the line that says what starts the node
+// again, anything else at ERROR as "fatal". Both exit 1.
+func exitLog(err error) (level slog.Level, msg string) {
+	if errors.Is(err, ext.ErrRoleChanged) {
+		return slog.LevelWarn, roleChangedLine
+	}
+	return slog.LevelError, "fatal"
+}
+
 func mustStore(cfg config.Config) *store.Store {
 	st, err := store.New(cfg.DataDir, cfg.BaseDomain, cfg.MaxSiteBytes, cfg.MaxFiles)
 	if err != nil {
@@ -252,11 +282,13 @@ func mustStore(cfg config.Config) *store.Store {
 }
 
 // writeStore is mustStore for a writing command, which runWriting has
-// already let through: the store tells observe (none on a single instance)
-// every core unit it changes.
-func writeStore(cfg config.Config, observe func(unit string, fast bool)) *store.Store {
+// already let through: the store tells w.Observe every core unit it changes,
+// and asks w.Check before every write, so the command stops writing once its
+// node is no longer the writer (both nil on a single instance).
+func writeStore(cfg config.Config, w ext.CLIWrites) *store.Store {
 	st := mustStore(cfg)
-	st.OnUnitChanged(observe)
+	st.OnUnitChanged(w.Observe)
+	st.SetWriteCheck(w.Check)
 	return st
 }
 
@@ -267,9 +299,18 @@ func writeStore(cfg config.Config, observe func(unit string, fast bool)) *store.
 // the index folders a follower's copy lacks (its applier makes a folder only
 // as the parent of an entry), and a follower's only writer is the applier.
 // Elsewhere it is mustStore, as before cluster mode.
+//
+// On the writer the gate's CLI lock is held while the store opens and
+// released (Finish, with nothing heard) before the command reads.
 func readStore(cfg config.Config) *store.Store {
-	if _, _, err := cliWrites(cfg.DataDir); err == nil {
-		return mustStore(cfg)
+	if w, err := cliWrites(cfg.DataDir); err == nil {
+		st := mustStore(cfg)
+		if w.Finish != nil {
+			if err := w.Finish(); err != nil {
+				fmt.Fprintf(os.Stderr, "warning: %v\n", err)
+			}
+		}
+		return st
 	}
 	st, err := store.NewFollower(cfg.DataDir, cfg.BaseDomain, cfg.MaxSiteBytes, cfg.MaxFiles)
 	if err != nil {
@@ -291,19 +332,21 @@ const finishWarning = "the change is made; the cluster's followers pick it up at
 //   - the gate asks first, before anything opens or touches dataDir, and its
 //     refusal (a follower, or cluster files it cannot read) is the result:
 //     run never runs;
-//   - run gets observe (nil on a single instance) to hear every unit it
-//     changes;
-//   - finish then hands what was heard to the running writer, also after a
-//     failed run, whose partial change is a change too. A finish error only
-//     warns on warn: the change is never undone, and the result stays run's.
-func gated(dataDir string, warn io.Writer, run func(observe func(unit string, fast bool)) error) error {
-	observe, finish, err := cliWrites(dataDir)
+//   - run gets the gate's CLIWrites (every field nil on a single instance):
+//     Observe to hear every unit it changes, Check for its store to ask
+//     before every write (writeStore);
+//   - Finish then hands what was heard to the running writer, also after a
+//     failed run, whose partial change is a change too, and releases the
+//     node's CLI lock. A Finish error only warns on warn: the change is never
+//     undone, and the result stays run's.
+func gated(dataDir string, warn io.Writer, run func(w ext.CLIWrites) error) error {
+	w, err := cliWrites(dataDir)
 	if err != nil {
 		return err
 	}
-	err = run(observe)
-	if finish != nil {
-		if ferr := finish(); ferr != nil {
+	err = run(w)
+	if w.Finish != nil {
+		if ferr := w.Finish(); ferr != nil {
 			fmt.Fprintf(warn, "warning: %s (%v)\n", finishWarning, ferr)
 		}
 	}
@@ -316,7 +359,7 @@ func gated(dataDir string, warn io.Writer, run func(observe func(unit string, fa
 // a failure as "<cmd> failed: …" and returns the exit code. backup and
 // restore are gated by their own entry functions, as they read nothing but
 // that folder.
-func runWriting(cmd string, run func(observe func(unit string, fast bool)) error) int {
+func runWriting(cmd string, run func(w ext.CLIWrites) error) int {
 	if err := gated(dataDirFromEnv(), os.Stderr, run); err != nil {
 		fmt.Fprintln(os.Stderr, cmd+" failed:", err)
 		return 1
@@ -325,7 +368,7 @@ func runWriting(cmd string, run func(observe func(unit string, fast bool)) error
 }
 
 // sweepOnce is `sitebin cleanup`: one sweep, with the store and the salts
-// telling observe what they change.
+// telling w.Observe what they change, and the store asking w.Check.
 //
 // No git collection here: this one-shot runs apart from a serving process,
 // whose push registry it cannot see, so a gc could race a push or a delete.
@@ -334,11 +377,11 @@ func runWriting(cmd string, run func(observe func(unit string, fast bool)) error
 // running here either (Init would start its loops and register with the
 // stack): an owned site's plan is unknown, so it is kept, never deleted or
 // restamped.
-func sweepOnce(cfg config.Config, observe func(unit string, fast bool), now time.Time) (int, error) {
-	st := writeStore(cfg, observe)
+func sweepOnce(cfg config.Config, w ext.CLIWrites, now time.Time) (int, error) {
+	st := writeStore(cfg, w)
 	salts := analytics.NewSalts(cfg.DataDir)
-	if observe != nil {
-		salts.OnChange(func() { observe(store.UnitSalts, true) })
+	if w.Observe != nil {
+		salts.OnChange(func() { w.Observe(store.UnitSalts, true) })
 	}
 	return cleanup.Sweep(st, now, sweepOptions(cfg, salts))
 }
@@ -494,7 +537,9 @@ func serve() error {
 	go func() { errs <- fmt.Errorf("public listener: %w", public.ListenAndServe()) }()
 	go func() { errs <- fmt.Errorf("internal listener: %w", internal.ListenAndServe()) }()
 	if run.Sweep {
-		go cleanup.Run(ctx, st, cfg.CleanupInterval, api.GitRunner(), sweepOptions(cfg, api.AnalyticsSalts()))
+		sweep := sweepOptions(cfg, api.AnalyticsSalts())
+		sweep.Writer = sweepGate(node) // the writer of the current epoch alone sweeps
+		go cleanup.Run(ctx, st, cfg.CleanupInterval, api.GitRunner(), sweep)
 		// The account storage cap's figures, measured once now; every sweep
 		// measures them again, and every write keeps its own site's current.
 		// A follower takes no writes and runs no sweep, so nothing would keep

@@ -753,3 +753,151 @@ func TestContainerStatsRoute(t *testing.T) {
 		t.Errorf("usage leaked into the site payload: %s", w.Body)
 	}
 }
+
+// containerSiteIn makes a container site straight in the store, enabled and
+// recorded as stopped by a switchover at restart sequence 2, then changed by
+// fn. No provider is registered: the restart seam is the core's own and
+// works on the community path too.
+func containerSiteIn(t *testing.T, e *env, fn func(m *store.Meta)) string {
+	t.Helper()
+	site, _, err := e.st.Create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.Update(site, func(m *store.Meta) error {
+		m.Mode = store.ModeContainer
+		m.Container = &store.ContainerMeta{Enabled: true, RestartSeq: 2, AppliedSeq: 2,
+			Status: store.ContainerStopped, Message: "the cluster's writer is changing"}
+		fn(m)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return site.ViewID
+}
+
+// containerMeta is a site's meta.json as it is now.
+func containerMeta(t *testing.T, e *env, id string) store.Meta {
+	t.Helper()
+	site, err := e.st.ByViewID(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return site.Meta
+}
+
+// restarted reports whether the site's project was asked to start again:
+// its restart sequence moved past 2, and then it reads starting with no
+// message.
+func restarted(t *testing.T, e *env, id string) bool {
+	t.Helper()
+	c := containerMeta(t, e, id).Container
+	if c == nil || c.RestartSeq == 2 {
+		return false
+	}
+	if c.RestartSeq != 3 || c.Status != store.ContainerStarting || c.Message != "" {
+		t.Errorf("%s: restart_seq %d, status %q, message %q; want 3, starting and none", id, c.RestartSeq, c.Status, c.Message)
+	}
+	return true
+}
+
+// A fresh cluster writer moves the restart sequence of every project that
+// should run, once: the runtime re-applies only on a changed (compose,
+// restart_seq), and the old writer's suspension kept what was applied. A
+// stopped, locked or expired project, and a file site, are left as they are.
+func TestRestartContainersBumpsEnabledOnly(t *testing.T) {
+	e := newEnv(t, nil)
+	enabled := containerSiteIn(t, e, func(*store.Meta) {})
+	stopped := containerSiteIn(t, e, func(m *store.Meta) { m.Container.Enabled = false })
+	locked := containerSiteIn(t, e, func(m *store.Meta) {
+		m.Locked = &store.SiteLock{At: time.Now().UTC(), By: "operator"}
+	})
+	expired := containerSiteIn(t, e, func(m *store.Meta) {
+		past := time.Now().Add(-time.Hour).UTC()
+		m.ExpiresAt = &past
+	})
+	web, _, err := e.st.Create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := containerMeta(t, e, enabled).UpdatedAt
+
+	n, err := e.api.SiteService().RestartContainers()
+	if err != nil || n != 1 {
+		t.Fatalf("RestartContainers = %d, %v; want 1, nil", n, err)
+	}
+	if !restarted(t, e, enabled) {
+		t.Error("the enabled project was not asked to start again")
+	}
+	for name, id := range map[string]string{"stopped": stopped, "locked": locked, "expired": expired} {
+		if restarted(t, e, id) {
+			t.Errorf("the %s project was asked to start", name)
+		}
+	}
+	if m := containerMeta(t, e, web.ViewID); m.Container != nil {
+		t.Errorf("a file site got container state: %+v", m.Container)
+	}
+	// The restart is the cluster's, not a change to the site: the
+	// workspace's "Last change" stays.
+	if after := containerMeta(t, e, enabled).UpdatedAt; !after.Equal(before) {
+		t.Errorf("updated_at moved from %v to %v", before, after)
+	}
+}
+
+// An aborted switchover starts again exactly what its pause stopped: the
+// named sites, under the same rule, and nothing else. A site that is gone
+// is skipped; an empty list moves nothing.
+func TestRestartContainerSitesBumpsOnlyThose(t *testing.T) {
+	e := newEnv(t, nil)
+	paused := containerSiteIn(t, e, func(*store.Meta) {})
+	other := containerSiteIn(t, e, func(*store.Meta) {})
+	lockedSince := containerSiteIn(t, e, func(m *store.Meta) {
+		m.Locked = &store.SiteLock{At: time.Now().UTC(), By: "operator"}
+	})
+	ss := e.api.SiteService()
+
+	if n, err := ss.RestartContainerSites(nil); err != nil || n != 0 {
+		t.Fatalf("an empty list: %d, %v", n, err)
+	}
+	if restarted(t, e, paused) || restarted(t, e, other) {
+		t.Fatal("an empty list moved a project")
+	}
+	n, err := ss.RestartContainerSites([]string{paused, lockedSince, "aaaaaaaaaaaaaaaaaaaaaaaaaa"})
+	if err != nil || n != 1 {
+		t.Fatalf("RestartContainerSites = %d, %v; want 1, nil", n, err)
+	}
+	if !restarted(t, e, paused) {
+		t.Error("the paused project was not asked to start again")
+	}
+	if restarted(t, e, other) {
+		t.Error("a project the pause did not stop was asked to start")
+	}
+	if restarted(t, e, lockedSince) {
+		t.Error("a project locked since the pause was asked to start")
+	}
+}
+
+// With a runtime registered, a project asked to start again is kicked, so
+// it does not wait for the next tick.
+func TestRestartContainersKicksTheRuntime(t *testing.T) {
+	rt := &fakeRuntime{}
+	withContainers(t, rt)
+	e := newEnv(t, nil)
+	a := containerSiteIn(t, e, func(*store.Meta) {})
+	b := containerSiteIn(t, e, func(*store.Meta) {})
+	if n, err := e.api.SiteService().RestartContainers(); err != nil || n != 2 {
+		t.Fatalf("RestartContainers = %d, %v", n, err)
+	}
+	if n, err := e.api.SiteService().RestartContainerSites([]string{a}); err != nil || n != 1 {
+		t.Fatalf("RestartContainerSites = %d, %v", n, err)
+	}
+	rt.mu.Lock()
+	kicked := slices.Clone(rt.kicked)
+	rt.mu.Unlock()
+	slices.Sort(kicked)
+	want := []string{a, a, b}
+	slices.Sort(want)
+	if !slices.Equal(kicked, want) {
+		t.Errorf("kicked = %v, want %v", kicked, want)
+	}
+}

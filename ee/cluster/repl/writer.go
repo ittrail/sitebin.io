@@ -122,6 +122,18 @@ func (w *Writer) setDigestWaitHook(fn func()) {
 	w.waitHook.Store(&fn)
 }
 
+// DropDigests forgets the cached walk, so the next digests request walks
+// the data folder again whatever its min (at the freeze, so that the
+// switchover's target compares against the tree as W left it, including a
+// change the journal missed). It waits for a walk that is running (the walk
+// holds digestMu) and drops that walk's result too: every walk after it
+// began after DropDigests was called.
+func (w *Writer) DropDigests() {
+	w.digestMu.Lock()
+	w.cache = nil
+	w.digestMu.Unlock()
+}
+
 // covers reports whether a walk that began at head shows every change up to
 // min: the same epoch, and not before it. No min is covered by any walk.
 func covers(head journal.Position, min *journal.Position) bool {

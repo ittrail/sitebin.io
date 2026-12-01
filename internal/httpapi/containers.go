@@ -438,6 +438,84 @@ func (s siteService) SetContainerLimits(viewID string, limits map[string]ext.Con
 	return mapSiteGone(err, viewID)
 }
 
+// RestartContainers asks every container site that should run to start
+// again (ext.SiteService): a cluster's fresh writer, whose projects the old
+// writer stopped, each keeping what it had applied.
+func (s siteService) RestartContainers() (int, error) {
+	sites, err := s.a.st.AllSites()
+	if err != nil {
+		return 0, err
+	}
+	now := time.Now()
+	ids := make([]string, 0, len(sites))
+	for _, site := range sites {
+		if shouldRun(site.Meta, now) {
+			ids = append(ids, site.ViewID)
+		}
+	}
+	return s.restartContainers(ids)
+}
+
+// RestartContainerSites is RestartContainers for the named sites only: what
+// an aborted switchover's pause stopped (ext.SiteService).
+func (s siteService) RestartContainerSites(viewIDs []string) (int, error) {
+	return s.restartContainers(viewIDs)
+}
+
+// shouldRun reports whether a site is a container project that should run
+// now: enabled, not locked, not expired.
+func shouldRun(m store.Meta, now time.Time) bool {
+	return m.Mode == store.ModeContainer && m.Container != nil && m.Container.Enabled &&
+		!m.IsLocked() && !m.Expired(now)
+}
+
+// errNoRestart is restartContainers' mutate declining a site that should
+// not run (any more): nothing is written.
+var errNoRestart = errors.New("httpapi: not a project that should run")
+
+// restartContainers moves the restart sequence of each named site that
+// should run, decided again under its lock from meta.json, and kicks the
+// runtime for it. updated_at stays: the restart is the cluster's, not a
+// change to the site. A site that is gone or should not run is skipped; an
+// error on one site does not stop the others, and the errors are returned
+// together with how many sites moved.
+func (s siteService) restartContainers(viewIDs []string) (int, error) {
+	rt, hasRT := containerRuntime()
+	n := 0
+	var errs []error
+	for _, id := range viewIDs {
+		site, err := s.a.st.ByViewID(id)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", id, err))
+			continue
+		}
+		err = s.a.st.UpdateObserved(site, func(m *store.Meta) error {
+			if !shouldRun(*m, time.Now()) {
+				return errNoRestart
+			}
+			m.Container.RestartSeq++
+			m.Container.Status = store.ContainerStarting
+			m.Container.Message = ""
+			return nil
+		})
+		switch {
+		case errors.Is(err, errNoRestart), errors.Is(err, store.ErrNotFound):
+			continue
+		case err != nil:
+			errs = append(errs, fmt.Errorf("%s: %w", id, err))
+			continue
+		}
+		n++
+		if hasRT {
+			rt.Kick(id)
+		}
+	}
+	return n, errors.Join(errs...)
+}
+
 func extLimits(l store.ContainerLimits) ext.ContainerLimits {
 	return ext.ContainerLimits{MemoryMB: l.MemoryMB, CPUs: l.CPUs, Pids: l.Pids}
 }

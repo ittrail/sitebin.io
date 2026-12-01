@@ -72,6 +72,11 @@ func (p *provider) initLicensing() {
 	if mark := p.markUnit(units.NameLicense); mark != nil {
 		p.license.OnChange(mark)
 	}
+	// In a cluster only the writer of the current epoch renews, and a writer
+	// handing over asks the stack nothing. A single instance has no gate.
+	if p.cluster != nil {
+		p.license.SetGate(p.writer)
+	}
 	// A cluster id file that exists but is invalid is never regenerated; the
 	// licence path then runs without an id (an unbound licence still works).
 	clusterID, err := cluster.LoadOrCreateID(p.host.DataDir())

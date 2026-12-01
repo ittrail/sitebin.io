@@ -7,10 +7,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1105,4 +1107,92 @@ func TestAfterInFlightDuringCloseNeverSaysNothingNew(t *testing.T) {
 	if !errors.Is(r.err, ErrClosed) {
 		t.Fatalf("After during Close: n=%d err=%v, want ErrClosed", r.n, r.err)
 	}
+}
+
+// A switchover's freeze: a slow mark made before Seal is
+// written by the next Flush, inside its window or not, so the head the
+// freeze reads covers it and Close writes nothing past it; marks after Seal
+// are dropped, one Debug line per unit, and the head stays; after Unseal
+// marks are recorded again.
+func TestSealDropsLaterMarks(t *testing.T) {
+	c := newClock()
+	logs := &lockedBuffer{}
+	o := opts(c)
+	o.FlushEvery = time.Hour // only the test's flushes
+	o.Logger = slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	dir := t.TempDir()
+	j := open(t, dir, o)
+	j.Mark("site/a", true)
+	j.Mark("site/slow", false)
+	j.Seal()
+	if err := j.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if recs := all(t, j); len(recs) != 2 || recs[0].Unit != "site/a" || recs[1].Unit != "site/slow" {
+		t.Fatalf("records after the sealed flush: %+v", recs)
+	}
+	head := hd(j)
+	for range 3 {
+		j.Mark("site/b", true)
+		j.Mark("site/c", false)
+	}
+	c.Add(2 * time.Minute) // past any slow window
+	if err := j.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if h := hd(j); h != head {
+		t.Fatalf("head %v after marks while sealed, want %v", h, head)
+	}
+	got := logs.String()
+	for _, u := range []string{"site/b", "site/c"} {
+		if n := strings.Count(got, "unit="+u); n != 1 {
+			t.Errorf("%d log lines name %s, want 1:\n%s", n, u, got)
+		}
+	}
+	if !strings.Contains(got, "level=DEBUG") {
+		t.Errorf("the dropped marks were not logged at Debug:\n%s", got)
+	}
+	j.Unseal()
+	j.Mark("site/d", true)
+	if err := j.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	recs := all(t, j)
+	if len(recs) != 3 || recs[2].Unit != "site/d" {
+		t.Fatalf("records after Unseal: %+v", recs)
+	}
+
+	// Sealed again, nothing pending: Close writes nothing past the head.
+	j.Mark("site/e", false)
+	j.Seal()
+	if err := j.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	head = hd(j)
+	j.Mark("site/f", false)
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	j2 := open(t, dir, o)
+	if h := hd(j2); h != head {
+		t.Fatalf("head %v after Close of a sealed journal, want %v", h, head)
+	}
+}
+
+// lockedBuffer is a log sink a test may read while the journal writes.
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
 }

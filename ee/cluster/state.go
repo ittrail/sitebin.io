@@ -34,6 +34,9 @@ var (
 	ErrNotMember = errors.New("cluster: this node is not a member of a cluster")
 	// ErrLeft: the folder left its cluster (the cluster/left marker exists).
 	ErrLeft = errors.New("cluster: this node has left its cluster")
+	// ErrHandover: HandoverFile exists, so a switchover holds the writer's
+	// state frozen; Update and the join refuse.
+	ErrHandover = errors.New("cluster: a switchover is running on this node; the cluster state is frozen until it ends")
 )
 
 // State is the cluster state: one small file every member holds a copy of,
@@ -46,6 +49,10 @@ type State struct {
 	Writer    string      `json:"writer"`
 	Nodes     []NodeEntry `json:"nodes"`
 	UpdatedAt time.Time   `json:"updated_at"`
+	// History says how each recent epoch's writer took over, oldest first
+	// (history.go). A state written before histories has none; older readers
+	// ignore the field, so StateFormat stays 1.
+	History []EpochEntry `json:"history,omitempty"`
 }
 
 // NodeEntry is one member of the cluster.
@@ -115,7 +122,8 @@ func (s State) Lists(id, fingerprint string) bool {
 	return ok && e.Fingerprint == fingerprint
 }
 
-// maxEpoch bounds the epoch so that epoch + 1 never wraps.
+// maxEpoch bounds the epoch: a valid state has epoch + 2 < maxEpoch, so that
+// neither a promotion's epoch + 1 nor a resume's epoch + 2 ever wraps.
 const maxEpoch = 1 << 62
 
 // Node returns the member with the given id.
@@ -159,8 +167,11 @@ func (s State) Validate() error {
 	if s.Epoch < 1 {
 		return errors.New("cluster: state epoch must be at least 1")
 	}
-	if s.Epoch >= maxEpoch {
+	if s.Epoch >= maxEpoch-2 { // epoch + 2 < maxEpoch, written so it cannot wrap
 		return errors.New("cluster: state epoch is out of range")
+	}
+	if err := s.validateHistory(); err != nil {
+		return err
 	}
 	seenID, seenName, seenFP := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	for _, n := range s.Nodes {
@@ -225,14 +236,16 @@ type StateStore struct {
 	// Now is the clock; time.Now when nil.
 	Now func() time.Time
 	dir string
-	// stat checks the left marker; os.Stat unless a test injects a failure.
+	// stat checks the left marker and HandoverFile; os.Stat unless a test
+	// injects a failure.
 	stat func(string) (os.FileInfo, error)
 	// writeLeft writes the left marker; writeDurable unless a test injects a failure.
 	writeLeft func(path string, data []byte) error
 	// self, when set, makes Offer decide removal: see offer.
 	self *selfRef
-	// onStored, when set, is called with every state Update or Offer wrote
-	// durably, under the node lock: it must not take that lock.
+	// onStored, when set, is called with every state Update, Offer, Promote
+	// or BumpEpoch wrote durably, under the node lock: it must not take that
+	// lock.
 	onStored func(State)
 	// reads counts the reads of the file, for tests.
 	reads atomic.Int64
@@ -286,14 +299,18 @@ func (s *StateStore) read() (State, error) {
 // process must never go unseen. ErrNoCluster when there is none.
 func (s *StateStore) Current() (State, error) { return s.read() }
 
+// statFn is the store's stat: os.Stat unless a test injects a failure.
+func (s *StateStore) statFn() func(string) (os.FileInfo, error) {
+	if s.stat == nil {
+		return os.Stat
+	}
+	return s.stat
+}
+
 // readMember reads the state for a change: no file is ErrNotMember and the
 // left marker is ErrLeft. Callers hold the node lock.
 func (s *StateStore) readMember() (State, error) {
-	statFn := s.stat
-	if statFn == nil {
-		statFn = os.Stat
-	}
-	switch _, err := statFn(filepath.Join(s.dir, filepath.FromSlash(LeftFile))); {
+	switch _, err := s.statFn()(filepath.Join(s.dir, filepath.FromSlash(LeftFile))); {
 	case err == nil:
 		return State{}, ErrLeft
 	case !errors.Is(err, fs.ErrNotExist):
@@ -309,7 +326,8 @@ func (s *StateStore) readMember() (State, error) {
 
 // Update lets the writer change the state: fn edits a copy, the result is
 // validated, the revision is bumped and the file written durably. Nothing is
-// written when fn or validation fails.
+// written when fn or validation fails. While HandoverFile exists it answers
+// ErrHandover before fn runs.
 func (s *StateStore) Update(self string, fn func(*State) error) (State, error) {
 	var out State
 	err := withNodeLock(s.dir, func() error {
@@ -320,11 +338,18 @@ func (s *StateStore) Update(self string, fn func(*State) error) (State, error) {
 	return out, err
 }
 
-// updateLocked is Update for a caller that already holds the node lock.
+// updateLocked is Update for a caller that already holds the node lock (the
+// join's), with the same refusal during a handover.
 func (s *StateStore) updateLocked(self string, fn func(*State) error) (State, error) {
 	st, err := s.readMember()
 	if err != nil {
 		return State{}, err
+	}
+	switch running, err := s.handoverRunning(); {
+	case err != nil:
+		return State{}, err
+	case running:
+		return State{}, ErrHandover
 	}
 	if st.Writer != self {
 		return State{}, ErrNotWriter
@@ -339,15 +364,38 @@ func (s *StateStore) updateLocked(self string, fn func(*State) error) (State, er
 	}
 	next.Revision = st.Revision + 1
 	next.UpdatedAt = s.now()
-	b, err := encodeState(next)
-	if err != nil {
+	if err := s.writeLocked(next); err != nil {
 		return State{}, err
+	}
+	return next, nil
+}
+
+// handoverRunning reports whether HandoverFile exists: a switchover holds
+// the state frozen. An error is not "no switchover"; the caller never writes
+// on it.
+func (s *StateStore) handoverRunning() (bool, error) {
+	switch _, err := s.statFn()(abs(s.dir, HandoverFile)); {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, fs.ErrNotExist):
+		return false, nil
+	default:
+		return false, fmt.Errorf("cluster: cannot check for a running switchover: %w", err)
+	}
+}
+
+// writeLocked writes a validated state durably and hands it to onStored.
+// Callers hold the node lock.
+func (s *StateStore) writeLocked(st State) error {
+	b, err := encodeState(st)
+	if err != nil {
+		return err
 	}
 	if err := writeDurable(s.path(), b); err != nil {
-		return State{}, err
+		return err
 	}
-	s.stored(next)
-	return next, nil
+	s.stored(st)
+	return nil
 }
 
 // stored hands a state just written to onStored.

@@ -51,6 +51,10 @@ type siteFS struct {
 	// held is the abuse guard's hold on this request, answered as a 403
 	// with its message whatever status the DAV library would have chosen.
 	held *store.HeldError
+	// cut says the write barrier refused one of this request's changes
+	// (store.ErrFollower: the store turned cluster follower while the
+	// request ran), answered as the cluster gate's unavailable answer.
+	cut bool
 }
 
 func newSiteFS(st *store.Store, site *store.Site, lockHeld bool) *siteFS {
@@ -68,32 +72,41 @@ func (f *siteFS) unlocked() error {
 	return nil
 }
 
-// noteHeld remembers a hold for the response.
-func (f *siteFS) noteHeld(err error) {
+// note remembers, for the response, a refusal the DAV library cannot
+// answer: the abuse guard's hold, or the write barrier's (ErrFollower). It
+// answers err.
+func (f *siteFS) note(err error) error {
 	var h *store.HeldError
-	if errors.As(err, &h) {
+	switch {
+	case err == nil:
+	case errors.As(err, &h):
 		f.mu.Lock()
 		f.held = h
 		f.mu.Unlock()
+	case errors.Is(err, store.ErrFollower):
+		f.mu.Lock()
+		f.cut = true
+		f.mu.Unlock()
 	}
+	return err
 }
 
-func (f *siteFS) heldErr() *store.HeldError {
+// refusal is what note remembered.
+func (f *siteFS) refusal() (held *store.HeldError, cut bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.held
+	return f.held, f.cut
 }
 
-// stagedDAVFile is a staged write whose Close reports a hold to its siteFS.
+// stagedDAVFile is a staged write whose Close reports a refusal to its
+// siteFS.
 type stagedDAVFile struct {
 	*store.StagedFile
 	fs *siteFS
 }
 
 func (s stagedDAVFile) Close() error {
-	err := s.StagedFile.Close()
-	s.fs.noteHeld(err)
-	return err
+	return s.fs.note(s.StagedFile.Close())
 }
 
 // rootName maps a DAV name onto a name inside the content root.
@@ -117,14 +130,20 @@ func (f *siteFS) withRoot(fn func(*os.Root) error) error {
 }
 
 // heldWriter answers a DAV request the abuse guard held with 403 and the
-// hold's message. The DAV library picks its own status for a failed Close
-// (405) or rename (403, silently), and neither says why; the guard's verdict
-// is known before the library writes its status, so it is swapped in there.
+// hold's message, and one the write barrier cut with the cluster gate's
+// unavailable answer (503, Retry-After, no-store), which a client retries.
+// The DAV library picks its own status for a failed Mkdir or delete (405),
+// open (404), Close (405) or rename (403, silently), and none says why; the
+// verdict is known before the library writes its status, so it is swapped
+// in there. A hold wins over a cut: it is final, and a retry would only
+// meet it.
 type heldWriter struct {
 	http.ResponseWriter
-	fs      *siteFS
-	wrote   bool
-	swallow bool
+	fs *siteFS
+	// unavailable is the gate's refusal (API.unavailable).
+	unavailable func(http.ResponseWriter)
+	wrote       bool
+	swallow     bool
 }
 
 func (w *heldWriter) WriteHeader(code int) {
@@ -132,12 +151,16 @@ func (w *heldWriter) WriteHeader(code int) {
 		return
 	}
 	w.wrote = true
-	if h := w.fs.heldErr(); h != nil {
+	switch h, cut := w.fs.refusal(); {
+	case h != nil:
 		w.swallow = true
 		writeError(w.ResponseWriter, 403, h.Error())
-		return
+	case cut:
+		w.swallow = true
+		w.unavailable(w.ResponseWriter)
+	default:
+		w.ResponseWriter.WriteHeader(code)
 	}
-	w.ResponseWriter.WriteHeader(code)
 }
 
 func (w *heldWriter) Write(b []byte) (int, error) {
@@ -174,7 +197,18 @@ func (f *siteFS) Mkdir(ctx context.Context, name string, perm os.FileMode) error
 	if err := f.unlocked(); err != nil {
 		return err
 	}
-	return f.withRoot(func(r *os.Root) error { return r.Mkdir(rootName(name), perm) })
+	return f.change(func() error {
+		return f.withRoot(func(r *os.Root) error { return r.Mkdir(rootName(name), perm) })
+	})
+}
+
+// change runs a change the store does not make itself (a folder, a delete)
+// as the store's change of the site: refused once the store is a cluster
+// follower or turning into one, with nothing changed, and marked. A request
+// that holds the site lock lends it to the change, so its release marks the
+// site, as a staged write's does. A refusal is noted for the response.
+func (f *siteFS) change(fn func() error) error {
+	return f.note(f.st.ChangeContent(f.site, f.lockHeld, fn))
 }
 
 func (f *siteFS) OpenFile(ctx context.Context, name string, flag int, perm os.FileMode) (webdav.File, error) {
@@ -197,7 +231,7 @@ func (f *siteFS) OpenFile(ctx context.Context, name string, flag int, perm os.Fi
 			return nil, err
 		}
 		sf, err := f.st.OpenStaged(f.site, rootName(name), flag, perm, f.lockHeld)
-		if err != nil {
+		if f.note(err) != nil {
 			if errors.Is(err, store.ErrBadPath) {
 				return nil, os.ErrPermission
 			}
@@ -224,6 +258,19 @@ func (f *siteFS) OpenFile(ctx context.Context, name string, flag int, perm os.Fi
 // files POSTed to the API land wherever they name. The name has passed check,
 // so every folder on the way is a name the store accepts; they are made
 // through the content root, so never through a link out of the site.
+//
+// Missing folders are made as a change of the write barrier of their own,
+// before the client's body streams (the staged file is opened next to its
+// target), and never with the request's site lock lent (lockHeld false,
+// whatever f.lockHeld says): the change marks the site itself, inside it,
+// so it never dirties the request's lock, and a freeze is never pinned on
+// that stream, however slow the client. The folders are then marked before
+// SetFollower(true) returns, or refused with nothing made. This cannot
+// deadlock with the request's WithLock in the same goroutine: the change
+// takes no lock, only an op of its own (begin) and the barrier's read side,
+// neither of which ever waits. Nor does it count twice: the op and the read
+// share are its own, balanced on return, and the request's later release
+// marks the same unit again, which only repeats a mark.
 func (f *siteFS) parentFolders(name string, flag int) error {
 	if flag&os.O_CREATE == 0 {
 		return nil
@@ -235,14 +282,27 @@ func (f *siteFS) parentFolders(name string, flag int) error {
 	if err := f.unlocked(); err != nil {
 		return err
 	}
-	return f.withRoot(func(r *os.Root) error {
-		if err := r.MkdirAll(dir, 0o755); err != nil {
-			// A file where a folder would go: the DAV library's own answer
-			// to a missing parent (409), not a server fault.
-			return os.ErrNotExist
-		}
+	var there bool
+	if err := f.withRoot(func(r *os.Root) error {
+		fi, err := r.Stat(dir)
+		there = err == nil && fi.IsDir()
 		return nil
-	})
+	}); err != nil {
+		return err
+	}
+	if there {
+		return nil // nothing to make, so no change and no mark
+	}
+	return f.note(f.st.ChangeContent(f.site, false, func() error {
+		return f.withRoot(func(r *os.Root) error {
+			if err := r.MkdirAll(dir, 0o755); err != nil {
+				// A file where a folder would go: the DAV library's own
+				// answer to a missing parent (409), not a server fault.
+				return os.ErrNotExist
+			}
+			return nil
+		})
+	}))
 }
 
 func (f *siteFS) RemoveAll(ctx context.Context, name string) error {
@@ -256,7 +316,9 @@ func (f *siteFS) RemoveAll(ctx context.Context, name string) error {
 	if err := f.unlocked(); err != nil {
 		return err
 	}
-	return f.withRoot(func(r *os.Root) error { return r.RemoveAll(n) })
+	return f.change(func() error {
+		return f.withRoot(func(r *os.Root) error { return r.RemoveAll(n) })
+	})
 }
 
 func (f *siteFS) Rename(ctx context.Context, oldName, newName string) error {
@@ -270,9 +332,7 @@ func (f *siteFS) Rename(ctx context.Context, oldName, newName string) error {
 	if o == "." || n == "." {
 		return os.ErrInvalid
 	}
-	err := f.st.RenameChecked(f.site, o, n, f.lockHeld)
-	f.noteHeld(err)
-	return err
+	return f.note(f.st.RenameChecked(f.site, o, n, f.lockHeld))
 }
 
 func (f *siteFS) Stat(ctx context.Context, name string) (os.FileInfo, error) {

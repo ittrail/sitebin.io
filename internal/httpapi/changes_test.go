@@ -13,12 +13,17 @@ import (
 )
 
 // TestFTPChangesMarkTheSite: an FTP delete, mkdir and chmod run without the
-// site lock and touch nothing else in the store, so FTPWrote is what marks
-// site/<id> for them.
+// site lock and touch nothing else in the store; ftpGuard.Change runs each
+// as the store's change of the site, which marks site/<id>. FTPWrote, the
+// record afterwards, no longer marks it.
 func TestFTPChangesMarkTheSite(t *testing.T) {
 	e := newEnv(t, nil)
-	c := e.createSite(t, nil, map[string]string{"index.html": "x"})
+	c := e.createSite(t, nil, map[string]string{"index.html": "x", "keep.txt": "y"})
 	edit := editIDFrom(t, c.EditURL)
+	site, err := e.st.ByViewID(c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var mu sync.Mutex
 	n := 0
 	e.st.OnUnitChanged(func(unit string, fast bool) {
@@ -28,16 +33,33 @@ func TestFTPChangesMarkTheSite(t *testing.T) {
 			mu.Unlock()
 		}
 	})
-	for _, action := range []string{provenance.ActionDeleteFile, provenance.ActionMkdir, provenance.ActionProps} {
+	marks := func() int {
 		mu.Lock()
-		n = 0
-		mu.Unlock()
-		e.api.FTPWrote(edit, "198.51.100.1", action, "x")
-		mu.Lock()
+		defer mu.Unlock()
 		got := n
-		mu.Unlock()
-		if got == 0 {
-			t.Errorf("an FTP %s did not mark site/<id>", action)
+		n = 0
+		return got
+	}
+	root := site.ContentDir()
+	g := ftpGuard{st: e.st, site: site}
+	for _, c := range []struct {
+		action string
+		fn     func() error
+	}{
+		{provenance.ActionDeleteFile, func() error { return os.Remove(filepath.Join(root, "index.html")) }},
+		{provenance.ActionMkdir, func() error { return os.Mkdir(filepath.Join(root, "new"), 0o755) }},
+		{provenance.ActionProps, func() error { return os.Chmod(filepath.Join(root, "keep.txt"), 0o600) }},
+	} {
+		marks()
+		if err := g.Change(c.fn); err != nil {
+			t.Fatalf("an FTP %s: %v", c.action, err)
+		}
+		if marks() == 0 {
+			t.Errorf("an FTP %s did not mark site/<id>", c.action)
+		}
+		e.api.FTPWrote(edit, "198.51.100.1", c.action, "x")
+		if got := marks(); got != 0 {
+			t.Errorf("the record of an FTP %s marked site/<id> %d times", c.action, got)
 		}
 	}
 }

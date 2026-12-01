@@ -378,7 +378,7 @@ func TestAccountBoundAddresses(t *testing.T) {
 
 // A rotate the old owner started before a transfer committed must not land
 // after it: the owner is decided under the site lock from fresh meta, so the
-// recipient's password stays the only one (final review C1).
+// recipient's password stays the only one.
 func TestSetEditPasswordIfOwnerRefusesAfterATransfer(t *testing.T) {
 	s := newTestStore(t)
 	site := ownSite(t, s, "sender")
@@ -415,7 +415,7 @@ func TestSetEditPasswordIfOwnerDecidesUnderTheLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	l := s.lockSite(site.ViewID)
+	l := s.lockSiteQuiet(site.ViewID)
 	l.Lock() // the transfer holds the lock
 	type result struct {
 		pw  string
@@ -475,7 +475,7 @@ func TestSetEditPasswordIfOwner(t *testing.T) {
 	}
 }
 
-// Final review M1: a push that was running when an admin stopped standing
+// A push that was running when an admin stopped standing
 // (removed, or its end date moved into the past) is cancelled, as a
 // transfer cancels the old owner's. Adding an admin, or keeping one, leaves
 // a running push alone.

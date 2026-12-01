@@ -375,6 +375,36 @@ func TestTempOnlySitebinsOwn(t *testing.T) {
 	}
 }
 
+// What a former writer set aside (cluster/diverged) and a restore's marker
+// (cluster/restored) are this node's own: never replicated, never a unit,
+// and left out of a snapshot.
+func TestDivergedIsNodeLocal(t *testing.T) {
+	for _, c := range []struct {
+		rel string
+		dir bool
+	}{
+		{"cluster/diverged", true}, {"cluster/diverged/x", false},
+		{"cluster/diverged/3-20261120T101500Z/units/sites/a/meta.json", false},
+		{"cluster/restored", false},
+	} {
+		_, class, err := units.Of(c.rel, c.dir)
+		if err != nil || class != units.NodeLocalClass {
+			t.Errorf("Of(%q) = %d, %v, want NodeLocal", c.rel, class, err)
+		}
+		if !units.Skip(c.rel, c.dir) {
+			t.Errorf("Skip(%q) = false", c.rel)
+		}
+	}
+	if !slices.Contains(units.NodeLocal(), "cluster/diverged") || !slices.Contains(units.NodeLocal(), "cluster/restored") {
+		t.Errorf("NodeLocal() = %v, missing cluster/diverged or cluster/restored", units.NodeLocal())
+	}
+	for _, rel := range []string{"cluster/divergedx", "cluster/restoredx"} {
+		if _, class, _ := units.Of(rel, false); class == units.NodeLocalClass {
+			t.Errorf("%q is node-local", rel)
+		}
+	}
+}
+
 func TestNodeLocalNeverAUnit(t *testing.T) {
 	for _, rel := range []string{
 		"cluster/cluster.json", "cluster/node/node.key", "cluster/node", "cluster/lock", "cluster/left",

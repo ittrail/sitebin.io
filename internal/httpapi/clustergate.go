@@ -35,6 +35,13 @@ import (
 //     a site (the tracker, the beacon, the opt-out), answer
 //     unavailable() for that site alone, and the node stays in rotation for
 //     the others.
+//   - A writer whose node offers the writer gate (ext.ClusterWriter)
+//     asks it before it handles what the route table does not call local,
+//     and before authz decides a path view or names a container's app: the
+//     gate holds the request while this node hands over, and then answers
+//     here, forward (this node handed over: the request goes to the writer
+//     of the epoch as a follower's would) or refuse (unavailable()). Content
+//     never asks, nor do a follower and a writer without the gate.
 //
 // The store's follower mode (ErrFollower) stays the backstop behind it.
 // Without a node, the community build and every single instance, both gates
@@ -50,16 +57,22 @@ const gateRetryAfter = 30
 // is also an ext.ClusterStorage gets a new storage token, which Internal's
 // storage route requires (storageGate). A follower that is also an
 // ext.ClusterHits gets the hits queue (clusterhits.go), which RunHits runs;
-// a follower without one drops its views and hits.
+// a follower without one drops its views and hits. A node that booted as the
+// writer and is also an ext.ClusterWriter gets the writer gate; a process
+// keeps its booted role, so a follower never has one.
 func (a *API) SetCluster(n ext.ClusterNode) {
-	a.cluster, a.router, a.peerToken, a.hits, a.storageToken = n, nil, "", nil, ""
+	a.cluster, a.router, a.writerGate, a.peerToken, a.hits, a.storageToken = n, nil, nil, "", nil, ""
 	if r, ok := n.(ext.ClusterRouter); ok {
 		a.router, a.peerToken = r, r.PeerToken()
 	}
 	if _, ok := n.(ext.ClusterStorage); ok {
 		a.storageToken = newStorageToken()
 	}
-	if n == nil || !n.Follower() {
+	if n == nil {
+		return
+	}
+	if !n.Follower() {
+		a.writerGate, _ = n.(ext.ClusterWriter)
 		return
 	}
 	if l, ok := n.(ext.ClusterHits); ok {
@@ -112,9 +125,12 @@ func (a *API) unavailable(w http.ResponseWriter) {
 }
 
 // gatePublic is the gate in front of the public handler next; mux is
-// Public's own, which the route table is matched against.
+// Public's own, which the route table is matched against. On the writer the
+// table is matched only with the writer gate, and a local route never asks
+// it. done is deferred, so it runs once the answer is complete, also when
+// the handler or the forward panics.
 func (a *API) gatePublic(mux *http.ServeMux, next http.Handler) http.Handler {
-	n := a.cluster
+	n, g := a.cluster, a.writerGate
 	if n == nil {
 		return next
 	}
@@ -124,7 +140,20 @@ func (a *API) gatePublic(mux *http.ServeMux, next http.Handler) http.Handler {
 			return
 		}
 		if !n.Follower() {
-			next.ServeHTTP(w, r)
+			if g == nil || a.routeOf(mux, r) == routeLocal {
+				next.ServeHTTP(w, r)
+				return
+			}
+			adm, done := g.AdmitWrite(r.Context())
+			defer done()
+			switch adm {
+			case ext.AdmitHere:
+				next.ServeHTTP(w, r)
+			case ext.AdmitForward:
+				a.forward(w, r, originalURI(r, a.cfg.BaseDomain))
+			default: // AdmitRefuse, and anything the core does not know
+				a.unavailable(w)
+			}
 			return
 		}
 		switch a.routeOf(mux, r) {

@@ -55,9 +55,12 @@ func (n *Node) prepareReplication() error {
 		return nil
 	}
 	fo := repl.FollowerOptions{
-		DataDir:       n.dir,
-		Deny:          units.NodeLocal(),
-		Epoch:         func() uint64 { return n.cur.Load().Epoch },
+		DataDir: n.dir,
+		Deny:    units.NodeLocal(),
+		Epoch:   func() uint64 { return n.cur.Load().Epoch },
+		// A follower at exactly where a switchover epoch began goes
+		// on into it without a reset; the history says where that was.
+		EpochStart:    func(epoch uint64) (journal.Position, bool) { return n.cur.Load().EpochStart(epoch) },
 		Caller:        writerCaller{n},
 		ClusterID:     n.id.ClusterID,
 		CAFingerprint: pki.Fingerprint(n.ca.Cert),
@@ -200,7 +203,9 @@ func (n *Node) startReplication() {
 	n.replStarted.Store(true)
 	switch {
 	case n.replWriter != nil:
-		n.spawn(func(ctx context.Context) { n.replWriter.RunInbox(ctx, time.Second) })
+		// The inbox waits while a switchover holds the writer (Writer
+		// false); the switch drains it once itself.
+		n.spawn(func(ctx context.Context) { n.replWriter.RunInbox(ctx, time.Second, n.Writer) })
 	case n.replica != nil:
 		n.spawn(func(ctx context.Context) {
 			if err := n.replica.Run(ctx); err != nil {

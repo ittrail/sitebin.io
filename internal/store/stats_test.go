@@ -59,7 +59,7 @@ func TestRecordViews(t *testing.T) {
 func TestRecordViewDoesNotWaitForTheSiteLock(t *testing.T) {
 	s := newTestStore(t)
 	site, _, _ := s.Create()
-	l := s.lockSite(site.ViewID)
+	l := s.lockSiteQuiet(site.ViewID)
 	l.Lock()
 	done := make(chan struct{})
 	go func() {

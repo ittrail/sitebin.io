@@ -9,8 +9,8 @@ import "time"
 // they write nothing.
 const renewGrace = time.Minute
 
-// renewExpiryLocked slides an owned, capped site's expiry to now + cap. The
-// caller must already hold the site lock.
+// renewExpiryLocked slides an owned, capped site's expiry to now + cap, as a
+// change of o. The caller must already hold the site lock.
 //
 // Anonymous sites are excluded deliberately: a drop must not be able to keep
 // itself alive by rewriting one file before it expires. Their lifetime is
@@ -29,7 +29,7 @@ const renewGrace = time.Minute
 // grace would "renew" it down to the cap — turning a promised 30 days into 7.
 // A renewal that moves the date closer is a shrink wearing a renewal's name;
 // only pushing the date out, never in, is what "renew" means here.
-func (s *Store) renewExpiryLocked(site *Site) error {
+func (s *Store) renewExpiryLocked(o *op, site *Site) error {
 	m := site.Meta
 	if m.OwnerAccountID == "" || m.QuotaExpiryDays <= 0 || m.ExpiresAt == nil || !m.ExpiryFromTier {
 		return nil
@@ -44,7 +44,7 @@ func (s *Store) renewExpiryLocked(site *Site) error {
 	}
 	meta.ExpiresAt = &want
 	meta.UpdatedAt = time.Now().UTC()
-	if err := writeMeta(site.dir, meta); err != nil {
+	if err := o.change(func() error { return writeMeta(site.dir, meta) }); err != nil {
 		return err
 	}
 	site.Meta = meta
@@ -55,13 +55,15 @@ func (s *Store) renewExpiryLocked(site *Site) error {
 // outside the store's own methods — the WebDAV handler, which writes through
 // its own filesystem. It must not be called while holding the site lock.
 func (s *Store) RenewExpiry(site *Site) error {
-	if err := s.writable(); err != nil {
+	o, err := s.begin()
+	if err != nil {
 		return err
 	}
-	l := s.lockSite(site.ViewID)
+	defer o.done()
+	l := o.lockSite(site.ViewID)
 	l.Lock()
 	defer l.Unlock()
-	return s.renewExpiryLocked(site)
+	return s.renewExpiryLocked(&o, site)
 }
 
 // DowngradeGrace is how long a site that had no expiry keeps living after its
@@ -121,9 +123,11 @@ type Quota struct {
 // An expiry the owner chose is never lifted and never extended, only clamped
 // when the cap shrinks below it — and it stays owner-chosen even then.
 func (s *Store) ApplyQuota(site *Site, q Quota, grace time.Duration) error {
-	if err := s.writable(); err != nil {
+	o, err := s.begin()
+	if err != nil {
 		return err
 	}
+	defer o.done()
 	return s.Update(site, func(m *Meta) error {
 		oldDays := m.QuotaExpiryDays // the cap this site is stamped with, before it is overwritten
 		m.QuotaBytes = q.Bytes

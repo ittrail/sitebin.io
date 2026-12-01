@@ -491,14 +491,18 @@ func (a *API) startAfterRestore(site *store.Site, kick func(string)) {
 
 // keepTimes gives the restored files their times from the snapshot, so the
 // version restored is the current one again. Best effort: a time that cannot
-// be set only costs the "current" mark.
+// be set only costs the "current" mark. The times are the store's change of
+// the site (ChangeContent), which a cluster follower refuses.
 func (a *API) keepTimes(site *store.Site, times map[string]time.Time) {
-	root, err := a.st.OpenContentRoot(site)
-	if err != nil {
-		return
-	}
-	defer root.Close()
-	for rel, t := range times {
-		root.Chtimes(rel, t, t)
-	}
+	a.st.ChangeContent(site, false, func() error {
+		root, err := a.st.OpenContentRoot(site)
+		if err != nil {
+			return err
+		}
+		defer root.Close()
+		for rel, t := range times {
+			root.Chtimes(rel, t, t)
+		}
+		return nil
+	})
 }

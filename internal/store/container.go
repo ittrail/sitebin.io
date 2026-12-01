@@ -165,9 +165,11 @@ func ValidVolumeFolder(name string) bool {
 // runtime mounts it: Docker resolves a bind source on the host, so a folder a
 // container had swapped for a link to / would mount the host's root.
 func (s *Store) PrepareVolume(site *Site, name string) (string, error) {
-	if err := s.writable(); err != nil {
+	o, err := s.begin()
+	if err != nil {
 		return "", err
 	}
+	defer o.done()
 	if !ValidVolumeFolder(name) {
 		return "", fmt.Errorf("%w: %q is not a folder name", ErrBadPath, name)
 	}
@@ -176,7 +178,18 @@ func (s *Store) PrepareVolume(site *Site, name string) (string, error) {
 		return "", err
 	}
 	defer root.Close()
-	if err := root.Mkdir(name, 0o755); err != nil && !os.IsExist(err) {
+	if err := o.change(func() error {
+		err := root.Mkdir(name, 0o755)
+		if err == nil {
+			// A new, empty folder of the site's tree: no lock of the
+			// site's is held, so the change marks it.
+			o.mark(SiteUnit(site.ViewID), true)
+		}
+		if err != nil && !os.IsExist(err) {
+			return err
+		}
+		return nil
+	}); err != nil {
 		return "", err
 	}
 	fi, err := root.Lstat(name)
@@ -198,25 +211,29 @@ func (s *Store) PrepareVolume(site *Site, name string) (string, error) {
 // are gone: Caddy's file server follows links, and only containers can have
 // made one.
 func (s *Store) PurgeSymlinks(site *Site) (int, error) {
-	if err := s.writable(); err != nil {
+	o, err := s.begin()
+	if err != nil {
 		return 0, err
 	}
-	defer s.MarkChanged(SiteUnit(site.ViewID), true)
+	defer o.done()
 	n := 0
-	err := filepath.WalkDir(site.FilesDir(), func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			if os.IsNotExist(err) {
-				return nil
-			}
-			return err
-		}
-		if d.Type()&fs.ModeSymlink != 0 {
-			if err := os.Remove(p); err != nil {
+	err = o.change(func() error {
+		defer o.mark(SiteUnit(site.ViewID), true)
+		return filepath.WalkDir(site.FilesDir(), func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				if os.IsNotExist(err) {
+					return nil
+				}
 				return err
 			}
-			n++
-		}
-		return nil
+			if d.Type()&fs.ModeSymlink != 0 {
+				if err := os.Remove(p); err != nil {
+					return err
+				}
+				n++
+			}
+			return nil
+		})
 	})
 	return n, err
 }

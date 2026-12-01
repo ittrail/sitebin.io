@@ -86,8 +86,13 @@ type provider struct {
 	// consulted at exactly one place (AuthorizeCreate) and rendered in the
 	// account UI; nothing on the serving path asks it.
 	license *licensing.Manager
-	// containers runs container sites; nil when SITEBIN_CONTAINERS is off.
-	containers *containers.Manager
+	// containers runs container sites; nil when SITEBIN_CONTAINERS is off,
+	// and on a cluster follower. stopContainers ends its Run (a demotion).
+	containers     *containers.Manager
+	stopContainers context.CancelFunc
+	// puller keeps the enabled projects' images on a cluster follower's
+	// Docker Engine (startFollowerContainers); nil elsewhere.
+	puller *containers.Puller
 	// containerLimits is the runtime's book of default container limits,
 	// which the console's Containers tab reads and changes; nil when
 	// containers are off.
@@ -108,9 +113,22 @@ type provider struct {
 	// clusterOptions tune the cluster node (tests only; Version is always
 	// this build's).
 	clusterOptions cluster.Options
+	// handover are the switchover hooks the writer gave its node
+	// (wireClusterWriter); nil anywhere else.
+	handover *cluster.HandoverHooks
+	// formerWriter, when set, answers in place of the node's FormerWriter
+	// (tests only).
+	formerWriter func() bool
 }
 
 func newProvider() *provider { return &provider{} }
+
+// writer reports whether this process acts as the writer now: a single
+// instance always, a cluster node while it is the writer of the current
+// epoch and not handing over (cluster.Node.Writer). What only the writer
+// does — renew the licence, register with the stack, run the ownership loop
+// and the containers — asks it on every round.
+func (p *provider) writer() bool { return p.cluster == nil || p.cluster.Writer() }
 
 func (p *provider) Name() string    { return "sitebin-ee" }
 func (p *provider) Version() string { return Version }
@@ -182,10 +200,16 @@ func (p *provider) Init(h ext.Host) error {
 		own.OnChange(p.UnitChanged)
 		p.events.OnChange(p.UnitChanged)
 	}
+	// The writer runs the projects, and a fresh one starts again what the
+	// old writer stopped. A follower runs none: it removes its own
+	// leftovers and pulls the projects' images ahead (containers.go).
 	if !follower {
 		if err := p.initContainers(); err != nil {
 			return fmt.Errorf("containers: %w", err)
 		}
+		p.restartContainersIfDue()
+	} else {
+		p.startFollowerContainers()
 	}
 	p.sessions = session.New(h.Secret(), !h.HTTPOnly(), session.DefaultTTL)
 	p.local = authn.NewLocal(store)

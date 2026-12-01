@@ -37,6 +37,11 @@ type AgentConfig struct {
 	Now        func() time.Time
 	HealthWait time.Duration // how long a restored instance has to be healthy
 	Log        *slog.Logger
+	// Writer is asked before every snapshot now and instance restore, for
+	// only a cluster's writer backs up and restores: an error refuses the
+	// request with 409 and its text before anything runs. nil (a build
+	// without the cluster's write gate) never refuses.
+	Writer func() error
 }
 
 // Agent serves the instance's snapshots to the instance and restores it.
@@ -203,6 +208,23 @@ func writeErr(w http.ResponseWriter, code int, msg string) {
 	writeJSON(w, code, map[string]string{"error": msg})
 }
 
+// refusedHere answers 409 with the Writer's refusal, and reports whether it
+// did: on a cluster follower, a node that waits to resume as the writer, or
+// during a switchover, nothing of a snapshot now or an instance restore
+// runs.
+func (a *Agent) refusedHere(w http.ResponseWriter, what string) bool {
+	if a.cfg.Writer == nil {
+		return false
+	}
+	err := a.cfg.Writer()
+	if err == nil {
+		return false
+	}
+	a.cfg.Log.Info("snapshots: refused by the cluster's write gate", "request", what, "err", err)
+	writeErr(w, 409, err.Error())
+	return true
+}
+
 func (a *Agent) failed(w http.ResponseWriter, err error) {
 	if errors.Is(err, ErrNotFound) {
 		writeErr(w, 404, "not found")
@@ -365,6 +387,9 @@ func (c *countWriter) Write(p []byte) (int, error) {
 }
 
 func (a *Agent) handleBackupNow(w http.ResponseWriter, r *http.Request) {
+	if a.refusedHere(w, "backup-now") {
+		return
+	}
 	if len(a.cfg.BackupNow) == 0 {
 		writeErr(w, 501, "this agent takes no snapshot on request")
 		return

@@ -47,6 +47,35 @@ type fakeEngine struct {
 	stats      map[string]Stats  // by container name
 	statsErr   map[string]error
 	selfNets   map[string]Endpoint // what an inspection names as networks
+	removeErr  map[string]error    // by container name: ContainerRemove fails
+	listErr    error               // ContainerList fails
+	// lists records every listing's filter ("containers <labels>" or
+	// "networks <labels>"). The fake answers EVERY object whatever the
+	// filter, so the code under test is what drops another site's, another
+	// node's and a foreign object.
+	lists []string
+	// pullHook runs before a pull, outside the lock: a test blocks a pull
+	// in it, or fails one.
+	pullHook func(ctx context.Context, repo string) error
+	// removeHook runs before a container's removal (by name), outside the
+	// lock: a test blocks a removal in it, or fails one.
+	removeHook func(ctx context.Context, name string) error
+	// existsHook runs before an image check, outside the lock.
+	existsHook func(ctx context.Context, ref string) error
+}
+
+// listedSite reports whether a listing since the last resetLists filtered
+// on the site: what tearing it down or resolving its networks does first.
+func (f *fakeEngine) listedSite(site string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.ContainsFunc(f.lists, func(l string) bool { return strings.Contains(l, labelSite+"="+site) })
+}
+
+func (f *fakeEngine) resetLists() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lists = nil
 }
 
 func newFakeEngine() *fakeEngine {
@@ -54,47 +83,67 @@ func newFakeEngine() *fakeEngine {
 		containers: map[string]*fakeContainer{}, networks: map[string]map[string]string{},
 		netOpts: map[string]map[string]string{}, internal: map[string]bool{},
 		attached: map[string][]string{}, images: map[string]bool{}, ifnames: map[string]string{},
-		stats: map[string]Stats{}, statsErr: map[string]error{},
+		stats: map[string]Stats{}, statsErr: map[string]error{}, removeErr: map[string]error{},
 		mounts: []struct{ Type, Name, Source, Destination string }{{"bind", "", "/srv/sitebin/data", "/data"}},
 	}
 }
 
 func (f *fakeEngine) Ping(context.Context) error { return f.pingErr }
-func (f *fakeEngine) ImageExists(_ context.Context, ref string) (bool, error) {
+func (f *fakeEngine) ImageExists(ctx context.Context, ref string) (bool, error) {
+	f.mu.Lock()
+	hook := f.existsHook
+	f.mu.Unlock()
+	if hook != nil {
+		if err := hook(ctx, ref); err != nil {
+			return false, err
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.images[ref], nil
 }
-func (f *fakeEngine) Pull(_ context.Context, repo, digest string) error {
+
+// Pull, like every call that changes something, fails on an ended context,
+// as the Engine's client does.
+func (f *fakeEngine) Pull(ctx context.Context, repo, digest string) error {
+	f.mu.Lock()
+	hook := f.pullHook
+	f.mu.Unlock()
+	if hook != nil {
+		if err := hook(ctx, repo); err != nil {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.images[repo+"@"+digest] = true
 	f.pulled = append(f.pulled, repo)
 	return nil
 }
-func hasLabels(have map[string]string, want []string) bool {
-	for _, l := range want {
-		k, v, _ := strings.Cut(l, "=")
-		if have[k] != v {
-			return false
-		}
-	}
-	return true
-}
+
+// ContainerList answers every container, whatever the filter (see lists).
 func (f *fakeEngine) ContainerList(_ context.Context, labels ...string) ([]ContainerSummary, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.lists = append(f.lists, "containers "+strings.Join(labels, " "))
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
 	var out []ContainerSummary
 	for _, c := range f.containers {
-		if hasLabels(c.body.Labels, labels) {
-			out = append(out, ContainerSummary{ID: c.id, Names: []string{"/" + c.name}, State: c.state, Labels: c.body.Labels})
-		}
+		out = append(out, ContainerSummary{ID: c.id, Names: []string{"/" + c.name}, State: c.state, Labels: c.body.Labels})
 	}
 	return out, nil
 }
-func (f *fakeEngine) ContainerCreate(_ context.Context, name string, body CreateBody) (string, error) {
+func (f *fakeEngine) ContainerCreate(ctx context.Context, name string, body CreateBody) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if f.createErr != nil {
 		return "", f.createErr
 	}
@@ -143,17 +192,40 @@ func (f *fakeEngine) ContainerStats(_ context.Context, id string) (Stats, error)
 	}
 	return f.stats[c.name], nil
 }
-func (f *fakeEngine) ContainerStart(_ context.Context, id string) error {
+func (f *fakeEngine) ContainerStart(ctx context.Context, id string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	f.byID(id).state = "running"
 	return nil
 }
-func (f *fakeEngine) ContainerRemove(_ context.Context, id string) error {
+
+// ContainerRemove detaches the container from every network, as the Engine
+// does.
+func (f *fakeEngine) ContainerRemove(ctx context.Context, id string) error {
+	f.mu.Lock()
+	hook, name := f.removeHook, id
+	if c := f.byID(id); c != nil {
+		name = c.name
+	}
+	f.mu.Unlock()
+	if hook != nil {
+		if err := hook(ctx, name); err != nil {
+			return err
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if c := f.byID(id); c != nil {
+		if err := f.removeErr[c.name]; err != nil {
+			return err
+		}
 		delete(f.containers, c.name)
+		for n, on := range f.attached {
+			f.attached[n] = slices.DeleteFunc(on, func(x string) bool { return x == c.id })
+		}
 	}
 	return nil
 }
@@ -178,14 +250,15 @@ func (f *fakeEngine) ContainerLogs(_ context.Context, id string, _ int) (string,
 	}
 	return "log of " + id, nil
 }
+
+// NetworkList answers every network, whatever the filter (see lists).
 func (f *fakeEngine) NetworkList(_ context.Context, labels ...string) ([]NetworkSummary, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.lists = append(f.lists, "networks "+strings.Join(labels, " "))
 	var out []NetworkSummary
 	for n, l := range f.networks {
-		if hasLabels(l, labels) {
-			out = append(out, NetworkSummary{ID: n, Name: n, Labels: l})
-		}
+		out = append(out, NetworkSummary{ID: n, Name: n, Labels: l})
 	}
 	return out, nil
 }
@@ -195,22 +268,34 @@ func (f *fakeEngine) NetworkExists(_ context.Context, name string) (bool, error)
 	_, ok := f.networks[name]
 	return ok, nil
 }
-func (f *fakeEngine) NetworkCreate(_ context.Context, name string, internal bool, labels, options map[string]string) error {
+func (f *fakeEngine) NetworkCreate(ctx context.Context, name string, internal bool, labels, options map[string]string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	f.networks[name], f.internal[name], f.netOpts[name] = labels, internal, options
 	return nil
 }
+
+// NetworkRemove refuses a network something is still attached to, as the
+// Engine does.
 func (f *fakeEngine) NetworkRemove(_ context.Context, name string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if len(f.attached[name]) > 0 {
+		return &engineError{403, "error while removing network: network " + name + " has active endpoints"}
+	}
 	delete(f.networks, name)
 	delete(f.attached, name)
 	return nil
 }
-func (f *fakeEngine) NetworkConnect(_ context.Context, network, container string, ifname string) error {
+func (f *fakeEngine) NetworkConnect(ctx context.Context, network, container string, ifname string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	f.ifnames[network+"|"+container] = ifname
 	if _, ok := f.networks[network]; !ok {
 		return &engineError{404, "no such network"}
@@ -235,6 +320,10 @@ type fakeSites struct {
 	bytes     map[string]int64
 	gitBytes  map[string]int64
 	endpoints map[string][]string
+	listErr   error                                  // ContainerSites fails
+	onSet     func(id string, st ext.ContainerState) // after each recorded state, outside the lock
+	onGet     func(id string)                        // before ContainerSite answers, outside the lock
+	onInfo    func(id string)                        // before Info answers, outside the lock
 }
 
 func newFakeSites() *fakeSites {
@@ -266,18 +355,32 @@ func (s *fakeSites) get(id string) ext.ContainerSite {
 	return *s.sites[id]
 }
 
+// ContainerSites answers every site, also one not in container mode, which
+// the real one leaves out: the code under test is what drops it.
 func (s *fakeSites) ContainerSites() ([]ext.ContainerSite, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.listErr != nil {
+		return nil, s.listErr
+	}
 	var out []ext.ContainerSite
 	for _, cs := range s.sites {
-		if cs.Container {
-			out = append(out, *cs)
-		}
+		out = append(out, *cs)
 	}
 	return out, nil
 }
+func (s *fakeSites) remove(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.sites, id)
+}
 func (s *fakeSites) ContainerSite(id string) (ext.ContainerSite, error) {
+	s.mu.Lock()
+	onGet := s.onGet
+	s.mu.Unlock()
+	if onGet != nil {
+		onGet(id)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cs, ok := s.sites[id]
@@ -294,12 +397,17 @@ func (s *fakeSites) PrepareVolume(id, folder string) (string, error) {
 }
 func (s *fakeSites) SetContainerState(id string, st ext.ContainerState) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	cs, ok := s.sites[id]
 	if !ok {
+		s.mu.Unlock()
 		return ext.ErrSiteGone
 	}
 	cs.Observed = st
+	onSet := s.onSet
+	s.mu.Unlock()
+	if onSet != nil {
+		onSet(id, st)
+	}
 	return nil
 }
 func (s *fakeSites) ClaimZone(string, string) (ext.ZoneInfo, bool, error) {
@@ -324,7 +432,37 @@ func (s *fakeSites) SetContainerLimits(id string, l map[string]ext.ContainerLimi
 	cs.Limits = l
 	return nil
 }
+
+// RestartContainers and RestartContainerSites move the restart sequence as
+// the core does, for every site that should run (wanted) or the named ones.
+func (s *fakeSites) RestartContainers() (int, error) {
+	s.mu.Lock()
+	ids := make([]string, 0, len(s.sites))
+	for id := range s.sites {
+		ids = append(ids, id)
+	}
+	s.mu.Unlock()
+	return s.RestartContainerSites(ids)
+}
+func (s *fakeSites) RestartContainerSites(ids []string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, id := range ids {
+		if cs, ok := s.sites[id]; ok && wanted(*cs) {
+			cs.RestartSeq++
+			n++
+		}
+	}
+	return n, nil
+}
 func (s *fakeSites) Info(id string) (ext.SiteInfo, bool) {
+	s.mu.Lock()
+	onInfo := s.onInfo
+	s.mu.Unlock()
+	if onInfo != nil {
+		onInfo(id)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return ext.SiteInfo{ViewID: id, Bytes: s.bytes[id], GitBytes: s.gitBytes[id]}, true
@@ -359,8 +497,17 @@ type rig struct {
 
 func newRig(t *testing.T) *rig {
 	t.Helper()
+	return newRigCfg(t, nil)
+}
+
+// newRigCfg is newRig with its configuration changed by edit first.
+func newRigCfg(t *testing.T, edit func(*Config)) *rig {
+	t.Helper()
 	r := &rig{eng: newFakeEngine(), sites: newFakeSites(), caps: map[string]int{"acct": 20}}
 	cfg := Config{DockerHost: "unix:///x", DataDir: "/data", Self: "sitebin", MemoryMB: 512, CPUs: 0.5, Pids: 256}
+	if edit != nil {
+		edit(&cfg)
+	}
 	r.m = newManager(cfg, r.eng, r.sites, func(owner string) (int, error) {
 		r.mu.Lock()
 		defer r.mu.Unlock()

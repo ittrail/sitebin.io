@@ -22,13 +22,15 @@ func provenancePath(siteDir string) string { return filepath.Join(siteDir, prove
 // takes the stats lock too, and the record refuses a site whose meta.json is
 // gone, so a record racing a delete cannot recreate the deleted folder.
 func (s *Store) RecordProvenance(site *Site, e provenance.Entry) error {
-	if err := s.writable(); err != nil {
+	o, err := s.begin()
+	if err != nil {
 		return err
 	}
-	// Registered first, so it runs after the lock's release: the entry is also
-	// a fast mark, since a follower shows it without waiting.
-	defer s.MarkChanged(SiteStatsUnit(site.ViewID), true)
-	l := s.lockStats(site.ViewID)
+	defer o.done()
+	l := o.lockStats(site.ViewID)
+	// Made after the lock's own mark, at its release: the entry is also a
+	// fast mark, since a follower shows it without waiting.
+	l.markFastToo()
 	l.Lock()
 	defer l.Unlock()
 	if _, err := os.Stat(metaPath(site.dir)); err != nil {
@@ -37,7 +39,7 @@ func (s *Store) RecordProvenance(site *Site, e provenance.Entry) error {
 		}
 		return err
 	}
-	return provenance.Record(provenancePath(site.dir), e)
+	return o.change(func() error { return provenance.Record(provenancePath(site.dir), e) })
 }
 
 // Provenance returns the site's log, oldest first.
@@ -56,15 +58,19 @@ func (s *Store) Provenance(site *Site) ([]provenance.Entry, error) {
 // fetches every unit marked. The mark follows the lock's release, as every
 // mark does.
 func (s *Store) PurgeProvenance(site *Site, before time.Time) (int, error) {
-	if err := s.writable(); err != nil {
+	o, err := s.begin()
+	if err != nil {
 		return 0, err
 	}
-	l := s.lockStatsQuiet(site.ViewID)
+	defer o.done()
+	l := o.lockStatsIfChanged(site.ViewID)
 	l.Lock()
-	n, err := provenance.Purge(provenancePath(site.dir), before)
+	n := 0
+	err = o.changeIf(func() (bool, error) {
+		var err error
+		n, err = provenance.Purge(provenancePath(site.dir), before)
+		return n > 0, err
+	})
 	l.Unlock()
-	if n > 0 || err != nil {
-		s.MarkChanged(SiteStatsUnit(site.ViewID), false)
-	}
 	return n, err
 }

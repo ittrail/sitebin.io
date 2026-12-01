@@ -79,10 +79,9 @@ func (a *API) FTPWrote(editID, clientIP, action, path string) {
 	if err != nil {
 		return
 	}
-	// FTP deletes, mkdirs and property changes run without the site lock and
-	// call nothing else in the store, so this is the one place the site's unit
-	// learns of them. Marked last, after the record's own marks.
-	defer a.st.MarkChanged(store.SiteUnit(site.ViewID), true)
+	// Every FTP write has marked the site's unit by now, in the store:
+	// transfers and renames as staged writes, the other commands through
+	// ftpGuard.Change.
 	e := provenance.Entry{
 		Time:    time.Now().UTC(),
 		Action:  action,
@@ -118,3 +117,8 @@ func (g ftpGuard) Rename(oldRel, newRel string) error {
 }
 
 func (g ftpGuard) Check() error { return g.st.CheckUnlocked(g.site) }
+
+// Change runs an FTP command that changes the tree but is not a transfer
+// (DELE, RMD, MKD, SITE CHMOD and CHOWN, MFMT) as the store's change of the
+// site. FTP holds no site lock, so the change marks the site itself.
+func (g ftpGuard) Change(fn func() error) error { return g.st.ChangeContent(g.site, false, fn) }

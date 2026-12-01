@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -33,6 +34,7 @@ import (
 	"github.com/ittrail/sitebin.io/ee/cluster/units"
 	"github.com/ittrail/sitebin.io/internal/caddygen"
 	"github.com/ittrail/sitebin.io/internal/ext"
+	"github.com/ittrail/sitebin.io/internal/ids"
 	"github.com/ittrail/sitebin.io/internal/store"
 )
 
@@ -86,9 +88,9 @@ func TestProviderClusterNilOnSingleInstance(t *testing.T) {
 func TestProviderCLIWritesSingleInstance(t *testing.T) {
 	var g ext.CLIWriteGate = newProvider()
 	dir := t.TempDir()
-	observe, finish, err := g.CLIWrites(dir)
-	if observe != nil || finish != nil || err != nil {
-		t.Fatalf("CLIWrites = %v, %v, %v; want nil, nil, nil", observe != nil, finish != nil, err)
+	w, err := g.CLIWrites(dir)
+	if w.Observe != nil || w.Finish != nil || w.Check != nil || err != nil {
+		t.Fatalf("CLIWrites = %v, %v, %v, %v; want none and no error", w.Observe != nil, w.Finish != nil, w.Check != nil, err)
 	}
 	if ents, _ := os.ReadDir(dir); len(ents) != 0 {
 		t.Fatalf("CLIWrites made %v", ents)
@@ -247,6 +249,12 @@ func dirTree(t *testing.T, dir string) string {
 			b.WriteString("d " + rel + " " + fi.Mode().String() + "\n")
 			return nil
 		}
+		if !fi.Mode().IsRegular() {
+			// A link (an index entry; a junction on Windows): its target.
+			target, _ := os.Readlink(p)
+			b.WriteString("l " + rel + " " + fi.Mode().Type().String() + " " + target + "\n")
+			return nil
+		}
 		c, err := os.ReadFile(p)
 		if err != nil {
 			return err
@@ -317,8 +325,10 @@ func TestProviderEndedWhenNodeLeaves(t *testing.T) {
 }
 
 // A follower's Init builds its stores read-only and starts nothing: no
-// licence manager (it could write cluster/id and license/), no containers,
-// no stack registration, no ownership loop.
+// licence manager (it could write cluster/id and license/), no container
+// runtime, no stack registration, no ownership loop. With containers on it
+// only asks its Docker Engine (its leftovers, the images to pull ahead;
+// TestFollowerInitRemovesOwnLeftoversAndPulls), which here answers nothing.
 func TestProviderFollowerInitStartsNothing(t *testing.T) {
 	var hits atomic.Int64
 	stack := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -614,9 +624,16 @@ func bootFollowerOf(t *testing.T, wdir, waddr string) *cluster.Node {
 // errorLines captures the default logger's ERROR lines until the test ends.
 func errorLines(t *testing.T) *syncBuf {
 	t.Helper()
+	return linesAt(t, slog.LevelError)
+}
+
+// linesAt captures the default logger's lines at level and above for the
+// rest of the test.
+func linesAt(t *testing.T, level slog.Level) *syncBuf {
+	t.Helper()
 	buf := &syncBuf{}
 	prev := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelError})))
+	slog.SetDefault(slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: level})))
 	t.Cleanup(func() { slog.SetDefault(prev) })
 	return buf
 }
@@ -752,5 +769,894 @@ func TestProviderDemoteStopsEveryWriter(t *testing.T) {
 	case <-p.loopStop:
 	default:
 		t.Fatal("the ownership loop still runs")
+	}
+}
+
+// ---- the writer gate's wiring ----
+
+// fakeDocker is a Docker Engine endpoint for the provider's container
+// wiring, never the host's: it lists the containers and networks a test
+// gives it, records what is removed, detached and pulled, and answers
+// _ping 404, so a runtime's setup fails and it stays idle (it would retry
+// every 30 s). An image check answers 404 (missing) and a pull 500.
+type fakeDocker struct {
+	srv        *httptest.Server
+	mu         sync.Mutex
+	containers []map[string]any
+	networks   []map[string]any
+	removed    []string // container ids
+	netRemoved []string
+	detached   []string // "<network> <container>"
+	checks     int
+	pulls      []string
+	hang       chan struct{} // set: the container list answers only when its request or the test ends
+}
+
+func newFakeDocker(t *testing.T) *fakeDocker {
+	t.Helper()
+	d := &fakeDocker{}
+	d.srv = httptest.NewServer(http.HandlerFunc(d.serve))
+	t.Cleanup(d.srv.Close)
+	return d
+}
+
+// hangContainerList makes the endpoint an Engine that hangs: the container
+// list answers nothing until its request's context ends, or the test does.
+func (d *fakeDocker) hangContainerList(t *testing.T) {
+	d.mu.Lock()
+	d.hang = make(chan struct{})
+	d.mu.Unlock()
+	t.Cleanup(func() { close(d.hang) }) // before the server's Close, which waits for every request
+}
+
+// host is the endpoint as SITEBIN_CONTAINERS_DOCKER_HOST names it.
+func (d *fakeDocker) host() string { return "tcp://" + strings.TrimPrefix(d.srv.URL, "http://") }
+
+// objectLabels are a managed object's labels, with the node label when
+// node is set.
+func objectLabels(node string) map[string]string {
+	l := map[string]string{"io.sitebin.managed": "true", "io.sitebin.site": "aaaaaaaaaaaaaaaaaaaaaaaaaa"}
+	if node != "" {
+		l["io.sitebin.node"] = node
+	}
+	return l
+}
+
+// container lists a managed container of node ("" = no node's).
+func (d *fakeDocker) container(id, node string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.containers = append(d.containers, map[string]any{"Id": id, "Names": []string{"/" + id}, "State": "running", "Labels": objectLabels(node)})
+}
+
+// self lists Sitebin's own container, which carries no managed label.
+func (d *fakeDocker) self(id string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.containers = append(d.containers, map[string]any{"Id": id, "Names": []string{"/sitebin"}, "State": "running", "Labels": map[string]string{}})
+}
+
+// network lists a managed network of node ("" = no node's).
+func (d *fakeDocker) network(name, node string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.networks = append(d.networks, map[string]any{"Id": "id-" + name, "Name": name, "Labels": objectLabels(node)})
+}
+
+// dockerSeen is what the endpoint was asked to do, each list sorted.
+type dockerSeen struct {
+	removed, netRemoved, detached, pulls []string
+	checks                               int
+}
+
+func (d *fakeDocker) seen() dockerSeen {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return dockerSeen{
+		removed: slices.Sorted(slices.Values(d.removed)), netRemoved: slices.Sorted(slices.Values(d.netRemoved)),
+		detached: slices.Sorted(slices.Values(d.detached)), pulls: slices.Clone(d.pulls), checks: d.checks,
+	}
+}
+
+func (d *fakeDocker) serve(w http.ResponseWriter, r *http.Request) {
+	path := r.URL.Path
+	if i := strings.Index(path[1:], "/"); i >= 0 {
+		path = path[1+i:] // the API version
+	}
+	d.mu.Lock()
+	hang := d.hang
+	d.mu.Unlock()
+	if hang != nil && r.Method == http.MethodGet && path == "/containers/json" {
+		select {
+		case <-r.Context().Done():
+		case <-hang:
+		}
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	listed := func(all []map[string]any, key string, gone []string) []map[string]any {
+		out := []map[string]any{}
+		for _, o := range all {
+			if !slices.Contains(gone, o[key].(string)) {
+				out = append(out, o)
+			}
+		}
+		return out
+	}
+	switch {
+	case r.Method == http.MethodGet && path == "/containers/json":
+		json.NewEncoder(w).Encode(listed(d.containers, "Id", d.removed))
+	case r.Method == http.MethodPost && strings.HasPrefix(path, "/containers/") && strings.HasSuffix(path, "/stop"):
+		w.WriteHeader(http.StatusNoContent)
+	case r.Method == http.MethodDelete && strings.HasPrefix(path, "/containers/"):
+		d.removed = append(d.removed, strings.TrimPrefix(path, "/containers/"))
+		w.WriteHeader(http.StatusNoContent)
+	case r.Method == http.MethodGet && path == "/networks":
+		json.NewEncoder(w).Encode(listed(d.networks, "Name", d.netRemoved))
+	case r.Method == http.MethodPost && strings.HasPrefix(path, "/networks/") && strings.HasSuffix(path, "/disconnect"):
+		var body struct{ Container string }
+		json.NewDecoder(r.Body).Decode(&body)
+		d.detached = append(d.detached, strings.TrimSuffix(strings.TrimPrefix(path, "/networks/"), "/disconnect")+" "+body.Container)
+		w.WriteHeader(http.StatusOK)
+	case r.Method == http.MethodDelete && strings.HasPrefix(path, "/networks/"):
+		d.netRemoved = append(d.netRemoved, strings.TrimPrefix(path, "/networks/"))
+		w.WriteHeader(http.StatusNoContent)
+	case r.Method == http.MethodGet && strings.HasPrefix(path, "/images/") && strings.HasSuffix(path, "/json"):
+		d.checks++
+		http.Error(w, `{"message":"no such image"}`, http.StatusNotFound)
+	case r.Method == http.MethodPost && path == "/images/create":
+		d.pulls = append(d.pulls, r.URL.Query().Get("fromImage"))
+		http.Error(w, `{"message":"no registry in the test"}`, http.StatusInternalServerError)
+	default: // _ping among them: the runtime's setup fails and it stays idle
+		http.Error(w, `{"message":"not in the fake"}`, http.StatusNotFound)
+	}
+}
+
+// withContainersEnv turns containers on for the next Init, on the fake
+// Docker endpoint d, with self as Sitebin's own container.
+func withContainersEnv(t *testing.T, d *fakeDocker, self string) {
+	t.Helper()
+	t.Setenv("SITEBIN_ACCOUNT_MODE", "tiers")
+	t.Setenv("SITEBIN_TIERS", stackTiersJSON)
+	t.Setenv("SITEBIN_DEFAULT_TIER", "free")
+	t.Setenv("SITEBIN_CONTAINERS", "docker")
+	t.Setenv("SITEBIN_CONTAINERS_DOCKER_HOST", d.host())
+	t.Setenv("SITEBIN_CONTAINERS_SELF", self)
+}
+
+// stopRuntimeAtEnd ends the provider's container runtime when the test
+// ends, so its setup does not retry into the next test.
+func stopRuntimeAtEnd(t *testing.T, p *provider) {
+	t.Cleanup(func() {
+		if p.stopContainers != nil {
+			p.stopContainers()
+		}
+	})
+}
+
+// within30s waits up to 30 s for cond.
+func within30s(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(30 * time.Second); !cond(); {
+		if time.Now().After(deadline) {
+			t.Fatalf("not within 30 s: %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// bootStoppable is bootProvider with a stop that ends the node and waits
+// for it, so that another provider may boot on the same folder.
+func bootStoppable(t *testing.T, dir string) (*provider, func()) {
+	t.Helper()
+	p := newProvider()
+	p.clusterOptions = cluster.Options{PollEvery: 50 * time.Millisecond, Logger: quietSlog()}
+	ctx, cancel := context.WithCancel(context.Background())
+	if err := p.Boot(ctx, dir); err != nil || p.cluster == nil {
+		cancel()
+		t.Fatalf("Boot = %v, node %v", err, p.cluster)
+	}
+	node := p.cluster
+	stop := func() { cancel(); <-node.Done() }
+	t.Cleanup(stop)
+	return p, stop
+}
+
+// coreStoreHost is the cluster host with a real core store behind its
+// follower switch, so a test sees the core's barrier refuse a write.
+type coreStoreHost struct {
+	*clusterHost
+	st *store.Store
+}
+
+func (h *coreStoreHost) SetFollower(on bool) {
+	h.clusterHost.SetFollower(on)
+	h.st.SetFollower(on)
+}
+
+// The switchover's Freeze turns every writer of the process to follower
+// mode: the core store (through its barrier), the account store, the
+// ownership store, the webhook record, the limit book and the licence
+// files. Thaw gives each its writes back.
+func TestHandoverHooksFreezeAndThawEveryStore(t *testing.T) {
+	d := newFakeDocker(t)
+	withContainersEnv(t, d, "selfcontainer")
+	dir := writerFolder(t)
+	p := bootProvider(t, dir)
+	st, err := store.New(dir, "sitebin.example", 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := &coreStoreHost{clusterHost: &clusterHost{fakeHost: &fakeHost{dir: dir, sites: &fakeSites{infos: map[string]ext.SiteInfo{}}}}, st: st}
+	if err := initT(t, p, host); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	stopRuntimeAtEnd(t, p)
+	h := p.handover
+	if h == nil || h.Pause == nil || h.Freeze == nil || h.Thaw == nil || h.Unpause == nil {
+		t.Fatalf("the writer's hooks: %+v", h)
+	}
+	acc, err := p.accounts.CreateLocal("holder@example.com", "hash", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writes := func() map[string]error {
+		_, _, core := st.Create()
+		_, accErr := p.accounts.CreateLocal(ids.New()+"@example.com", "hash", "")
+		_, evErr := p.events.first("stripe", "evt_"+ids.New())
+		return map[string]error{
+			"the core store":      core,
+			"the account store":   accErr,
+			"the ownership store": p.owner.LinkShare(acc.ID, ids.New()),
+			"the webhook record":  evErr,
+			"the limit book":      p.containerLimits.SetDefaults(ext.ContainerLimits{MemoryMB: 256}),
+		}
+	}
+	licence := filepath.Join(dir, "license")
+	licenceWrites := func() bool {
+		if err := os.RemoveAll(licence); err != nil {
+			t.Fatal(err)
+		}
+		p.license.Load("") // writes the trial marker unless read-only
+		_, err := os.Stat(licence)
+		return err == nil
+	}
+
+	h.Freeze()
+	if !host.follower.Load() || !st.Follower() {
+		t.Fatal("the core store still writes after Freeze")
+	}
+	for name, err := range writes() {
+		if !errors.Is(err, store.ErrFollower) {
+			t.Errorf("a write to %s after Freeze: %v, want ErrFollower", name, err)
+		}
+	}
+	if licenceWrites() {
+		t.Error("the licence manager wrote after Freeze")
+	}
+
+	h.Thaw()
+	if host.follower.Load() || st.Follower() {
+		t.Fatal("the core store is still frozen after Thaw")
+	}
+	for name, err := range writes() {
+		if err != nil {
+			t.Errorf("a write to %s after Thaw: %v", name, err)
+		}
+	}
+	if !licenceWrites() {
+		t.Error("the licence manager is still read-only after Thaw")
+	}
+}
+
+// Pause stops the projects that run, and Unpause asks the core to start
+// exactly those again: the ones Suspend stopped, read before Unsuspend.
+// Nothing else is restarted, and an Unpause with nothing stopped asks the
+// core nothing.
+func TestHandoverHooksUnpauseStartsWhatPauseStopped(t *testing.T) {
+	d := newFakeDocker(t)
+	withContainersEnv(t, d, "selfcontainer")
+	dir := writerFolder(t)
+	p := bootProvider(t, dir)
+	running, stopped, disabled := "aaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbb", "cccccccccccccccccccccccccc"
+	sites := &fakeSites{infos: map[string]ext.SiteInfo{}, containers: []ext.ContainerSite{
+		{ViewID: running, Container: true, Enabled: true, Observed: ext.ContainerState{Status: store.ContainerRunning}},
+		{ViewID: stopped, Container: true, Enabled: true, Observed: ext.ContainerState{Status: store.ContainerStopped}},
+		{ViewID: disabled, Container: true, Observed: ext.ContainerState{Status: store.ContainerRunning}},
+	}}
+	host := &clusterHost{fakeHost: &fakeHost{dir: dir, sites: sites}}
+	if err := initT(t, p, host); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	stopRuntimeAtEnd(t, p)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := p.handover.Pause(ctx); err != nil {
+		t.Fatalf("Pause: %v", err)
+	}
+	if got := p.containers.SuspendedSites(); !slices.Equal(got, []string{running}) {
+		t.Fatalf("Pause stopped %v, want only the running project", got)
+	}
+	p.handover.Unpause()
+	if all, lists := sites.restartCalls(); all != 0 || len(lists) != 1 || !slices.Equal(lists[0], []string{running}) {
+		t.Fatalf("Unpause restarted all %d times and %v, want exactly [[%s]]", all, lists, running)
+	}
+	if got := p.containers.SuspendedSites(); len(got) != 0 {
+		t.Fatalf("still suspended after Unpause: %v", got)
+	}
+	p.handover.Unpause()
+	if _, lists := sites.restartCalls(); len(lists) != 1 {
+		t.Fatalf("an Unpause with nothing stopped asked the core again: %v", lists)
+	}
+}
+
+// The pause is bounded inside the hook: an Engine that never answers holds
+// Pause only that long. Pause then answers the bound's end as its error,
+// so the switchover aborts and undoes the pause; the caller's context,
+// whose end the switchover reads as the node stopping, does not end.
+func TestHandoverPauseBoundedInsideTheHook(t *testing.T) {
+	d := newFakeDocker(t)
+	d.hangContainerList(t)
+	withContainersEnv(t, d, "selfcontainer")
+	dir := writerFolder(t)
+	p := bootProvider(t, dir)
+	host := &clusterHost{fakeHost: &fakeHost{dir: dir, sites: &fakeSites{infos: map[string]ext.SiteInfo{}}}}
+	if err := initT(t, p, host); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	stopRuntimeAtEnd(t, p)
+	if p.handover == nil || p.handover.Pause == nil {
+		t.Fatal("the writer's hooks have no Pause")
+	}
+	const bound = 300 * time.Millisecond
+	pause := p.handoverHooks(host, bound).Pause
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	began := time.Now()
+	done := make(chan error, 1)
+	go func() { done <- pause(ctx) }()
+	select {
+	case err := <-done:
+		if took := time.Since(began); took < bound {
+			t.Errorf("Pause answered after %v, before its bound: the Engine did not hang", took)
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("Pause = %v, want the bound's end", err)
+		}
+	case <-time.After(bound + 10*time.Second):
+		t.Fatal("Pause did not end within its bound")
+	}
+	if ctx.Err() != nil {
+		t.Error("the bound ended the caller's context")
+	}
+}
+
+// A writer without containers has nothing to pause: its hooks freeze and
+// thaw the stores and carry no Pause and no Unpause.
+func TestHandoverHooksWithoutContainersPauseNothing(t *testing.T) {
+	dir := writerFolder(t)
+	p := bootProvider(t, dir)
+	host := &clusterHost{fakeHost: &fakeHost{dir: dir, sites: &fakeSites{infos: map[string]ext.SiteInfo{}}}}
+	if err := initT(t, p, host); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	if p.containers != nil {
+		t.Fatal("containers run without SITEBIN_CONTAINERS")
+	}
+	h := p.handover
+	if h == nil {
+		t.Fatal("the writer set no hooks")
+	}
+	if h.Pause != nil || h.Unpause != nil {
+		t.Errorf("Pause set %v, Unpause set %v; want neither without containers", h.Pause != nil, h.Unpause != nil)
+	}
+	if h.Freeze == nil || h.Thaw == nil {
+		t.Errorf("Freeze set %v, Thaw set %v; want both", h.Freeze != nil, h.Thaw != nil)
+	}
+}
+
+// A demotion ends the container runtime: demote calls the cancel of the
+// context its Run was started on.
+func TestDemoteEndsTheRuntime(t *testing.T) {
+	d := newFakeDocker(t)
+	withContainersEnv(t, d, "selfcontainer")
+	dir := writerFolder(t)
+	p := bootProvider(t, dir)
+	host := &clusterHost{fakeHost: &fakeHost{dir: dir, sites: &fakeSites{infos: map[string]ext.SiteInfo{}}}}
+	if err := initT(t, p, host); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	stopRuntimeAtEnd(t, p)
+	stop := p.stopContainers
+	if stop == nil {
+		t.Fatal("the runtime runs on no cancellable context")
+	}
+	var ended atomic.Int32
+	p.stopContainers = func() { ended.Add(1); stop() }
+	p.demote(host)
+	if n := ended.Load(); n != 1 {
+		t.Fatalf("the demotion ended the runtime %d times, want once", n)
+	}
+}
+
+// A writer that becomes a follower stops its containers at once: the
+// runtime ends and this node's containers and networks are removed, and
+// with them those no node labelled (what the writer ran before the
+// cluster). Another node's stay, and Sitebin's own container, configured
+// as SITEBIN_CONTAINERS_SELF, is detached from each network it removes,
+// never removed.
+func TestDemoteRemovesContainers(t *testing.T) {
+	d := newFakeDocker(t)
+	withContainersEnv(t, d, "selfcontainer")
+	dir := writerFolder(t)
+	p := bootProvider(t, dir)
+	node := p.cluster.Self().NodeID
+	d.container("own1", node)
+	d.container("old1", "")
+	d.container("other1", "nodeother")
+	d.self("selfcontainer")
+	d.network("sb-own", node)
+	d.network("sb-old", "")
+	d.network("sb-other", "nodeother")
+	host := &clusterHost{fakeHost: &fakeHost{dir: dir, sites: &fakeSites{infos: map[string]ext.SiteInfo{}}}}
+	if err := initT(t, p, host); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	stopRuntimeAtEnd(t, p)
+	// The writer's runtime labels with this node and asks the writer gate.
+	if cfg := p.containerConfig(); cfg.Node != node || cfg.Writer == nil || !cfg.Writer() {
+		t.Fatalf("the runtime's node %q, gate %v", cfg.Node, cfg.Writer != nil)
+	}
+	if s := d.seen(); len(s.removed) != 0 || len(s.netRemoved) != 0 {
+		t.Fatalf("the writer's start removed %v and %v", s.removed, s.netRemoved)
+	}
+
+	logs := linesAt(t, slog.LevelWarn)
+	p.demote(host)
+	// The node's role-change line and main's exit line say it; the
+	// demotion adds no WARN of its own.
+	if l := logs.String(); strings.Contains(l, "no longer the writer") {
+		t.Errorf("the demotion logged a WARN line of its own:\n%s", l)
+	}
+	s := d.seen()
+	if !slices.Equal(s.removed, []string{"old1", "own1"}) {
+		t.Errorf("removed %v, want old1 and own1", s.removed)
+	}
+	if !slices.Equal(s.netRemoved, []string{"sb-old", "sb-own"}) {
+		t.Errorf("networks removed %v, want sb-old and sb-own", s.netRemoved)
+	}
+	if !slices.Equal(s.detached, []string{"sb-old selfcontainer", "sb-own selfcontainer"}) {
+		t.Errorf("detached %v, want the configured self container from sb-old and sb-own", s.detached)
+	}
+	if slices.Contains(s.removed, "selfcontainer") || slices.Contains(s.removed, "other1") {
+		t.Errorf("removed Sitebin's own or another node's container: %v", s.removed)
+	}
+	if !host.follower.Load() {
+		t.Error("the core store still writes after the demotion")
+	}
+}
+
+// Boot's two container steps (bootOptions), before Init: with containers
+// on, the step before a former writer's set-aside removes this node's and
+// the unlabelled containers and marks nothing; the waiting writer's step
+// removes the same and tells the next writer start to start every project
+// again. An Engine that does not answer is an error for both, the wait's
+// to retry and the set-aside's to stop on; with containers off both do
+// nothing. Steps the provider was given stay.
+func TestBootContainerSteps(t *testing.T) {
+	d := newFakeDocker(t)
+	withContainersEnv(t, d, "selfcontainer")
+	dir := writerFolder(t)
+	id, err := cluster.LoadIdentity(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := newProvider().bootOptions(dir)
+	if o.Version != Version || o.OnPending == nil || o.BeforeSetAside == nil {
+		t.Fatalf("bootOptions: version %q, OnPending %v, BeforeSetAside %v", o.Version, o.OnPending != nil, o.BeforeSetAside != nil)
+	}
+	marked := func() bool {
+		_, err := os.Stat(filepath.Join(dir, filepath.FromSlash(cluster.StartContainersFile)))
+		return err == nil
+	}
+	ctx := context.Background()
+	d.container("own1", id.NodeID)
+	d.container("old1", "")
+	d.container("other1", "nodeother")
+	d.self("selfcontainer")
+	if err := o.BeforeSetAside(ctx); err != nil {
+		t.Fatalf("BeforeSetAside = %v", err)
+	}
+	if s := d.seen(); !slices.Equal(s.removed, []string{"old1", "own1"}) {
+		t.Fatalf("BeforeSetAside removed %v, want old1 and own1", s.removed)
+	}
+	if marked() {
+		t.Fatal("BeforeSetAside told the next writer start to start the projects")
+	}
+	d.container("own2", id.NodeID)
+	if err := o.OnPending(ctx); err != nil {
+		t.Fatalf("OnPending = %v", err)
+	}
+	if s := d.seen(); !slices.Equal(s.removed, []string{"old1", "own1", "own2"}) {
+		t.Fatalf("OnPending removed %v, want own2 as well", s.removed)
+	}
+	if !marked() {
+		t.Fatal("OnPending did not tell the next writer start to start the projects")
+	}
+
+	t.Setenv("SITEBIN_CONTAINERS_DOCKER_HOST", "tcp://127.0.0.1:1")
+	if err := o.OnPending(ctx); err == nil {
+		t.Error("OnPending without an Engine = nil, want an error")
+	}
+	if err := o.BeforeSetAside(ctx); err == nil {
+		t.Error("BeforeSetAside without an Engine = nil, want an error")
+	}
+
+	t.Setenv("SITEBIN_CONTAINERS", "off")
+	if err := os.Remove(filepath.Join(dir, filepath.FromSlash(cluster.StartContainersFile))); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.OnPending(ctx); err != nil || marked() {
+		t.Errorf("OnPending with containers off = %v, marked %v", err, marked())
+	}
+	if err := o.BeforeSetAside(ctx); err != nil {
+		t.Errorf("BeforeSetAside with containers off = %v", err)
+	}
+
+	p := newProvider()
+	var mine atomic.Int32
+	p.clusterOptions.OnPending = func(context.Context) error { mine.Add(1); return nil }
+	p.clusterOptions.BeforeSetAside = func(context.Context) error { mine.Add(10); return nil }
+	given := p.bootOptions(dir)
+	given.OnPending(ctx)
+	given.BeforeSetAside(ctx)
+	if mine.Load() != 11 {
+		t.Errorf("the provider's own steps ran %d, want both", mine.Load())
+	}
+}
+
+// followerWithDocker boots a follower whose host lists one enabled project
+// on alpine-node-22, with containers on the fake endpoint d, which lists
+// this node's, an unlabelled and another node's containers and networks,
+// and Sitebin's own container. It returns the provider and its folder, not
+// yet initialised.
+func followerWithDocker(t *testing.T, d *fakeDocker) (*provider, *clusterHost, string) {
+	t.Helper()
+	withContainersEnv(t, d, "selfcontainer")
+	dir, _ := followerFolder(t)
+	p := bootProvider(t, dir)
+	node := p.cluster.Self().NodeID
+	d.container("own1", node)
+	d.container("old1", "")
+	d.container("other1", "nodeother")
+	d.self("selfcontainer")
+	d.network("sb-own", node)
+	d.network("sb-old", "")
+	d.network("sb-other", "nodeother")
+	host := &clusterHost{fakeHost: &fakeHost{dir: dir, sites: &fakeSites{infos: map[string]ext.SiteInfo{}, containers: []ext.ContainerSite{
+		{ViewID: "aaaaaaaaaaaaaaaaaaaaaaaaaa", Container: true, Enabled: true, Compose: []byte("services:\n  web:\n    image: alpine-node-22\n")},
+	}}}}
+	return p, host, dir
+}
+
+// imageWarning is the node's image warning, "" when it has none.
+func imageWarning(p *provider) string {
+	for _, w := range p.cluster.Currency().Warnings {
+		if strings.Contains(w, "image(s)") {
+			return w
+		}
+	}
+	return ""
+}
+
+// A follower's start with containers removes what its Engine still runs of
+// this node's own, leaves what no node labelled (it was never the writer)
+// and another node's, detaches the configured self container, and then
+// keeps the enabled projects' images pulled: what is missing is a warning
+// in the node's report. Its folder is not changed, and no runtime runs.
+func TestFollowerInitRemovesOwnLeftoversAndPulls(t *testing.T) {
+	d := newFakeDocker(t)
+	p, host, dir := followerWithDocker(t, d)
+	before := dirTree(t, dir)
+	if err := initT(t, p, host); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	within30s(t, "the image warning", func() bool { return imageWarning(p) != "" })
+	const prefix = "1 image(s) of enabled projects are not pulled yet: "
+	if w := imageWarning(p); !strings.HasPrefix(w, prefix) || !strings.Contains(w, "node:") {
+		t.Errorf("warning %q, want %q and the image's name", w, prefix)
+	}
+	s := d.seen()
+	if !slices.Equal(s.removed, []string{"own1"}) || !slices.Equal(s.netRemoved, []string{"sb-own"}) {
+		t.Errorf("removed %v and networks %v, want only own1 and sb-own", s.removed, s.netRemoved)
+	}
+	if !slices.Equal(s.detached, []string{"sb-own selfcontainer"}) {
+		t.Errorf("detached %v, want the configured self container from sb-own", s.detached)
+	}
+	if s.checks == 0 || len(s.pulls) == 0 {
+		t.Errorf("the puller asked %d image checks and %v pulls", s.checks, s.pulls)
+	}
+	if p.puller == nil || p.containers != nil || p.stopContainers != nil {
+		t.Fatalf("puller %v, runtime %v", p.puller != nil, p.containers != nil)
+	}
+	if after := dirTree(t, dir); after != before {
+		t.Fatalf("the follower's start changed its folder:\nbefore:\n%s\nafter:\n%s", before, after)
+	}
+}
+
+// A follower that was the writer before removes the containers no
+// node labelled too: it ran them before the cluster. Another node's and
+// Sitebin's own stay.
+func TestFormerWriterFollowerRemovesUnlabelled(t *testing.T) {
+	d := newFakeDocker(t)
+	p, host, _ := followerWithDocker(t, d)
+	p.formerWriter = func() bool { return true }
+	if err := initT(t, p, host); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	within30s(t, "the image warning", func() bool { return imageWarning(p) != "" })
+	s := d.seen()
+	if !slices.Equal(s.removed, []string{"old1", "own1"}) || !slices.Equal(s.netRemoved, []string{"sb-old", "sb-own"}) {
+		t.Errorf("removed %v and networks %v, want old1, own1, sb-old and sb-own", s.removed, s.netRemoved)
+	}
+	if !slices.Equal(s.detached, []string{"sb-old selfcontainer", "sb-own selfcontainer"}) {
+		t.Errorf("detached %v, want the configured self container from sb-old and sb-own", s.detached)
+	}
+}
+
+// writeStartMarker leaves the marker a promotion writes for the new
+// writer's start.
+func writeStartMarker(t *testing.T, dir string) string {
+	t.Helper()
+	path := filepath.Join(dir, filepath.FromSlash(cluster.StartContainersFile))
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// writerHost is a writer's host that takes followers' statistics, so its
+// Init logs no ERROR of its own.
+func writerHost(dir string, sites *fakeSites) ext.Host {
+	return &hitsClusterHost{clusterHost: &clusterHost{fakeHost: &fakeHost{dir: dir, sites: sites}}, got: make(chan [2]string, 1)}
+}
+
+// A fresh writer's start asks every project to start again once: the
+// marker its promotion left makes RestartContainers run, and is gone
+// after. The next start finds no marker and restarts nothing.
+func TestFreshWriterRestartsContainersOnce(t *testing.T) {
+	t.Setenv("SITEBIN_ACCOUNT_MODE", "accounts")
+	dir := writerFolder(t)
+	marker := writeStartMarker(t, dir)
+	p, stop := bootStoppable(t, dir)
+	logs := captureLog(t)
+	sites := &fakeSites{infos: map[string]ext.SiteInfo{}, containers: []ext.ContainerSite{{ViewID: "aaaaaaaaaaaaaaaaaaaaaaaaaa"}, {ViewID: "bbbbbbbbbbbbbbbbbbbbbbbbbb"}}}
+	if err := initT(t, p, writerHost(dir, sites)); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	if all, _ := sites.restartCalls(); all != 1 {
+		t.Fatalf("RestartContainers ran %d times, want once", all)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the marker is still there: %v", err)
+	}
+	if !strings.Contains(logs.String(), "cluster: this node starts as the writer; 2 container project(s) start again") {
+		t.Errorf("no start line:\n%s", logs)
+	}
+	p.stopOwnershipLoop()
+	stop()
+
+	again, _ := bootStoppable(t, dir)
+	sites2 := &fakeSites{infos: map[string]ext.SiteInfo{}}
+	if err := initT(t, again, writerHost(dir, sites2)); err != nil {
+		t.Fatalf("the second Init: %v", err)
+	}
+	if all, _ := sites2.restartCalls(); all != 0 {
+		t.Fatalf("the second start restarted %d times, want none", all)
+	}
+}
+
+// A restart that fails leaves the marker for the next start, and says so
+// in one ERROR line.
+func TestRestartFailureKeepsTheMarker(t *testing.T) {
+	t.Setenv("SITEBIN_ACCOUNT_MODE", "accounts")
+	dir := writerFolder(t)
+	marker := writeStartMarker(t, dir)
+	p := bootProvider(t, dir)
+	logs := errorLines(t)
+	sites := &fakeSites{infos: map[string]ext.SiteInfo{}, restartErr: errors.New("the disk is full")}
+	if err := initT(t, p, writerHost(dir, sites)); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	if all, _ := sites.restartCalls(); all != 1 {
+		t.Fatalf("RestartContainers ran %d times, want once", all)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("the marker is gone after a failed restart: %v", err)
+	}
+	var lines []string
+	for _, l := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+		if strings.Contains(l, "start again") {
+			lines = append(lines, l)
+		}
+	}
+	if len(lines) != 1 || !strings.Contains(lines[0], "level=ERROR") || !strings.Contains(lines[0], "the disk is full") {
+		t.Fatalf("want one ERROR line about the restart with its cause, got:\n%s", strings.Join(lines, "\n"))
+	}
+}
+
+// stackEnv points the provider at a fake stack that counts its requests.
+func stackEnv(t *testing.T) *atomic.Int64 {
+	t.Helper()
+	var hits atomic.Int64
+	stack := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(stack.Close)
+	t.Setenv("SITEBIN_ACCOUNT_MODE", "tiers")
+	t.Setenv("SITEBIN_TIERS", stackTiersJSON)
+	t.Setenv("SITEBIN_DEFAULT_TIER", "free")
+	t.Setenv("SITEBIN_STACK_URL", stack.URL)
+	t.Setenv("SITEBIN_STACK_APP_ID", "sitebin")
+	t.Setenv("SITEBIN_STACK_ADMIN_KEY", "padm_test")
+	t.Setenv("SITEBIN_STACK_GDPR_SECRET", testGDPRSecret)
+	return &hits
+}
+
+// Only the writer speaks for the cluster: a node that is not the writer
+// posts no registration, even when asked; the writer's start posts it.
+func TestStackRegistrationOnlyByTheWriter(t *testing.T) {
+	t.Run("follower", func(t *testing.T) {
+		hits := stackEnv(t)
+		dir, _ := followerFolder(t)
+		p := bootProvider(t, dir)
+		logs := captureLog(t)
+		if err := initT(t, p, &clusterHost{fakeHost: &fakeHost{dir: dir, sites: &fakeSites{infos: map[string]ext.SiteInfo{}}}}); err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+		p.registerWithStack()
+		within30s(t, "the skipped registration's line", func() bool {
+			return strings.Contains(logs.String(), "stack self-registration skipped: this node is not the cluster's writer")
+		})
+		if n := hits.Load(); n != 0 {
+			t.Fatalf("the stack saw %d requests from a follower", n)
+		}
+	})
+	t.Run("writer", func(t *testing.T) {
+		hits := stackEnv(t)
+		dir := writerFolder(t)
+		p := bootProvider(t, dir)
+		if err := initT(t, p, writerHost(dir, &fakeSites{infos: map[string]ext.SiteInfo{}})); err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+		within30s(t, "the writer's registration", func() bool { return hits.Load() > 0 })
+	})
+}
+
+// The ownership loop's tick does nothing on a node that is not the writer;
+// on the writer it runs (its first tick reconciles the markers).
+func TestOwnershipTickIdleWhileNotWriter(t *testing.T) {
+	t.Setenv("SITEBIN_ACCOUNT_MODE", "accounts")
+	dir, _ := followerFolder(t)
+	f := bootProvider(t, dir)
+	if err := initT(t, f, &clusterHost{fakeHost: &fakeHost{dir: dir, sites: &fakeSites{infos: map[string]ext.SiteInfo{}}}}); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	f.ownershipTick(time.Now())
+	f.tickMu.Lock()
+	idle := f.lastReconcile.IsZero()
+	f.tickMu.Unlock()
+	if !idle {
+		t.Fatal("a follower's tick reconciled the markers")
+	}
+
+	wdir := writerFolder(t)
+	w := bootProvider(t, wdir)
+	if err := initT(t, w, writerHost(wdir, &fakeSites{infos: map[string]ext.SiteInfo{}})); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	w.ownershipTick(time.Now())
+	w.tickMu.Lock()
+	ran := !w.lastReconcile.IsZero()
+	w.tickMu.Unlock()
+	if !ran {
+		t.Fatal("the writer's tick did not run")
+	}
+}
+
+// The cluster commands' database list names the enabled container
+// sites whose projects run a database, from any node's folder, and changes
+// nothing there.
+func TestCommandDatabaseSites(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.New(dir, "sitebin.example", 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	site := func(enabled bool, compose string) string {
+		s, _, err := st.Create()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Update(s, func(m *store.Meta) error {
+			m.Mode = store.ModeContainer
+			m.Container = &store.ContainerMeta{Enabled: enabled}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(s.FilesDir(), store.ComposeFile), []byte(compose), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return s.ViewID
+	}
+	mysql := site(true, "services:\n  db:\n    image: mysql-8.4\n")
+	site(true, "services:\n  web:\n    image: alpine-node-22\n")
+	site(false, "services:\n  db:\n    image: mysql-8.4\n")
+	if _, _, err := st.Create(); err != nil { // a file site
+		t.Fatal(err)
+	}
+	before := dirTree(t, dir)
+	got, err := databaseSites(dir)
+	if err != nil || !slices.Equal(got, []string{mysql}) {
+		t.Fatalf("databaseSites = %v, %v; want [%s]", got, err, mysql)
+	}
+	if after := dirTree(t, dir); after != before {
+		t.Fatalf("the list changed the folder:\nbefore:\n%s\nafter:\n%s", before, after)
+	}
+	empty := t.TempDir()
+	if got, err := databaseSites(empty); err != nil || len(got) != 0 {
+		t.Fatalf("an empty folder: %v, %v", got, err)
+	}
+	// Nothing is created there either: not even the store's own folders.
+	if entries, err := os.ReadDir(empty); err != nil || len(entries) != 0 {
+		var names []string
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("the list created %v in an empty folder (%v)", names, err)
+	}
+}
+
+// A single instance is as it was: no switchover hooks, a runtime that
+// labels nothing and asks no writer gate, a licence without a gate and no
+// image puller.
+func TestSingleInstanceInitUnchanged(t *testing.T) {
+	d := newFakeDocker(t)
+	withContainersEnv(t, d, "selfcontainer")
+	dir := t.TempDir()
+	p := newProvider()
+	if err := p.Boot(context.Background(), dir); err != nil || p.cluster != nil {
+		t.Fatalf("Boot = %v, node %v", err, p.cluster)
+	}
+	if err := initT(t, p, &fakeHost{dir: dir, sites: &fakeSites{infos: map[string]ext.SiteInfo{}}}); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	stopRuntimeAtEnd(t, p)
+	if p.handover != nil {
+		t.Errorf("a single instance has switchover hooks: %+v", p.handover)
+	}
+	if p.containers == nil {
+		t.Fatal("a single instance runs no containers")
+	}
+	if cfg := p.containerConfig(); cfg.Node != "" || cfg.Writer != nil {
+		t.Errorf("the runtime's node %q, gate %v", cfg.Node, cfg.Writer != nil)
+	}
+	if p.license == nil || p.license.Gated() {
+		t.Errorf("the licence: %v, gated %v", p.license != nil, p.license != nil && p.license.Gated())
+	}
+	if p.puller != nil {
+		t.Error("a single instance pulls images ahead")
+	}
+	if !p.writer() {
+		t.Error("a single instance is not the writer")
+	}
+	if s := d.seen(); len(s.removed) != 0 || len(s.netRemoved) != 0 {
+		t.Errorf("a single instance's start removed %v and %v", s.removed, s.netRemoved)
 	}
 }

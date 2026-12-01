@@ -65,6 +65,30 @@ type Manager struct {
 	onChange atomic.Pointer[func()]
 	// readOnly: nothing under license/ is written or removed (SetReadOnly).
 	readOnly atomic.Bool
+	// gate, when set, is asked before every refresh round (SetGate).
+	gate atomic.Pointer[func() bool]
+}
+
+// SetGate makes every refresh round ask fn first and skip the round while
+// it answers false: a cluster's licence is renewed by the writer of the
+// current epoch alone, and a writer handing over asks the stack nothing. A
+// skipped round fetches nothing and is no attempt (Waitc stays open until a
+// round runs). nil removes the gate. Call it before Start.
+func (m *Manager) SetGate(fn func() bool) {
+	if fn == nil {
+		m.gate.Store(nil)
+		return
+	}
+	m.gate.Store(&fn)
+}
+
+// Gated reports whether a refresh gate is set (SetGate).
+func (m *Manager) Gated() bool { return m.gate.Load() != nil }
+
+// gateShut reports whether the gate holds the refresh now.
+func (m *Manager) gateShut() bool {
+	p := m.gate.Load()
+	return p != nil && !(*p)()
 }
 
 // errReadOnly is what a write of a read-only manager answers.
@@ -252,6 +276,10 @@ func (m *Manager) Waitc() <-chan struct{} { return m.fetched }
 // the stack has just said that licence belongs to another installation. A key
 // bound to this installation is never voided by it.
 func (m *Manager) refreshOnce(f Fetcher) {
+	if m.gateShut() {
+		slog.Debug("license: the refresh is skipped while this node is not the cluster's writer")
+		return
+	}
 	defer m.once.Do(func() { close(m.fetched) })
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -22,7 +23,8 @@ import (
 var errFollower = errors.New("not the writer: this node is a follower of cluster c1; run this on the writer, node-a")
 
 // fakeGate is a provider's ext.CLIWriteGate: it refuses with err, or acts as
-// the writer's, recording what it hears and how often it is finished.
+// the writer's, recording what it hears and how often it is finished. Its
+// Check answers demoted once demote was called, and counts its calls.
 type fakeGate struct {
 	ext.Provider
 	err       error
@@ -33,28 +35,45 @@ type fakeGate struct {
 	dirs     []string
 	observed []string
 	finished int
+	checks   int
+	demoted  error
 }
 
-func (g *fakeGate) CLIWrites(dataDir string) (func(string, bool), func() error, error) {
+func (g *fakeGate) CLIWrites(dataDir string) (ext.CLIWrites, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.calls++
 	g.dirs = append(g.dirs, dataDir)
 	if g.err != nil {
-		return nil, nil, g.err
+		return ext.CLIWrites{}, g.err
 	}
-	observe := func(unit string, _ bool) {
-		g.mu.Lock()
-		g.observed = append(g.observed, unit)
-		g.mu.Unlock()
-	}
-	finish := func() error {
-		g.mu.Lock()
-		g.finished++
-		g.mu.Unlock()
-		return g.finishErr
-	}
-	return observe, finish, nil
+	return ext.CLIWrites{
+		Observe: func(unit string, _ bool) {
+			g.mu.Lock()
+			g.observed = append(g.observed, unit)
+			g.mu.Unlock()
+		},
+		Finish: func() error {
+			g.mu.Lock()
+			g.finished++
+			g.mu.Unlock()
+			return g.finishErr
+		},
+		Check: func() error {
+			g.mu.Lock()
+			defer g.mu.Unlock()
+			g.checks++
+			return g.demoted
+		},
+	}, nil
+}
+
+// demote makes Check refuse from now on, as the cluster's does once the
+// node is no longer the writer.
+func (g *fakeGate) demote() {
+	g.mu.Lock()
+	g.demoted = fmt.Errorf("%w: this node is no longer the writer of cluster c1", store.ErrFollower)
+	g.mu.Unlock()
 }
 
 func (g *fakeGate) heard() []string {
@@ -183,10 +202,10 @@ func TestGatedWithoutProvider(t *testing.T) {
 	boom := errors.New("boom")
 	var warn bytes.Buffer
 	ran := false
-	err := gated(dir, &warn, func(observe func(string, bool)) error {
+	err := gated(dir, &warn, func(w ext.CLIWrites) error {
 		ran = true
-		if observe != nil {
-			t.Error("an observer without a gate")
+		if w.Observe != nil || w.Check != nil || w.Finish != nil {
+			t.Error("an observer, a check or a finish without a gate")
 		}
 		return boom
 	})
@@ -202,7 +221,7 @@ func TestGatedWithoutProvider(t *testing.T) {
 func TestGatedRefusalRunsNothing(t *testing.T) {
 	withProvider(t, &fakeGate{err: errFollower})
 	var warn bytes.Buffer
-	err := gated(t.TempDir(), &warn, func(func(string, bool)) error {
+	err := gated(t.TempDir(), &warn, func(ext.CLIWrites) error {
 		t.Error("run ran on a follower")
 		return nil
 	})
@@ -217,8 +236,8 @@ func TestGatedFinishErrorOnlyWarns(t *testing.T) {
 	gate := &fakeGate{finishErr: errors.New("disk full")}
 	withProvider(t, gate)
 	var warn bytes.Buffer
-	err := gated(t.TempDir(), &warn, func(observe func(string, bool)) error {
-		observe("site/x", true)
+	err := gated(t.TempDir(), &warn, func(w ext.CLIWrites) error {
+		w.Observe("site/x", true)
 		return nil
 	})
 	if err != nil {
@@ -233,8 +252,8 @@ func TestGatedFinishErrorOnlyWarns(t *testing.T) {
 
 	boom := errors.New("boom")
 	warn.Reset()
-	err = gated(t.TempDir(), &warn, func(observe func(string, bool)) error {
-		observe("site/y", true)
+	err = gated(t.TempDir(), &warn, func(w ext.CLIWrites) error {
+		w.Observe("site/y", true)
 		return boom
 	})
 	if !errors.Is(err, boom) || gate.finished != 2 {
@@ -257,8 +276,8 @@ func TestWriteStoreObservesUnits(t *testing.T) {
 	}
 	gate := &fakeGate{}
 	withProvider(t, gate)
-	if err := gated(dir, os.Stderr, func(observe func(string, bool)) error {
-		return lockSite(writeStore(cfg, observe), &bytes.Buffer{}, site.ViewID, "kit")
+	if err := gated(dir, os.Stderr, func(w ext.CLIWrites) error {
+		return lockSite(writeStore(cfg, w), &bytes.Buffer{}, site.ViewID, "kit")
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -280,7 +299,7 @@ func TestSweepOnceObservesSalts(t *testing.T) {
 	}
 	var heard []string
 	observe := func(unit string, _ bool) { heard = append(heard, unit) }
-	if _, err := sweepOnce(cfg, observe, time.Now()); err != nil {
+	if _, err := sweepOnce(cfg, ext.CLIWrites{Observe: observe}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Contains(heard, store.UnitSalts) {
@@ -374,5 +393,61 @@ func TestReadStoreSingleInstanceUnchanged(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestGatedCommandStopsWritingWhenDemoted: a `sitebin lock` run whose check
+// begins refusing mid-run refuses its next write, with the check's error,
+// and that write changes nothing. Without a provider there is no check, and
+// nothing is asked.
+func TestGatedCommandStopsWritingWhenDemoted(t *testing.T) {
+	dir := t.TempDir()
+	cfg := dataConfig(t, dir, nil)
+	seed, err := store.New(dir, cfg.BaseDomain, cfg.MaxSiteBytes, cfg.MaxFiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, _, err := seed.Create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, _, err := seed.Create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	gate := &fakeGate{}
+	withProvider(t, gate)
+	err = gated(dir, os.Stderr, func(w ext.CLIWrites) error {
+		st := writeStore(cfg, w)
+		if err := lockSite(st, &bytes.Buffer{}, first.ViewID, "kit"); err != nil {
+			return err
+		}
+		gate.demote() // a switchover made another node the writer
+		return lockSite(st, &bytes.Buffer{}, second.ViewID, "kit")
+	})
+	if !errors.Is(err, store.ErrFollower) || !strings.Contains(err.Error(), "no longer the writer") {
+		t.Fatalf("the write after the demotion: err = %v", err)
+	}
+	if gate.checks == 0 || gate.finished != 1 {
+		t.Fatalf("check asked %d times, finished %d", gate.checks, gate.finished)
+	}
+	if got, _ := seed.ByViewID(first.ViewID); got.Meta.Locked == nil {
+		t.Error("the write before the demotion did not land")
+	}
+	if got, _ := seed.ByViewID(second.ViewID); got.Meta.Locked != nil {
+		t.Error("the write after the demotion landed")
+	}
+
+	withProvider(t, nil)
+	if err := gated(dir, os.Stderr, func(w ext.CLIWrites) error {
+		if w.Check != nil {
+			t.Error("a check without a provider")
+		}
+		return lockSite(writeStore(cfg, w), &bytes.Buffer{}, second.ViewID, "kit")
+	}); err != nil {
+		t.Fatalf("without a provider: %v", err)
+	}
+	if got, _ := seed.ByViewID(second.ViewID); got.Meta.Locked == nil {
+		t.Error("the single instance's write did not land")
 	}
 }

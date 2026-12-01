@@ -1,10 +1,17 @@
 package httpapi
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -822,4 +829,661 @@ func TestFollowerLocalViewApex(t *testing.T) {
 			t.Errorf("base %s view %s (%s): %s %s%s is the guard's, but not local", c.base, c.view, c.access, c.method, c.host, c.target)
 		}
 	}
+}
+
+// --- the writer gate ----------------------------------------------------------
+
+// The writer gate, ext.ClusterWriter: a writer handing over holds what the
+// route table gives the writer, and once it handed over forwards it to the
+// writer of the epoch.
+
+// fakeGate is the writer gate of a fake node: AdmitWrite answers the
+// admission set. It counts each call, each done and each done called once
+// more, and keeps the context the last call was asked with.
+type fakeGate struct {
+	admission atomic.Int32 // the ext.Admission AdmitWrite answers
+	asked     atomic.Int32
+	dones     atomic.Int32
+	again     atomic.Int32
+	ctxMu     sync.Mutex
+	ctx       context.Context
+}
+
+func (g *fakeGate) Writer() bool { return ext.Admission(g.admission.Load()) == ext.AdmitHere }
+
+func (g *fakeGate) AdmitWrite(ctx context.Context) (ext.Admission, func()) {
+	g.asked.Add(1)
+	g.ctxMu.Lock()
+	g.ctx = ctx
+	g.ctxMu.Unlock()
+	var called atomic.Bool
+	return ext.Admission(g.admission.Load()), func() {
+		if called.Swap(true) {
+			g.again.Add(1)
+			return
+		}
+		g.dones.Add(1)
+	}
+}
+
+// admit sets what AdmitWrite answers.
+func (g *fakeGate) admit(a ext.Admission) { g.admission.Store(int32(a)) }
+
+// lastCtx is the context the last AdmitWrite was asked with.
+func (g *fakeGate) lastCtx() context.Context {
+	g.ctxMu.Lock()
+	defer g.ctxMu.Unlock()
+	return g.ctx
+}
+
+// settled fails t unless the gate was asked n times so far and each done was
+// called, exactly once.
+func (g *fakeGate) settled(t *testing.T, what string, n int) {
+	t.Helper()
+	if a, d, x := g.asked.Load(), g.dones.Load(), g.again.Load(); a != int32(n) || d != int32(n) || x != 0 {
+		t.Errorf("%s: the gate was asked %d times and done called %d times (%d more), want %d and %d (none more)", what, a, d, x, n, n)
+	}
+}
+
+// fakeWriterNode is fakeRouterNode with the writer gate.
+type fakeWriterNode struct {
+	*fakeRouterNode
+	*fakeGate
+}
+
+func newFakeWriterNode(follower, inRotation bool, a ext.Admission) *fakeWriterNode {
+	n := &fakeWriterNode{fakeRouterNode: newFakeRouterNode(follower, inRotation), fakeGate: &fakeGate{}}
+	n.admit(a)
+	return n
+}
+
+// waitClosed fails t unless c closes within 30 seconds.
+func waitClosed(t *testing.T, what string, c <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-c:
+	case <-time.After(30 * time.Second):
+		t.Fatalf("%s: not within 30 s", what)
+	}
+}
+
+// viaListener is the forward listener's answer to what Caddy sends it for
+// a GET of uri on host, from tableIP.
+func viaListener(e *env, host, uri string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest("GET", uri, nil)
+	req.Host = host
+	req.Header.Set("X-Forwarded-For", tableIP)
+	rec := httptest.NewRecorder()
+	e.api.ForwardHandler().ServeHTTP(rec, req)
+	return rec
+}
+
+// viewsCheck is a check that fails t unless the site counted a view (its
+// stats.json is there) and recorded a page view since, both as want says.
+func viewsCheck(t *testing.T, e *env, site *store.Site, since time.Time) func(what string, want bool) {
+	stats := filepath.Join(site.Dir(), "stats.json")
+	return func(what string, want bool) {
+		t.Helper()
+		_, err := os.Stat(stats)
+		if got := err == nil; got != want {
+			t.Errorf("%s: a view counted = %v (%v), want %v", what, got, err, want)
+		}
+		recs := analyticsRecords(t, e, site, since)
+		if got := len(recs) > 0; got != want {
+			t.Errorf("%s: page views recorded %+v, want any %v", what, recs, want)
+		}
+	}
+}
+
+// reportToken is the report form's token: the second it was made, and its
+// MAC.
+var reportToken = regexp.MustCompile(`name="t" value="[0-9]+\.[0-9a-f]+"`)
+
+// anewMasked is a with what an answer makes anew each time masked in its
+// body, so that two answers compare byte for byte: the report form's token,
+// and in a create's answer the new site's view id and edit id (wherever
+// they appear, in its URLs too), its edit password and its two times. The
+// body is never decoded and encoded again: only those bytes are replaced,
+// and everything around them stays as the answer wrote it. Any other answer
+// is a as it is.
+func anewMasked(a rowAnswer) rowAnswer {
+	a.body = reportToken.ReplaceAllString(a.body, `name="t" value="(new)"`)
+	var site struct {
+		ID           string          `json:"id"`
+		EditURL      string          `json:"edit_url"`
+		EditPassword json.RawMessage `json:"edit_password"`
+		CreatedAt    json.RawMessage `json:"created_at"`
+		UpdatedAt    json.RawMessage `json:"updated_at"`
+	}
+	if json.Unmarshal([]byte(a.body), &site) != nil || site.EditPassword == nil {
+		return a
+	}
+	editID := site.EditURL[strings.LastIndex(site.EditURL, "/")+1:]
+	for _, m := range []struct{ old, new string }{
+		// The raw JSON values, quotes and all, of what only these fields hold.
+		{string(site.EditPassword), `"(new edit password)"`},
+		{string(site.CreatedAt), `"(new time)"`},
+		{string(site.UpdatedAt), `"(new time)"`},
+		// The ids, also inside the URLs that name them.
+		{site.ID, "(new view id)"},
+		{editID, "(new edit id)"},
+	} {
+		if m.old != "" && m.old != `""` {
+			a.body = strings.ReplaceAll(a.body, m.old, m.new)
+		}
+	}
+	return a
+}
+
+// A writer whose gate admits a request here handles it as it always did.
+// The gate is asked with the request's own context, which a hold ends with,
+// and done is called once the answer is complete: never while the handler
+// still runs, and also when the handler panics.
+func TestWriterGateHandlesHere(t *testing.T) {
+	e, _, _ := clusterEnv(t)
+	node := newFakeWriterNode(false, true, ext.AdmitHere)
+	e.api.SetCluster(node)
+	type key struct{}
+	req := routeReq("POST", "sitebin.example", "/api/sites", "", nil)
+	req = req.WithContext(context.WithValue(req.Context(), key{}, "the request's"))
+	if w := e.public(t, req); w.Code != http.StatusCreated {
+		t.Fatalf("a create admitted here = %d %s", w.Code, w.Body)
+	}
+	node.settled(t, "a create", 1)
+	if ctx := node.lastCtx(); ctx == nil || ctx.Value(key{}) != "the request's" {
+		t.Errorf("the gate was not asked with the request's context (%v)", ctx)
+	}
+	if calls := node.take(); len(calls) != 0 {
+		t.Errorf("a create admitted here went to the router: %+v", calls)
+	}
+
+	// A handler that blocks until released.
+	node = newFakeWriterNode(false, true, ext.AdmitHere)
+	e.api.SetCluster(node)
+	entered, release, served := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	h := e.api.gatePublic(tableMux(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(entered)
+		<-release
+		w.WriteHeader(http.StatusCreated)
+	}))
+	rec := httptest.NewRecorder()
+	go func() {
+		defer close(served)
+		h.ServeHTTP(rec, routeReq("POST", "sitebin.example", "/api/sites", "", nil))
+	}()
+	waitClosed(t, "the handler", entered)
+	if d := node.dones.Load(); d != 0 {
+		t.Errorf("done was called %d times while the handler still ran", d)
+	}
+	close(release)
+	waitClosed(t, "the answer", served)
+	if rec.Code != http.StatusCreated {
+		t.Errorf("the blocked create = %d", rec.Code)
+	}
+	node.settled(t, "a handler that blocked", 1)
+
+	// A handler that panics, as an aborted answer does.
+	node = newFakeWriterNode(false, true, ext.AdmitHere)
+	e.api.SetCluster(node)
+	h = e.api.gatePublic(tableMux(), http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }))
+	func() {
+		defer func() {
+			if p := recover(); p != http.ErrAbortHandler {
+				t.Errorf("recovered %v, want http.ErrAbortHandler", p)
+			}
+		}()
+		h.ServeHTTP(httptest.NewRecorder(), routeReq("POST", "sitebin.example", "/api/sites", "", nil))
+	}()
+	node.settled(t, "a handler that panicked", 1)
+}
+
+// A writer that handed over forwards what the route table gives the writer
+// to the writer of the epoch, under the URI the visitor sent (a mount Caddy
+// stripped put back), and handles none of it itself. A follower's forward
+// that reached it, with its peer token, goes on the same way, out of
+// rotation too. done is called once each forward is over, also when the
+// forward aborts an answer that began.
+func TestWriterGateForwards(t *testing.T) {
+	e, open, _ := clusterEnv(t)
+	openHost := open.ViewID + "." + e.cfg.ViewDomain
+	node := newFakeWriterNode(false, true, ext.AdmitForward)
+	e.api.SetCluster(node)
+	before := storetest.Take(t, e.st.Root(), storetest.Options{})
+	forwards := func(name, method, host, target, body string, hdr map[string]string, uri string) {
+		t.Helper()
+		in := routeReq(method, host, target, body, map[string]string{"X-Forwarded-For": tableIP})
+		for k, v := range hdr {
+			in.Header.Set(k, v)
+		}
+		isForwarded(t, name, e.public(t, in), node.fakeRouterNode, forwardCall{
+			method: method,
+			fw:     ext.Forwarded{ClientIP: tableIP, Host: host, URI: uri},
+			body:   body,
+		})
+	}
+	forwards("a create", "POST", "sitebin.example", "/api/sites", "name=x", nil, "/api/sites")
+	forwards("the landing page", "GET", "sitebin.example", "/?x=1", "", nil, "/?x=1")
+	forwards("a site's unlock", "POST", openHost, "/_sitebin/unlock", "password=x&redirect=%2F", nil, "/_sitebin/unlock")
+	forwards("a form under a mount", "POST", "m.at", "/_sitebin/forms/k?x=1", "name=a",
+		map[string]string{stripHeader: "/demos/k1", mountHeader: "/demos/k1"}, "/demos/k1/_sitebin/forms/k?x=1")
+	node.inRotation.Store(false)
+	forwards("a follower's forward, out of rotation", "POST", "sitebin.example", "/api/sites", "name=y",
+		map[string]string{ext.PeerTokenHeader: "tok-123"}, "/api/sites")
+	node.settled(t, "the forwards", 5)
+	if diff := storetest.Diff(before, storetest.Take(t, e.st.Root(), storetest.Options{})); len(diff) != 0 {
+		t.Errorf("a writer that handed over changed the data dir:\n%s", strings.Join(diff, "\n"))
+	}
+
+	// The handler the gate wraps never runs.
+	node = newFakeWriterNode(false, true, ext.AdmitForward)
+	e.api.SetCluster(node)
+	var ran atomic.Bool
+	h := e.api.gatePublic(tableMux(), http.HandlerFunc(func(http.ResponseWriter, *http.Request) { ran.Store(true) }))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, routeReq("POST", "sitebin.example", "/api/sites", "", map[string]string{"X-Forwarded-For": tableIP}))
+	if ran.Load() {
+		t.Error("the handler ran on a writer that handed over")
+	}
+	isForwarded(t, "a create past the handler", rec, node.fakeRouterNode, forwardCall{
+		method: "POST",
+		fw:     ext.Forwarded{ClientIP: tableIP, Host: "sitebin.example", URI: "/api/sites"},
+	})
+	node.settled(t, "a create past the handler", 1)
+
+	// A forward that fails once its answer began aborts the response.
+	e.api.log = slog.New(slog.NewTextHandler(io.Discard, nil))
+	gate := &fakeGate{}
+	gate.admit(ext.AdmitForward)
+	e.api.SetCluster(struct {
+		oddRouter
+		*fakeGate
+	}{oddRouter{fakeNode: newFakeNode(false, true), write: true, err: errors.New("the router broke")}, gate})
+	func() {
+		defer func() {
+			if p := recover(); p != http.ErrAbortHandler {
+				t.Errorf("an aborted forward: recovered %v, want http.ErrAbortHandler", p)
+			}
+		}()
+		e.api.Public().ServeHTTP(httptest.NewRecorder(), routeReq("POST", "sitebin.example", "/api/sites", "", nil))
+	}()
+	gate.settled(t, "an aborted forward", 1)
+}
+
+// The gate's refusal (its hold ran out, the request's context ended, or no
+// handover explains why this node is no longer the writer) is the gate's 503
+// for every route the table gives the writer: nothing is handled, nothing
+// forwarded. An admission the core does not know refuses too: never looser.
+func TestWriterGateRefuses(t *testing.T) {
+	e, open, _ := clusterEnv(t)
+	_, forward := tableRows(e, open)
+	node := newFakeWriterNode(false, true, ext.AdmitRefuse)
+	e.api.SetCluster(node)
+	before := storetest.Take(t, e.st.Root(), storetest.Options{})
+	for _, r := range forward {
+		isUnavailable(t, r.name, e.public(t, r.req()))
+	}
+	node.admit(ext.Admission(99))
+	isUnavailable(t, "an admission the core does not know", e.public(t, routeReq("POST", "sitebin.example", "/api/sites", "", nil)))
+	node.settled(t, "the refusals", len(forward)+1)
+	if calls := node.take(); len(calls) != 0 {
+		t.Errorf("a refusal went to the router: %+v", calls)
+	}
+	if diff := storetest.Diff(before, storetest.Take(t, e.st.Root(), storetest.Options{})); len(diff) != 0 {
+		t.Errorf("a refusing writer changed the data dir:\n%s", strings.Join(diff, "\n"))
+	}
+}
+
+// What the route table calls local is content, and the gate is never asked
+// for it: a writer handing over answers every local row of the route-table
+// test as a single instance does, byte for byte. Nor is the gate asked for
+// authz of a file site (its own address, a custom domain, a path under one,
+// its password gate, a mounted route of the site), tls-check or the
+// healthcheck.
+func TestWriterGateLeavesContentAlone(t *testing.T) {
+	e, open, prot := clusterEnv(t)
+	local, _ := tableRows(e, open)
+	authzs := []func() *http.Request{
+		func() *http.Request { return authzReq(open.ViewID+"."+e.cfg.ViewDomain, "/", "") },
+		func() *http.Request { return authzReq("m.at", "/", "") },
+		func() *http.Request { return authzReq(prot.ViewID+"."+e.cfg.ViewDomain, "/", "") },
+		func() *http.Request { return authzReq("m.at", "/demos/k1/", "") },
+		func() *http.Request { return authzReq("m.at", "/demos/k1/_sitebin/unlock", "") },
+		func() *http.Request { return httptest.NewRequest("GET", "/internal/tls-check?domain=m.at", nil) },
+		func() *http.Request { return httptest.NewRequest("GET", "/internal/health", nil) },
+	}
+	single := answerRows(t, e, local)
+	singleInternal := make([]rowAnswer, len(authzs))
+	for i, r := range authzs {
+		singleInternal[i] = answerOf(e.internal(t, r()))
+	}
+
+	node := newFakeWriterNode(false, true, ext.AdmitRefuse)
+	e.api.SetCluster(node)
+	answersLocally(t, "a writer handing over", e, node.fakeRouterNode, local, single)
+	for i, r := range authzs {
+		req := r()
+		got := answerOf(e.internal(t, req))
+		if req.URL.Path == "/internal/health" {
+			// The node adds its role; the status is the single instance's.
+			if got.code != singleInternal[i].code {
+				t.Errorf("the healthcheck of a writer handing over = %d", got.code)
+			}
+			continue
+		}
+		sameAnswer(t, "a writer handing over: "+req.URL.Path+" "+req.Header.Get("X-Forwarded-Host")+req.Header.Get("X-Forwarded-Uri"), got, singleInternal[i])
+	}
+	if n := node.asked.Load(); n != 0 {
+		t.Errorf("content asked the gate %d times", n)
+	}
+}
+
+// A container site on the writer: authz decides it as before (lock, expiry,
+// address, password) and then asks the gate, before it names the app. A
+// forward names this node's forward listener, as a follower does — only once
+// forwarding is live, else the gate's 503 — with the site's folder and the
+// mount, and counts no view and records no page view; the request Caddy
+// then sends the listener (the writer out of rotation by now) goes to the
+// router whole. A refusal is the gate's 503; here is the app, as before.
+func TestWriterGateAuthzContainer(t *testing.T) {
+	since := time.Now()
+	withContainers(t, &fakeRuntime{})
+	e := newEnv(t, nil)
+	c := e.createSite(t, map[string]string{"mode": "container"}, nil)
+	running(t, e, c.ID, ext.ContainerService{Name: "app", Host: "sb-" + c.ID + "-app", Ports: []int{3000}})
+	if err := e.api.SiteService().SyncContainerEndpoints(c.ID, []string{"app:3000"}); err != nil {
+		t.Fatal(err)
+	}
+	site, err := e.st.ByViewID(c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.AddDomain(site, "example.test/app"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.SetDomainTarget(site, "example.test/app", "app:3000"); err != nil {
+		t.Fatal(err)
+	}
+	on := true
+	if err := e.st.SetQuotaAnalytics(site, &on); err != nil { // accounts are on: the plan must say so
+		t.Fatal(err)
+	}
+	collecting(t, e, site, store.Analytics{})
+	host := c.ID + "." + e.cfg.ViewDomain
+	app := "sb-" + c.ID + "-app:3000"
+	noUpstream := func(what string, w *httptest.ResponseRecorder) {
+		t.Helper()
+		if v, ok := w.Header()[upstreamHeader]; ok {
+			t.Errorf("%s named an upstream: %q", what, v)
+		}
+	}
+	counted := viewsCheck(t, e, site, since)
+
+	node := newFakeWriterNode(false, true, ext.AdmitForward)
+	e.api.SetCluster(node)
+	w := e.internal(t, navReq(host, "/"))
+	isUnavailable(t, "a forward before forwarding is live", w)
+	noUpstream("a forward before forwarding is live", w)
+	e.api.EnableForwarding()
+	w = e.internal(t, navReq(host, "/"))
+	if w.Code != 200 || hdr(w, upstreamHeader) != "127.0.0.1:8081" || hdr(w, siteHeader) != c.ID || hdr(w, mountHeader) != "" {
+		t.Errorf("a forwarded container = %d upstream %q site %q mount %q", w.Code, hdr(w, upstreamHeader), hdr(w, siteHeader), hdr(w, mountHeader))
+	}
+	w = e.internal(t, navReq("example.test", "/app/login"))
+	if w.Code != 200 || hdr(w, upstreamHeader) != ForwardBackend || hdr(w, siteHeader) != c.ID || hdr(w, mountHeader) != "/app" || hdr(w, stripHeader) != "" {
+		t.Errorf("a forwarded container under a path = %d upstream %q site %q mount %q strip %q", w.Code, hdr(w, upstreamHeader), hdr(w, siteHeader), hdr(w, mountHeader), hdr(w, stripHeader))
+	}
+	counted("a forward", false)
+	node.settled(t, "authz's forwards", 3)
+	if calls := node.take(); len(calls) != 0 {
+		t.Errorf("authz called the router: %+v", calls)
+	}
+
+	node.inRotation.Store(false)
+	isForwarded(t, "the forward listener", viaListener(e, "example.test", "/app/login?x=1"), node.fakeRouterNode, forwardCall{
+		method: "GET",
+		fw:     ext.Forwarded{ClientIP: tableIP, Host: "example.test", URI: "/app/login?x=1"},
+	})
+	node.settled(t, "the forward listener", 4)
+	node.inRotation.Store(true)
+
+	node.admit(ext.AdmitRefuse)
+	w = e.internal(t, navReq(host, "/"))
+	isUnavailable(t, "a refused container", w)
+	noUpstream("a refused container", w)
+	counted("a refusal", false)
+	node.settled(t, "a refusal", 5)
+
+	// Here: the app, the view counted and the page view recorded (the
+	// control for the checks above).
+	node.admit(ext.AdmitHere)
+	if w := e.internal(t, navReq(host, "/")); w.Code != 200 || hdr(w, upstreamHeader) != app {
+		t.Errorf("a container admitted here = %d upstream %q, want the app", w.Code, hdr(w, upstreamHeader))
+	}
+	counted("admitted here", true)
+	node.settled(t, "admitted here", 6)
+
+	// A follower whose node has the gate never asks it.
+	follower := newFakeWriterNode(true, true, ext.AdmitRefuse)
+	e.api.SetCluster(follower)
+	if w := e.internal(t, navReq(host, "/")); w.Code != 200 || hdr(w, upstreamHeader) != ForwardBackend {
+		t.Errorf("a container on a follower = %d upstream %q", w.Code, hdr(w, upstreamHeader))
+	}
+	if n := follower.asked.Load(); n != 0 {
+		t.Errorf("a follower asked the gate %d times", n)
+	}
+
+	// The gate runs after the site's own rules: a locked container is 410,
+	// and the gate is not asked.
+	e.api.SetCluster(node)
+	node.admit(ext.AdmitForward)
+	if _, err := e.st.SetLock(site, &store.SiteLock{By: store.LockByAdmin}); err != nil {
+		t.Fatal(err)
+	}
+	if w := e.internal(t, navReq(host, "/")); w.Code != 410 {
+		t.Errorf("a locked container = %d", w.Code)
+	}
+	node.settled(t, "a locked container", 6)
+}
+
+// A path view on the writer asks the gate before it looks the site up. A
+// forward names this node's forward listener, as a follower does — only once
+// forwarding is live, else the gate's 503 — for any id, known or not, with
+// nothing else, counts no view and records no page view; the request Caddy
+// then sends the listener goes to the router whole. A refusal is the gate's
+// 503; here is the site, as before.
+func TestWriterGateAuthzPathView(t *testing.T) {
+	since := time.Now()
+	e, site := collectSite(t)
+	collecting(t, e, site, store.Analytics{})
+	pathView := func(id string) *http.Request {
+		r := navReq("sitebin.example", "/v/"+id+"/about.html")
+		r.Header.Set("X-Sitebin-View", id)
+		return r
+	}
+	counted := viewsCheck(t, e, site, since)
+
+	node := newFakeWriterNode(false, true, ext.AdmitForward)
+	e.api.SetCluster(node)
+	w := e.internal(t, pathView(site.ViewID))
+	isUnavailable(t, "a forward before forwarding is live", w)
+	if v, ok := w.Header()[upstreamHeader]; ok {
+		t.Errorf("a forward before forwarding is live named an upstream: %q", v)
+	}
+	e.api.EnableForwarding()
+	for _, id := range []string{site.ViewID, "abcdefghijklmnopqrstuvwxyz"} {
+		w := e.internal(t, pathView(id))
+		if w.Code != 200 || hdr(w, upstreamHeader) != ForwardBackend {
+			t.Errorf("a forwarded path view of %s = %d upstream %q", id, w.Code, hdr(w, upstreamHeader))
+		}
+		for _, h := range []string{siteHeader, stripHeader, mountHeader, cacheHeader, notFoundHeader, typeHeader} {
+			if v, ok := w.Header()[h]; ok {
+				t.Errorf("a forwarded path view of %s names %s %q", id, h, v)
+			}
+		}
+	}
+	counted("a forward", false)
+	node.settled(t, "authz's forwards", 3)
+	if calls := node.take(); len(calls) != 0 {
+		t.Errorf("authz called the router: %+v", calls)
+	}
+
+	node.inRotation.Store(false)
+	isForwarded(t, "the forward listener", viaListener(e, "sitebin.example", "/v/"+site.ViewID+"/about.html?x=1"), node.fakeRouterNode, forwardCall{
+		method: "GET",
+		fw:     ext.Forwarded{ClientIP: tableIP, Host: "sitebin.example", URI: "/v/" + site.ViewID + "/about.html?x=1"},
+	})
+	node.settled(t, "the forward listener", 4)
+	node.inRotation.Store(true)
+
+	node.admit(ext.AdmitRefuse)
+	w = e.internal(t, pathView(site.ViewID))
+	isUnavailable(t, "a refused path view", w)
+	counted("a refusal", false)
+	node.settled(t, "a refusal", 5)
+
+	// Here: the site, the view counted and the page view recorded (the
+	// control for the checks above).
+	node.admit(ext.AdmitHere)
+	if w := e.internal(t, pathView(site.ViewID)); w.Code != 200 || hdr(w, upstreamHeader) != "" {
+		t.Errorf("a path view admitted here = %d upstream %q", w.Code, hdr(w, upstreamHeader))
+	}
+	counted("admitted here", true)
+	node.settled(t, "admitted here", 6)
+}
+
+// On a writer the forward listener forwards only what its gate says to
+// forward. Admitted here or refused, it is the gate's 503: authz names the
+// listener only for a forward, so Caddy sends nothing there otherwise. A
+// writer without the gate refuses it, in rotation or not, and so
+// does a single instance. Each of those comes right after a writer with a
+// gate: SetCluster drops that gate, so it is never asked again, neither by
+// the listener nor by authz, which serves a path view as a single instance
+// does (out of rotation, the gate's 503).
+func TestForwardHandlerOnAWriterWithoutForward(t *testing.T) {
+	e, open, _ := clusterEnv(t)
+	call := func() *httptest.ResponseRecorder { return viaListener(e, "m.at", "/demos/k1/app?x=1") }
+	for _, c := range []struct {
+		name string
+		a    ext.Admission
+	}{
+		{"admitted here", ext.AdmitHere},
+		{"refused", ext.AdmitRefuse},
+		{"an admission the core does not know", ext.Admission(99)},
+	} {
+		node := newFakeWriterNode(false, true, c.a)
+		e.api.SetCluster(node)
+		isUnavailable(t, "the forward listener, "+c.name, call())
+		node.settled(t, "the forward listener, "+c.name, 1)
+		if calls := node.take(); len(calls) != 0 {
+			t.Errorf("the forward listener, %s, went to the router: %+v", c.name, calls)
+		}
+	}
+	for _, c := range []struct {
+		name   string
+		node   *fakeRouterNode // nil: a single instance
+		serves bool            // out of rotation, authz is the rotation's 503
+	}{
+		{"a single instance", nil, true},
+		{"a writer without the gate, in rotation", newFakeRouterNode(false, true), true},
+		{"a writer without the gate, out of rotation", newFakeRouterNode(false, false), false},
+	} {
+		before := newFakeWriterNode(false, true, ext.AdmitRefuse)
+		e.api.SetCluster(before)
+		if c.node == nil {
+			e.api.SetCluster(nil)
+		} else {
+			e.api.SetCluster(c.node)
+		}
+		isUnavailable(t, "the forward listener of "+c.name, call())
+		pv := authzReq("sitebin.example", "/v/"+open.ViewID+"/", "")
+		pv.Header.Set("X-Sitebin-View", open.ViewID)
+		switch w := e.internal(t, pv); {
+		case !c.serves:
+			isUnavailable(t, "a path view on "+c.name, w)
+		case w.Code != 200 || hdr(w, upstreamHeader) != "":
+			t.Errorf("a path view on %s = %d upstream %q, want the site", c.name, w.Code, hdr(w, upstreamHeader))
+		}
+		if n := before.asked.Load(); n != 0 {
+			t.Errorf("%s asked the gate of the writer before it %d times", c.name, n)
+		}
+		if calls := before.take(); len(calls) != 0 {
+			t.Errorf("%s went to the router of the writer before it: %+v", c.name, calls)
+		}
+		if c.node != nil {
+			if calls := c.node.take(); len(calls) != 0 {
+				t.Errorf("the forward listener of %s went to the router: %+v", c.name, calls)
+			}
+		}
+	}
+}
+
+// A follower never asks the gate, whatever its node offers: every row of the
+// route-table test answers as a follower without the gate does — its own routes as a
+// single instance does, byte for byte, the rest forwarded — and so do a
+// path view's authz, a file site's authz and the forward listener.
+func TestWriterGateFollowerNeverAsks(t *testing.T) {
+	e, open, _ := clusterEnv(t)
+	local, forward := tableRows(e, open)
+	single := answerRows(t, e, local)
+
+	node := newFakeWriterNode(true, true, ext.AdmitRefuse)
+	e.api.SetCluster(node)
+	e.api.EnableForwarding()
+	answersLocally(t, "a follower with a gate", e, node.fakeRouterNode, local, single)
+	forwardsRows(t, "a follower with a gate", e, node.fakeRouterNode, forward)
+
+	pv := authzReq("sitebin.example", "/v/"+open.ViewID+"/", "")
+	pv.Header.Set("X-Sitebin-View", open.ViewID)
+	if w := e.internal(t, pv); w.Code != 200 || hdr(w, upstreamHeader) != ForwardBackend {
+		t.Errorf("a path view on a follower with a gate = %d upstream %q", w.Code, hdr(w, upstreamHeader))
+	}
+	if w := e.internal(t, authzReq(open.ViewID+"."+e.cfg.ViewDomain, "/", "")); w.Code != 200 || hdr(w, upstreamHeader) != "" {
+		t.Errorf("a file site on a follower with a gate = %d upstream %q", w.Code, hdr(w, upstreamHeader))
+	}
+	isForwarded(t, "the forward listener of a follower with a gate", viaListener(e, "sitebin.example", "/v/"+open.ViewID+"/"), node.fakeRouterNode, forwardCall{
+		method: "GET",
+		fw:     ext.Forwarded{ClientIP: tableIP, Host: "sitebin.example", URI: "/v/" + open.ViewID + "/"},
+	})
+	if n := node.asked.Load(); n != 0 {
+		t.Errorf("a follower asked the gate %d times", n)
+	}
+}
+
+// Without the gate nothing is asked, and nothing changes (the community
+// build, a node without the gate): with no node, Public's gate is the handler itself and
+// the forward listener refuses; a writer whose node lacks ClusterWriter's
+// methods answers every row of the route-table test as a single instance
+// does, byte for byte (what each answer makes anew aside), and refuses at
+// its forward listener; a follower's node answers as it always does.
+func TestWriterGateCommunityPath(t *testing.T) {
+	e, open, _ := clusterEnv(t)
+	local, forward := tableRows(e, open)
+	rows := slices.Concat(local, forward)
+	listener := func(what string) {
+		t.Helper()
+		isUnavailable(t, what, viaListener(e, "sitebin.example", "/"))
+	}
+
+	e.api.SetCluster(nil)
+	mux, next := http.NewServeMux(), http.NewServeMux()
+	if h := e.api.gatePublic(mux, next); h != http.Handler(next) {
+		t.Errorf("gatePublic without a node wrapped the handler: %T", h)
+	}
+	listener("the forward listener of a single instance")
+	single := answerRows(t, e, rows)
+
+	writer := newFakeRouterNode(false, true)
+	e.api.SetCluster(writer)
+	for i, got := range answerRows(t, e, rows) {
+		sameAnswer(t, "a writer without the gate: "+rows[i].name, anewMasked(got), anewMasked(single[i]))
+	}
+	if calls := writer.take(); len(calls) != 0 {
+		t.Errorf("a writer without the gate went to the router: %+v", calls)
+	}
+	listener("the forward listener of a writer without the gate")
+
+	follower := newFakeRouterNode(true, true)
+	e.api.SetCluster(follower)
+	answersLocally(t, "a follower without the gate", e, follower, local, single[:len(local)])
+	forwardsRows(t, "a follower without the gate", e, follower, forward)
 }

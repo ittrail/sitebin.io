@@ -38,6 +38,8 @@ func (g *recGuard) Check() error {
 	return nil
 }
 
+func (g *recGuard) Change(fn func() error) error { return fn() }
+
 func (g *recGuard) Rename(o, n string) error {
 	g.renamed = append(g.renamed, [2]string{o, n})
 	return os.Rename(filepath.Join(g.dir, o), filepath.Join(g.dir, n))

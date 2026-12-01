@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -89,6 +90,13 @@ type fakeSites struct {
 	// (RotateEditPasswordIfOwner, SetNameIfOwner, UpdateTagsIfOwner): a
 	// transfer that lands between the handler's check and the write.
 	onGuarded func(id string)
+	// restartMu guards the restart calls: restarts counts RestartContainers,
+	// restartedSites records each RestartContainerSites list, and
+	// restartErr fails both.
+	restartMu      sync.Mutex
+	restarts       int
+	restartedSites [][]string
+	restartErr     error
 }
 
 func (s *fakeSites) Info(id string) (ext.SiteInfo, bool) {
@@ -197,6 +205,31 @@ func (s *fakeSites) SetContainerLimits(id string, l map[string]ext.ContainerLimi
 		}
 	}
 	return fmt.Errorf("%w: %s", ext.ErrSiteGone, id)
+}
+func (s *fakeSites) RestartContainers() (int, error) {
+	s.restartMu.Lock()
+	defer s.restartMu.Unlock()
+	s.restarts++
+	if s.restartErr != nil {
+		return 0, s.restartErr
+	}
+	return len(s.containers), nil
+}
+func (s *fakeSites) RestartContainerSites(ids []string) (int, error) {
+	s.restartMu.Lock()
+	defer s.restartMu.Unlock()
+	s.restartedSites = append(s.restartedSites, slices.Clone(ids))
+	if s.restartErr != nil {
+		return 0, s.restartErr
+	}
+	return len(ids), nil
+}
+
+// restartCalls is what the restart calls were, under their lock.
+func (s *fakeSites) restartCalls() (all int, sites [][]string) {
+	s.restartMu.Lock()
+	defer s.restartMu.Unlock()
+	return s.restarts, slices.Clone(s.restartedSites)
 }
 func (s *fakeSites) ClaimZone(acct, zone string) (ext.ZoneInfo, bool, error) {
 	if s.zones == nil {

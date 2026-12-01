@@ -3,6 +3,7 @@
 package cluster
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -29,18 +31,57 @@ const Usage = `usage: sitebin cluster <command>
   status [--json]             the nodes, their roles, serving switches and last contact
   role                        print writer, follower or none
   serve on|off <node>         switch a node's serving (on the writer)
+  switch <node> [--serve] [--force]   make <node> the writer (on the writer; --serve also switches it on)
+  promote --accept-loss [--confirm <old writer>]
+                                      make this node the writer while the writer is gone (on the target)
+  resume [--yes]                      resume as the writer: a node that waits after a restart, or after a switchover whose outcome is unknown
   remove <node>               remove a node; its certificate is refused from now on (on the writer)
   leave [--force]             leave the cluster (--force: without asking the writer)`
 
+// CommandDeps are what the cluster commands need from the rest of the
+// enterprise edition, which this package does not import. Each field is
+// optional: a nil one means the command goes without what it gives.
+type CommandDeps struct {
+	// DatabaseSites lists the view ids of the enabled container sites in
+	// the data folder dataDir whose projects run a database, reading the
+	// folder only. nil: no list.
+	DatabaseSites func(dataDir string) ([]string, error)
+
+	// selfVersion is the binary's own version, which promote checks against
+	// the writer's; Command sets it.
+	selfVersion string
+}
+
+// cliWaits bound the commands that wait for the running server: switch for
+// its outcome, resume for the server to take it; poll is how often
+// they look.
+type cliWaits struct {
+	switchMax, resumeMax, poll time.Duration
+}
+
+// defaultWaits are the waits of the real command: a switch as long as its
+// request may wait for the watcher, a resume as long as a confirm is resent
+// before its outcome is unknown.
+var defaultWaits = cliWaits{switchMax: requestMaxAge, resumeMax: unknownWait, poll: 200 * time.Millisecond}
+
 // Command is the `sitebin cluster` group. version is the binary's own, reported
-// to the cluster by a joining or leaving node.
+// to the cluster by a joining or leaving node; deps are the provider's
+// helpers.
 //
 // Secrets: only `token` prints a token, and no command prints a key or PEM.
-func Command(version string) ext.Command {
+func Command(version string, deps CommandDeps) ext.Command {
+	return command(version, deps, defaultWaits)
+}
+
+// command is Command with the waits tests shorten.
+func command(version string, deps CommandDeps, waits cliWaits) ext.Command {
+	if deps.selfVersion == "" {
+		deps.selfVersion = version
+	}
 	return ext.Command{
 		Usage: Usage,
 		Run: func(ctx context.Context, env ext.CommandEnv, args []string) error {
-			return dispatch(ctx, version, env, args)
+			return dispatch(ctx, version, deps, waits, env, args)
 		},
 	}
 }
@@ -61,7 +102,26 @@ func parseFlags(name string, args []string, define func(*flag.FlagSet)) ([]strin
 	return fs.Args(), nil
 }
 
-func dispatch(ctx context.Context, version string, env ext.CommandEnv, args []string) error {
+// parseFlagsAnywhere is parseFlags for a command whose flags may also come
+// after its positionals (`switch t --serve`).
+func parseFlagsAnywhere(name string, args []string, define func(*flag.FlagSet)) ([]string, error) {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	define(fs)
+	var pos []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			return nil, usageErr("%s: %v", name, err)
+		}
+		if fs.NArg() == 0 {
+			return pos, nil
+		}
+		pos = append(pos, fs.Arg(0))
+		args = fs.Args()[1:]
+	}
+}
+
+func dispatch(ctx context.Context, version string, deps CommandDeps, waits cliWaits, env ext.CommandEnv, args []string) error {
 	if len(args) == 0 {
 		return usageErr("no command")
 	}
@@ -111,6 +171,12 @@ func dispatch(ctx context.Context, version string, env ext.CommandEnv, args []st
 		return nil
 	case "serve":
 		return cliServe(env.DataDir, out, rest)
+	case "switch":
+		return cliSwitch(ctx, env.DataDir, waits, out, rest)
+	case "promote":
+		return cliPromote(env.DataDir, deps, env, out, rest)
+	case "resume":
+		return cliResume(ctx, env.DataDir, waits, env, out, rest)
 	case "remove":
 		if len(rest) != 1 {
 			return usageErr("remove takes one node")
@@ -235,20 +301,7 @@ func cliServe(dataDir string, out io.Writer, args []string) error {
 	if err != nil {
 		return mapNoCluster(err)
 	}
-	var target NodeEntry
-	next, err := NewStateStore(dataDir).Update(id.NodeID, func(s *State) error {
-		e, ok := s.Find(args[1])
-		if !ok {
-			return ErrUnknownNode
-		}
-		target = e
-		for i := range s.Nodes {
-			if s.Nodes[i].ID == e.ID {
-				s.Nodes[i].Serving = on
-			}
-		}
-		return nil
-	})
+	next, target, err := SetServing(dataDir, id.NodeID, args[1], on)
 	if errors.Is(err, ErrNotWriter) {
 		if st, cerr := NewStateStore(dataDir).Current(); cerr == nil {
 			if w, ok := st.Node(st.Writer); ok {
@@ -271,6 +324,33 @@ func cliServe(dataDir string, out io.Writer, args []string) error {
 	}
 	fmt.Fprintln(out, "warning: no node of this cluster has its serving switch on")
 	return nil
+}
+
+// SetServing switches the serving of the member nameOrID (a name or an id)
+// on or off, on the node self of the folder dataDir: the state's Update,
+// shared by the CLI's serve and the console. It refuses as Update does: on a
+// follower (ErrNotWriter), during a switchover (ErrHandover), and for a
+// member the state does not list (ErrUnknownNode). It answers the new state
+// and the member as it stands in it.
+func SetServing(dataDir, self, nameOrID string, on bool) (State, NodeEntry, error) {
+	var target NodeEntry
+	next, err := NewStateStore(dataDir).Update(self, func(s *State) error {
+		e, ok := s.Find(nameOrID)
+		if !ok {
+			return ErrUnknownNode
+		}
+		for i := range s.Nodes {
+			if s.Nodes[i].ID == e.ID {
+				s.Nodes[i].Serving = on
+				target = s.Nodes[i]
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return State{}, NodeEntry{}, err
+	}
+	return next, target, nil
 }
 
 func cliLeave(ctx context.Context, version, dataDir string, out io.Writer, args []string) error {
@@ -319,42 +399,147 @@ func cliStatus(dataDir string, out io.Writer, args []string) error {
 		fmt.Fprintf(out, "%s\n", b)
 		return nil
 	}
-	now := time.Now()
-	selfName := ""
+	return printStatus(out, rep, time.Now())
+}
+
+// printStatus writes rep as the status table at now: a row per member, the
+// reasons of every node that is not promotable, the switchover, the wait
+// and the set-asides. Text a peer reported goes through oneLine.
+func printStatus(out io.Writer, rep StatusReport, now time.Time) error {
+	names := map[string]string{}
 	for _, n := range rep.Nodes {
-		if n.ID == rep.Self {
-			selfName = n.Name
+		names[n.ID] = n.Name
+	}
+	nameOf := func(id string) string {
+		if n, ok := names[id]; ok {
+			return n
 		}
+		return id
+	}
+	role := rep.Role
+	if rep.Pending {
+		role = "pending"
 	}
 	fmt.Fprintf(out, "cluster %s  epoch %d  revision %d\n", rep.ClusterID, rep.Epoch, rep.Revision)
-	fmt.Fprintf(out, "this node: %s (%s)\n\n", selfName, rep.Role)
+	fmt.Fprintf(out, "this node: %s (%s)\n\n", nameOf(rep.Self), role)
+	// currency is what a node last said of itself: this node's last round,
+	// or a member's last report.
+	currency := func(n NodeStatus) *Currency {
+		if n.ID == rep.Self {
+			return rep.SelfCurrency
+		}
+		return n.Contact.Currency
+	}
 	tw := tabwriter.NewWriter(out, 0, 8, 2, ' ', 0)
-	fmt.Fprintln(tw, "NAME\tROLE\tSERVING\tADDRESS\tVERSION\tCONTACT")
+	fmt.Fprintln(tw, "NAME\tROLE\tEPOCH\tSERVING\tROTATION\tBEHIND\tPROMOTABLE\tCONFIG\tVERSION\tCONTACT")
 	for _, n := range rep.Nodes {
-		contact := "this node"
-		if n.ID != rep.Self {
+		role, epoch, contact, version := n.Role, "-", "this node", n.Version
+		if n.ID == rep.Self {
+			epoch = strconv.FormatUint(rep.Epoch, 10)
+			if rep.Pending {
+				role = "pending"
+			}
+		} else {
+			if n.Contact.Epoch > 0 {
+				epoch = strconv.FormatUint(n.Contact.Epoch, 10)
+			}
+			if n.Contact.Version != "" {
+				version = n.Contact.Version
+			}
 			contact = contactText(n.Contact, now)
 		}
 		serving := "off"
 		if n.Serving {
 			serving = "on"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", n.Name, n.Role, serving, dash(n.Address), dash(n.Version), contact)
+		rotation, behind, promotable := "-", "-", "-"
+		if c := currency(n); c != nil {
+			rotation = "out"
+			if c.InRotation {
+				rotation = "in"
+			}
+			if c.Role != RoleWriter.String() {
+				behind = strconv.Itoa(c.Behind)
+				if c.Lag > 0 {
+					behind += " (" + shortDuration(c.Lag.Round(time.Second)) + ")"
+				}
+				promotable = "no"
+				if c.Promotable {
+					promotable = "yes"
+				}
+			}
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", n.Name, role, epoch, serving, rotation, behind, promotable,
+			configText(n), dash(oneLine(version)), contact)
 	}
 	if err := tw.Flush(); err != nil {
 		return err
 	}
-	if rep.PeersUpdatedAt.IsZero() || now.Sub(rep.PeersUpdatedAt) > PeersStaleAfter {
-		from := "never"
-		if !rep.PeersUpdatedAt.IsZero() {
-			from = rep.PeersUpdatedAt.UTC().Format(time.RFC3339)
+	for _, n := range rep.Nodes {
+		c := currency(n)
+		if c == nil || c.Role == RoleWriter.String() || c.Promotable {
+			continue
 		}
-		fmt.Fprintf(out, "\ncontact data is from %s: the sitebin server on this node is not running or not polling\n", from)
+		fmt.Fprintf(out, "\n%s is not promotable:\n", n.Name)
+		for _, r := range c.Reasons {
+			fmt.Fprintf(out, "  %s\n", oneLine(r))
+		}
+	}
+	if h := rep.Handover; h != nil {
+		if h.ID == "" {
+			fmt.Fprintf(out, "\n%s\n", oneLine(h.Message))
+		} else {
+			fmt.Fprintf(out, "\nswitchover to %s, started %s: step %s at %d.%d\n", nameOf(h.Target), stampOrNever(h.Started), h.Step, h.Epoch, h.Seq)
+			if h.Message != "" {
+				fmt.Fprintf(out, "  %s\n", oneLine(h.Message))
+			}
+		}
+	}
+	if rep.Pending {
+		fmt.Fprintf(out, "\npending since %s: this node waits to resume as the writer; run sitebin cluster resume once you are sure no other node was promoted\n",
+			stampOrNever(rep.PendingSince))
+	}
+	type aside struct {
+		node string
+		s    SetAsideSummary
+	}
+	var asides []aside
+	for _, s := range rep.SetAside {
+		asides = append(asides, aside{nameOf(rep.Self), s})
+	}
+	for _, n := range rep.Nodes {
+		if n.ID != rep.Self {
+			for _, s := range n.Contact.SetAside {
+				asides = append(asides, aside{n.Name, s})
+			}
+		}
+	}
+	if len(asides) > 0 {
+		fmt.Fprintf(out, "\nset aside (kept %d days):\n", int(divergedKeep/(24*time.Hour)))
+		for _, a := range asides {
+			fmt.Fprintf(out, "  %s: %s/%s: epoch %d after %d, %d units, %s\n", a.node, DivergedDir, oneLine(a.s.Dir),
+				a.s.Epoch, a.s.AfterSeq, a.s.Units, stampOrNever(a.s.At))
+		}
+	}
+	if rep.PeersUpdatedAt.IsZero() || now.Sub(rep.PeersUpdatedAt) > PeersStaleAfter {
+		fmt.Fprintf(out, "\ncontact data is from %s: the sitebin server on this node is not running or not polling\n", stampOrNever(rep.PeersUpdatedAt))
 	}
 	if rep.ListenError != "" {
 		fmt.Fprintf(out, "\ncluster listener not open: %s\n", rep.ListenError)
 	}
 	return nil
+}
+
+// configText is the CONFIG column: same, the groups in which the node
+// differs from the writer, or unknown.
+func configText(n NodeStatus) string {
+	switch {
+	case n.Role == "writer" || n.ConfigKnown && len(n.ConfigDiffers) == 0:
+		return "same"
+	case !n.ConfigKnown:
+		return "unknown"
+	}
+	return strings.Join(n.ConfigDiffers, ",")
 }
 
 func dash(s string) string {
@@ -416,4 +601,31 @@ func mapNoCluster(err error) error {
 		return ErrNoCluster
 	}
 	return err
+}
+
+// readLine reads one line from r; "" for none.
+func readLine(r io.Reader) string {
+	if r == nil {
+		return ""
+	}
+	s, _ := bufio.NewReader(r).ReadString('\n')
+	return strings.TrimRight(s, "\r\n")
+}
+
+// stampOrNever writes t as RFC 3339, or "never".
+func stampOrNever(t time.Time) string {
+	if t.IsZero() {
+		return "never"
+	}
+	return t.UTC().Format(time.RFC3339)
+}
+
+// peersFresh reports whether peers.json was written within PeersStaleAfter
+// of now: the server on the node runs and polls.
+func peersFresh(dataDir string, now time.Time) (bool, error) {
+	p, err := LoadPeers(dataDir)
+	if err != nil {
+		return false, err
+	}
+	return !p.UpdatedAt.IsZero() && now.Sub(p.UpdatedAt) <= PeersStaleAfter, nil
 }

@@ -130,22 +130,27 @@ func TestPurgeSymlinks(t *testing.T) {
 }
 
 func TestPrepareVolume(t *testing.T) {
-	s := newTestStore(t)
+	s, r := observed(t)
 	site, _, _ := s.Create()
+	r.take()
 
 	rel, err := s.PrepareVolume(site, "db")
 	if err != nil {
 		t.Fatalf("PrepareVolume: %v", err)
 	}
+	sameSet(t, "a new volume folder", r.take(), want(SiteUnit(site.ViewID)))
 	if want := "sites/" + site.ViewID + "/files/db"; rel != want {
 		t.Errorf("rel = %q, want %q", rel, want)
 	}
 	if fi, err := os.Stat(filepath.Join(site.FilesDir(), "db")); err != nil || !fi.IsDir() {
 		t.Error("folder was not created")
 	}
-	// idempotent
+	// idempotent, and nothing changed: nothing marked
 	if _, err := s.PrepareVolume(site, "db"); err != nil {
 		t.Errorf("second PrepareVolume: %v", err)
+	}
+	if got := r.take(); len(got) != 0 {
+		t.Errorf("an existing volume folder marked %v", got)
 	}
 	for _, bad := range []string{"", ".", "..", "a/b", ".hidden", "_raw", "_sitebin", "..\\x", "meta.json"} {
 		if _, err := s.PrepareVolume(site, bad); !errors.Is(err, ErrBadPath) {

@@ -220,6 +220,13 @@ func (p *provider) registerWithStack() {
 	body := p.stackDeclaration(reg.AppID)
 
 	go func() {
+		// Only the writer of the current epoch speaks for a cluster: a node
+		// that is not (or hands over) leaves the declaration to the writer,
+		// which makes it on its own start.
+		if !p.writer() {
+			slog.Info("stack self-registration skipped: this node is not the cluster's writer", "app", reg.AppID)
+			return
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		if err := postRegistration(ctx, reg, body); err != nil {

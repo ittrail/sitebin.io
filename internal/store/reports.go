@@ -76,36 +76,40 @@ func (s *Store) reportsDir() string { return filepath.Join(s.root, "reports") }
 // memory after that, so a flood of reports costs one file each, not one
 // directory listing each.
 func (s *Store) AddReport(r Report) error {
-	if err := s.writable(); err != nil {
+	o, err := s.begin()
+	if err != nil {
 		return err
 	}
-	defer s.MarkChanged(UnitReports, true)
-	if err := os.MkdirAll(s.reportsDir(), 0o755); err != nil {
-		return err
-	}
+	defer o.done()
 	if r.Time.IsZero() {
 		r.Time = time.Now().UTC()
 	}
-	s.reportsMu.Lock()
-	defer s.reportsMu.Unlock()
-	if s.reportsN < 0 {
-		s.reportsN = s.countReports()
-	}
-	if s.reportsN >= MaxReports {
-		// evict in a batch, so the listing is not repeated for every report
-		// once the cap is reached
-		s.evictReports(MaxReports - MaxReports/100)
-		s.reportsN = s.countReports()
-	}
-	s.reportsN++
-	var buf [6]byte
-	rand.Read(buf[:])
-	name := fmt.Sprintf("%d-%s.json", r.Time.UnixNano(), hex.EncodeToString(buf[:]))
 	b, err := json.MarshalIndent(r, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(s.reportsDir(), name), b, 0o644)
+	return o.change(func() error {
+		defer o.mark(UnitReports, true)
+		if err := os.MkdirAll(s.reportsDir(), 0o755); err != nil {
+			return err
+		}
+		s.reportsMu.Lock()
+		defer s.reportsMu.Unlock()
+		if s.reportsN < 0 {
+			s.reportsN = s.countReports()
+		}
+		if s.reportsN >= MaxReports {
+			// evict in a batch, so the listing is not repeated for every
+			// report once the cap is reached
+			s.evictReports(MaxReports - MaxReports/100)
+			s.reportsN = s.countReports()
+		}
+		s.reportsN++
+		var buf [6]byte
+		rand.Read(buf[:])
+		name := fmt.Sprintf("%d-%s.json", r.Time.UnixNano(), hex.EncodeToString(buf[:]))
+		return os.WriteFile(filepath.Join(s.reportsDir(), name), b, 0o644)
+	})
 }
 
 // countReports lists the directory once.
@@ -159,9 +163,11 @@ func (s *Store) evictReports(keep int) {
 // PurgeReports deletes reports filed before the given time and returns how
 // many went.
 func (s *Store) PurgeReports(before time.Time) (int, error) {
-	if err := s.writable(); err != nil {
+	o, err := s.begin()
+	if err != nil {
 		return 0, err
 	}
+	defer o.done()
 	entries, err := os.ReadDir(s.reportsDir())
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -170,23 +176,29 @@ func (s *Store) PurgeReports(before time.Time) (int, error) {
 		return 0, err
 	}
 	n := 0
-	tried := false
-	// The sweep calls this every round: mark only when it touched a file.
-	defer func() {
-		if tried {
-			s.MarkChanged(UnitReports, true)
-		}
-	}()
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
-		}
-		if t, ok := reportTime(e.Name()); ok && t.Before(before) {
-			tried = true
-			if os.Remove(filepath.Join(s.reportsDir(), e.Name())) == nil {
-				n++
+	err = o.changeIf(func() (bool, error) {
+		tried := false
+		// The sweep calls this every round: mark only when it touched a file.
+		defer func() {
+			if tried {
+				o.mark(UnitReports, true)
+			}
+		}()
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			if t, ok := reportTime(e.Name()); ok && t.Before(before) {
+				tried = true
+				if os.Remove(filepath.Join(s.reportsDir(), e.Name())) == nil {
+					n++
+				}
 			}
 		}
+		return tried, nil
+	})
+	if err != nil {
+		return 0, err
 	}
 	s.reportsMu.Lock()
 	s.reportsN = -1 // recount on the next write

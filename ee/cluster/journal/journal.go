@@ -132,9 +132,14 @@ type Journal struct {
 	o     Options
 	log   *slog.Logger
 
-	mu      sync.Mutex // pending and closed; never held across I/O
+	mu      sync.Mutex // pending, closed and sealed; never held across I/O
 	pending map[string]*pend
 	closed  bool
+	// sealed: a switchover froze the writer (Seal), so Marks are dropped
+	// and a flush writes every pending mark. sealLogged holds the units a
+	// dropped mark was logged for since the seal, at most maxSealLogged.
+	sealed     bool
+	sealLogged map[string]bool
 	// For the stall check: when the oldest unflushed fast mark was made,
 	// when the oldest in-flight (taken, not yet durable) mark became due, and
 	// the first slow mark still pending.
@@ -330,6 +335,20 @@ func (j *Journal) Mark(unit string, fast bool) {
 		j.mu.Unlock()
 		return
 	}
+	if j.sealed {
+		first := !j.sealLogged[unit] && len(j.sealLogged) < maxSealLogged
+		if first {
+			if j.sealLogged == nil {
+				j.sealLogged = map[string]bool{}
+			}
+			j.sealLogged[unit] = true
+		}
+		j.mu.Unlock()
+		if first {
+			j.log.Debug("journal: a mark after the switchover's seal is dropped", "unit", unit)
+		}
+		return
+	}
 	p := j.pending[unit]
 	if p == nil {
 		p = &pend{}
@@ -346,6 +365,28 @@ func (j *Journal) Mark(unit string, fast bool) {
 			j.minSlow = now
 		}
 	}
+	j.mu.Unlock()
+}
+
+// maxSealLogged bounds the units a sealed journal logs a dropped mark for.
+const maxSealLogged = 4096
+
+// Seal is a switchover's freeze: from now on Marks are dropped,
+// with one Debug line per unit, and every flush writes every pending mark,
+// slow ones inside their window too. So the head a Flush after Seal leaves
+// covers every mark made before Seal, and nothing is written past it, Close
+// included, until Unseal. The stores refuse writes before the seal, so a
+// mark it drops is a change nothing replicates; reconciliation finds it.
+func (j *Journal) Seal() {
+	j.mu.Lock()
+	j.sealed, j.sealLogged = true, nil
+	j.mu.Unlock()
+}
+
+// Unseal undoes Seal (an aborted switchover): Marks are recorded again.
+func (j *Journal) Unseal() {
+	j.mu.Lock()
+	j.sealed, j.sealLogged = false, nil
 	j.mu.Unlock()
 }
 
@@ -376,8 +417,8 @@ func (j *Journal) stalled() bool {
 }
 
 // Flush writes the marks that are due (fast ones, and slow ones whose window
-// has passed), fsyncs, makes them visible and applies retention. Close writes
-// every pending mark.
+// has passed; every one once sealed), fsyncs, makes them visible and applies
+// retention. Close writes every pending mark.
 func (j *Journal) Flush() error {
 	j.flushMu.Lock()
 	defer j.flushMu.Unlock()
@@ -409,12 +450,13 @@ func (j *Journal) loop() {
 	}
 }
 
-// flushLocked runs with flushMu held.
+// flushLocked runs with flushMu held. A sealed journal flushes all.
 func (j *Journal) flushLocked(all bool) error {
 	now := j.o.Now()
 	var taken []string
 	var remSlow time.Time
 	j.mu.Lock()
+	all = all || j.sealed
 	for u, p := range j.pending {
 		dueSlow := !p.slow.IsZero() && now.Sub(p.slow) >= j.o.CoalesceSlow
 		if all || p.fast || dueSlow {

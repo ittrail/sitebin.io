@@ -72,7 +72,8 @@ var (
 // (hits.go), the writer's, which answer 503 NOT_READY until AttachHits;
 // and Caddy's storage: on the writer, the certstore Writer over its
 // caddy/ folder, journalled, whose cluster route answers the followers'
-// relays; on a follower, a cluster route that answers 409 NOT_WRITER.
+// relays; on a follower, a cluster route that answers 409 NOT_WRITER; and
+// the handover routes of a switchover's target, on either role.
 func (n *Node) prepareServing() error {
 	if n.intake != nil {
 		return errors.New("cluster: serving is already prepared")
@@ -87,7 +88,9 @@ func (n *Node) prepareServing() error {
 			Mark:   n.markCaddyKey,
 			Now:    n.o.Now,
 			Logger: n.o.Logger,
-			Fence:  n.writerNow, // asked again under the Writer's lock
+			// Asked again under the Writer's lock; false
+			// from a switchover's holding on.
+			Fence: n.Writer,
 		})
 		if err != nil {
 			return fmt.Errorf("cluster: Caddy's storage: %w", err)
@@ -106,13 +109,18 @@ func (n *Node) prepareServing() error {
 		Dial:   dial,
 		Port:   uint16(port),
 		Token:  n.peerToken,
-		Writer: n.writerNow,
+		Writer: n.intakeTakes,
 		Logger: n.o.Logger,
 	})
 	n.Handle(forward.Path, http.HandlerFunc(n.serveForward))
 	n.Handle("POST "+HitsPath, http.HandlerFunc(n.serveHits))
 	n.Handle("GET "+SaltPath, http.HandlerFunc(n.serveSalt))
 	n.Handle(certstore.ClusterPrefix+"/", n.clusterStorage())
+	// A switchover's target side (handover_target.go), on either role: a
+	// writer refuses the prepare, and answers a resent confirm once it is
+	// the writer the confirm made it.
+	n.Handle("POST "+HandoverPath, http.HandlerFunc(n.serveHandover))
+	n.Handle("POST "+HandoverConfirmPath, http.HandlerFunc(n.serveHandoverConfirm))
 	n.storage.Store(&storageSide{n.localStorage()})
 	return nil
 }
@@ -172,16 +180,27 @@ func (n *Node) clusterStorage() http.Handler {
 }
 
 // writerOnly hands a request to h only while this node is the writer of the
-// moment (writerNow), and to refuse otherwise: a writer the cluster state
-// no longer names stops storing before its node ends.
+// moment and takes writes (Writer), and refuses otherwise: a writer the
+// cluster state no longer names stops storing before its node ends (refuse),
+// and one that hands over answers 503 NOT_READY, which the relay retries.
 func (n *Node) writerOnly(h http.Handler, refuse http.HandlerFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !n.writerNow() {
+		switch {
+		case !n.writerNow():
 			refuse(w, r)
-			return
+		case !n.Writer():
+			writeError(w, http.StatusServiceUnavailable, codeNotReady, "a switchover is running on this node")
+		default:
+			h.ServeHTTP(w, r)
 		}
-		h.ServeHTTP(w, r)
 	})
+}
+
+// intakeTakes is the Intake's writer test: the writer of the moment, and a
+// writer whose switchover reached ready, which relays to the new writer what
+// followers still send it until it ends. Never a follower.
+func (n *Node) intakeTakes() bool {
+	return !n.follower && (n.writerNow() || n.sw.reachedReady.Load())
 }
 
 // AttachForward lets the intake hand forwards to this node's own Caddy on

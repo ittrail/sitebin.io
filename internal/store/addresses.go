@@ -65,11 +65,13 @@ func (s *Store) ByAddress(label string) (*Site, error) {
 // app under it. A domain with no target yet gets the main endpoint. The
 // runtime calls this after every compose file that parses.
 func (s *Store) SyncAddresses(site *Site, endpoints []string) error {
-	if err := s.writable(); err != nil {
+	o, err := s.begin()
+	if err != nil {
 		return err
 	}
+	defer o.done()
 	var dropped []string
-	err := s.Update(site, func(m *Meta) error {
+	err = s.Update(site, func(m *Meta) error {
 		dropped = nil
 		if m.Mode != ModeContainer {
 			return nil // left the mode while the file was being read
@@ -129,7 +131,7 @@ func (s *Store) SyncAddresses(site *Site, endpoints []string) error {
 		return err
 	}
 	for _, l := range dropped {
-		s.unlink(addressIndex + "/" + l)
+		o.unlink(addressIndex + "/" + l)
 	}
 	// Every random label is indexed: the new ones, and any a crash lost.
 	for _, a := range site.Meta.Addresses {
@@ -140,7 +142,7 @@ func (s *Store) SyncAddresses(site *Site, endpoints []string) error {
 		if linkExists(link) {
 			continue
 		}
-		if err := s.link(addressIndex+"/"+a.Label, site.ViewID); err != nil {
+		if err := o.link(addressIndex+"/"+a.Label, site.ViewID); err != nil {
 			return fmt.Errorf("index address: %w", err)
 		}
 	}
@@ -168,11 +170,13 @@ func (s *Store) freeLabel(taken []Address) (string, error) {
 // ClearAddresses forgets a site's generated addresses and domain targets, for
 // a site leaving container mode: its domains stay, and serve its files.
 func (s *Store) ClearAddresses(site *Site) error {
-	if err := s.writable(); err != nil {
+	o, err := s.begin()
+	if err != nil {
 		return err
 	}
+	defer o.done()
 	var old Meta
-	err := s.Update(site, func(m *Meta) error {
+	err = s.Update(site, func(m *Meta) error {
 		old = *m
 		m.Addresses = nil
 		m.DomainTargets = nil
@@ -181,15 +185,15 @@ func (s *Store) ClearAddresses(site *Site) error {
 	if err != nil {
 		return err
 	}
-	s.unlinkAddresses(old)
+	o.unlinkAddresses(old)
 	return nil
 }
 
 // unlinkAddresses removes the index entries of m's random labels.
-func (s *Store) unlinkAddresses(m Meta) {
+func (o *op) unlinkAddresses(m Meta) {
 	for _, a := range m.Addresses {
 		if a.Label != m.ID && a.Label != "" {
-			s.unlink(addressIndex + "/" + a.Label)
+			o.unlink(addressIndex + "/" + a.Label)
 		}
 	}
 }
@@ -197,9 +201,11 @@ func (s *Store) unlinkAddresses(m Meta) {
 // SetDomainTarget points a custom domain of a container site — attached or
 // still pending — at one of the HTTP ports its compose file declares.
 func (s *Store) SetDomainTarget(site *Site, domain, endpoint string) error {
-	if err := s.writable(); err != nil {
+	o, err := s.begin()
+	if err != nil {
 		return err
 	}
+	defer o.done()
 	d, err := normalizeAddress(domain)
 	if err != nil {
 		return fmt.Errorf("%w: %q is not a custom domain of this site", ErrNotFound, domain)
@@ -225,9 +231,11 @@ func (s *Store) SetDomainTarget(site *Site, domain, endpoint string) error {
 // DefaultDomainTarget gives a container site's custom domain the main
 // endpoint when it has no target yet; a domain that has one keeps it.
 func (s *Store) DefaultDomainTarget(site *Site, domain string) error {
-	if err := s.writable(); err != nil {
+	o, err := s.begin()
+	if err != nil {
 		return err
 	}
+	defer o.done()
 	d, err := normalizeAddress(domain)
 	if err != nil {
 		return nil
@@ -253,9 +261,11 @@ func (s *Store) DefaultDomainTarget(site *Site, domain string) error {
 // ViewOff — refused while no custom domain serves that endpoint — or
 // ViewRedirect to an attached custom domain that serves, with code (0: 301).
 func (s *Store) SetAddressRule(site *Site, endpoint, mode, to string, code int) error {
-	if err := s.writable(); err != nil {
+	o, err := s.begin()
+	if err != nil {
 		return err
 	}
+	defer o.done()
 	target, code, err := ruleTarget(mode, to, code)
 	if err != nil {
 		return err

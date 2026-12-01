@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -23,6 +24,8 @@ import (
 	"github.com/ittrail/sitebin.io/ee/cluster/pki"
 	"github.com/ittrail/sitebin.io/ee/cluster/repl"
 	"github.com/ittrail/sitebin.io/ee/cluster/wire"
+	"github.com/ittrail/sitebin.io/internal/ext"
+	"github.com/ittrail/sitebin.io/internal/ids"
 )
 
 // Protocol is the cluster wire protocol version; every response carries it in
@@ -60,6 +63,20 @@ type Options struct {
 	// OnHealthListen is for tests only: called once the health listener
 	// (Config.HealthListen) is bound, before it serves.
 	OnHealthListen func(addr net.Addr)
+	// OnPending runs when a writer's start has waited in its start check
+	// for pendingContainersAfter, and again every minute of the wait
+	// until it returns nil: the provider removes the node's containers
+	// there, and makes sure they start again once the node is the writer.
+	// The wait goes on whatever it returns.
+	OnPending func(ctx context.Context) error
+	// BeforeSetAside runs on a follower's start right before the set-aside
+	// copies what this node wrote as a writer the cluster did not keep,
+	// and only when there is something to copy, which a node
+	// holds only once it was a writer: the provider removes the node's
+	// containers, the unlabelled included, so that no app writes into what
+	// is copied. Its error stops Boot with nothing copied and nothing
+	// removed. Nil does nothing.
+	BeforeSetAside func(ctx context.Context) error
 
 	// For this package's tests only: they adjust the replication options
 	// prepareReplication builds (a writer's stream cap and chunk hook, a
@@ -72,6 +89,42 @@ type Options struct {
 	// healthReturn, for this package's tests only, runs as the health loop
 	// returns: a test holds the loop there to see that Done waits for it.
 	healthReturn func()
+	// fingerprint, for this package's tests only, is the configuration
+	// fingerprint of a node opened without Boot, which computes its own.
+	fingerprint Fingerprint
+
+	// testHold makes a switchover's named steps wait while TestHoldFile
+	// names them (testhold.go). Boot turns it on when
+	// SITEBIN_CLUSTER_TEST_HOLD is set; it is for testing only.
+	testHold bool
+	// For this package's tests only (handover_target.go): handoverMax, when
+	// it answers more than 0, replaces handoverPrepareMax as the bound of a
+	// prepare's catch-up; promote, when set, runs in place of a claimed
+	// confirm's Promote and is handed the real call, to delay it or to
+	// inject a failure; confirmRead runs once a confirm's first state read
+	// found no commit, before it looks at the record; confirmWaits runs when
+	// a confirm starts waiting for another confirm's claim.
+	handoverMax  func() time.Duration
+	promote      func(real func() (State, error)) (State, error)
+	confirmRead  func()
+	confirmWaits func()
+	// For this package's tests only (handover.go, admit.go): testHoldMax
+	// and testDrainLead, when more than 0, replace the switchover's holdMax
+	// and drainLead; testAdmitted runs in AdmitWrite under the switchover's
+	// mutex once a request is to be admitted here, before it is counted: a
+	// test that blocks in it shows that the turn to holding waits for the
+	// count.
+	testHoldMax   time.Duration
+	testDrainLead time.Duration
+	testAdmitted  func()
+	// startChecked, for this package's tests only (returning.go), runs once
+	// a writer start decided to write, before it reads the state again.
+	startChecked func()
+	// testTakePending, for this package's tests only (pending.go), replaces
+	// takeMarker for the removal of a waiting writer's PendingFile when a
+	// resume ends the wait: a test gives it an error takeMarker can answer
+	// but no test folder makes (a folder that cannot be synced).
+	testTakePending func(dataDir string) (took bool, err error)
 }
 
 // maxHeaderBytes is the cluster listener's header limit: a forward carries
@@ -120,6 +173,11 @@ type Node struct {
 	removeOnce sync.Once
 	refusals   int // consecutive rounds the writer refused this node
 	wasWriter  atomic.Bool
+	// run names this Open in peers.json (Peers.Run), and starting is set
+	// while a writer start's check runs (Peers.Starting): the CLI tells
+	// from them that a process that started again is past its start check.
+	run      string
+	starting atomic.Bool
 
 	// cur is the cluster state the hot paths read (InRotation): set at
 	// Open, by every write of this node's StateStore, and from the file
@@ -184,12 +242,172 @@ type Node struct {
 	ended   chan error
 	endOnce sync.Once
 	// roleMu guards the demotion: onDemote, and whether the role changed
-	// and this writer was demoted.
-	roleMu      sync.Mutex
-	onDemote    func()
-	roleChanged bool
-	demoted     bool
+	// and this writer was demoted; and handoverAnswering, the confirms
+	// between their promotion and their answer (handover_target.go), which
+	// checkRole waits for.
+	roleMu            sync.Mutex
+	onDemote          func()
+	roleChanged       bool
+	demoted           bool
+	handoverAnswering int
+
+	// What this node reports about itself in its polls. fp is
+	// its configuration fingerprint, set once before Start (Boot computes
+	// it); uid and gid are the process's, nil where the platform has none.
+	fp       Fingerprint
+	uid, gid *int
+	report   selfReport
+	// formerWriter: this follower was a writer before (FormerWriter). Boot
+	// sets it before Start; it is only read after.
+	formerWriter bool
+
+	// The target's side of a switchover (handover_target.go): one record
+	// per handover W prepared here, by id, tombstones included; whether a
+	// prepare is catching up; and the timer that removes what time ends.
+	handoverMu    sync.Mutex
+	handovers     map[string]*handoverRecord
+	preparing     bool
+	handoverTimer *time.Timer
+
+	// The writer's side of a switchover (handover.go, admit.go): its phase,
+	// the requests the writer gate admitted, and the hooks that pause and
+	// freeze the process.
+	sw switchState
 }
+
+// selfReport is the changing part of this node's report, and what it heard
+// of the writer's configuration.
+type selfReport struct {
+	mu           sync.Mutex
+	imageWarning string
+	setAside     []SetAsideSummary
+	// writerFP is the fingerprint the writer writerFrom answered with.
+	writerFP   Fingerprint
+	writerFrom string
+	// pollBack is when this node last polled each member back at once.
+	pollBack map[string]time.Time
+}
+
+// Fingerprint is this node's configuration fingerprint (fingerprint.go), a
+// copy: Boot computes it once, before the provider's Init unsets anything.
+// A node opened otherwise, as the CLI opens one, has none.
+func (n *Node) Fingerprint() Fingerprint { return maps.Clone(n.fp) }
+
+// WriterFingerprint is the fingerprint the writer the state in memory names
+// answered this node's last poll of it with. ok is false while none is
+// known: no answer yet, an answer without one, or one from a writer the
+// state no longer names. On the writer it is its own.
+func (n *Node) WriterFingerprint() (Fingerprint, bool) { return n.writerFingerprint(n.cur.Load()) }
+
+// writerFingerprint is WriterFingerprint for the writer st names.
+func (n *Node) writerFingerprint(st *State) (Fingerprint, bool) {
+	if st == nil {
+		return nil, false
+	}
+	if st.Writer == n.id.NodeID {
+		return maps.Clone(n.fp), len(n.fp) > 0
+	}
+	n.report.mu.Lock()
+	defer n.report.mu.Unlock()
+	if n.report.writerFrom != st.Writer || len(n.report.writerFP) == 0 {
+		return nil, false
+	}
+	return maps.Clone(n.report.writerFP), true
+}
+
+// noteWriterFingerprint records the fingerprint the writer answered a poll
+// with. One that is not a fingerprint's shape is none.
+func (n *Node) noteWriterFingerprint(writer string, fp Fingerprint) {
+	if !validFingerprint(fp) {
+		fp = nil
+	}
+	n.report.mu.Lock()
+	n.report.writerFP, n.report.writerFrom = maps.Clone(fp), writer
+	n.report.mu.Unlock()
+}
+
+// SetImageWarning sets what the image pre-pull found missing: it is in this
+// node's Currency as a warning, and never costs promotability or rotation.
+// "" clears it.
+func (n *Node) SetImageWarning(msg string) {
+	n.report.mu.Lock()
+	n.report.imageWarning = msg
+	n.report.mu.Unlock()
+}
+
+// StartContainersDue reports whether this writer's start owes the
+// cluster's container projects a restart: StartContainersFile, which
+// Promote writes with the epoch that made this node the writer, is there.
+// A marker that cannot be read is logged and reads as not due; it stays,
+// and the next start asks again.
+func (n *Node) StartContainersDue() bool {
+	ok, err := readMarker(n.dir, StartContainersFile, nil)
+	if err != nil {
+		n.o.Logger.Error("cluster: the container start marker cannot be read; the projects are not started again on this start", "error", err)
+		return false
+	}
+	return ok
+}
+
+// StartContainersDone removes StartContainersFile, under the node lock, once
+// the restart it asked for was made, never before: a start that failed
+// leaves it for the next one. A marker already gone is no error.
+func (n *Node) StartContainersDone() error {
+	return withNodeLock(n.dir, func() error {
+		_, err := takeMarker(n.dir, StartContainersFile)
+		return err
+	})
+}
+
+// MarkStartContainers writes StartContainersFile below dataDir, under the
+// node lock: the next writer start of the node asks every enabled project
+// to start again. OnPending calls it before it removes the node's
+// containers.
+func MarkStartContainers(dataDir string) error {
+	return withNodeLock(dataDir, func() error { return writeMarker(dataDir, StartContainersFile, nil) })
+}
+
+// FormerWriter reports whether this follower was a writer before, so that
+// its start removes the containers it ran then, and those it ran before it
+// was clustered, which carry no node label: its journal held an epoch
+// at Boot, or Boot set something aside. False on a writer, and on a node
+// Boot did not start.
+func (n *Node) FormerWriter() bool { return n.formerWriter }
+
+// imageWarnings is the image warning as Currency.Warnings holds it.
+func (n *Node) imageWarnings() []string {
+	n.report.mu.Lock()
+	defer n.report.mu.Unlock()
+	if n.report.imageWarning == "" {
+		return nil
+	}
+	return []string{n.report.imageWarning}
+}
+
+// SetSetAside sets the set-asides this node reports in its polls. One its
+// peers would refuse (reportableSetAside) is left out, with one WARN line
+// that counts them and never names a folder: it would otherwise cost the
+// node every poll, and the node that holds set-asides is the one that must
+// catch up.
+func (n *Node) SetSetAside(s []SetAsideSummary) {
+	keep := make([]SetAsideSummary, 0, len(s))
+	for _, a := range s {
+		if reportableSetAside(a) {
+			keep = append(keep, a)
+		}
+	}
+	if left := len(s) - len(keep); left > 0 {
+		n.o.Logger.Warn("cluster: set-asides left out of this node's report: a folder name or unit count its peers refuse",
+			"count", left)
+	}
+	n.report.mu.Lock()
+	n.report.setAside = keep
+	n.report.mu.Unlock()
+}
+
+// Ready reports whether this node takes forwards and its Caddy listens:
+// AttachForward ran and EdgeReady was said.
+func (n *Node) Ready() bool { return n.forwardAttached.Load() && n.edgeReady.Load() }
 
 // Open loads the node's identity and CA and checks that the state lists this
 // node with the fingerprint of its certificate.
@@ -264,7 +482,8 @@ func Open(dataDir string, cfg Config, o Options) (*Node, error) {
 	store.self = &selfRef{id: id.NodeID, fingerprint: pki.Fingerprint(id.Cert)}
 	n := &Node{dir: dataDir, cfg: cfg, o: o, id: id, ca: ca, store: store, mux: http.NewServeMux(),
 		done: make(chan struct{}), polled: make(chan struct{}), follower: follower, ended: make(chan error, 1),
-		peerToken: hex.EncodeToString(tok)}
+		peerToken: hex.EncodeToString(tok), fp: maps.Clone(o.fingerprint), run: ids.New()}
+	n.uid, n.gid = processIDs()
 	n.setCur(st)
 	store.onStored = n.setCur
 	n.cli = n.newClient(clientOptions{})
@@ -312,8 +531,15 @@ func (n *Node) tlsConfig() *tls.Config {
 
 // Serve serves the cluster protocol on ln until ctx ends.
 func (n *Node) Serve(ctx context.Context, ln net.Listener) error {
+	return n.serveWith(ctx, ln, n.handler())
+}
+
+// serveWith serves h on ln over the cluster's TLS until ctx ends, and
+// returns once the shutdown drained (at most 5 s; then the connections are
+// closed).
+func (n *Node) serveWith(ctx context.Context, ln net.Listener, h http.Handler) error {
 	srv := &http.Server{
-		Handler:           n.handler(),
+		Handler:           h,
 		TLSConfig:         n.tlsConfig(),
 		ReadHeaderTimeout: 10 * time.Second,
 		// Without it a client that trickles a body holds the connection for
@@ -542,14 +768,22 @@ func (n *Node) SetOnDemote(fn func()) {
 
 // checkRole ends the node once the state in memory gives it another role
 // than the one it opened with. A writer that became a follower runs
-// onDemote first, so nothing writes a replicated unit any more.
+// onDemote first, so nothing writes a replicated unit any more. While a
+// handover's confirm promotes this node and answers, it does nothing: the
+// confirm checks again once it has answered (handover_target.go). The
+// confirm counts itself under roleMu before its promotion, and the count is
+// asked under roleMu after the role was read: a role check that read the
+// promoted state finds the confirm counted. Nor does it act while this
+// node's own switchover is between frozen and ready, or its outcome is
+// unknown: the Offer, and a poll-back that adopted the target's epoch,
+// leave the writer running until done, which checks again, as an abort does.
 func (n *Node) checkRole() {
 	st := n.cur.Load()
 	if isWriter := st != nil && st.Writer == n.id.NodeID; st == nil || isWriter == !n.follower {
 		return // the role it opened with
 	}
 	n.roleMu.Lock()
-	if n.roleChanged {
+	if n.roleChanged || n.handoverAnswering > 0 || n.switchDefersRole() {
 		n.roleMu.Unlock()
 		return
 	}
@@ -564,9 +798,27 @@ func (n *Node) checkRole() {
 	if e, ok := st.Node(st.Writer); ok {
 		name = e.Name
 	}
-	n.o.Logger.Warn("cluster: this node's role changed; it ends to start again", "writer", name, "epoch", st.Epoch)
-	n.end(fmt.Errorf("the cluster's writer is now %s (epoch %d); this node ends to start again in its new role", name, st.Epoch))
+	// The one line a role change logs here; main's exit line adds the
+	// restart policy, and the demotion logs none of its own.
+	if !n.follower {
+		n.o.Logger.Warn("cluster: this node is no longer the writer; it stops writing and ends to start again as a follower", "writer", name, "epoch", st.Epoch)
+	} else {
+		n.o.Logger.Warn("cluster: this node is the writer now; it ends to start again as the writer", "epoch", st.Epoch)
+	}
+	n.end(&roleChange{msg: fmt.Sprintf("the cluster's writer is now %s (epoch %d); this node ends to start again in its new role", name, st.Epoch)})
 }
+
+// ErrRoleChanged is what Ended's error wraps when this node's role changed
+// (checkRole): the run ends on purpose, for the restart policy to start the
+// process again in its new role. It is the core's ext.ErrRoleChanged, so
+// that the core, which never imports this package, tells it apart.
+var ErrRoleChanged = ext.ErrRoleChanged
+
+// roleChange is checkRole's end: its own text, wrapping ErrRoleChanged.
+type roleChange struct{ msg string }
+
+func (e *roleChange) Error() string { return e.msg }
+func (e *roleChange) Unwrap() error { return ErrRoleChanged }
 
 func (n *Node) listenLoop(ctx context.Context, bind func() (net.Listener, error)) {
 	for {
@@ -597,7 +849,14 @@ func (n *Node) listenLoop(ctx context.Context, bind func() (net.Listener, error)
 }
 
 func (n *Node) pollLoop(ctx context.Context) {
+	pruned := n.o.Now() // Boot pruned the set-asides
 	for {
+		if now := n.o.Now(); now.Sub(pruned) >= pruneEvery || now.Before(pruned) {
+			pruned = now
+			if err := pruneDiverged(n.dir, now, n.o.Logger); err != nil {
+				n.o.Logger.Warn("cluster: old set-asides could not all be removed", "error", err)
+			}
+		}
 		if r, err := n.Role(); err == nil {
 			n.wasWriter.Store(r == RoleWriter)
 		}

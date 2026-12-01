@@ -23,15 +23,17 @@ import (
 // 5,000 entries decompressing to 100 MB each cost 5,000 directory walks and
 // 500 GB of zeros, all inside the site lock.
 func (s *Store) ExtractZip(site *Site, r io.ReaderAt, size int64) error {
-	if err := s.writable(); err != nil {
+	o, err := s.begin()
+	if err != nil {
 		return err
 	}
+	defer o.done()
 	maxFiles := s.EffMaxFiles(site)
 	entries, err := zipEntries(r, size, maxFiles)
 	if err != nil {
 		return err
 	}
-	l := s.lockSite(site.ViewID)
+	l := o.lockSite(site.ViewID)
 	l.Lock()
 	defer l.Unlock()
 	if err := s.CheckUnlocked(site); err != nil {
@@ -48,12 +50,12 @@ func (s *Store) ExtractZip(site *Site, r io.ReaderAt, size int64) error {
 		return err
 	}
 	defer root.Close()
-	used, _, err := extractEntries(root, entries, u.Bytes(), u.Files, maxBytes, maxFiles, liveGuard{s: s, site: site})
+	used, _, err := extractEntries(root, entries, u.Bytes(), u.Files, maxBytes, maxFiles, liveGuard{o: &o, s: s, site: site})
 	s.acct.note(site, used) // what is in place, a refused archive's first entries too
 	if err != nil {
 		return refusal(err, account)
 	}
-	return s.renewExpiryLocked(site)
+	return s.renewExpiryLocked(&o, site)
 }
 
 type zipEntry struct {

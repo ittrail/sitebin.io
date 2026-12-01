@@ -317,22 +317,28 @@ func asAPIError(err error, target **apiError) bool {
 // syncViewerLayout reconciles the on-disk layout with the site's mode:
 // viewer sites get their wrapper (re)generated, webserver sites get raw
 // files restored. Persists the effective entry file when it changed.
+//
+// The wrapper and the moved files are written outside the site lock, so the
+// move runs as the store's change of the site (ChangeContent), which marks
+// the site's unit: a cluster follower, or a store turning into one, refuses
+// it with nothing moved.
 func (a *API) syncViewerLayout(site *store.Site) error {
-	// The wrapper and the moved files are written outside the site lock, so
-	// the layout marks the site's unit itself, once it is done.
-	defer a.st.MarkChanged(store.SiteUnit(site.ViewID), true)
 	spaOn := site.Meta.Mode == store.ModeWebserver && site.Meta.SPAFallback
 	// Clear the SPA marker before any viewer move so it isn't swept into _raw.
 	if !spaOn {
 		a.st.RemoveSPAMarker(site)
 	}
 	if site.Meta.Mode != store.ModeViewer {
-		if err := viewer.Remove(site); err != nil {
+		if err := a.st.ChangeContent(site, false, func() error { return viewer.Remove(site) }); err != nil {
 			return err
 		}
 	} else {
-		entry, err := viewer.Apply(site)
-		if err != nil {
+		var entry string
+		if err := a.st.ChangeContent(site, false, func() error {
+			var err error
+			entry, err = viewer.Apply(site)
+			return err
+		}); err != nil {
 			return err
 		}
 		if entry != site.Meta.EntryFile {

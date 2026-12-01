@@ -105,6 +105,10 @@ func (n *Node) newClient(co clientOptions) *Client {
 	}}
 }
 
+// CloseIdleConnections closes the connections the client keeps idle: Boot
+// calls it on a node it drops for another Open of the same folder.
+func (c *Client) CloseIdleConnections() { c.http.CloseIdleConnections() }
+
 // checkListed requires the leaf to be the certificate the state lists for the
 // node that serverName names.
 func (n *Node) checkListed(serverName string, certs []*x509.Certificate) error {

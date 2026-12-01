@@ -101,6 +101,9 @@ func openWriter(t *testing.T, name string, o Options) *testNode {
 	if o.Logger == nil {
 		o.Logger = quietLogger()
 	}
+	if o.fingerprint == nil {
+		o.fingerprint = testFingerprint()
+	}
 	n, err := Open(dir, Config{}, o)
 	if err != nil {
 		t.Fatal(err)
@@ -109,7 +112,9 @@ func openWriter(t *testing.T, name string, o Options) *testNode {
 }
 
 // openFollower lists a member on w, sets its serving switch in its own copy
-// of the state, and opens it without starting it.
+// of the state, and opens it without starting it. Its configuration
+// fingerprint is testFingerprint unless o names one, and it knows the
+// writer's to be its own, as if it had polled the writer once.
 func openFollower(t *testing.T, w *testNode, name string, serving bool, o Options) *Node {
 	t.Helper()
 	dir, id := listMember(t, w, name, "")
@@ -123,10 +128,14 @@ func openFollower(t *testing.T, w *testNode, name string, serving bool, o Option
 	if o.Logger == nil {
 		o.Logger = quietLogger()
 	}
+	if o.fingerprint == nil {
+		o.fingerprint = testFingerprint()
+	}
 	n, err := Open(dir, Config{}, o)
 	if err != nil {
 		t.Fatal(err)
 	}
+	n.noteWriterFingerprint(w.node.Self().NodeID, n.Fingerprint())
 	return n
 }
 

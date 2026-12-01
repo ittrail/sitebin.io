@@ -15,6 +15,7 @@ import (
 	"go/token"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -32,6 +33,7 @@ import (
 	"time"
 
 	"github.com/ittrail/sitebin.io/internal/ext"
+	"github.com/ittrail/sitebin.io/internal/store"
 	"github.com/ittrail/sitebin.io/internal/storetest"
 )
 
@@ -432,15 +434,24 @@ func TestRouteTableClassifiesEveryRoute(t *testing.T) {
 
 // --- a follower's routes ------------------------------------------------------------
 
-// A follower in rotation answers a site's own routes itself, exactly as a
-// single instance does, and hands everything else to the writer: the whole
-// base domain, and a content host's unlock, CSP report and forms. The view
-// apex is its own.
-func TestFollowerRoutesEveryClass(t *testing.T) {
-	e, open, _ := clusterEnv(t)
+// tableIP is the visitor's address in every row of the route-table test.
+const tableIP = "203.0.113.7"
+
+// tableRoute is a row of the route-table test: its name, and a fresh request
+// on each call.
+type tableRoute struct {
+	name string
+	req  func() *http.Request
+}
+
+// tableRows are the rows of the route-table test on clusterEnv's e and its
+// open site, each from tableIP: what a follower answers itself (local) and
+// what it hands to the writer (forward). TestFollowerRoutesEveryClass holds
+// every local pattern of the table to a row; the writer gate's tests
+// (clustergate_test.go) answer the very same rows.
+func tableRows(e *env, open *store.Site) (local, forward []tableRoute) {
 	openHost := open.ViewID + "." + e.cfg.ViewDomain
-	const ip = "203.0.113.7"
-	xff := map[string]string{"X-Forwarded-For": ip}
+	xff := map[string]string{"X-Forwarded-For": tableIP}
 	req := func(method, host, target, body string, hdr map[string]string) func() *http.Request {
 		return func() *http.Request {
 			r := routeReq(method, host, target, body, xff)
@@ -450,11 +461,7 @@ func TestFollowerRoutesEveryClass(t *testing.T) {
 			return r
 		}
 	}
-	type route struct {
-		name string
-		req  func() *http.Request
-	}
-	local := []route{
+	local = []tableRoute{
 		{"an asset", req("GET", openHost, "/_sitebin/assets/static/app.css", "", nil)},
 		{"embed.js", req("GET", openHost, "/_sitebin/embed.js", "", nil)},
 		{"HEAD embed.js", req("HEAD", openHost, "/_sitebin/embed.js", "", nil)},
@@ -483,7 +490,7 @@ func TestFollowerRoutesEveryClass(t *testing.T) {
 		{"the API on the view apex's www", req("GET", "www.sites.example", "/api/sites/"+open.EditID, "", nil)},
 	}
 	edit := open.EditID
-	forward := []route{
+	forward = []tableRoute{
 		{"the landing page", req("GET", "sitebin.example", "/", "", nil)},
 		{"a create", req("POST", "sitebin.example", "/api/sites", "name=x", nil)},
 		{"WebDAV", req("PROPFIND", "sitebin.example", "/dav/"+edit+"/", "", nil)},
@@ -502,8 +509,89 @@ func TestFollowerRoutesEveryClass(t *testing.T) {
 		// pattern: forwarded like any route it does not call local.
 		{"a path the mux would redirect", req("GET", openHost, "/dav", "", nil)},
 	}
+	return local, forward
+}
 
-	// Every local pattern of the table is exercised above.
+// rowAnswer is what a row was answered: the status, every header and the
+// body.
+type rowAnswer struct {
+	code   int
+	header http.Header
+	body   string
+}
+
+func answerOf(w *httptest.ResponseRecorder) rowAnswer {
+	return rowAnswer{code: w.Code, header: w.Header().Clone(), body: w.Body.String()}
+}
+
+// answerRows answers each row on e's public handler.
+func answerRows(t *testing.T, e *env, rows []tableRoute) []rowAnswer {
+	t.Helper()
+	out := make([]rowAnswer, len(rows))
+	for i, r := range rows {
+		out[i] = answerOf(e.public(t, r.req()))
+	}
+	return out
+}
+
+// sameAnswer fails t unless got is want, byte for byte: the status, every
+// header and the body.
+func sameAnswer(t *testing.T, what string, got, want rowAnswer) {
+	t.Helper()
+	if got.code != want.code {
+		t.Errorf("%s = %d, want %d", what, got.code, want.code)
+	}
+	if !maps.EqualFunc(got.header, want.header, slices.Equal[[]string]) {
+		t.Errorf("%s: headers %v, want %v", what, got.header, want.header)
+	}
+	if got.body != want.body {
+		t.Errorf("%s: body %q, want %q", what, got.body, want.body)
+	}
+}
+
+// answersLocally fails t unless each row is answered as want holds, byte for
+// byte, and none reaches the router n.
+func answersLocally(t *testing.T, what string, e *env, n *fakeRouterNode, rows []tableRoute, want []rowAnswer) {
+	t.Helper()
+	for i, r := range rows {
+		sameAnswer(t, what+": "+r.name, answerOf(e.public(t, r.req())), want[i])
+		if calls := n.take(); len(calls) != 0 {
+			t.Errorf("%s: %s went to the router: %+v", what, r.name, calls)
+		}
+	}
+}
+
+// forwardsRows fails t unless each row is the router n's answer, and n was
+// handed exactly the request the row makes, under the URI it sent.
+func forwardsRows(t *testing.T, what string, e *env, n *fakeRouterNode, rows []tableRoute) {
+	t.Helper()
+	for _, r := range rows {
+		in := r.req()
+		body := ""
+		if in.Body != nil {
+			b, _ := io.ReadAll(in.Body)
+			body = string(b)
+			in.Body = io.NopCloser(bytes.NewReader(b))
+		}
+		isForwarded(t, what+": "+r.name, e.public(t, in), n, forwardCall{
+			method: in.Method,
+			fw:     ext.Forwarded{ClientIP: tableIP, Host: in.Host, URI: in.RequestURI},
+			body:   body,
+		})
+	}
+}
+
+// A follower in rotation answers a site's own routes itself, exactly as a
+// single instance does, and hands everything else to the writer: the whole
+// base domain, and a content host's unlock, CSP report and forms. The view
+// apex is its own.
+func TestFollowerRoutesEveryClass(t *testing.T) {
+	e, open, _ := clusterEnv(t)
+	openHost := open.ViewID + "." + e.cfg.ViewDomain
+	xff := map[string]string{"X-Forwarded-For": tableIP}
+	local, forward := tableRows(e, open)
+
+	// Every local pattern of the table is exercised by a row.
 	m := tableMux()
 	covered := map[string]bool{}
 	for _, r := range local {
@@ -517,22 +605,8 @@ func TestFollowerRoutesEveryClass(t *testing.T) {
 	}
 
 	// What a single instance answers, before the node is set.
-	type answer struct {
-		code    int
-		ctype   string
-		body    string
-		cookies []string
-	}
-	answerOf := func(w *httptest.ResponseRecorder) answer {
-		a := answer{code: w.Code, ctype: w.Header().Get("Content-Type"), body: w.Body.String()}
-		for _, c := range w.Result().Cookies() {
-			a.cookies = append(a.cookies, c.Name+" "+c.Path)
-		}
-		return a
-	}
-	single := make([]answer, len(local))
+	single := answerRows(t, e, local)
 	for i, r := range local {
-		single[i] = answerOf(e.public(t, r.req()))
 		if single[i].code == 503 {
 			t.Fatalf("%s on a single instance = 503", r.name)
 		}
@@ -543,29 +617,8 @@ func TestFollowerRoutesEveryClass(t *testing.T) {
 	// The store's follower mode stays off, so a write any local route made
 	// would land and show in the snapshot.
 	before := storetest.Take(t, e.st.Root(), storetest.Options{})
-	for i, r := range local {
-		got := answerOf(e.public(t, r.req()))
-		if got.code != single[i].code || got.ctype != single[i].ctype || got.body != single[i].body || !slices.Equal(got.cookies, single[i].cookies) {
-			t.Errorf("%s on a follower = %d %q %v, a single instance answers %d %q %v", r.name, got.code, got.ctype, got.cookies, single[i].code, single[i].ctype, single[i].cookies)
-		}
-		if calls := node.take(); len(calls) != 0 {
-			t.Errorf("%s went to the router: %+v", r.name, calls)
-		}
-	}
-	for _, r := range forward {
-		in := r.req()
-		body := ""
-		if in.Body != nil {
-			b, _ := io.ReadAll(in.Body)
-			body = string(b)
-			in.Body = io.NopCloser(bytes.NewReader(b))
-		}
-		isForwarded(t, r.name, e.public(t, in), node, forwardCall{
-			method: in.Method,
-			fw:     ext.Forwarded{ClientIP: ip, Host: in.Host, URI: in.RequestURI},
-			body:   body,
-		})
-	}
+	answersLocally(t, "a follower", e, node, local, single)
+	forwardsRows(t, "a follower", e, node, forward)
 	if diff := storetest.Diff(before, storetest.Take(t, e.st.Root(), storetest.Options{})); len(diff) != 0 {
 		t.Errorf("a follower's routes changed the data dir:\n%s", strings.Join(diff, "\n"))
 	}

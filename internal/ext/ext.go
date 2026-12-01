@@ -507,6 +507,20 @@ type SiteService interface {
 	// restart_seq: the core writes it, on the admin console's order, and the
 	// runtime converges to it. A site that no longer exists is ErrSiteGone.
 	SetContainerLimits(viewID string, limits map[string]ContainerLimits) error
+	// RestartContainers asks every container site that should run (enabled,
+	// not locked, not expired) to start again: its restart sequence moves on
+	// by one, under the site's lock, and it reads starting. The runtime
+	// re-applies a site whose (compose, restart_seq) differs from what it
+	// applied, which is how a cluster's fresh writer starts the projects the
+	// old writer stopped, each having kept what it had applied. It returns
+	// how many sites it moved; updated_at stays (the restart is no change to
+	// the site).
+	RestartContainers() (int, error)
+	// RestartContainerSites is RestartContainers for exactly the named
+	// sites, under the same rule, checked again under each site's lock: what
+	// an aborted switchover's pause stopped. A site that no longer exists is
+	// skipped; an empty list moves nothing.
+	RestartContainerSites(viewIDs []string) (int, error)
 
 	// ---- account zones (see ZoneAccounts) ----
 

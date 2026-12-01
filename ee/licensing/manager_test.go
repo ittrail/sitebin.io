@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -646,4 +647,79 @@ func TestRefreshOtherClusterKeyLogsSpecificWarning(t *testing.T) {
 	if st := m.Status(); st.State != StateLicensed || st.Restricted {
 		t.Errorf("current licence not kept: %s", st.State)
 	}
+}
+
+// countingFetcher counts its fetches from the refresh goroutine, and runs
+// onFetch in each.
+type countingFetcher struct {
+	n       atomic.Int32
+	onFetch func()
+}
+
+func (f *countingFetcher) Fetch(context.Context, string) (string, bool, error) {
+	f.n.Add(1)
+	if f.onFetch != nil {
+		f.onFetch()
+	}
+	return "", false, nil
+}
+
+// eventually waits up to 30 s for cond.
+func eventually(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(30 * time.Second); !cond(); {
+		if time.Now().After(deadline) {
+			t.Fatalf("not within 30 s: %s", what)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// A cluster's licence is renewed by the writer of the current epoch alone:
+// while the gate answers false a refresh round asks the stack nothing, and
+// a skipped round is no attempt (Waitc stays open). The round the gate lets
+// through fetches once.
+func TestLicenceRefreshSkippedWhileGated(t *testing.T) {
+	c := newChain(t)
+	m, _ := newTestManager(t, c, refTime)
+	m.SetRefresh(5 * time.Millisecond)
+	var open atomic.Bool
+	var asked atomic.Int32
+	m.SetGate(func() bool { asked.Add(1); return open.Load() })
+	f := &countingFetcher{onFetch: func() { open.Store(false) }} // open for exactly one round
+	m.Load("")
+	m.Start(f)
+
+	eventually(t, "three rounds asked the gate", func() bool { return asked.Load() >= 3 })
+	if n := f.n.Load(); n != 0 {
+		t.Fatalf("%d fetches while the gate answered false", n)
+	}
+	select {
+	case <-m.Waitc():
+		t.Fatal("a skipped round counted as a refresh attempt")
+	default:
+	}
+	open.Store(true)
+	select {
+	case <-m.Waitc():
+	case <-time.After(30 * time.Second):
+		t.Fatal("no fetch within 30 s of the gate answering true")
+	}
+	seen := asked.Load()
+	eventually(t, "three more rounds asked the gate", func() bool { return asked.Load() >= seen+3 })
+	if n := f.n.Load(); n != 1 {
+		t.Fatalf("%d fetches, want 1 for the one round the gate let through", n)
+	}
+}
+
+// A manager nobody gave a gate refreshes on every round, as a single
+// instance always has.
+func TestLicenceRefreshUngatedByDefault(t *testing.T) {
+	c := newChain(t)
+	m, _ := newTestManager(t, c, refTime)
+	m.SetRefresh(5 * time.Millisecond)
+	f := &countingFetcher{}
+	m.Load("")
+	m.Start(f)
+	eventually(t, "three fetches", func() bool { return f.n.Load() >= 3 })
 }

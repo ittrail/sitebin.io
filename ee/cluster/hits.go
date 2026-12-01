@@ -73,10 +73,15 @@ func (n *Node) AttachHits(h ext.HitsHost) {
 
 // hitsHostFor is the host a writer's statistics route hands to, after the
 // routes' common refusals: 409 NOT_WRITER on a node that is not the writer
-// now, 503 NOT_READY before AttachHits. Nil when it refused.
+// now, 503 NOT_READY while it hands over (Writer false: the follower keeps
+// the batch and retries) and before AttachHits. Nil when it refused.
 func (n *Node) hitsHostFor(w http.ResponseWriter, r *http.Request) ext.HitsHost {
 	if !n.writerNow() {
 		n.refuse(w, r, http.StatusConflict, codeNotWriter, "only the writer takes statistics")
+		return nil
+	}
+	if !n.Writer() {
+		n.refuse(w, r, http.StatusServiceUnavailable, codeNotReady, "a switchover is running on this node")
 		return nil
 	}
 	hh := n.hits.Load()

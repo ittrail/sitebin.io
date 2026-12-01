@@ -170,25 +170,27 @@ func (s *Store) readPending(zone, accountID string) (*Zone, error) {
 
 // writeZone persists a zone atomically at the path its state implies.
 // Callers hold s.zones.mu.
-func (s *Store) writeZone(z *Zone) error {
-	path := s.zonePath(z)
-	defer s.MarkChanged(UnitZones, true)
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
+func (o *op) writeZone(z *Zone) error {
+	path := o.s.zonePath(z)
 	b, err := json.MarshalIndent(z, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, append(b, '\n'), 0o644); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	return nil
+	return o.change(func() error {
+		defer o.mark(UnitZones, true)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			return err
+		}
+		tmp := path + ".tmp"
+		if err := os.WriteFile(tmp, append(b, '\n'), 0o644); err != nil {
+			return err
+		}
+		if err := os.Rename(tmp, path); err != nil {
+			os.Remove(tmp)
+			return err
+		}
+		return nil
+	})
 }
 
 // allZones lists every zone, verified and pending. Unreadable files are
@@ -296,9 +298,11 @@ func overlaps(a, b string) bool {
 // name that overlaps something it may not, ErrTooManyZones over the plan.
 // Calling again re-checks with the same token.
 func (s *Store) ClaimZone(ctx context.Context, accountID, zone string) (Zone, error) {
-	if err := s.writable(); err != nil {
+	o, err := s.begin()
+	if err != nil {
 		return Zone{}, err
 	}
+	defer o.done()
 	if accountID == "" {
 		return Zone{}, fmt.Errorf("%w: only an account can hold a zone", ErrBadDomain)
 	}
@@ -356,7 +360,7 @@ func (s *Store) ClaimZone(ctx context.Context, accountID, zone string) (Zone, er
 			return Zone{}, fmt.Errorf("%w: your plan allows %d zone(s)", ErrTooManyZones, max)
 		}
 		z = &Zone{Zone: d, AccountID: accountID, Token: newClaimToken(), RequestedAt: time.Now().UTC()}
-		if err := s.writeZone(z); err != nil {
+		if err := o.writeZone(z); err != nil {
 			s.zones.mu.Unlock()
 			return Zone{}, err
 		}
@@ -375,7 +379,7 @@ func (s *Store) ClaimZone(ctx context.Context, accountID, zone string) (Zone, er
 		// owner's "check now" a minute later would be answered from that cache
 		// and the zone would sit pending for an hour. Show the record and the
 		// conflicts, and look it up when asked again or at the next sweep.
-		z = s.recordZoneCheck(z.Zone, accountID, false, s.zoneConflicts(z), now)
+		z = o.recordZoneCheck(z.Zone, accountID, false, s.zoneConflicts(z), now)
 		if z == nil {
 			return Zone{}, ErrNotFound
 		}
@@ -385,7 +389,7 @@ func (s *Store) ClaimZone(ctx context.Context, accountID, zone string) (Zone, er
 	if verr != nil {
 		return *z, fmt.Errorf("%w: the DNS lookup failed (%v); try again in a moment", ErrZonePending, verr)
 	}
-	z = s.recordZoneCheck(z.Zone, accountID, ok, conflicts, now)
+	z = o.recordZoneCheck(z.Zone, accountID, ok, conflicts, now)
 	if z == nil {
 		return Zone{}, fmt.Errorf("%w: %s overlaps a zone another account has just proved", ErrBadDomain, d)
 	}
@@ -485,7 +489,8 @@ func (s *Store) zoneDomains(zone string) []ZoneDomain {
 
 // recordZoneCheck applies a definitive answer to the zone file and returns the
 // zone as written, or nil if it is gone.
-func (s *Store) recordZoneCheck(zone, accountID string, ok bool, conflicts []string, now time.Time) *Zone {
+func (o *op) recordZoneCheck(zone, accountID string, ok bool, conflicts []string, now time.Time) *Zone {
+	s := o.s
 	s.zones.mu.Lock()
 	defer s.zones.mu.Unlock()
 	z, err := s.readPending(zone, accountID)
@@ -496,7 +501,7 @@ func (s *Store) recordZoneCheck(zone, accountID string, ok bool, conflicts []str
 	z.CheckedAt = &t
 	z.Conflicts = conflicts
 	if !ok {
-		if err := s.writeZone(z); err != nil {
+		if err := o.writeZone(z); err != nil {
 			slog.Error("zones: could not record a check", "zone", zone, "err", err)
 		}
 		return z
@@ -508,30 +513,32 @@ func (s *Store) recordZoneCheck(zone, accountID string, ok bool, conflicts []str
 	if err != nil {
 		return z
 	}
-	for _, o := range all {
-		if o.Verified() && overlaps(o.Zone, z.Zone) {
-			s.removeZoneFile(s.zonePath(z))
+	for _, oz := range all {
+		if oz.Verified() && overlaps(oz.Zone, z.Zone) {
+			o.removeZoneFile(s.zonePath(z))
 			return nil
 		}
 	}
 	pendingPath := s.zonePath(z)
 	z.VerifiedAt = &t
 	z.FailingSince = nil
-	if err := s.writeZone(z); err != nil {
+	if err := o.writeZone(z); err != nil {
 		slog.Error("zones: could not record a verified zone", "zone", zone, "err", err)
 		z.VerifiedAt = nil
 		return z
 	}
-	s.removeZoneFile(pendingPath)
+	o.removeZoneFile(pendingPath)
 	return z
 }
 
 // ReleaseZone removes the account's zone. Names that relied on it fall back
 // to per-name proof (see ReconcileDomains); nothing is detached on the spot.
 func (s *Store) ReleaseZone(accountID, zone string) error {
-	if err := s.writable(); err != nil {
+	o, err := s.begin()
+	if err != nil {
 		return err
 	}
+	defer o.done()
 	d, err := normalizeDomain(strings.TrimPrefix(strings.TrimSpace(zone), "*."))
 	if err != nil {
 		return err
@@ -540,13 +547,13 @@ func (s *Store) ReleaseZone(accountID, zone string) error {
 	defer s.zones.mu.Unlock()
 	found := false
 	if z, err := s.readZone(d); err == nil && z.AccountID == accountID {
-		if err := s.removeZoneFile(s.zonePath(z)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := o.removeZoneFile(s.zonePath(z)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		found = true
 	}
 	if z, err := s.readPending(d, accountID); err == nil {
-		if err := s.removeZoneFile(s.zonePath(z)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := o.removeZoneFile(s.zonePath(z)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		found = true
@@ -560,9 +567,11 @@ func (s *Store) ReleaseZone(accountID, zone string) error {
 
 // ReleaseZones removes every zone of the account: account deletion.
 func (s *Store) ReleaseZones(accountID string) error {
-	if err := s.writable(); err != nil {
+	o, err := s.begin()
+	if err != nil {
 		return err
 	}
+	defer o.done()
 	zs, err := s.Zones(accountID)
 	if err != nil {
 		return err
@@ -583,9 +592,11 @@ func (s *Store) ReleaseZones(accountID string) error {
 // every reverifyEvery and released only after their proof has been
 // definitively absent for revokeAfter. A lookup error changes nothing.
 func (s *Store) ReconcileZones(ctx context.Context, now time.Time) {
-	if s.writable() != nil {
+	o, err := s.begin()
+	if err != nil {
 		return
 	}
+	defer o.done()
 	all, err := s.allZones()
 	if err != nil {
 		slog.Error("zones: could not list zones", "err", err)
@@ -594,11 +605,11 @@ func (s *Store) ReconcileZones(ctx context.Context, now time.Time) {
 	for _, z := range all {
 		if !z.Verified() {
 			if now.Sub(z.RequestedAt) > pendingClaimTTL {
-				s.dropZone(z, "a claim that never verified")
+				o.dropZone(z, "a claim that never verified")
 				continue
 			}
 			if s.overlapsVerified(z, all) {
-				s.dropZone(z, "a claim overlapping a zone another account proved")
+				o.dropZone(z, "a claim overlapping a zone another account proved")
 				continue
 			}
 			ok, conflicts, err := s.checkZone(ctx, z)
@@ -606,7 +617,7 @@ func (s *Store) ReconcileZones(ctx context.Context, now time.Time) {
 				slog.Warn("zones: verification lookup failed; will retry", "zone", z.Zone, "err", err)
 				continue
 			}
-			if got := s.recordZoneCheck(z.Zone, z.AccountID, ok, conflicts, now); got != nil && ok {
+			if got := o.recordZoneCheck(z.Zone, z.AccountID, ok, conflicts, now); got != nil && ok {
 				z.VerifiedAt = got.VerifiedAt // later zones in this pass see it
 				slog.Info("zone verified by the sweep", "zone", z.Zone, "account", z.AccountID)
 			}
@@ -639,7 +650,7 @@ func (s *Store) ReconcileZones(ctx context.Context, now time.Time) {
 			cur.FailingSince = &t
 			slog.Warn("zone: proof is gone; the zone is released if it stays gone", "zone", cur.Zone, "account", cur.AccountID, "after", revokeAfter)
 		case now.Sub(*cur.FailingSince) >= revokeAfter:
-			if err := s.removeZoneFile(s.zonePath(cur)); err != nil {
+			if err := o.removeZoneFile(s.zonePath(cur)); err != nil {
 				slog.Error("zone: could not release", "zone", cur.Zone, "err", err)
 			} else {
 				slog.Warn("zone released; its proof has been gone for longer than the revocation window", "zone", cur.Zone, "account", cur.AccountID)
@@ -647,7 +658,7 @@ func (s *Store) ReconcileZones(ctx context.Context, now time.Time) {
 			s.zones.mu.Unlock()
 			continue
 		}
-		if err := s.writeZone(cur); err != nil {
+		if err := o.writeZone(cur); err != nil {
 			slog.Error("zones: could not record a re-check", "zone", cur.Zone, "err", err)
 		}
 		s.zones.mu.Unlock()
@@ -664,14 +675,15 @@ func (s *Store) overlapsVerified(z *Zone, all []*Zone) bool {
 	return false
 }
 
-func (s *Store) dropZone(z *Zone, why string) {
+func (o *op) dropZone(z *Zone, why string) {
+	s := o.s
 	s.zones.mu.Lock()
 	defer s.zones.mu.Unlock()
 	cur, err := s.readPending(z.Zone, z.AccountID)
 	if err != nil {
 		return
 	}
-	if err := s.removeZoneFile(s.zonePath(cur)); err == nil {
+	if err := o.removeZoneFile(s.zonePath(cur)); err == nil {
 		slog.Info("zones: dropped "+why, "zone", z.Zone, "account", z.AccountID)
 	}
 }

@@ -56,6 +56,10 @@ const (
 	rigView = "sites.example"
 )
 
+// bootMax bounds one Boot in bootNode, generously: a follower's Boot syncs
+// three units from the writer, which takes seconds even on a loaded run.
+const bootMax = 5 * time.Minute
+
 // rig tunes bootCluster.
 type rig struct {
 	writer     func(*repl.WriterOptions)   // the writer's replication options
@@ -64,14 +68,27 @@ type rig struct {
 	version    string                      // every node's release version; "" (unknown, never promotable) when empty
 	over       map[string]string           // every node's API environment, over nodeAPI's
 	staleAfter time.Duration               // the followers' Options.StaleAfter; the default when 0
+	// followerOpts, when set, edits every follower's Options last (its
+	// poll period, a test hook); writerOpts the writer's (its clock, the
+	// test hold).
+	followerOpts func(*Options)
+	writerOpts   func(*Options)
 }
 
 func (r rig) writerOptions() Options {
-	return Options{PollEvery: 500 * time.Millisecond, tuneWriter: r.writer, Version: r.version}
+	o := Options{PollEvery: 500 * time.Millisecond, tuneWriter: r.writer, Version: r.version}
+	if r.writerOpts != nil {
+		r.writerOpts(&o)
+	}
+	return o
 }
 
 func (r rig) followerOptions() Options {
-	return Options{PollEvery: time.Second, Now: r.fnow, tuneFollower: r.follower, Version: r.version, StaleAfter: r.staleAfter}
+	o := Options{PollEvery: time.Second, Now: r.fnow, tuneFollower: r.follower, Version: r.version, StaleAfter: r.staleAfter}
+	if r.followerOpts != nil {
+		r.followerOpts(&o)
+	}
+	return o
 }
 
 // bootNode starts the node in dir through the real Boot, listening on addr,
@@ -90,8 +107,16 @@ func bootNode(t *testing.T, dir, addr string, o Options) *testNode {
 	o.OnHealthListen = func(net.Addr) { healthOnce.Do(func() { close(healthBound) }) }
 	health := freeAddr(t)
 	ctx, cancel := context.WithCancel(context.Background())
+	// A follower whose writer is gone waits in Boot (syncBootstrap) until
+	// ctx ends: bootMax ends it, so the test fails with the logs instead of
+	// hanging until the whole run's timeout.
+	watchdog := time.AfterFunc(bootMax, cancel)
 	n, err := Boot(ctx, dir, envOf(map[string]string{"SITEBIN_CLUSTER_LISTEN": addr, "SITEBIN_CLUSTER_ADDRESS": addr,
 		"SITEBIN_CLUSTER_HEALTH_LISTEN": health}), o)
+	if !watchdog.Stop() {
+		cancel()
+		t.Fatalf("Boot did not return within %v (= %v, %v)\nlog:\n%s", bootMax, n, err, tail(logs.String()))
+	}
 	if err != nil || n == nil {
 		cancel()
 		t.Fatalf("Boot = %v, %v\nlog:\n%s", n, err, tail(logs.String()))
@@ -138,6 +163,17 @@ func bootCluster(t *testing.T, followers int, tune ...func(*rig)) (w *testNode, 
 	wo.caddyDial = in.dial
 	w = bootNode(t, wdir, waddr, wo)
 	w.intake = in
+	// A failing test whose writer ended on its own (before the cleanup
+	// stops it) gets the writer's log, which says why.
+	t.Cleanup(func() {
+		select {
+		case <-w.node.Done():
+			if t.Failed() {
+				t.Logf("node-w ended before the test did; its log:\n%s", tail(w.logs.String()))
+			}
+		default:
+		}
+	})
 	wroot = featured.Build(t, wdir, featured.Options{Observe: w.node.Journal().Mark, NoCluster: true})
 	w.node.AttachLocks(repl.NewLocks(wroot.Store.ReadUnit, wroot.Accounts.WithLock, wroot.Owner.WithLock))
 	serveWriter(t, w, wroot.Store, r.over)
@@ -1489,12 +1525,15 @@ func TestWriterUnreadableSiteAfterRestart(t *testing.T) {
 	f.stop()
 	boot := w.node.Journal().Boot()
 	w.stop()
+	// The follower first: a writer that starts again asks the cluster
+	// before it writes (its start check), and with every other member down
+	// it would wait.
+	f2 := bootNode(t, f.dir, f.addr, rg.followerOptions())
 	w2 := bootNode(t, w.dir, w.addr, rg.writerOptions())
 	rewire(w2, root)
 	if w2.node.Journal().Boot() == boot {
 		t.Fatal("the writer kept its boot id across the restart")
 	}
-	f2 := bootNode(t, f.dir, f.addr, rg.followerOptions())
 	waitFor(t, 2*time.Minute, "the follower's start reconciliation", func() bool {
 		p := f2.node.Replica().Progress()
 		return p.Reconciled && p.WriterBoot == w2.node.Journal().Boot()

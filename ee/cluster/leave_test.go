@@ -339,3 +339,24 @@ func TestLaggingFollowerRefusalDoesNotRemoveHealthyNode(t *testing.T) {
 		t.Fatal("the lagging follower never refused B; the test proves nothing")
 	}
 }
+
+// A member that asks to leave while a switchover holds the writer's
+// state is told so (409 SWITCHING, never a 500), and stays a member.
+func TestLeaveRefusedDuringASwitchover(t *testing.T) {
+	w := newWriter(t, "node-w", Options{})
+	b := joinNode(t, w, "node-b", "auto", Options{})
+	bid := b.node.Self().NodeID
+	if err := writeMarker(w.dir, HandoverFile, map[string]string{"step": "holding"}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Leave(context.Background(), b.dir, quietOpts(), LeaveOptions{})
+	if pe := peerCode(t, err); pe.Status != 409 || pe.Code != "SWITCHING" {
+		t.Fatalf("%+v", pe)
+	}
+	if _, listed := mustState(t, w).Node(bid); !listed {
+		t.Fatal("the writer no longer lists the node")
+	}
+	if exists(t, b.dir, LeftFile) || !exists(t, b.dir, StateFile) {
+		t.Fatal("the refused leave took the node out of its cluster")
+	}
+}

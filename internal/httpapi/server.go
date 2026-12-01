@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -88,6 +89,7 @@ type API struct {
 
 	cluster    ext.ClusterNode   // nil: a single instance (SetCluster, clustergate.go)
 	router     ext.ClusterRouter // nil: no node, or one that does not forward
+	writerGate ext.ClusterWriter // nil: no node, a follower, or a writer without the gate (SetCluster)
 	peerToken  string            // the router's PeerToken, read once; "" matches nothing
 	forwarding atomic.Bool       // EnableForwarding was called: Caddy proxies to ForwardBackend
 	// storageToken is what this process's Caddy sends to reach Caddy's
@@ -450,6 +452,10 @@ const msgReplaceBusy = "another replace or atomic upload of this site is still r
 // the storage the plan allows (store.ErrAccountFull).
 const msgAccountFull = "account storage limit exceeded: your sites together hold all the storage your plan allows — delete files or sites, or upgrade"
 
+// msgFollower answers a write the store refused because this node turned
+// cluster follower while it ran (store.ErrFollower).
+const msgFollower = "temporarily unavailable: this server stopped taking writes while the request ran, and nothing was changed — try again in a moment"
+
 // storeError maps store sentinel errors onto HTTP responses.
 func storeError(w http.ResponseWriter, err error) {
 	switch {
@@ -505,6 +511,18 @@ func storeError(w http.ResponseWriter, err error) {
 		// A lock placed while the request was on its way (a replace commit,
 		// a delete): the gate let it in, the store held the line.
 		writeError(w, 403, store.LockedMessage(nil))
+	case errors.Is(err, store.ErrFollower):
+		// The write barrier refused or cut the write: this node turned
+		// cluster follower (a planned switchover) while the request was on
+		// its way, and nothing changed. The cluster gate's answer (503,
+		// Retry-After, no-store), which a client retries, and the gate then
+		// sends it to the new writer; WebDAV answers the same
+		// (webdavfs.go). An expected end of a switchover, not an error. A
+		// single instance's store never turns follower.
+		slog.Info("a write was refused: this node turned cluster follower while it ran")
+		w.Header().Set("Retry-After", strconv.Itoa(gateRetryAfter))
+		w.Header().Set("Cache-Control", "no-store")
+		writeError(w, http.StatusServiceUnavailable, msgFollower)
 	default:
 		slog.Error("internal error", "err", err)
 		writeError(w, 500, "internal error")

@@ -1,0 +1,610 @@
+//go:build ee
+
+package cluster
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/ittrail/sitebin.io/ee/cluster/journal"
+	"github.com/ittrail/sitebin.io/ee/cluster/repl"
+	"github.com/ittrail/sitebin.io/internal/ids"
+)
+
+// The target's side of a planned switchover. The
+// writer W, frozen at (E, N), asks this follower T to prepare: T adopts W's
+// frozen state, checks that it may take over, catches up exactly to (E, N)
+// and keeps a record of the handover. W's confirm then claims that record,
+// checks that nothing moved since, and T promotes itself to the writer of
+// E + 1 and ends, so that the process starts again as the writer. W's side
+// is the switch.
+
+// The handover routes, behind the peer gate, on either role.
+const (
+	HandoverPath        = "/cluster/v1/handover"
+	HandoverConfirmPath = "/cluster/v1/handover/confirm"
+)
+
+const (
+	// handoverTTL: how long a prepared handover waits for its confirm, and
+	// how long an outcome is kept as a tombstone.
+	handoverTTL = 30 * time.Second
+	// handoverPrepareMax bounds the prepare's catch-up.
+	handoverPrepareMax = 2 * time.Minute
+	// handoverPruneSlack: the prune timer fires this long after the
+	// earliest record is due, so that it is past due by the node's clock.
+	handoverPruneSlack = 100 * time.Millisecond
+	// maxConfirmBody bounds a confirm request, which carries no state.
+	maxConfirmBody = 4 << 10
+	// maxHandoverBody bounds a prepare request: it carries the writer's
+	// state, which a poll answer may carry as large.
+	maxHandoverBody = maxPollResponse
+)
+
+// The handover routes' own answers.
+const (
+	codeNotFollower     = "NOT_FOLLOWER"     // 409: a handover asked of the writer
+	codeWrongEpoch      = "WRONG_EPOCH"      // 409: not the epoch, boot or writer this node follows
+	codeNotTheWriter    = "NOT_THE_WRITER"   // 403: the caller is not the writer this node follows
+	codeNotPromotable   = "NOT_PROMOTABLE"   // 409: the message lists the reasons
+	codeHandoverBusy    = "HANDOVER_BUSY"    // 409: another handover runs here
+	codeHandoverExpired = "HANDOVER_EXPIRED" // 409: no such handover is prepared (also for an unknown id)
+	codeMoved           = "MOVED"            // 409: this node's position or state is no longer W's
+	codeTimeout         = "TIMEOUT"          // 504: the catch-up did not reach the position in time
+)
+
+// HandoverRequest is W's prepare: the position it froze at, (Epoch, Seq),
+// in its journal of boot Boot, its release and configuration, and the
+// cluster state it froze.
+type HandoverRequest struct {
+	Epoch       uint64      `json:"epoch"`
+	Boot        string      `json:"boot"`
+	Seq         uint64      `json:"seq"`
+	Version     string      `json:"version"`
+	Fingerprint Fingerprint `json:"fingerprint"`
+	State       State       `json:"state"` // W's frozen state
+}
+
+// HandoverAnswer is a prepare's 200: the handover's id and the position T
+// applied, "E.N".
+type HandoverAnswer struct {
+	Handover string `json:"handover"`
+	Applied  string `json:"applied"`
+}
+
+// ConfirmRequest is W's confirm of a prepared handover, at the position it
+// prepared. Serve puts T in rotation as it becomes the writer.
+type ConfirmRequest struct {
+	Handover string `json:"handover"`
+	Epoch    uint64 `json:"epoch"`
+	Seq      uint64 `json:"seq"`
+	Serve    bool   `json:"serve,omitempty"`
+}
+
+// ConfirmAnswer is a confirm's 200: the state of epoch E + 1, naming T.
+type ConfirmAnswer struct {
+	State State `json:"state"`
+}
+
+// The phases of a handover record: prepared until a confirm claims it,
+// claimed while that confirm runs, then a tombstone of its outcome,
+// committed or expired.
+const (
+	phasePrepared  = "prepared"
+	phaseClaimed   = "claimed"
+	phaseCommitted = "committed"
+	phaseExpired   = "expired"
+)
+
+// handoverRecord is one handover W prepared on this node, under
+// n.handoverMu. Time removes a prepared record past expires and a tombstone
+// at expires (handoverTTL after it was made); a claimed record never, and
+// every claim ends in a tombstone (committed or expired) on every path.
+type handoverRecord struct {
+	id         string
+	epoch, seq uint64
+	rev        uint64 // the revision of W's frozen state
+	from       string // W's node id
+	fromName   string // W's name, for the log
+	expires    time.Time
+	phase      string
+	// done is closed once a claim has its outcome, out; a confirm that
+	// found the record claimed waits for it.
+	done chan struct{}
+	out  handoverOutcome
+}
+
+// handoverOutcome is how a claim ended: the committed state, or the answer
+// that refused it (status not 0). unknown marks the end of a promotion that
+// failed and could not tell whether it committed (its re-read failed): a
+// confirm that meets it answers from a state read of its own (answerEnded),
+// never from the stored refusal.
+type handoverOutcome struct {
+	state     State
+	status    int
+	code, msg string
+	unknown   bool
+}
+
+// decodeHandover reads a handover route's JSON body, at most max bytes, to
+// its end: a confirm that waits on another's claim then sees its caller
+// hang up.
+func decodeHandover(w http.ResponseWriter, r *http.Request, max int64, v any) bool {
+	body := http.MaxBytesReader(w, r.Body, max)
+	if json.NewDecoder(body).Decode(v) != nil {
+		return false
+	}
+	_, err := io.Copy(io.Discard, body)
+	return err == nil
+}
+
+// answerHandover answers v, flushed.
+func answerHandover(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	json.NewEncoder(w).Encode(v)
+	_ = http.NewResponseController(w).Flush() // an error: the connection is gone
+}
+
+// prepareMax is the bound of a prepare's catch-up.
+func (n *Node) prepareMax() time.Duration {
+	if n.o.handoverMax != nil {
+		if d := n.o.handoverMax(); d > 0 {
+			return d
+		}
+	}
+	return handoverPrepareMax
+}
+
+// serveHandover is the prepare. Its checks, in order: the caller
+// is the writer this node follows; this node is a follower; W's frozen
+// state is adopted, or already held; the request is at the epoch and the
+// writer boot this node follows; this node may take over from W's release
+// and configuration; no other handover runs here. Then it holds at
+// catching-up, catches up to (E, N) and keeps a prepared record.
+func (n *Node) serveHandover(w http.ResponseWriter, r *http.Request) {
+	caller, ok := PeerFrom(r.Context())
+	if !ok {
+		n.refuse(w, r, http.StatusUnauthorized, "CERTIFICATE_REQUIRED", "a cluster member certificate is required")
+		return
+	}
+	var req HandoverRequest
+	if !decodeHandover(w, r, maxHandoverBody, &req) || !printable(req.Version, 64) {
+		n.refuse(w, r, http.StatusBadRequest, codeBadRequest, "the handover request is not valid")
+		return
+	}
+	cur, err := n.store.Current()
+	if err != nil {
+		n.refuse(w, r, http.StatusServiceUnavailable, "STATE_UNAVAILABLE", "the cluster state cannot be read")
+		return
+	}
+	// 1. Only the writer this node follows hands the cluster over.
+	if caller.ID != cur.Writer {
+		n.refuse(w, r, http.StatusForbidden, codeNotTheWriter, "only the writer this node follows hands the cluster over")
+		return
+	}
+	// 2. The target is a follower with a replica.
+	if !n.follower || n.replica == nil || cur.Writer == n.id.NodeID {
+		n.refuse(w, r, http.StatusConflict, codeNotFollower, "this node is the writer; a handover goes to a follower")
+		return
+	}
+	// 3. W's frozen state, adopted before the checks. Adopt is
+	// asked first: it tells a refusal of the state (409) from a failure to
+	// write it (500), which Offer answers alike.
+	if _, err := Adopt(cur, req.State, caller.ID); err != nil {
+		n.refuse(w, r, http.StatusConflict, codeWrongEpoch, "the writer's frozen state is refused: "+err.Error())
+		return
+	}
+	adopted, removed, err := n.store.offer(req.State, caller.ID)
+	switch {
+	case removed:
+		n.removed()
+		n.refuse(w, r, http.StatusConflict, codeWrongEpoch, "the writer's frozen state no longer lists this node")
+		return
+	case err != nil:
+		n.o.Logger.Error("cluster: a handover's frozen state cannot be adopted", "from", caller.Name, "error", err)
+		writeError(w, http.StatusInternalServerError, codeInternal, "the writer's frozen state could not be adopted")
+		return
+	}
+	if cur, err = n.store.Current(); err != nil {
+		n.refuse(w, r, http.StatusServiceUnavailable, "STATE_UNAVAILABLE", "the cluster state cannot be read")
+		return
+	}
+	if !adopted && (cur.Epoch != req.State.Epoch || cur.Revision != req.State.Revision || cur.Writer != req.State.Writer) {
+		n.refuse(w, r, http.StatusConflict, codeWrongEpoch, "the writer's frozen state is older than the one this node holds")
+		return
+	}
+	// 4. The epoch and the writer boot this node follows.
+	if req.Epoch != cur.Epoch || cur.Writer != caller.ID || req.Boot != n.replica.Progress().WriterBoot {
+		n.refuse(w, r, http.StatusConflict, codeWrongEpoch, "the handover is not at the epoch and writer boot this node follows")
+		return
+	}
+	// 5. The version and configuration rules.
+	if reasons := n.notPromotableFrom(req); len(reasons) > 0 {
+		n.refuse(w, r, http.StatusConflict, codeNotPromotable, strings.Join(reasons, "; "))
+		return
+	}
+	// 6. One handover at a time: none prepared or claimed, and no other
+	// prepare catching up.
+	n.handoverMu.Lock()
+	if n.preparing || n.liveHandoverLocked(n.o.Now()) {
+		n.handoverMu.Unlock()
+		n.refuse(w, r, http.StatusConflict, codeHandoverBusy, "another handover is running on this node")
+		return
+	}
+	n.preparing = true
+	n.handoverMu.Unlock()
+	kept := false
+	defer func() {
+		if !kept {
+			n.handoverMu.Lock()
+			n.preparing = false
+			n.handoverMu.Unlock()
+		}
+	}()
+
+	n.hold("catching-up")
+	to := journal.Position{Epoch: req.Epoch, Seq: req.Seq}
+	bound := n.prepareMax()
+	ctx, cancel := context.WithTimeout(r.Context(), bound)
+	err = n.replica.CatchUp(ctx, to)
+	cancel()
+	var nc *repl.NotCaughtUpError
+	switch {
+	case err == nil:
+	case errors.Is(err, context.DeadlineExceeded):
+		// Only records not received in time (CatchUp's deadline).
+		msg := "not caught up to " + to.String() + " within " + shortDuration(bound)
+		if errors.As(err, &nc) {
+			msg += ": " + strings.Join(nc.Reasons, "; ")
+		}
+		n.refuse(w, r, http.StatusGatewayTimeout, codeTimeout, msg)
+		return
+	case errors.As(err, &nc):
+		n.refuse(w, r, http.StatusConflict, codeNotPromotable, strings.Join(nc.Reasons, "; "))
+		return
+	default:
+		// CatchUp's own refusal of the position: another epoch, a reset
+		// during it, the replicator not running.
+		n.o.Logger.Warn("cluster: a handover's catch-up failed", "from", caller.Name, "position", to.String(), "error", err)
+		writeError(w, http.StatusInternalServerError, codeInternal, "the catch-up failed: "+err.Error())
+		return
+	}
+	applied := n.replica.Progress().Applied
+	now := n.o.Now()
+	rec := &handoverRecord{id: ids.New(), epoch: req.Epoch, seq: req.Seq, rev: req.State.Revision,
+		from: caller.ID, fromName: caller.Name, expires: now.Add(handoverTTL), phase: phasePrepared,
+		done: make(chan struct{})}
+	n.handoverMu.Lock()
+	if n.handovers == nil {
+		n.handovers = map[string]*handoverRecord{}
+	}
+	n.handovers[rec.id] = rec
+	n.preparing, kept = false, true
+	n.armHandoverPruneLocked()
+	n.handoverMu.Unlock()
+	n.o.Logger.Info("cluster: handover from " + caller.Name + ": prepared at " + to.String())
+	answerHandover(w, HandoverAnswer{Handover: rec.id, Applied: applied.String()})
+}
+
+// notPromotableFrom says why this node cannot take over from a writer of
+// the request's release and configuration; nothing when it can.
+func (n *Node) notPromotableFrom(req HandoverRequest) []string {
+	var reasons []string
+	switch cmp, ok := compareVersions(n.o.Version, req.Version); {
+	case !ok:
+		reasons = append(reasons, fmt.Sprintf("version unknown (this node %q, the writer %q)", n.o.Version, req.Version))
+	case cmp < 0:
+		reasons = append(reasons, fmt.Sprintf("version %s is older than the writer's %s", n.o.Version, req.Version))
+	}
+	fp := req.Fingerprint
+	if !validFingerprint(fp) {
+		fp = nil // another shape is none, as in a poll
+	}
+	if len(fp) == 0 {
+		reasons = append(reasons, "the writer's configuration is not known")
+	} else if d := fp.Differs(n.fp); len(d) > 0 {
+		reasons = append(reasons, "configuration differs from the writer's: "+strings.Join(d, ", "))
+	}
+	return reasons
+}
+
+// liveHandoverLocked reports whether a handover runs here: a record claimed,
+// or prepared and not past its expiry. Callers hold handoverMu.
+func (n *Node) liveHandoverLocked(now time.Time) bool {
+	for _, rec := range n.handovers {
+		if rec.phase == phaseClaimed || rec.phase == phasePrepared && !now.After(rec.expires) {
+			return true
+		}
+	}
+	return false
+}
+
+// committedFrom reports whether st is the state a confirm of (epoch, seq)
+// made: epoch + 1, naming this node, its last history entry a switchover
+// from exactly there. A resend, after a lost answer or this node's restart,
+// is answered from it.
+func (n *Node) committedFrom(st State, epoch, seq uint64) bool {
+	if st.Epoch != epoch+1 || st.Writer != n.id.NodeID || len(st.History) == 0 {
+		return false
+	}
+	last := st.History[len(st.History)-1]
+	return last.Epoch == st.Epoch && last.Kind == KindSwitchover && last.FromEpoch == epoch && last.FromSeq == seq
+}
+
+// serveHandoverConfirm is the confirm: a resend of a committed
+// confirm answers the state; otherwise the record is claimed before
+// anything is checked, so that expiry cannot take it meanwhile. One claim
+// decides; a confirm that finds the record claimed waits for that outcome.
+// A confirm that finds the handover ended or gone answers from a state read
+// taken after it looked (answerEnded), never from its first one.
+func (n *Node) serveHandoverConfirm(w http.ResponseWriter, r *http.Request) {
+	caller, ok := PeerFrom(r.Context())
+	if !ok {
+		n.refuse(w, r, http.StatusUnauthorized, "CERTIFICATE_REQUIRED", "a cluster member certificate is required")
+		return
+	}
+	var req ConfirmRequest
+	if !decodeHandover(w, r, maxConfirmBody, &req) {
+		n.refuse(w, r, http.StatusBadRequest, codeBadRequest, "the confirm request is not valid")
+		return
+	}
+	cur, err := n.store.Current()
+	if err != nil {
+		n.refuse(w, r, http.StatusServiceUnavailable, "STATE_UNAVAILABLE", "the cluster state cannot be read")
+		return
+	}
+	// 1. Committed already: a resend, or this node started again since.
+	if n.committedFrom(cur, req.Epoch, req.Seq) {
+		n.answerCommitted(w, cur)
+		return
+	}
+	if n.o.confirmRead != nil {
+		n.o.confirmRead()
+	}
+	// 2. The record, claimed before its checks.
+	now := n.o.Now()
+	n.handoverMu.Lock()
+	rec := n.handovers[req.Handover]
+	switch {
+	case rec == nil || rec.phase == phaseExpired:
+		// Ended, or gone (a tombstone the prune removed is gone too): the
+		// read of step 1 may predate a promotion that ended meanwhile.
+		n.handoverMu.Unlock()
+		n.answerEnded(w, r, req, "no handover with this id is prepared on this node")
+		return
+	case rec.phase == phaseClaimed || rec.phase == phaseCommitted:
+		done := rec.done
+		n.handoverMu.Unlock()
+		if n.o.confirmWaits != nil {
+			n.o.confirmWaits()
+		}
+		select {
+		case <-done:
+		case <-r.Context().Done():
+			return // the caller hung up
+		}
+		n.answerOutcome(w, r, rec, caller, req)
+		return
+	case now.After(rec.expires):
+		const msg = "the handover was not confirmed in time"
+		n.endHandoverLocked(rec, now, handoverOutcome{status: http.StatusConflict, code: codeHandoverExpired, msg: msg})
+		n.handoverMu.Unlock()
+		n.refuse(w, r, http.StatusConflict, codeHandoverExpired, msg)
+		return
+	}
+	rec.phase = phaseClaimed
+	n.handoverMu.Unlock()
+	n.confirmClaimed(w, r, rec, caller, req)
+}
+
+// answerOutcome answers a confirm that waited for another's claim of rec:
+// that claim's outcome, for a confirm of the same handover by its writer at
+// its position.
+func (n *Node) answerOutcome(w http.ResponseWriter, r *http.Request, rec *handoverRecord, caller NodeEntry, req ConfirmRequest) {
+	out := rec.out // done is closed: out is set and stays
+	switch {
+	case out.unknown:
+		n.answerEnded(w, r, req, "the handover ended: this node's promotion failed, and its state shows no commit")
+	case out.status != 0:
+		n.refuse(w, r, out.status, out.code, out.msg)
+	case caller.ID != rec.from || req.Epoch != rec.epoch:
+		n.refuse(w, r, http.StatusConflict, codeWrongEpoch, "the confirm is not the prepared writer's at its epoch")
+	case req.Seq != rec.seq:
+		n.refuse(w, r, http.StatusConflict, codeMoved, "the confirm names another position than the prepared one")
+	default:
+		answerHandover(w, ConfirmAnswer{State: out.state})
+	}
+}
+
+// answerEnded answers a confirm whose handover is not open on this node (no
+// record, an expired tombstone, or a claim that ended unknown) from a state
+// read taken after it looked: the commit if the state holds it, 503 while
+// the state cannot be read, else 409 HANDOVER_EXPIRED with msg. The
+// confirm's first read is not enough: it may predate a promotion that
+// ended in between, unknown whether it committed. A read at
+// E taken after that promotion returned proves it never landed, since the
+// state's rename is atomic.
+func (n *Node) answerEnded(w http.ResponseWriter, r *http.Request, req ConfirmRequest, msg string) {
+	cur, err := n.store.Current()
+	switch {
+	case err != nil:
+		n.refuse(w, r, http.StatusServiceUnavailable, "STATE_UNAVAILABLE", "the cluster state cannot be read")
+	case n.committedFrom(cur, req.Epoch, req.Seq):
+		n.answerCommitted(w, cur)
+	default:
+		n.refuse(w, r, http.StatusConflict, codeHandoverExpired, msg)
+	}
+}
+
+// answerCommitted answers a confirm with st, the commit it names, read from
+// the file. Memory then follows (a write that failed after its rename never
+// told it), and the role check ends this node unless a confirm is still
+// answering, so that the process starts again as the writer.
+func (n *Node) answerCommitted(w http.ResponseWriter, st State) {
+	answerHandover(w, ConfirmAnswer{State: st})
+	n.setCur(st)
+	go n.checkRole()
+}
+
+// endHandoverLocked makes rec an expired tombstone with the outcome out.
+// Callers hold handoverMu.
+func (n *Node) endHandoverLocked(rec *handoverRecord, now time.Time, out handoverOutcome) {
+	rec.phase, rec.out, rec.expires = phaseExpired, out, now.Add(handoverTTL)
+	closeOnce(rec.done)
+	n.armHandoverPruneLocked()
+}
+
+// closeOnce closes ch unless it is closed.
+func closeOnce(ch chan struct{}) {
+	select {
+	case <-ch:
+	default:
+		close(ch)
+	}
+}
+
+// confirmClaimed runs a claimed confirm: its checks on rec, then the
+// promotion. A refusal ends the handover (an expired tombstone); a commit
+// is a committed tombstone, then the hold at committed, the answer, flushed,
+// and the role check that ends this node, so that the process starts again
+// as the writer.
+func (n *Node) confirmClaimed(w http.ResponseWriter, r *http.Request, rec *handoverRecord, caller NodeEntry, req ConfirmRequest) {
+	end := func(out handoverOutcome) {
+		n.handoverMu.Lock()
+		n.endHandoverLocked(rec, n.o.Now(), out)
+		n.handoverMu.Unlock()
+		n.refuse(w, r, out.status, out.code, out.msg)
+	}
+	refuse := func(status int, code, msg string) {
+		end(handoverOutcome{status: status, code: code, msg: msg})
+	}
+	cur, err := n.store.Current()
+	if err != nil {
+		// Nothing was promoted: the handover ends here.
+		refuse(http.StatusServiceUnavailable, "STATE_UNAVAILABLE", "the cluster state cannot be read")
+		return
+	}
+	// 3. The prepared writer, at its epoch, which this node still follows;
+	// the frozen revision, and this node's position exactly at (E, N).
+	if caller.ID != rec.from || req.Epoch != rec.epoch || cur.Epoch != rec.epoch || cur.Writer != rec.from {
+		refuse(http.StatusConflict, codeWrongEpoch, "the confirm is not the prepared writer's, or this node no longer follows it at that epoch")
+		return
+	}
+	at := journal.Position{Epoch: rec.epoch, Seq: rec.seq}
+	var p repl.Progress
+	if n.replica != nil {
+		p = n.replica.Progress()
+	}
+	if req.Seq != rec.seq || cur.Revision != rec.rev || n.replica == nil || p.Applied != at || len(p.Pending) > 0 {
+		refuse(http.StatusConflict, codeMoved, "this node's applied position or cluster state is no longer the writer's at "+at.String())
+		return
+	}
+	// 4. The promotion, from W's frozen state this node holds. Until this
+	// confirm has answered, a role check (the poll loop's, after each
+	// round) leaves the node running: the hold at committed must last as
+	// long as the file says. The count is taken under roleMu BEFORE the
+	// promotion, so a role check that sees the promoted state also sees
+	// the count (checkRole). 5. Once it has answered, on every path, the
+	// confirm checks the role itself, so that the node ends and the process
+	// starts again as the writer; the cluster listener's drain completes
+	// the answer.
+	n.roleMu.Lock()
+	n.handoverAnswering++
+	n.roleMu.Unlock()
+	defer func() {
+		n.roleMu.Lock()
+		n.handoverAnswering--
+		n.roleMu.Unlock()
+		go n.checkRole()
+	}()
+	promote := func() (State, error) {
+		return n.store.Promote(n.id.NodeID, PromoteOptions{From: at, Kind: KindSwitchover, Serve: req.Serve})
+	}
+	var st State
+	if n.o.promote != nil {
+		st, err = n.o.promote(promote)
+	} else {
+		st, err = promote()
+	}
+	if err != nil {
+		n.o.Logger.Error("cluster: the promotion of a handover failed", "from", rec.fromName, "error", err)
+		again, rerr := n.store.Current()
+		if rerr != nil || !n.committedFrom(again, rec.epoch, rec.seq) {
+			// Not committed (a read at E after the promotion returned proves
+			// it: the rename is atomic), or, with the state unreadable,
+			// unknown whether. Either way the handover ends with a 5xx, an
+			// expired tombstone a prepare is not busy with; an unknown end
+			// is marked. A confirm that meets the tombstone in step 2,
+			// perhaps with a step-1 read from before this promotion,
+			// answers from a state read taken after it met it (answerEnded),
+			// and so does one that waited on this claim when the end is
+			// unknown; a waiter of a known end answers its 500. That read
+			// answers the commit if the state holds it, 503 while the state
+			// cannot be read, and 409 only at E. So no confirm answers 409
+			// from a read older than the tombstone, and none refuses a
+			// handover that did commit.
+			out := handoverOutcome{status: http.StatusInternalServerError, code: codeInternal,
+				msg: "this node could not promote itself; the handover ended"}
+			if rerr != nil {
+				out.msg, out.unknown = "this node could not promote itself, and cannot tell whether it did", true
+			}
+			end(out)
+			return
+		}
+		// The state was written after all, but perhaps never reached
+		// memory (a write that failed after its rename): take the state
+		// just read, so the deferred role check ends this node at once.
+		st = again
+		n.setCur(again)
+	}
+	n.handoverMu.Lock()
+	rec.phase, rec.out, rec.expires = phaseCommitted, handoverOutcome{state: st}, n.o.Now().Add(handoverTTL)
+	closeOnce(rec.done)
+	n.armHandoverPruneLocked()
+	n.handoverMu.Unlock()
+	n.o.Logger.Info("cluster: handover from " + rec.fromName + ": this node is the writer of epoch " + strconv.FormatUint(st.Epoch, 10))
+	n.hold("committed")
+	answerHandover(w, ConfirmAnswer{State: st})
+}
+
+// armHandoverPruneLocked makes sure the prune timer runs: it removes what
+// time ends and arms itself again for the next. Callers hold handoverMu.
+func (n *Node) armHandoverPruneLocked() {
+	if n.handoverTimer == nil {
+		n.handoverTimer = time.AfterFunc(handoverTTL+handoverPruneSlack, n.pruneHandovers)
+	}
+}
+
+// pruneHandovers is the prune timer: it removes every prepared record past
+// its expiry and every tombstone at its end, never a claimed record, and
+// arms itself again for the earliest record left that time ends.
+func (n *Node) pruneHandovers() {
+	n.handoverMu.Lock()
+	defer n.handoverMu.Unlock()
+	if n.handoverTimer != nil {
+		n.handoverTimer.Stop()
+		n.handoverTimer = nil
+	}
+	now := n.o.Now()
+	var next time.Time
+	for id, rec := range n.handovers {
+		switch {
+		case rec.phase == phaseClaimed:
+		case now.After(rec.expires):
+			delete(n.handovers, id)
+		case next.IsZero() || rec.expires.Before(next):
+			next = rec.expires
+		}
+	}
+	if !next.IsZero() {
+		n.handoverTimer = time.AfterFunc(next.Sub(now)+handoverPruneSlack, n.pruneHandovers)
+	}
+}

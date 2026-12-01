@@ -45,8 +45,12 @@ func TestStateValidate(t *testing.T) {
 		{"format", func(s *State) { s.Format = 2 }, false},
 		{"cluster id", func(s *State) { s.ClusterID = "short" }, false},
 		{"epoch zero", func(s *State) { s.Epoch = 0 }, false},
-		{"epoch just below the bound", func(s *State) { s.Epoch = 1<<62 - 1 }, true},
+		// The bound leaves room for a resume's epoch + 2.
+		{"epoch just below the bound", func(s *State) { s.Epoch = 1<<62 - 3 }, true},
+		{"epoch + 2 at the bound", func(s *State) { s.Epoch = 1<<62 - 2 }, false},
+		{"epoch + 1 at the bound", func(s *State) { s.Epoch = 1<<62 - 1 }, false},
 		{"epoch at the bound", func(s *State) { s.Epoch = 1 << 62 }, false},
+		{"epoch + 2 wraps", func(s *State) { s.Epoch = ^uint64(0) - 1 }, false},
 		{"epoch maximal", func(s *State) { s.Epoch = ^uint64(0) }, false},
 		{"writer not listed", func(s *State) { s.Writer = idX }, false},
 		{"node id", func(s *State) { s.Nodes[1].ID = "bad" }, false},
@@ -196,6 +200,55 @@ func TestStateStoreUpdate(t *testing.T) {
 	}
 	if string(readBytes(t, dir)) != string(before) {
 		t.Fatal("file changed on a refused update")
+	}
+}
+
+// From `holding` on, a switchover freezes the writer's state: every
+// Update, the join's included, is refused before its change is made.
+func TestUpdateRefusedDuringAHandover(t *testing.T) {
+	dir := t.TempDir()
+	st := goodState()
+	st.Revision = 1
+	seed(t, dir, st)
+	s := newStore(dir)
+	if err := writeMarker(dir, HandoverFile, map[string]string{"step": "holding"}); err != nil {
+		t.Fatal(err)
+	}
+	before := readBytes(t, dir)
+	ran := false
+	if _, err := s.Update(idW, func(*State) error { ran = true; return nil }); !errors.Is(err, ErrHandover) {
+		t.Fatalf("update during a handover: %v", err)
+	}
+	if ran {
+		t.Fatal("the change ran during a handover")
+	}
+	if string(readBytes(t, dir)) != string(before) {
+		t.Fatal("the state changed during a handover")
+	}
+
+	// A handover marker that cannot be checked refuses too: unknown is not
+	// "no switchover".
+	boom := errors.New("i/o error")
+	s.stat = func(p string) (os.FileInfo, error) {
+		if p == abs(dir, HandoverFile) {
+			return nil, boom
+		}
+		return os.Stat(p)
+	}
+	if err := os.Remove(abs(dir, HandoverFile)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Update(idW, func(*State) error { ran = true; return nil }); !errors.Is(err, boom) || ran {
+		t.Fatalf("update with an unreadable handover marker: %v (ran %v)", err, ran)
+	}
+	if string(readBytes(t, dir)) != string(before) {
+		t.Fatal("the state changed although the handover marker could not be checked")
+	}
+
+	s.stat = os.Stat
+	got, err := s.Update(idW, func(*State) error { ran = true; return nil })
+	if err != nil || !ran || got.Revision != 2 {
+		t.Fatalf("update after the handover: %+v, %v (ran %v)", got, err, ran)
 	}
 }
 

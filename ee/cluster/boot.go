@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strconv"
 	"strings"
 )
 
@@ -19,12 +20,19 @@ import (
 //  2. A joining node (no cluster.json, JOIN set) joins first; its error
 //     carries the writer's code and message, never the token.
 //  3. A member opens (its cluster id checked against its identity) and
-//     prepares its replication and its serving (the forward route): every
-//     route is registered before Start.
+//     computes its configuration fingerprint from getenv (fingerprint.go).
+//     A node the state names the writer asks the cluster first
+//     (returning.go): it may follow instead, or wait until a peer answers
+//     or the operator resumes it (a signal meanwhile returns nil, nil). A
+//     follower sets aside what it wrote as a writer the cluster did not
+//     keep (setaside.go). It then prepares its replication and its serving
+//     (the forward route): every route is registered before Start.
 //  4. It starts its listener and poll loop, and the health listener when
 //     SITEBIN_CLUSTER_HEALTH_LISTEN names an address. A set
 //     SITEBIN_CLUSTER_STALE_AFTER replaces Options.StaleAfter; one above
-//     the default is logged once, as a warning.
+//     the default is logged once, as a warning. SITEBIN_CLUSTER_TEST_HOLD
+//     set to a true value (1) turns the switchover's test hold on, with a
+//     warning (testing only); any other value leaves it off.
 //  5. A follower without the instance secret, the CA key or the cluster id
 //     syncs them from the writer first, asking every second; a signal
 //     meanwhile returns nil, nil once the node is done.
@@ -73,6 +81,20 @@ func Boot(ctx context.Context, dataDir string, getenv func(string) string, o Opt
 				": a follower cut off from the writer keeps serving locked, deleted or expired sites for up to " + d)
 		}
 	}
+	// The test hold (testhold.go) only delays a switchover, and only for
+	// the e2e: on for a value strconv.ParseBool reads as true (such as
+	// =1), said at every start; off for anything else, and a
+	// value that is no boolean says so.
+	hold := strings.TrimSpace(getenv("SITEBIN_CLUSTER_TEST_HOLD"))
+	switch on, err := strconv.ParseBool(hold); {
+	case hold == "":
+	case err != nil:
+		log.Warn("SITEBIN_CLUSTER_TEST_HOLD is not a boolean, so the switchover's test hold stays off; it is for testing only, set to 1")
+	case on:
+		o.testHold = true
+		log.Warn("SITEBIN_CLUSTER_TEST_HOLD is set, which is for testing only: a switchover waits at each step " +
+			TestHoldFile + " names, for up to " + shortDuration(testHoldMax) + " each")
+	}
 	if !member {
 		_, err := Join(ctx, dataDir, cfg, o.Version)
 		cfg.JoinToken = "" // the node must not keep the token in memory
@@ -90,6 +112,38 @@ func Boot(ctx context.Context, dataDir string, getenv func(string) string, o Opt
 		}
 		return nil, err
 	}
+	// Once, from the environment as it is now: the provider's Init unsets
+	// SITEBIN_STACK_ADMIN_KEY later. Before Start, so nothing reads it
+	// meanwhile.
+	n.fp = ConfigFingerprint(n.id.ClusterID, getenv, os.ReadFile)
+	if err := pruneDiverged(dataDir, n.o.Now(), log); err != nil {
+		log.Warn("cluster: old set-asides could not all be removed", "error", err)
+	}
+	if !n.follower {
+		// The writer per the state asks the cluster first (returning.go).
+		fp := n.fp
+		reopen := func() (*Node, error) {
+			m, err := Open(dataDir, cfg, o)
+			if err != nil {
+				return nil, err
+			}
+			m.fp = fp
+			return m, nil
+		}
+		if n, err = n.writerStart(ctx, reopen); err != nil || n == nil {
+			return nil, err
+		}
+	}
+	if n.follower {
+		st, err := n.store.Current()
+		if err != nil {
+			return nil, err
+		}
+		if err := n.followerStart(ctx, st); err != nil {
+			return nil, err
+		}
+	}
+	n.reportSetAside()
 	if err := n.prepareReplication(); err != nil {
 		n.closeReplication()
 		return nil, fmt.Errorf("cluster replication: %w", err)
@@ -117,6 +171,13 @@ func Boot(ctx context.Context, dataDir string, getenv func(string) string, o Opt
 		}
 	}
 	n.startReplication()
+	if !n.follower {
+		// The CLI's switch requests (switchwatch.go), on the writer only.
+		n.spawn(n.runSwitchWatch)
+		// Only now: a start that failed before this is still the fresh
+		// promotion's, and does not ask the cluster again.
+		n.consumePromotion()
+	}
 	return n, nil
 }
 

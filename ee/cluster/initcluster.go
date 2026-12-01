@@ -76,6 +76,7 @@ func Init(dataDir string, o InitOptions) (State, error) {
 				Fingerprint: pki.Fingerprint(cert), JoinedAt: o.Now, Version: o.Version,
 			}},
 			UpdatedAt: o.Now,
+			History:   []EpochEntry{{Epoch: 1, Writer: nodeID, Kind: KindInit, At: o.Now}},
 		}
 		if err := st.Validate(); err != nil {
 			return err

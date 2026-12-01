@@ -5,14 +5,19 @@ import (
 	"bytes"
 	"compress/gzip"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"sort"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/ittrail/sitebin.io/internal/store"
+	"github.com/ittrail/sitebin.io/internal/storetest"
 )
 
 func writeEvilArchive(t *testing.T, path string) {
@@ -655,5 +660,506 @@ func TestBackupNotesItselfAndNeverArchivesTheNote(t *testing.T) {
 	}
 	if b, err := os.ReadFile(filepath.Join(dst, "sites", "abc", "files", "index.html")); err != nil || string(b) != "<h1>hi</h1>" {
 		t.Errorf("site content lost: %q %v", b, err)
+	}
+}
+
+// writeTree writes each slash path of files below root with its body, 0600,
+// making the folders on the way.
+func writeTree(t *testing.T, root string, files map[string]string) {
+	t.Helper()
+	for p, body := range files {
+		full := filepath.Join(root, filepath.FromSlash(p))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// writeTarFiles writes a gzip-compressed tar as an older build (or a plain
+// tar tool) made it: each name in order, a folder when it ends in "/", else
+// a file with its body.
+func writeTarFiles(t *testing.T, path string, names []string, bodies map[string]string) {
+	t.Helper()
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	gz := gzip.NewWriter(f)
+	tw := tar.NewWriter(gz)
+	for _, n := range names {
+		h := &tar.Header{Name: n, Mode: 0o600, Typeflag: tar.TypeReg, Size: int64(len(bodies[n])), ModTime: time.Now()}
+		if strings.HasSuffix(n, "/") {
+			h.Typeflag, h.Mode, h.Size = tar.TypeDir, 0o700, 0
+		}
+		if err := tw.WriteHeader(h); err != nil {
+			t.Fatal(err)
+		}
+		if h.Typeflag == tar.TypeReg {
+			if _, err := tw.Write([]byte(bodies[n])); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// archiveEntries reads a backup archive into its entries: each name and what
+// it holds ("dir", "link:<target>" or "file:<body>").
+func archiveEntries(t *testing.T, path string) map[string]string {
+	t.Helper()
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := tar.NewReader(gz)
+	out := map[string]string{}
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			return out
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch h.Typeflag {
+		case tar.TypeDir:
+			out[h.Name] = "dir"
+		case tar.TypeSymlink:
+			out[h.Name] = "link:" + h.Linkname
+		default:
+			b, err := io.ReadAll(tr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out[h.Name] = "file:" + string(b)
+		}
+	}
+}
+
+// treeEntries is the tree below root in archiveEntries' form, without the
+// paths skip names (and what is below them).
+func treeEntries(t *testing.T, root string, skip func(rel string) bool) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(root, p)
+		if err != nil || rel == "." {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		if skip(rel) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		switch {
+		case d.Type()&fs.ModeSymlink != 0:
+			target, err := os.Readlink(p)
+			if err != nil {
+				return err
+			}
+			out[rel] = "link:" + target
+		case d.IsDir():
+			out[rel] = "dir"
+		default:
+			b, err := os.ReadFile(p)
+			if err != nil {
+				return err
+			}
+			out[rel] = "file:" + string(b)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// below lists the names of entries that lie below prefix, sorted.
+func below(entries map[string]string, prefix string) []string {
+	var out []string
+	for n := range entries {
+		if strings.HasPrefix(n, prefix) {
+			out = append(out, n)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func TestClusterLeftOut(t *testing.T) {
+	for rel, want := range map[string]bool{
+		"cluster":                           false,
+		"cluster/id":                        false,
+		"cluster/cluster.json":              true,
+		"cluster/ca":                        true,
+		"cluster/ca/ca.key":                 true,
+		"cluster/node":                      true,
+		"cluster/node/node.key":             true,
+		"cluster/node/peers.json":           true,
+		"cluster/node/journal/00000001.seg": true,
+		"cluster/inbox/n":                   true,
+		"cluster/diverged/d/f":              true,
+		"cluster/lock":                      true,
+		"cluster/left":                      true,
+		"cluster/restored":                  true,
+		"cluster/id.tmp-1":                  true,
+		// the first segment in any case: on a case-insensitive file system
+		// it is the same folder
+		"CLUSTER/ca/ca.key":                true,
+		"Cluster/id":                       true,
+		"CLUSTER/ID":                       true,
+		"cluster/ID":                       true,
+		"clusters/x":                       false,
+		"clusterx":                         false,
+		"sites/abc/files/cluster/node.key": false,
+		"sites/abc/meta.json":              false,
+	} {
+		if got := clusterLeftOut(rel); got != want {
+			t.Errorf("clusterLeftOut(%q) = %v, want %v", rel, got, want)
+		}
+	}
+}
+
+// A member's cluster folder holds its identity in the cluster: the state,
+// the CA key, its own key, its peers' fingerprints, the journal, the inbox,
+// the set-asides and its markers. None of it is data, so an archive holds
+// only cluster/id of cluster/: the installation's id, which a licence binds
+// to.
+func TestBackupLeavesOutClusterButTheID(t *testing.T) {
+	src := t.TempDir()
+	writeTree(t, src, map[string]string{
+		"sites/abc/meta.json":        `{"id":"abc"}`,
+		"sites/abc/files/index.html": "hi",
+		"cluster/cluster.json":       `{"cluster_id":"c1","epoch":3}`,
+		"cluster/ca/ca.key":          "the CA key",
+		"cluster/node/node.key":      "the node key",
+		"cluster/node/peers.json":    `{"node-b":{"fingerprint":"sha256:ab"}}`,
+		"cluster/node/journal/x":     "records",
+		"cluster/inbox/n":            "a change note",
+		"cluster/diverged/d/f":       "set aside",
+		"cluster/lock":               "",
+		"cluster/left":               `{"cluster_id":"c0"}`,
+		"cluster/id":                 "the-cluster-id\n",
+	})
+	archive := filepath.Join(t.TempDir(), "backup.tar.gz")
+	if err := backupData(src, archive); err != nil {
+		t.Fatalf("backup: %v", err)
+	}
+	got := archiveEntries(t, archive)
+	if names := below(got, "cluster/"); !slices.Equal(names, []string{"cluster/id"}) {
+		t.Fatalf("the archive holds %v of cluster/, want only cluster/id", names)
+	}
+	if got["cluster/id"] != "file:the-cluster-id\n" || got["cluster"] != "dir" {
+		t.Errorf("cluster = %q, cluster/id = %q", got["cluster"], got["cluster/id"])
+	}
+	if got["sites/abc/files/index.html"] != "file:hi" || got["sites/abc/meta.json"] != `file:{"id":"abc"}` {
+		t.Errorf("the sites were not archived: %v", got)
+	}
+}
+
+// A single instance's backup is what it was before cluster mode, byte for
+// byte, but for cluster/lock: it carries cluster/id.
+func TestBackupOfASingleInstanceCarriesTheID(t *testing.T) {
+	src := t.TempDir()
+	writeTree(t, src, map[string]string{
+		".secret":                     "s3cret",
+		"accounts/u1/account.json":    `{"id":"u1"}`,
+		"license/trial-start":         "2026-10-01T00:00:00Z",
+		"sites/abc/meta.json":         `{"id":"abc"}`,
+		"sites/abc/files/index.html":  "<h1>hi</h1>",
+		"sites/abc/files/a/b/c.txt":   "deep",
+		"sites/abc/provenance.jsonl":  `{"action":"create"}` + "\n",
+		"sites/def/meta.json":         `{"id":"def"}`,
+		"analytics/sites/abc/x.jsonl": "{}\n",
+		"cluster/id":                  "the-cluster-id\n",
+		"cluster/lock":                "",
+	})
+	want := treeEntries(t, src, func(rel string) bool { return rel == "cluster/lock" })
+	archive := filepath.Join(t.TempDir(), "backup.tar.gz")
+	if err := backupData(src, archive); err != nil {
+		t.Fatalf("backup: %v", err)
+	}
+	got := archiveEntries(t, archive)
+	for n, w := range want {
+		if got[n] != w {
+			t.Errorf("%s: archived %q, want %q", n, got[n], w)
+		}
+	}
+	for n := range got {
+		if _, ok := want[n]; !ok {
+			t.Errorf("%s archived, but it is not in the tree or is left out", n)
+		}
+	}
+	if got["cluster/id"] != "file:the-cluster-id\n" {
+		t.Errorf("cluster/id = %q", got["cluster/id"])
+	}
+}
+
+// memberRoot writes a live member's data folder: a site and the node's
+// whole cluster folder.
+func memberRoot(t *testing.T) string {
+	t.Helper()
+	live := t.TempDir()
+	writeTree(t, live, map[string]string{
+		"sites/abc/meta.json":                `{"id":"abc"}`,
+		"sites/abc/files/index.html":         "live",
+		"cluster/cluster.json":               `{"cluster_id":"live","epoch":4}`,
+		"cluster/id":                         "live-id\n",
+		"cluster/ca/ca.key":                  "live CA key",
+		"cluster/ca/ca.crt":                  "live CA cert",
+		"cluster/node/node.key":              "live node key",
+		"cluster/node/node.json":             `{"node_id":"n1"}`,
+		"cluster/node/peers.json":            `{"node-b":{}}`,
+		"cluster/node/journal/00000001.seg":  "records",
+		"cluster/node/staging/abc/plan.json": "a staged apply",
+		"cluster/inbox/n":                    "a change note",
+		"cluster/lock":                       "",
+	})
+	return live
+}
+
+// withoutJournal is a recorded cluster folder without the node's journal
+// and staging area, which a restore removes.
+func withoutJournal(s storetest.Snapshot) storetest.Snapshot {
+	out := storetest.Snapshot{}
+	for p, n := range s {
+		if p == "node/journal" || strings.HasPrefix(p, "node/journal/") || p == "node/staging" || strings.HasPrefix(p, "node/staging/") {
+			continue
+		}
+		out[p] = n
+	}
+	return out
+}
+
+// checkRestoredMarker fails unless dir/cluster/restored holds an RFC 3339
+// UTC time of the last minute, readable by its owner only.
+func checkRestoredMarker(t *testing.T, dir string) {
+	t.Helper()
+	p := filepath.Join(dir, filepath.FromSlash(store.ClusterRestoredFile))
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatalf("no restore marker: %v", err)
+	}
+	s := strings.TrimSpace(string(b))
+	at, err := time.Parse(time.RFC3339, s)
+	if err != nil || !strings.HasSuffix(s, "Z") || time.Since(at) > time.Minute || time.Until(at) > time.Minute {
+		t.Errorf("marker = %q (%v), want the restore's time, RFC 3339 in UTC", b, err)
+	}
+	if fi, err := os.Stat(p); err != nil || (runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600) {
+		t.Errorf("marker mode: %v %v", fi.Mode(), err)
+	}
+}
+
+// `sitebin restore` on a member keeps the node's own cluster folder as it
+// is -- an archive of another member cannot give it that node's id, state
+// or keys -- without its journal and staging area, and marks the folder
+// restored. The sites are the archive's.
+func TestRestoreOnAMemberKeepsItsClusterFolder(t *testing.T) {
+	live := memberRoot(t)
+	archive := filepath.Join(t.TempDir(), "other.tar.gz")
+	names := []string{
+		"sites/", "sites/abc/", "sites/abc/meta.json", "sites/abc/files/", "sites/abc/files/index.html",
+		"sites/def/", "sites/def/meta.json",
+		"cluster/", "cluster/cluster.json", "cluster/id", "cluster/node/", "cluster/node/node.key", "cluster/restored",
+	}
+	writeTarFiles(t, archive, names, map[string]string{
+		"sites/abc/meta.json":        `{"id":"abc"}`,
+		"sites/abc/files/index.html": "archived",
+		"sites/def/meta.json":        `{"id":"def"}`,
+		"cluster/cluster.json":       `{"cluster_id":"other","epoch":9}`,
+		"cluster/id":                 "other-id\n",
+		"cluster/node/node.key":      "other node key",
+		"cluster/restored":           "2020-01-01T00:00:00Z\n",
+	})
+	before := storetest.Take(t, filepath.Join(live, "cluster"), storetest.Options{})
+	if err := restoreData(live, archive); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	after := storetest.Take(t, filepath.Join(live, "cluster"), storetest.Options{Skip: func(rel string, _ bool) bool { return rel == "restored" }})
+	if diff := storetest.Diff(withoutJournal(before), after); len(diff) > 0 {
+		t.Fatalf("the restore changed the node's cluster folder:\n%s", strings.Join(diff, "\n"))
+	}
+	for _, gone := range []string{"cluster/node/journal", "cluster/node/staging"} {
+		if _, err := os.Lstat(filepath.Join(live, filepath.FromSlash(gone))); !os.IsNotExist(err) {
+			t.Errorf("%s is still there: %v", gone, err)
+		}
+	}
+	checkRestoredMarker(t, live)
+	for p, want := range map[string]string{
+		"sites/abc/files/index.html": "archived",
+		"sites/def/meta.json":        `{"id":"def"}`,
+	} {
+		if b, err := os.ReadFile(filepath.Join(live, filepath.FromSlash(p))); err != nil || string(b) != want {
+			t.Errorf("%s = %q %v, want the archive's %q", p, b, err, want)
+		}
+	}
+}
+
+// A restore that wrote nothing — an archive that fails at its first read —
+// leaves a member's folder as it was: no marker, and the journal and the
+// staged applies stay for the node's next start.
+func TestRestoreThatWritesNothingLeavesAMemberAlone(t *testing.T) {
+	for name, body := range map[string]string{
+		"no archive":       strings.Repeat("not a tar header ", 64),
+		"a broken gzip":    "\x1f\x8b" + strings.Repeat("x", 64),
+		"a truncated tar":  strings.Repeat("\x00", 100) + "x",
+		"an empty archive": "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			live := memberRoot(t)
+			archive := filepath.Join(t.TempDir(), "broken")
+			if err := os.WriteFile(archive, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			before := storetest.Take(t, live, storetest.Options{})
+			err := restoreData(live, archive)
+			if name != "an empty archive" && err == nil {
+				t.Fatal("the restore of a broken archive succeeded")
+			}
+			if diff := storetest.Diff(before, storetest.Take(t, live, storetest.Options{})); len(diff) > 0 {
+				t.Fatalf("a restore that wrote nothing changed the folder (%v):\n%s", err, strings.Join(diff, "\n"))
+			}
+		})
+	}
+}
+
+// A regular entry where the tree holds a link — one a container made, out
+// of the data root — replaces the link: nothing is written through it, so
+// nothing outside the root changes.
+func TestRestoreReplacesALinkOutOfTheRoot(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks need elevation on windows")
+	}
+	base := t.TempDir()
+	root, victim := filepath.Join(base, "data"), filepath.Join(base, "outside", "victim")
+	writeTree(t, base, map[string]string{"outside/victim": "outside the root", "data/sites/abc/files/index.html": "site"})
+	link := filepath.Join(root, "sites", "abc", "files", "k")
+	if err := os.Symlink(victim, link); err != nil {
+		t.Fatal(err)
+	}
+	archive := filepath.Join(base, "a.tar.gz")
+	writeTarFiles(t, archive, []string{"sites/", "sites/abc/", "sites/abc/files/", "sites/abc/files/k"}, map[string]string{"sites/abc/files/k": "archived"})
+	if err := restoreData(root, archive); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	if b, _ := os.ReadFile(victim); string(b) != "outside the root" {
+		t.Errorf("the file outside the root = %q: the restore wrote through the link", b)
+	}
+	fi, err := os.Lstat(link)
+	if err != nil || !fi.Mode().IsRegular() {
+		t.Fatalf("k is not a regular file: %v %v", fi, err)
+	}
+	if b, _ := os.ReadFile(link); string(b) != "archived" {
+		t.Errorf("k = %q, want the archive's", b)
+	}
+}
+
+// A link inside the root is a link a restore keeps, and it must not carry
+// the cluster files in by another name: an entry through a link to
+// cluster/, a regular entry where a link to a cluster file was restored,
+// and a hard link to one are all kept off a member's cluster folder.
+func TestRestoreNeverWritesThroughALinkIntoCluster(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks need elevation on windows")
+	}
+	live := memberRoot(t)
+	archive := filepath.Join(t.TempDir(), "links.tar")
+	f, err := os.Create(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tw := tar.NewWriter(f)
+	reg := func(name, body string) {
+		tw.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeReg, Mode: 0o600, Size: int64(len(body))})
+		tw.Write([]byte(body))
+	}
+	tw.WriteHeader(&tar.Header{Name: "sites/abc/files/", Typeflag: tar.TypeDir, Mode: 0o755})
+	tw.WriteHeader(&tar.Header{Name: "sites/abc/files/c", Typeflag: tar.TypeSymlink, Linkname: "../../../cluster", Mode: 0o777})
+	tw.WriteHeader(&tar.Header{Name: "sites/abc/files/c/fresh/", Typeflag: tar.TypeDir, Mode: 0o755})
+	reg("sites/abc/files/c/node/node.key", "through a folder link")
+	reg("sites/abc/files/c/id", "through a folder link\n")
+	tw.WriteHeader(&tar.Header{Name: "sites/abc/files/k", Typeflag: tar.TypeSymlink, Linkname: "../../../cluster/node/node.key", Mode: 0o777})
+	reg("sites/abc/files/k", "over the link")
+	tw.WriteHeader(&tar.Header{Name: "sites/abc/files/h", Typeflag: tar.TypeLink, Linkname: "sites/abc/files/c/node/node.key"})
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+
+	before := storetest.Take(t, filepath.Join(live, "cluster"), storetest.Options{})
+	if err := restoreData(live, archive); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	after := storetest.Take(t, filepath.Join(live, "cluster"), storetest.Options{Skip: func(rel string, _ bool) bool { return rel == "restored" }})
+	if diff := storetest.Diff(withoutJournal(before), after); len(diff) > 0 {
+		t.Fatalf("an entry reached the node's cluster folder through a link:\n%s", strings.Join(diff, "\n"))
+	}
+	k := filepath.Join(live, "sites", "abc", "files", "k")
+	if fi, err := os.Lstat(k); err != nil || !fi.Mode().IsRegular() {
+		t.Fatalf("the regular entry k did not replace the link: %v %v", fi, err)
+	}
+	if b, _ := os.ReadFile(k); string(b) != "over the link" {
+		t.Errorf("k = %q, want the archive's body", b)
+	}
+	if _, err := os.Lstat(filepath.Join(live, "sites", "abc", "files", "h")); !os.IsNotExist(err) {
+		t.Errorf("the hard link to a cluster file was made: %v", err)
+	}
+}
+
+// An archive an older build made on a member holds the whole cluster folder.
+// Restored onto an empty folder it gives a single instance that keeps the
+// cluster id, never a clone of that member: of cluster/ only cluster/id is
+// extracted, however the archive spells the names, and no marker is
+// written.
+func TestRestoreOntoAnEmptyFolderIsASingleInstance(t *testing.T) {
+	archive := filepath.Join(t.TempDir(), "older.tar.gz")
+	names := []string{
+		"sites/", "sites/abc/", "sites/abc/meta.json",
+		"cluster/", "cluster/cluster.json", "cluster/id",
+		"cluster/ca/", "cluster/ca/ca.key", "/cluster/ca/ca.crt",
+		"cluster/node/", "cluster/node/node.key", "./cluster/node/node.json", "cluster/node/journal/", "cluster/node/journal/00000001.seg",
+		"cluster/lock", "cluster/restored",
+	}
+	writeTarFiles(t, archive, names, map[string]string{
+		"sites/abc/meta.json":               `{"id":"abc"}`,
+		"cluster/cluster.json":              `{"cluster_id":"member","epoch":2}`,
+		"cluster/id":                        "member-id\n",
+		"cluster/ca/ca.key":                 "the CA key",
+		"/cluster/ca/ca.crt":                "the CA cert",
+		"cluster/node/node.key":             "the node key",
+		"./cluster/node/node.json":          `{"node_id":"n1"}`,
+		"cluster/node/journal/00000001.seg": "records",
+		"cluster/restored":                  "2020-01-01T00:00:00Z\n",
+	})
+	dst := filepath.Join(t.TempDir(), "data")
+	if err := restoreData(dst, archive); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	got := treeEntries(t, filepath.Join(dst, "cluster"), func(string) bool { return false })
+	if len(got) != 1 || got["id"] != "file:member-id\n" {
+		t.Fatalf("cluster/ holds %v, want only id", got)
+	}
+	if b, err := os.ReadFile(filepath.Join(dst, "sites", "abc", "meta.json")); err != nil || string(b) != `{"id":"abc"}` {
+		t.Errorf("the site was not restored: %q %v", b, err)
 	}
 }

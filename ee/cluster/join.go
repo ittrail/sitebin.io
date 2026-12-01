@@ -101,9 +101,11 @@ func Join(ctx context.Context, dataDir string, cfg Config, version string) (Stat
 	if err != nil {
 		return State{}, err
 	}
+	uid, gid := processIDs()
 	reqBody, err := json.Marshal(joinRequest{
 		Protocol: Protocol, Name: cfg.Name, Address: cfg.Address, Version: version,
 		CSR: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER})),
+		UID: uid, GID: gid,
 	})
 	if err != nil {
 		return State{}, err
@@ -178,6 +180,18 @@ func Join(ctx context.Context, dataDir string, cfg Config, version string) (Stat
 		return State{}, err
 	}
 	return ans.State, nil
+}
+
+// processIDs are the uid and gid this process runs as, which a join and a
+// poll report; nil where the platform has none (-1 on Windows).
+func processIDs() (uid, gid *int) {
+	if u := os.Getuid(); u >= 0 {
+		uid = &u
+	}
+	if g := os.Getgid(); g >= 0 {
+		gid = &g
+	}
+	return uid, gid
 }
 
 // joinPreconditions checks the left marker, then cluster.json.

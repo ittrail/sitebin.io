@@ -123,7 +123,7 @@ func (q *quotaFs) Mkdir(name string, perm os.FileMode) error {
 	if err := q.check(); err != nil {
 		return err
 	}
-	return q.done(provenance.ActionMkdir, name, q.Fs.Mkdir(name, perm))
+	return q.done(provenance.ActionMkdir, name, q.change(func() error { return q.Fs.Mkdir(name, perm) }))
 }
 
 func (q *quotaFs) MkdirAll(path string, perm os.FileMode) error {
@@ -133,7 +133,7 @@ func (q *quotaFs) MkdirAll(path string, perm os.FileMode) error {
 	if err := q.check(); err != nil {
 		return err
 	}
-	return q.done(provenance.ActionMkdir, path, q.Fs.MkdirAll(path, perm))
+	return q.done(provenance.ActionMkdir, path, q.change(func() error { return q.Fs.MkdirAll(path, perm) }))
 }
 
 // check asks the guard, when there is one, whether the site may still change.
@@ -142,6 +142,15 @@ func (q *quotaFs) check() error {
 		return nil
 	}
 	return q.guard.Check()
+}
+
+// change runs fn, a change to the tree that is not a transfer, through the
+// guard (Guard.Change), when there is one.
+func (q *quotaFs) change(fn func() error) error {
+	if q.guard == nil {
+		return fn()
+	}
+	return q.guard.Change(fn)
 }
 
 func (q *quotaFs) Rename(oldname, newname string) error {
@@ -170,7 +179,7 @@ func (q *quotaFs) Remove(name string) error {
 	if err := q.check(); err != nil {
 		return err
 	}
-	return q.done(provenance.ActionDeleteFile, name, q.Fs.Remove(name))
+	return q.done(provenance.ActionDeleteFile, name, q.change(func() error { return q.Fs.Remove(name) }))
 }
 
 func (q *quotaFs) RemoveAll(path string) error {
@@ -180,23 +189,31 @@ func (q *quotaFs) RemoveAll(path string) error {
 	if err := q.check(); err != nil {
 		return err
 	}
-	return q.done(provenance.ActionDeleteFile, path, q.Fs.RemoveAll(path))
+	return q.done(provenance.ActionDeleteFile, path, q.change(func() error { return q.Fs.RemoveAll(path) }))
 }
 
-// Chmod (SITE CHMOD) and Chtimes (MFMT) change the tree, so they report like
-// any write; the trail shows them as a property change, as WebDAV's do.
+// Chmod (SITE CHMOD), Chown (SITE CHOWN) and Chtimes (MFMT) change the
+// tree, so they report like any write; the trail shows them as a property
+// change, as WebDAV's do.
 func (q *quotaFs) Chmod(name string, mode os.FileMode) error {
 	if _, err := cleanName(name); err != nil {
 		return err
 	}
-	return q.done(provenance.ActionProps, name, q.Fs.Chmod(name, mode))
+	return q.done(provenance.ActionProps, name, q.change(func() error { return q.Fs.Chmod(name, mode) }))
+}
+
+func (q *quotaFs) Chown(name string, uid, gid int) error {
+	if _, err := cleanName(name); err != nil {
+		return err
+	}
+	return q.done(provenance.ActionProps, name, q.change(func() error { return q.Fs.Chown(name, uid, gid) }))
 }
 
 func (q *quotaFs) Chtimes(name string, atime, mtime time.Time) error {
 	if _, err := cleanName(name); err != nil {
 		return err
 	}
-	return q.done(provenance.ActionProps, name, q.Fs.Chtimes(name, atime, mtime))
+	return q.done(provenance.ActionProps, name, q.change(func() error { return q.Fs.Chtimes(name, atime, mtime) }))
 }
 
 // done reports a write to onWrite when it succeeded — or happened and held

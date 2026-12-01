@@ -131,6 +131,11 @@ func (p *provider) ownershipTick(now time.Time) {
 	if p == nil || p.owner == nil || p.accounts == nil || p.host == nil || p.host.Sites() == nil {
 		return
 	}
+	// The writer of the current epoch alone moves offers, shares and
+	// markers; a writer handing over waits for the switchover's end.
+	if !p.writer() {
+		return
+	}
 	p.tickMu.Lock()
 	defer p.tickMu.Unlock()
 	p.pruneLoopLog(now)

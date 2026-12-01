@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ittrail/sitebin.io/internal/ext"
 	"github.com/ittrail/sitebin.io/internal/store"
 )
 
@@ -29,19 +30,19 @@ func (a *API) authz(w http.ResponseWriter, r *http.Request) {
 	if viewID := r.Header.Get("X-Sitebin-View"); viewID != "" {
 		// /v/<id> path view — Caddy passes the id explicitly. It is the base
 		// domain's, and so the writer's: a follower looks
-		// nothing up and counts nothing. Once forwarding is live it names
-		// its forward listener, and the writer's own authz decides the
-		// request there; until then (no router, or this node's Caddy may not
-		// run the cluster Caddyfile, which alone proxies on the upstream) it
-		// refuses it.
+		// nothing up and counts nothing, it names its forward listener
+		// (forwardListener). The writer asks its gate first, before the
+		// lookup, and a writer that handed over does the same.
 		if a.follower() {
-			if !a.forwardingLive() {
-				a.unavailable(w)
+			a.forwardListener(w, nil, "")
+			return
+		}
+		if g := a.writerGate; g != nil {
+			adm, done := g.AdmitWrite(r.Context())
+			defer done()
+			if !a.authzAdmitted(w, adm, nil, "") {
 				return
 			}
-			w.Header().Set(upstreamHeader, ForwardBackend)
-			w.WriteHeader(200)
-			return
 		}
 		pathMode = true
 		site, err = a.st.ByViewID(viewID)
@@ -142,24 +143,20 @@ func (a *API) admit(w http.ResponseWriter, r *http.Request, site *store.Site, pa
 			return
 		}
 		// A follower runs no container. The request passed this gate as it
-		// would the writer's (lock, expiry, address, password); once
-		// forwarding is live, its forward listener hands it to the writer,
-		// whose own authz picks the app, and until then it is refused with
-		// no upstream. The folder still decides the
-		// security headers here, and the mount rides along as for an app.
-		// No view is counted: the writer counts the request it answers.
+		// would the writer's (lock, expiry, address, password), and its
+		// forward listener hands it to the writer, whose own authz picks
+		// the app (forwardListener). The writer asks its gate first, before
+		// it names the app, and a writer that handed over does the same.
 		if a.follower() {
-			if !a.forwardingLive() {
-				a.unavailable(w)
+			a.forwardListener(w, site, mount)
+			return
+		}
+		if g := a.writerGate; g != nil {
+			adm, done := g.AdmitWrite(r.Context())
+			defer done()
+			if !a.authzAdmitted(w, adm, site, mount) {
 				return
 			}
-			w.Header().Set(upstreamHeader, ForwardBackend)
-			w.Header().Set(siteHeader, site.ViewID)
-			if mount != "" {
-				w.Header().Set(mountHeader, mount)
-			}
-			w.WriteHeader(200)
-			return
 		}
 		// The address names a port — a generated address its own, a custom
 		// domain its target — and the port a running service.
@@ -224,6 +221,46 @@ func (a *API) admit(w http.ResponseWriter, r *http.Request, site *store.Site, pa
 		w.Header().Set(stripHeader, mount)
 	}
 	w.WriteHeader(200)
+}
+
+// forwardListener answers authz for a path view (site nil) or a container
+// site that the writer of the epoch answers, not this node: a follower's,
+// or one a writer that handed over forwards. Once forwarding is live it
+// names this node's forward listener, which hands the request on; until then
+// (no router, or this node's Caddy may not run the cluster Caddyfile, which
+// alone proxies on the upstream) it is refused with no upstream.
+// A container's folder still decides the security headers
+// here, and its mount rides along as for an app. No view is counted and no
+// page view recorded: the writer counts the request it answers.
+func (a *API) forwardListener(w http.ResponseWriter, site *store.Site, mount string) {
+	if !a.forwardingLive() {
+		a.unavailable(w)
+		return
+	}
+	w.Header().Set(upstreamHeader, ForwardBackend)
+	if site != nil {
+		w.Header().Set(siteHeader, site.ViewID)
+		if mount != "" {
+			w.Header().Set(mountHeader, mount)
+		}
+	}
+	w.WriteHeader(200)
+}
+
+// authzAdmitted answers authz on the writer for its gate's admission, and
+// reports whether authz goes on to decide the request here (ext.AdmitHere).
+// A forward names the forward listener, as on a follower; anything else is
+// the gate's refusal.
+func (a *API) authzAdmitted(w http.ResponseWriter, adm ext.Admission, site *store.Site, mount string) bool {
+	switch adm {
+	case ext.AdmitHere:
+		return true
+	case ext.AdmitForward:
+		a.forwardListener(w, site, mount)
+	default: // AdmitRefuse, and anything the core does not know
+		a.unavailable(w)
+	}
+	return false
 }
 
 // composeRequested reports whether a file site's request names its compose

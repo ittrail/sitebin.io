@@ -54,11 +54,12 @@ func ownershipMeta(site *Site) (Meta, error) {
 	return m, nil
 }
 
-// commitOwnership writes m, still under the site lock. The caller applies
-// the trust marker (applyMarker) after whatever must follow the write at once.
-func (s *Store) commitOwnership(site *Site, m Meta) error {
+// commitOwnership writes m, still under the site lock, as a change of o.
+// The caller applies the trust marker (applyMarker) after whatever must
+// follow the write at once.
+func (s *Store) commitOwnership(o *op, site *Site, m Meta) error {
 	m.UpdatedAt = time.Now().UTC()
-	if err := writeMeta(site.dir, m); err != nil {
+	if err := o.change(func() error { return writeMeta(site.dir, m) }); err != nil {
 		return err
 	}
 	site.Meta = m
@@ -93,16 +94,18 @@ func (s *Store) applyMarker(site *Site, trusted bool) {
 // The password is hashed before the lock is taken: argon2id takes 64 MiB and
 // real time, and nothing else on the site should wait for it.
 func (s *Store) TransferOwner(site *Site, from, to string, detach func(m *Meta) ([]string, error), stamp func(*Meta, time.Time) bool) (newPassword string, err error) {
-	if err := s.writable(); err != nil {
+	o, err := s.begin()
+	if err != nil {
 		return "", err
 	}
+	defer o.done()
 	if to == "" || from == "" {
 		return "", ErrNotOwner
 	}
 	pw := ids.NewEditPassword()
 	hash := auth.HashPassword(pw)
 
-	l := s.lockSite(site.ViewID)
+	l := o.lockSite(site.ViewID)
 	l.Lock()
 	defer l.Unlock()
 
@@ -131,7 +134,7 @@ func (s *Store) TransferOwner(site *Site, from, to string, detach func(m *Meta) 
 		addrs = append(addrs, d)
 	}
 	for _, d := range addrs {
-		if err := s.removeDomainLocked(site, &m, d); err != nil && !errors.Is(err, ErrNotFound) {
+		if err := o.removeDomainLocked(site, &m, d); err != nil && !errors.Is(err, ErrNotFound) {
 			return "", err
 		}
 	}
@@ -145,7 +148,7 @@ func (s *Store) TransferOwner(site *Site, from, to string, detach func(m *Meta) 
 		trusted = stamp(&m, now)
 	}
 	m.EditPasswordHash = hash
-	if err := s.commitOwnership(site, m); err != nil {
+	if err := s.commitOwnership(&o, site, m); err != nil {
 		return "", err
 	}
 	s.stopGitWrite(site.ViewID)
@@ -160,9 +163,11 @@ func (s *Store) TransferOwner(site *Site, from, to string, detach func(m *Meta) 
 // (ErrLocked). Checked anywhere earlier, a transfer that committed in
 // between would leave the old owner holding the new owner's password.
 func (s *Store) SetEditPasswordIfOwner(site *Site, owner string) (string, error) {
-	if err := s.writable(); err != nil {
+	o, err := s.begin()
+	if err != nil {
 		return "", err
 	}
+	defer o.done()
 	if owner == "" {
 		return "", ErrNotOwner
 	}
@@ -187,10 +192,12 @@ func (s *Store) SetEditPasswordIfOwner(site *Site, owner string) (string, error)
 // ownerless, not locked and not expired (ErrNotAdoptable otherwise). stamp
 // restamps the caps and says whether the site is trusted.
 func (s *Store) AdoptOwner(site *Site, to string, stamp func(*Meta, time.Time) bool) error {
-	if err := s.writable(); err != nil {
+	o, err := s.begin()
+	if err != nil {
 		return err
 	}
-	l := s.lockSite(site.ViewID)
+	defer o.done()
+	l := o.lockSite(site.ViewID)
 	l.Lock()
 	defer l.Unlock()
 
@@ -208,7 +215,7 @@ func (s *Store) AdoptOwner(site *Site, to string, stamp func(*Meta, time.Time) b
 	if stamp != nil {
 		trusted = stamp(&m, now)
 	}
-	if err := s.commitOwnership(site, m); err != nil {
+	if err := s.commitOwnership(&o, site, m); err != nil {
 		return err
 	}
 	s.applyMarker(site, trusted)
@@ -223,10 +230,12 @@ func (s *Store) AdoptOwner(site *Site, to string, stamp func(*Meta, time.Time) b
 // transfer that landed after the caller looked must not leave an admin on the
 // new owner's site. A running push is cancelled when an admin stops standing.
 func (s *Store) UpdateAdmins(site *Site, expectedOwner string, edit func([]SiteAdmin) ([]SiteAdmin, error)) error {
-	if err := s.writable(); err != nil {
+	o, err := s.begin()
+	if err != nil {
 		return err
 	}
-	l := s.lockSite(site.ViewID)
+	defer o.done()
+	l := o.lockSite(site.ViewID)
 	l.Lock()
 	defer l.Unlock()
 
@@ -260,7 +269,7 @@ func (s *Store) UpdateAdmins(site *Site, expectedOwner string, edit func([]SiteA
 	before := m
 	m.Admins = admins
 	m.UpdatedAt = time.Now().UTC()
-	if err := writeMeta(site.dir, m); err != nil {
+	if err := o.change(func() error { return writeMeta(site.dir, m) }); err != nil {
 		return err
 	}
 	site.Meta = m

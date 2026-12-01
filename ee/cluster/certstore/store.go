@@ -90,6 +90,15 @@ func (w *Writer) lockDisk() error {
 	return nil
 }
 
+// Quiesce waits for the store or delete that holds the writer's lock, its
+// mark included: it takes the lock and releases it. A switchover's freeze
+// calls it once the Fence says no, so a key stored after it is
+// refused, and none marked before it lands after the journal's seal.
+func (w *Writer) Quiesce() {
+	w.mu.Lock()
+	w.mu.Unlock() // empty on purpose: the lock is taken only to wait for its holder
+}
+
 // NewWriter makes Dir when it is missing (0755, as the core makes it) and
 // returns its writer.
 func NewWriter(o WriterOptions) (*Writer, error) {

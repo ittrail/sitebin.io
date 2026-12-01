@@ -81,47 +81,60 @@ func (s *Store) ReserveDomains(domains ...string) {
 
 // WriteSPAMarker creates the SPA-fallback marker in the site's files/ dir.
 func (s *Store) WriteSPAMarker(site *Site) error {
-	if err := s.writable(); err != nil {
-		return err
-	}
-	defer s.MarkChanged(SiteUnit(site.ViewID), true)
-	f, err := os.OpenFile(filepath.Join(site.FilesDir(), SPAMarker), os.O_CREATE|os.O_WRONLY, 0o644)
+	o, err := s.begin()
 	if err != nil {
 		return err
 	}
-	return f.Close()
+	defer o.done()
+	return o.change(func() error {
+		defer o.mark(SiteUnit(site.ViewID), true)
+		f, err := os.OpenFile(filepath.Join(site.FilesDir(), SPAMarker), os.O_CREATE|os.O_WRONLY, 0o644)
+		if err != nil {
+			return err
+		}
+		return f.Close()
+	})
 }
 
 // RemoveSPAMarker removes the SPA marker from files/ and _raw/ (the latter in
 // case a mode switch swept it there).
 func (s *Store) RemoveSPAMarker(site *Site) {
-	if s.writable() != nil {
+	o, err := s.begin()
+	if err != nil {
 		return
 	}
-	defer s.MarkChanged(SiteUnit(site.ViewID), true)
-	os.Remove(filepath.Join(site.FilesDir(), SPAMarker))
-	os.Remove(filepath.Join(site.FilesDir(), rawDirName, SPAMarker))
+	defer o.done()
+	o.change(func() error {
+		defer o.mark(SiteUnit(site.ViewID), true)
+		os.Remove(filepath.Join(site.FilesDir(), SPAMarker))
+		os.Remove(filepath.Join(site.FilesDir(), rawDirName, SPAMarker))
+		return nil
+	})
 }
 
 // SetTrusted writes or removes the trust marker, so Caddy serves the site
 // without (or with) the strict content-security headers. Removal also clears a
 // copy under _raw/, which a viewer-mode switch can have swept there.
 func (s *Store) SetTrusted(site *Site, trusted bool) error {
-	if err := s.writable(); err != nil {
-		return err
-	}
-	defer s.MarkChanged(SiteUnit(site.ViewID), true)
-	path := filepath.Join(site.FilesDir(), TrustedMarker)
-	if !trusted {
-		os.Remove(path)
-		os.Remove(filepath.Join(site.FilesDir(), rawDirName, TrustedMarker))
-		return nil
-	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o644)
+	o, err := s.begin()
 	if err != nil {
 		return err
 	}
-	return f.Close()
+	defer o.done()
+	return o.change(func() error {
+		defer o.mark(SiteUnit(site.ViewID), true)
+		path := filepath.Join(site.FilesDir(), TrustedMarker)
+		if !trusted {
+			os.Remove(path)
+			os.Remove(filepath.Join(site.FilesDir(), rawDirName, TrustedMarker))
+			return nil
+		}
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o644)
+		if err != nil {
+			return err
+		}
+		return f.Close()
+	})
 }
 
 // Trusted reports whether the site currently carries the trust marker.
@@ -159,11 +172,11 @@ type Store struct {
 	reportsN  int
 
 	mu    sync.Mutex
-	locks map[string]*sync.Mutex // per view id
+	locks map[string]*unitLock // per view id
 	// statsLocks guard stats.json, per view id, apart from the site lock: a
 	// page view must not wait for an upload that holds the site lock. Lock
 	// order where both are taken (Delete): site lock, then stats lock.
-	statsLocks map[string]*sync.Mutex
+	statsLocks map[string]*unitLock
 	// replacing holds the view ids with a Replacement in flight, guarded by
 	// mu: one per site at a time. See BeginReplace.
 	replacing map[string]bool
@@ -175,6 +188,9 @@ type Store struct {
 	gitMu      sync.Mutex
 	gitRunning map[string]*gitWrite
 	gitBarred  map[string]error
+	// gitFrozen refuses every registration: follower mode is on, or being
+	// turned on. See SetFollower.
+	gitFrozen bool
 
 	// scanner serves the abuse rules every write is scanned with, and
 	// scanHook hears every decision. See guard.go.
@@ -189,6 +205,8 @@ type Store struct {
 	// follower is cluster follower mode: every writing method refuses. See
 	// follower.go.
 	follower atomic.Bool
+	// bar is the write barrier every writing method passes. See barrier.go.
+	bar barrier
 
 	// observer hears which unit every write touched. See changes.go.
 	observer atomic.Pointer[func(unit string, fast bool)]
@@ -248,8 +266,8 @@ func newStore(dataDir, baseDomain string, maxSiteBytes int64, maxFiles int) *Sto
 		maxSiteBytes: maxSiteBytes,
 		maxFiles:     maxFiles,
 		reportsN:     -1,
-		locks:        make(map[string]*sync.Mutex),
-		statsLocks:   make(map[string]*sync.Mutex),
+		locks:        make(map[string]*unitLock),
+		statsLocks:   make(map[string]*unitLock),
 		replacing:    make(map[string]bool),
 		gitRunning:   make(map[string]*gitWrite),
 		gitBarred:    make(map[string]error),
@@ -267,59 +285,107 @@ func (s *Store) addressIndexDir() string { return filepath.Join(s.root, addressI
 // used by SaveFile/Update/Delete. Callers that mutate a site's files outside
 // the store's own methods (e.g. the WebDAV handler) use this to serialize
 // with API writes.
+//
+// fn's own writes are not changes of the barrier: they are not refused
+// after the freeze, and the lock's release marks them only while the
+// barrier is open. So fn writes only through the store: OpenStaged and
+// RenameChecked with lockHeld, and ChangeContent with lockHeld for anything
+// else (a folder, a delete). Each borrows this lock, so the release marks
+// whatever came.
 func (s *Store) WithLock(viewID string, fn func() error) error {
-	if err := s.writable(); err != nil {
+	o, err := s.begin()
+	if err != nil {
 		return err
 	}
-	l := s.lockSite(viewID)
+	defer o.done()
+	l := o.lockSite(viewID)
 	l.Lock()
 	defer l.Unlock()
 	return fn()
 }
 
+// ChangeContent runs fn, a change to the site's content tree made by code
+// outside the store (a WebDAV folder or delete, an FTP command, the viewer
+// layout), as one change of the write barrier. Once follower mode is on or
+// being turned on it answers ErrFollower and fn does not run, so nothing
+// changes and nothing is marked; a change that ran is marked before
+// SetFollower(true) returns.
+//
+// lockHeld says the caller holds the site lock through WithLock: the change
+// borrows that lock, as a staged write does, and its release marks the site
+// (a mark follows its own lock's release). Without it, nothing of the store
+// is held and the change marks the site itself.
+func (s *Store) ChangeContent(site *Site, lockHeld bool, fn func() error) error {
+	o, err := s.begin()
+	if err != nil {
+		return err
+	}
+	defer o.done()
+	if lockHeld {
+		o.borrowSite(site.ViewID)
+		defer o.release(site.ViewID)
+		return o.change(fn)
+	}
+	return o.change(func() error {
+		defer s.observeSite(site.ViewID)
+		return fn()
+	})
+}
+
 // Create makes a new empty site and returns it with the plaintext edit
 // password — the only time it is ever available.
 func (s *Store) Create() (*Site, string, error) {
-	if err := s.writable(); err != nil {
+	o, err := s.begin()
+	if err != nil {
 		return nil, "", err
 	}
-	var dir, viewID string
-	for try := 0; ; try++ {
-		viewID = ids.NewViewID()
-		dir = filepath.Join(s.sitesDir(), viewID)
-		if err := os.Mkdir(dir, 0o755); err == nil {
-			break
-		} else if !os.IsExist(err) || try >= 3 {
-			return nil, "", fmt.Errorf("create site dir: %w", err)
-		}
-	}
-	if err := os.Mkdir(filepath.Join(dir, "files"), 0o755); err != nil {
-		return nil, "", fmt.Errorf("create files dir: %w", err)
-	}
-
+	defer o.done()
+	// The password is hashed first: argon2id takes real time, and the
+	// change below holds the barrier's read side.
 	editID := ids.NewEditID()
 	pw := ids.NewEditPassword()
-	now := time.Now().UTC()
-	meta := Meta{
-		ID:               viewID,
-		EditID:           editID,
-		EditPasswordHash: auth.HashPassword(pw),
-		Mode:             ModeWebserver,
-		CustomDomains:    []string{},
-		EntryFile:        "index.html",
-		CreatedAt:        now,
-		UpdatedAt:        now,
-	}
-	if err := writeMeta(dir, meta); err != nil {
-		os.RemoveAll(dir)
+	hash := auth.HashPassword(pw)
+	var dir, viewID string
+	var meta Meta
+	err = o.change(func() error {
+		for try := 0; ; try++ {
+			viewID = ids.NewViewID()
+			dir = filepath.Join(s.sitesDir(), viewID)
+			if err := os.Mkdir(dir, 0o755); err == nil {
+				break
+			} else if !os.IsExist(err) || try >= 3 {
+				return fmt.Errorf("create site dir: %w", err)
+			}
+		}
+		if err := os.Mkdir(filepath.Join(dir, "files"), 0o755); err != nil {
+			return fmt.Errorf("create files dir: %w", err)
+		}
+		now := time.Now().UTC()
+		meta = Meta{
+			ID:               viewID,
+			EditID:           editID,
+			EditPasswordHash: hash,
+			Mode:             ModeWebserver,
+			CustomDomains:    []string{},
+			EntryFile:        "index.html",
+			CreatedAt:        now,
+			UpdatedAt:        now,
+		}
+		if err := writeMeta(dir, meta); err != nil {
+			os.RemoveAll(dir)
+			return err
+		}
+		if err := o.link(editIndexName+"/"+editID, viewID); err != nil {
+			os.RemoveAll(dir)
+			return fmt.Errorf("index edit id: %w", err)
+		}
+		// Create takes no lock, so it marks the site's unit itself.
+		o.mark(SiteUnit(viewID), true)
+		return nil
+	})
+	if err != nil {
 		return nil, "", err
 	}
-	if err := s.link(editIndexName+"/"+editID, viewID); err != nil {
-		os.RemoveAll(dir)
-		return nil, "", fmt.Errorf("index edit id: %w", err)
-	}
-	// Create takes no lock, so it marks the site's unit itself.
-	s.MarkChanged(SiteUnit(viewID), true)
 	return &Site{ViewID: viewID, EditID: editID, Meta: meta, dir: dir}, pw, nil
 }
 
@@ -328,9 +394,11 @@ func (s *Store) Create() (*Site, string, error) {
 // "reset edit password" (ownership proves identity, so the old password is not
 // required). The edit URL/id is unchanged.
 func (s *Store) SetEditPassword(site *Site) (string, error) {
-	if err := s.writable(); err != nil {
+	o, err := s.begin()
+	if err != nil {
 		return "", err
 	}
+	defer o.done()
 	pw := ids.NewEditPassword()
 	hash := auth.HashPassword(pw)
 	if err := s.Update(site, func(m *Meta) error {
@@ -440,10 +508,12 @@ func (s *Store) UpdateObserved(site *Site, mutate func(*Meta) error) error {
 }
 
 func (s *Store) update(site *Site, mutate func(*Meta) error, touch bool) error {
-	if err := s.writable(); err != nil {
+	o, err := s.begin()
+	if err != nil {
 		return err
 	}
-	l := s.lockSite(site.ViewID)
+	defer o.done()
+	l := o.lockSite(site.ViewID)
 	l.Lock()
 	defer l.Unlock()
 
@@ -460,7 +530,7 @@ func (s *Store) update(site *Site, mutate func(*Meta) error, touch bool) error {
 	if touch {
 		meta.UpdatedAt = time.Now().UTC()
 	}
-	if err := writeMeta(site.dir, meta); err != nil {
+	if err := o.change(func() error { return writeMeta(site.dir, meta) }); err != nil {
 		return err
 	}
 	site.Meta = meta
@@ -523,10 +593,12 @@ func (s *Store) DeleteIfOwner(site *Site, owner string) error {
 // deleteChecked removes the site once check, handed the meta.json read
 // under the site lock (nil when it cannot be read), allows it.
 func (s *Store) deleteChecked(site *Site, check func(*Meta) error) error {
-	if err := s.writable(); err != nil {
+	o, err := s.begin()
+	if err != nil {
 		return err
 	}
-	l := s.lockSite(site.ViewID)
+	defer o.done()
+	l := o.lockSite(site.ViewID)
 	l.Lock()
 	defer l.Unlock()
 
@@ -548,20 +620,26 @@ func (s *Store) deleteChecked(site *Site, check func(*Meta) error) error {
 	// The stats lock too: a view counted mid-delete would write stats.json
 	// into a folder being removed. Taken once the push has ended — a push
 	// records its provenance, under this lock, before it ends.
-	sl := s.lockStats(site.ViewID)
+	sl := o.lockStats(site.ViewID)
 	sl.Lock()
 	defer sl.Unlock()
 
-	if m != nil {
-		for _, d := range meta.CustomDomains {
-			s.removeLink(d)
+	var rmErr error
+	if err := o.change(func() error {
+		if m != nil {
+			for _, d := range meta.CustomDomains {
+				o.removeLink(d)
+			}
+			o.unlinkAddresses(meta)
 		}
-		s.unlinkAddresses(meta)
+		o.unlink(editIndexName + "/" + site.EditID)
+		rmErr = os.RemoveAll(site.dir)
+		// The repository goes with the folder, and nothing else marks its unit.
+		o.mark(SiteGitUnit(site.ViewID), true)
+		return nil
+	}); err != nil {
+		return err
 	}
-	s.unlink(editIndexName + "/" + site.EditID)
-	rmErr := os.RemoveAll(site.dir)
-	// The repository goes with the folder, and nothing else marks its unit.
-	s.MarkChanged(SiteGitUnit(site.ViewID), true)
 	if rmErr != nil {
 		return fmt.Errorf("delete site: %w", rmErr)
 	}
@@ -575,9 +653,15 @@ func (s *Store) deleteChecked(site *Site, check func(*Meta) error) error {
 
 // AllSites iterates every site folder, yielding a Site handle. Used by the
 // cleanup worker; tolerates and reports (skips) unreadable entries.
+//
+// A follower whose copy has no sites/ yet (the applier makes a folder only
+// as the parent of an entry) has no sites.
 func (s *Store) AllSites() ([]*Site, error) {
 	entries, err := os.ReadDir(s.sitesDir())
 	if err != nil {
+		if os.IsNotExist(err) && s.Follower() {
+			return nil, nil
+		}
 		return nil, err
 	}
 	var sites []*Site

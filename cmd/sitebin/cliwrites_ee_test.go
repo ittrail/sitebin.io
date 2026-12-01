@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -17,6 +18,8 @@ import (
 
 	"github.com/ittrail/sitebin.io/ee/cluster"
 	"github.com/ittrail/sitebin.io/internal/ext"
+	"github.com/ittrail/sitebin.io/internal/ids"
+	"github.com/ittrail/sitebin.io/internal/store"
 	"github.com/ittrail/sitebin.io/internal/storetest"
 )
 
@@ -95,7 +98,7 @@ func TestCLIOnJoinedFollower(t *testing.T) {
 	if !strings.Contains(out.String(), site.ViewID) {
 		t.Fatalf("list did not read the follower's copy:\n%s", out.String())
 	}
-	err := gated(dir, io.Discard, func(func(string, bool)) error {
+	err := gated(dir, io.Discard, func(ext.CLIWrites) error {
 		t.Error("a writing command ran on a follower")
 		return nil
 	})
@@ -107,5 +110,46 @@ func TestCLIOnJoinedFollower(t *testing.T) {
 	}
 	if diff := storetest.Diff(before, storetest.Take(t, dir, storetest.Options{})); len(diff) > 0 {
 		t.Fatalf("the CLI changed the follower's folder:\n%s", strings.Join(diff, "\n"))
+	}
+}
+
+// With the enterprise provider: a `sitebin lock` on the writer whose node
+// is demoted after the gate let it through (the state now names another
+// writer) refuses its write, and the site is left as it was.
+func TestGatedCommandStopsWritingWhenDemotedEE(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := cluster.Init(dir, cluster.InitOptions{Name: "node-a", Address: "127.0.0.1:7443", Now: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	site := seedReplica(t, dir)
+	cfg := dataConfig(t, dir, nil)
+	id, err := cluster.LoadIdentity(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = gated(dir, io.Discard, func(w ext.CLIWrites) error {
+		if w.Check == nil {
+			t.Error("the writer's gate gave no check")
+		}
+		other := ids.New()
+		if _, err := cluster.NewStateStore(dir).Update(id.NodeID, func(st *cluster.State) error {
+			st.Nodes = append(st.Nodes, cluster.NodeEntry{ID: other, Name: "node-b",
+				Fingerprint: "sha256:" + strings.Repeat("ab", 32), JoinedAt: time.Now()})
+			st.Writer = other
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return lockSite(writeStore(cfg, w), &bytes.Buffer{}, site.ViewID, "kit")
+	})
+	if !errors.Is(err, store.ErrFollower) || !strings.Contains(err.Error(), "no longer the writer") {
+		t.Fatalf("lock after the demotion: err = %v", err)
+	}
+	st, err := store.New(dir, cfg.BaseDomain, cfg.MaxSiteBytes, cfg.MaxFiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := st.ByViewID(site.ViewID); err != nil || got.Meta.Locked != nil {
+		t.Fatalf("the refused lock landed: %v", err)
 	}
 }

@@ -26,7 +26,6 @@ import (
 	"github.com/ittrail/sitebin.io/ee/cluster/journal"
 	"github.com/ittrail/sitebin.io/ee/cluster/units"
 	"github.com/ittrail/sitebin.io/ee/cluster/wire"
-	"github.com/ittrail/sitebin.io/internal/analytics"
 	"github.com/ittrail/sitebin.io/internal/store"
 )
 
@@ -59,9 +58,14 @@ type Caller interface {
 
 // FollowerOptions configure a Follower; a zero field takes the default shown.
 type FollowerOptions struct {
-	DataDir       string
-	Deny          []string      // units.NodeLocal()
-	Epoch         func() uint64 // the cluster state's epoch, as this node knows it
+	DataDir string
+	Deny    []string      // units.NodeLocal()
+	Epoch   func() uint64 // the cluster state's epoch, as this node knows it
+	// EpochStart answers where a switchover epoch began: the last position
+	// of the epoch before it, when the epoch is a switchover's (the state's
+	// history); ok false for any other epoch. Nil: never, so every
+	// epoch change resets.
+	EpochStart    func(epoch uint64) (journal.Position, bool)
 	Caller        Caller
 	ClusterID     string        // a cluster-id unit naming another id is refused
 	CAFingerprint string        // a cluster-ca unit with another certificate is refused
@@ -171,6 +175,7 @@ type Follower struct {
 	due            bool             // a reset (full reconciliation from the head) is due at the next accepted answer
 	dueStored      bool             // a reset's reconciliation is owed (persisted)
 	resetGen       uint64           // moves with every reset: 410, boot change, epoch change, start
+	resetH         journal.Position // the newest reset's H: only a walk at or past it settles that reset
 	hold           bool             // the last journal answer may not be applied from
 	contact        time.Time
 	head           journal.Position
@@ -217,7 +222,9 @@ type Follower struct {
 // NewFollower opens the applier over the data folder (staging
 // units.StagingDir), finishes every plan a killed commit left staged, and
 // reads the applied position (units.AppliedFile). With none, another epoch,
-// or a reconciliation still owed, a full reconciliation is due.
+// or a reconciliation still owed, a full reconciliation is due; a position
+// at exactly where this node's switchover epoch began continues into it
+// (crossLocked).
 func NewFollower(o FollowerOptions) (*Follower, error) {
 	switch {
 	case o.DataDir == "":
@@ -259,31 +266,33 @@ func NewFollower(o FollowerOptions) (*Follower, error) {
 	for i := range f.lanes {
 		f.lanes[i] = &lane{queued: map[item]bool{}, wake: make(chan struct{}, 1)}
 	}
-	// No plan ever writes a salt past its life at this node's clock.
-	app, err := store.OpenApplier(dir, store.ApplierOptions{
-		StagingRel: units.StagingDir,
-		Deny:       o.Deny,
-		Expired:    func(rel string) bool { return analytics.SaltPathExpired(rel, f.now()) },
-	})
+	// The same options as ResumeStaged's.
+	app, err := store.OpenApplier(dir, applierOptions(o.Deny, f.now))
 	if err != nil {
 		return nil, fmt.Errorf("repl: %w", err)
 	}
 	f.app = app
 	done, err := app.Resume()
-	if len(done) > 0 {
-		f.log.Info("repl: finished the commits a stop interrupted", "units", done)
-	}
+	logResumed(f.log, done)
 	if err != nil {
 		// What could not be finished stays staged; the next apply of the unit
 		// starts over from the tree, which is as strict as its step 1 left it.
 		f.log.Warn("repl: an interrupted commit could not be finished; its unit is applied again", "err", err)
 	}
-	f.cursor = journal.Position{Epoch: o.Epoch()}
+	epoch := o.Epoch()
+	f.cursor = journal.Position{Epoch: epoch}
 	f.due, f.dueStored = true, true
 	if s, ok := readApplied(dir); ok {
 		f.cursor = journal.Position{Epoch: s.Epoch, Seq: s.Seq}
 		f.boot = s.Boot
-		f.due = s.ReconcileDue || s.Epoch != o.Epoch()
+		f.due = s.ReconcileDue || s.Epoch != epoch
+		// A position at exactly where this node's switchover epoch
+		// began, with nothing owed, goes on into it without a reset.
+		if !s.ReconcileDue && s.Epoch < epoch && f.continuesInto(f.cursor, epoch) {
+			f.log.Info("repl: this node's epoch began where its applied records end; replication continues without a reset",
+				"applied", f.cursor, "epoch", epoch)
+			f.cursor, f.boot, f.due = journal.Position{Epoch: epoch}, "", false
+		}
 		f.dueStored = f.due
 		// A good position is kept, and a start reconciliation (no
 		// reset) runs from the first accepted answer's head.
@@ -291,6 +300,57 @@ func NewFollower(o FollowerOptions) (*Follower, error) {
 		f.persisted, f.persistedOK = s, true
 	}
 	return f, nil
+}
+
+// continuesInto reports whether epoch is a switchover's that began exactly
+// at from: a node that holds every record up to from holds the
+// state the new writer started from.
+func (f *Follower) continuesInto(from journal.Position, epoch uint64) bool {
+	if f.o.EpochStart == nil {
+		return false
+	}
+	start, ok := f.o.EpochStart(epoch)
+	return ok && start == from
+}
+
+// crossLocked takes this node's epoch into account once it passed the
+// cursor's. When the follower holds exactly the records the switchover
+// epoch began at, has nothing pending, owes no reset and has reconciled,
+// it continues: the cursor goes to the new epoch's start, the
+// writer's boot is cleared (the first boot that answers in that epoch is
+// taken as it is, without a reset), Reconciled stays, and one start
+// reconciliation (it keeps the cursor) is owed. Anything else owes the
+// reset an epoch change always owed. changed says the persisted state moved.
+func (f *Follower) crossLocked(epoch uint64) (continued, changed bool) {
+	if f.cursor.Epoch >= epoch {
+		return false, false
+	}
+	if len(f.pending) == 0 && !f.due && !f.dueStored && f.reconciled && f.continuesInto(f.cursor, epoch) {
+		f.log.Info("repl: the writer's epoch begins where this node's records end; replication continues without a reset",
+			"applied", f.cursor, "epoch", epoch)
+		f.cursor, f.boot = journal.Position{Epoch: epoch}, ""
+		f.startDue = true
+		return true, true
+	}
+	if f.due && f.dueStored {
+		return false, false
+	}
+	f.due, f.dueStored = true, true
+	return false, true
+}
+
+// pollFrom is the position the next journal call asks after: the cursor,
+// once this node's epoch is taken into account (crossLocked).
+func (f *Follower) pollFrom() journal.Position {
+	epoch := f.o.Epoch()
+	f.mu.Lock()
+	_, changed := f.crossLocked(epoch)
+	after := f.cursor
+	f.mu.Unlock()
+	if changed {
+		f.persist()
+	}
+	return after
 }
 
 // Close releases the data folder. Call it once Run and every other call
@@ -640,10 +700,14 @@ func (f *Follower) journalCall(ctx context.Context, after journal.Position, wait
 // workers until an answer is accepted. With consume false (SyncUnits) that
 // is all; otherwise:
 //
+//   - an answer to a call that asked after an older epoch's position, when
+//     the follower continues into this epoch (crossLocked), gives
+//     its boot and, as start, its head, and no records;
 //   - a 410, a new writer boot, or a reset owed (a missing or bad applied
-//     position, ReconcileDue, an epoch change) resets the cursor to the
-//     answer's head: reset is true, and the full reconciliation from h is the
-//     caller's to start;
+//     position, ReconcileDue, an epoch change this node does not continue
+//     into) resets the cursor to the answer's head: reset is true, and the
+//     full reconciliation from h is the caller's to start. The first boot
+//     that answers at an epoch's start with none recorded is no new boot;
 //   - else the records past the cursor are queued (one an overlapping call
 //     already received is not queued again), and the cursor moves to the
 //     answer's next. start is true once per process: the start
@@ -692,6 +756,38 @@ func (f *Follower) accept(a JournalAnswer, status int, consume bool) (reset, sta
 		f.mu.Unlock()
 		return false, false, h, nil
 	}
+	if f.cursor.Epoch < a.Epoch {
+		// The call asked after a position of an older epoch: this node's
+		// epoch moved on after the cursor was read. When the follower
+		// continues into it, the answer (the new writer's 410 for
+		// a position outside its journal) gives no records: the next call
+		// asks from the new epoch's start. Its boot is the first to answer
+		// in the epoch, taken as it is, and its head is the start run's,
+		// as with any first answer.
+		//
+		// That run is computed before any record of the new epoch is
+		// queued (the 410 carries none), so every unit the new writer
+		// changed up to its head counts as a difference the journal had not
+		// named: ReconcileClean is false, and the run's queued count
+		// high, until those units apply. That is safe (they are queued, at
+		// that head), and brief: the node is not promotable meanwhile.
+		if continued, _ := f.crossLocked(a.Epoch); continued {
+			f.boot, f.startDue = a.Boot, false
+			h = journal.Position{Epoch: a.Epoch, Seq: a.Head}
+			f.broadcastLocked()
+			f.mu.Unlock()
+			f.persist()
+			return false, true, h, nil
+		}
+	}
+	// The first boot that answers at the very start of an epoch, with none
+	// recorded (a continuity, or units.AppliedFile at an epoch's
+	// start), is taken as it is: no record of the epoch was received from
+	// any other.
+	take := f.boot == "" && f.cursor == journal.Position{Epoch: a.Epoch}
+	if take && status != http.StatusGone {
+		f.boot = a.Boot
+	}
 	if status == http.StatusGone || a.Boot != f.boot || f.due {
 		f.due, f.startDue = false, false
 		f.dueStored = true
@@ -699,6 +795,7 @@ func (f *Follower) accept(a JournalAnswer, status int, consume bool) (reset, sta
 		f.reconciled = false
 		f.boot = a.Boot
 		f.cursor = journal.Position{Epoch: a.Epoch, Seq: a.Head}
+		f.resetH = f.cursor
 		// What was pending is part of the state at the head now; the
 		// reconciliation from it covers the rest.
 		for _, p := range f.pending {
@@ -1350,9 +1447,7 @@ func sleepCtx(ctx context.Context, d time.Duration) {
 // pollOnce is one long poll. A reset starts a full reconciliation in the
 // background; the poll goes on from its head meanwhile.
 func (f *Follower) pollOnce(ctx context.Context, wg *sync.WaitGroup, wait time.Duration) error {
-	f.mu.Lock()
-	after := f.cursor
-	f.mu.Unlock()
+	after := f.pollFrom()
 	a, status, err := f.journalCall(ctx, after, wait)
 	if err != nil {
 		return err

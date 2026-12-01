@@ -5,13 +5,18 @@ package cluster
 import (
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
+	"slices"
 	"sync"
 	"time"
 	"unicode/utf8"
 )
 
-// PeerStatus is the last contact with one other member.
+// PeerStatus is the last contact with one other member, and what it last
+// reported about itself in its poll of this node (from Currency
+// to ReportedAt; ReportedAt is zero until it reported). Every node keeps
+// them, not only the writer.
 type PeerStatus struct {
 	NodeID       string    `json:"node_id"`
 	LastReached  time.Time `json:"last_reached,omitempty"`   // we polled it
@@ -22,14 +27,35 @@ type PeerStatus struct {
 	Version      string    `json:"version,omitempty"`
 	Epoch        uint64    `json:"epoch,omitempty"`
 	Revision     uint64    `json:"revision,omitempty"`
+
+	Currency    *Currency         `json:"currency,omitempty"`
+	Fingerprint Fingerprint       `json:"fingerprint,omitempty"`
+	Unreachable []string          `json:"unreachable,omitempty"`
+	SetAside    []SetAsideSummary `json:"set_aside,omitempty"`
+	UID         *int              `json:"uid,omitempty"`
+	GID         *int              `json:"gid,omitempty"`
+	Ready       bool              `json:"ready,omitempty"`
+	ReportedAt  time.Time         `json:"reported_at,omitzero"`
 }
 
-// Peers is what cluster/node/peers.json holds: this node's view of the others.
+// Peers is what cluster/node/peers.json holds: this node's view of the
+// others, with its own currency of the last round and its own fingerprint.
+// Self stays the node's id.
 type Peers struct {
-	UpdatedAt   time.Time    `json:"updated_at"`
-	Self        string       `json:"self"`
-	ListenError string       `json:"listen_error,omitempty"`
-	Peers       []PeerStatus `json:"peers"`
+	UpdatedAt    time.Time    `json:"updated_at"`
+	Self         string       `json:"self"`
+	SelfCurrency *Currency    `json:"self_currency,omitempty"`
+	Fingerprint  Fingerprint  `json:"fingerprint,omitempty"`
+	ListenError  string       `json:"listen_error,omitempty"`
+	Peers        []PeerStatus `json:"peers"`
+
+	// Run names the process run (one Open) that wrote the file, a new one
+	// at every start. Starting: a writer start's check wrote it, before it
+	// decided. A file without Starting from another Run than the one
+	// before a restart was written by a node that has started in its role:
+	// `sitebin cluster resume` waits for it.
+	Run      string `json:"run,omitempty"`
+	Starting bool   `json:"starting,omitempty"`
 }
 
 // LoadPeers reads peers.json. A node that has not written one yet has no
@@ -55,6 +81,10 @@ type peerBook struct {
 	m         map[string]*PeerStatus
 	listenErr string
 	logged    map[string]time.Time // last refusal logged, per peer
+	// self is this node's currency as its last round reported it, and
+	// unreachable the members that round failed to reach (sorted).
+	self        *Currency
+	unreachable []string
 }
 
 func (b *peerBook) entry(id string) *PeerStatus {
@@ -75,12 +105,84 @@ func (n *Node) setListenError(msg string) {
 	n.peers.mu.Unlock()
 }
 
+// notePolledUs records a member's poll of this node and the report it
+// carried, which replaces the member's last one whole (checked by
+// checkReport first).
 func (n *Node) notePolledUs(id string, req PollRequest) {
 	n.peers.mu.Lock()
 	defer n.peers.mu.Unlock()
 	p := n.peers.entry(id)
-	p.LastPolledUs = n.o.Now()
+	now := n.o.Now()
+	p.LastPolledUs, p.ReportedAt = now, now
 	p.Version, p.Epoch, p.Revision = req.Version, req.Epoch, req.Revision
+	p.Currency, p.Fingerprint, p.Unreachable, p.SetAside = req.Currency, req.Fingerprint, req.Unreachable, req.SetAside
+	p.UID, p.GID, p.Ready = req.UID, req.GID, req.Ready
+}
+
+// failedLast reports whether this node's last attempt to poll the member id
+// failed: noteReached clears what noteFailed sets.
+func (n *Node) failedLast(id string) bool {
+	n.peers.mu.Lock()
+	defer n.peers.mu.Unlock()
+	p, ok := n.peers.m[id]
+	return ok && p.LastError != ""
+}
+
+// noteRound records what this node's round found of itself: its currency,
+// which peers.json shows, and the members it failed to reach, which its next
+// poll requests report.
+func (n *Node) noteRound(self Currency, unreachable []string) {
+	slices.Sort(unreachable)
+	n.peers.mu.Lock()
+	n.peers.self, n.peers.unreachable = &self, unreachable
+	n.peers.mu.Unlock()
+}
+
+// lastUnreachable is what the last round failed to reach, a copy.
+func (n *Node) lastUnreachable() []string {
+	n.peers.mu.Lock()
+	defer n.peers.mu.Unlock()
+	return slices.Clone(n.peers.unreachable)
+}
+
+// Reports is what every other member the state in memory lists last told
+// this node about itself, and this node's contact with it, from memory.
+// A member that has not polled this node since its start has a zero
+// ReportedAt. Each is a copy.
+func (n *Node) Reports() []PeerStatus {
+	st := n.cur.Load()
+	if st == nil {
+		return nil
+	}
+	n.peers.mu.Lock()
+	defer n.peers.mu.Unlock()
+	var out []PeerStatus
+	for _, e := range st.Nodes {
+		if p, ok := n.peers.m[e.ID]; ok && e.ID != n.id.NodeID {
+			out = append(out, p.clone())
+		}
+	}
+	return out
+}
+
+// clone copies p and everything it points to.
+func (p PeerStatus) clone() PeerStatus {
+	if p.Currency != nil {
+		c := p.Currency.clone()
+		p.Currency = &c
+	}
+	p.Fingerprint = maps.Clone(p.Fingerprint)
+	p.Unreachable = slices.Clone(p.Unreachable)
+	p.SetAside = slices.Clone(p.SetAside)
+	if p.UID != nil {
+		u := *p.UID
+		p.UID = &u
+	}
+	if p.GID != nil {
+		g := *p.GID
+		p.GID = &g
+	}
+	return p
 }
 
 func (n *Node) noteReached(id string, version string, epoch, revision uint64) {
@@ -132,10 +234,11 @@ func (n *Node) writePeers() error {
 		return err
 	}
 	n.peers.mu.Lock()
-	out := Peers{UpdatedAt: n.o.Now(), Self: n.id.NodeID, ListenError: n.peers.listenErr, Peers: []PeerStatus{}}
+	out := Peers{UpdatedAt: n.o.Now(), Self: n.id.NodeID, SelfCurrency: n.peers.self, Fingerprint: n.fp,
+		ListenError: n.peers.listenErr, Peers: []PeerStatus{}, Run: n.run, Starting: n.starting.Load()}
 	for _, e := range st.Nodes {
 		if p, ok := n.peers.m[e.ID]; ok && e.ID != n.id.NodeID {
-			out.Peers = append(out.Peers, *p)
+			out.Peers = append(out.Peers, p.clone())
 		}
 	}
 	n.peers.mu.Unlock()

@@ -24,7 +24,8 @@ import (
 // 505 for a request it cannot read) are plain text too, without no-store,
 // which no distributor needs for a check.
 //
-//   - /serve: 200 while the node is in rotation (InRotation), else 503.
+//   - /serve: 200 while the node is in rotation (InRotation) and no
+//     switchover of its own runs past holding, else 503.
 //   - /writer: 200 only on the writer of the current epoch, while its
 //     serving switch is on, else 503. Everything that must reach the writer
 //     directly (FTP, its passive range) is sent where it answers 200.
@@ -88,7 +89,10 @@ func (n *Node) HealthHandler() http.Handler {
 		var yes, no string
 		switch r.URL.Path {
 		case "/serve":
-			ok, yes, no = n.edgeReady.Load() && n.InRotation(), healthInRotation, healthNotInRotation
+			// From a switchover's holding on, the distributor takes
+			// this node out before its gate refuses: the gate itself still
+			// serves (InRotation) what it holds.
+			ok, yes, no = n.edgeReady.Load() && n.InRotation() && !n.sw.handing.Load(), healthInRotation, healthNotInRotation
 		case "/writer":
 			ok, yes, no = n.edgeReady.Load() && n.servingWriter(), healthWriter, healthNotWriter
 		default:

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ittrail/sitebin.io/internal/ext"
 	"github.com/ittrail/sitebin.io/internal/store"
 )
 
@@ -24,25 +25,26 @@ import (
 // writer the backup mark the backup wrote is handed to the running server.
 func backup(outPath string) error {
 	root := dataDirFromEnv()
-	return gated(root, os.Stderr, func(observe func(string, bool)) error {
+	return gated(root, os.Stderr, func(w ext.CLIWrites) error {
 		if err := backupData(root, outPath); err != nil {
 			return err
 		}
-		if observe != nil {
-			observe(store.UnitBackupMark, true)
+		if w.Observe != nil {
+			w.Observe(store.UnitBackupMark, true)
 		}
 		return nil
 	})
 }
 
 // restore extracts a backup into the data directory. The CLI write gate
-// refuses on a cluster follower before anything is touched. On the writer
-// nothing is observed: a restore runs with the server stopped, and the
-// server's next start opens a new journal boot id, which makes every
-// follower reconcile fully.
+// refuses on a cluster follower (and on a node waiting to resume) before
+// anything is touched. On the writer nothing is observed: a restore runs
+// with the server stopped, keeps the node's cluster folder and marks the
+// folder restored (restoreData), and the server's next start begins anew,
+// which makes every follower reconcile fully.
 func restore(inPath string) error {
 	root := dataDirFromEnv()
-	return gated(root, os.Stderr, func(func(string, bool)) error { return restoreData(root, inPath) })
+	return gated(root, os.Stderr, func(ext.CLIWrites) error { return restoreData(root, inPath) })
 }
 
 // openForBackup opens the file name of root for reading, never blocking on a
@@ -105,8 +107,10 @@ func isSiteFilesDir(rel string) bool {
 
 // backupData writes a gzip-compressed tar of root to outPath (or stdout when
 // empty/"-"). Symlinks (the edit/domain indexes) are preserved. Uploads in
-// flight are left out, and a file that disappears while the walk runs — a
-// temp file renamed into place — is skipped rather than failing the backup.
+// flight are left out, and so is a cluster node's own folder but for
+// cluster/id (clusterLeftOut); a file that disappears while the walk runs —
+// a temp file renamed into place — is skipped rather than failing the
+// backup.
 //
 // Everything is read through an os.Root of the data directory, and each
 // site's files/ through an os.Root of its own. Containers write into
@@ -158,7 +162,7 @@ func backupData(root, outPath string) error {
 		if p == "." || p == skipRel {
 			return nil
 		}
-		if inFlight(p, d.IsDir()) || isAnalyticsSalts(p) || isBackupMark(p) {
+		if inFlight(p, d.IsDir()) || isAnalyticsSalts(p) || isBackupMark(p) || clusterLeftOut(p) {
 			if d.IsDir() {
 				return fs.SkipDir
 			}
@@ -466,19 +470,70 @@ func parentStaysUnder(root, target string) error {
 	}
 }
 
+// landsAt is where the restore's target (a path below root, which resolves
+// to rootReal) lands once the filesystem follows the links already in the
+// tree, as a slash path below root: its nearest existing ancestor resolved,
+// with the rest joined on. The target itself is not resolved: a link there
+// is replaced, never written through.
+func landsAt(root, rootReal, target string) (string, error) {
+	dir, tail := filepath.Dir(filepath.Clean(target)), filepath.Base(target)
+	for {
+		real, err := filepath.EvalSymlinks(dir)
+		if err == nil {
+			rel, err := filepath.Rel(rootReal, filepath.Join(real, tail))
+			if err != nil {
+				return "", err
+			}
+			return filepath.ToSlash(rel), nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return "", err
+		}
+		next := filepath.Dir(dir)
+		if next == dir {
+			rel, err := filepath.Rel(filepath.Clean(root), target)
+			if err != nil {
+				return "", err
+			}
+			return filepath.ToSlash(rel), nil
+		}
+		dir, tail = next, filepath.Join(filepath.Base(dir), tail)
+	}
+}
+
 // restoreData extracts a backup (from backupData, or a plain tar such as
-// Borg's export-tar writes) into root.
+// Borg's export-tar writes) into root. On a cluster member's folder the
+// node's cluster folder stays as it is (KeepCluster), and the folder is
+// marked restored (markRestoredMember) — also when the extraction failed
+// part-way, since what it wrote is a change the journal does not hold. A
+// restore that wrote nothing (an archive broken at its first read, an empty
+// one) leaves a member's folder as it was, its journal and staged applies
+// included.
 func restoreData(root, inPath string) error {
 	f, err := os.Open(inPath)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	n, err := restoreFrom(root, f, restoreOpts{})
+	member, err := holdsClusterState(root)
+	if err != nil {
+		return err
+	}
+	wrote := false
+	n, err := restoreFrom(root, f, restoreOpts{KeepCluster: member, Wrote: &wrote})
+	marked := member && wrote
+	if marked {
+		if merr := markRestoredMember(root, time.Now()); merr != nil {
+			err = errors.Join(err, merr)
+		}
+	}
 	if err != nil {
 		return err
 	}
 	fmt.Fprintf(os.Stderr, "restored %d entries into %s\n", n, root)
+	if marked {
+		fmt.Fprintf(os.Stderr, "kept this node's cluster folder and marked the folder restored (%s)\n", store.ClusterRestoredFile)
+	}
 	return nil
 }
 
@@ -487,6 +542,75 @@ type restoreOpts struct {
 	// Owner, when set, is the uid and gid every restored entry is given: the
 	// agent restores as root into a tree the container's user must own.
 	Owner *[2]int
+	// KeepCluster skips every entry of cluster/, cluster/id included: the
+	// root is a cluster member's (it holds store.ClusterStateFile), whose
+	// cluster folder stays as it is.
+	KeepCluster bool
+	// Wrote, when set, is set to true right before the restore first
+	// changes the tree: a restore that fails before that (an archive
+	// broken at its first read) changed nothing.
+	Wrote *bool
+}
+
+// skipsCluster reports whether the restore leaves the entry rel (slash
+// path below the root) alone: clusterLeftOut, or all of cluster/ on a
+// member.
+func (o restoreOpts) skipsCluster(rel string) bool {
+	if first, _, _ := strings.Cut(rel, "/"); o.KeepCluster && strings.EqualFold(first, store.ClusterDir) {
+		return true
+	}
+	return clusterLeftOut(rel)
+}
+
+// clusterLeftOut reports whether rel (slash-separated, relative to the data
+// root) lies below cluster/ and is not cluster/id. Those are the node's own
+// files: the cluster's state, the CA and node keys, the peers and their
+// fingerprints, the journal, the staging area, the inbox, the set-asides,
+// the locks and the markers. They are what makes the folder this member of
+// its cluster, never data. A backup leaves them out, and every restore
+// skips them, so that no archive (also not one an older build made) can
+// give a folder another node's identity. cluster/id is the installation's
+// id, which a licence binds to: it travels as it did before cluster mode.
+//
+// The first segment is compared in any case, on every platform: on a
+// case-insensitive file system CLUSTER/ is the same folder. Only the exact
+// cluster/id passes.
+func clusterLeftOut(rel string) bool {
+	first, _, below := strings.Cut(rel, "/")
+	return below && strings.EqualFold(first, store.ClusterDir) && rel != store.ClusterIDFile
+}
+
+// holdsClusterState reports whether the data folder root is a cluster
+// member's: it holds store.ClusterStateFile. A folder that does not exist
+// yet holds none; any other error is returned, never guessed.
+func holdsClusterState(root string) (bool, error) {
+	_, err := os.Lstat(filepath.Join(root, filepath.FromSlash(store.ClusterStateFile)))
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, fs.ErrNotExist):
+		return false, nil
+	}
+	return false, err
+}
+
+// markRestoredMember finishes a restore onto a member's folder root, whose
+// cluster folder the restore kept: it writes store.ClusterRestoredFile
+// first, so that the node's next start as the writer begins a new epoch,
+// then removes the node's journal and staging area. They record writes the
+// restored data does not hold, and a journal of the epoch before the
+// restore would otherwise be set aside whole at the node's next start as a
+// follower.
+func markRestoredMember(root string, now time.Time) error {
+	if err := store.WriteClusterRestored(root, now); err != nil {
+		return fmt.Errorf("mark the folder restored: %w", err)
+	}
+	for _, d := range []string{store.ClusterJournalDir, store.ClusterStagingDir} {
+		if err := os.RemoveAll(filepath.Join(root, filepath.FromSlash(d))); err != nil {
+			return fmt.Errorf("remove %s: %w", d, err)
+		}
+	}
+	return nil
 }
 
 // dataDirFromEnv is the data directory the restore command writes into:
@@ -505,6 +629,13 @@ func dataDirFromEnv() string {
 // A symlink pointing out of root is reported and skipped rather than failing
 // the whole restore: an hourly archive can hold one a container made, which
 // `sitebin backup` itself leaves out. Nothing is ever written through a link.
+//
+// Entries of a node's cluster folder (o.skipsCluster) are skipped, judged by
+// where they would land: whatever the spelling ("./cluster/…",
+// "/cluster/…") and through the links already in the tree (landsAt). So is a
+// hard link to one, and a regular entry replaces a link restored under its
+// name rather than writing through it. Of cluster/ an archive restores
+// cluster/id alone, and on a member nothing.
 func restoreFrom(root string, r io.Reader, o restoreOpts) (int, error) {
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		return 0, err
@@ -531,7 +662,37 @@ func restoreFrom(root string, r io.Reader, o restoreOpts) (int, error) {
 	tr := tar.NewReader(in)
 
 	rootClean := filepath.Clean(root) + string(os.PathSeparator)
-	count := 0
+	rootReal, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return 0, err
+	}
+	// relOf is where an entry name lands, as a slash path below the root
+	// ("." for the root itself).
+	relOf := func(name string) string {
+		rel, err := filepath.Rel(filepath.Clean(root), filepath.Join(root, filepath.FromSlash(name)))
+		if err != nil {
+			return name
+		}
+		return filepath.ToSlash(rel)
+	}
+	// wrote marks the first change to the tree, once its entry passed every
+	// check (restoreOpts.Wrote).
+	wrote := func() {
+		if o.Wrote != nil {
+			*o.Wrote = true
+		}
+	}
+	count, clusterSkipped := 0, 0
+	defer func() {
+		if clusterSkipped == 0 {
+			return
+		}
+		why := "an archive never restores a node's cluster files, only " + store.ClusterIDFile
+		if o.KeepCluster {
+			why = "this node keeps its own cluster folder"
+		}
+		fmt.Fprintf(os.Stderr, "skipped %d entries below %s/: %s\n", clusterSkipped, store.ClusterDir, why)
+	}()
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -546,6 +707,26 @@ func restoreFrom(root string, r io.Reader, o restoreOpts) (int, error) {
 			filepath.Clean(target) != filepath.Clean(root) {
 			return count, fmt.Errorf("refusing unsafe path in archive: %q", hdr.Name)
 		}
+		skip := o.skipsCluster(relOf(hdr.Name))
+		if !skip {
+			// Where it lands once the links already restored are followed: a
+			// link to cluster/ restored earlier must not carry an entry in.
+			at, err := landsAt(root, rootReal, target)
+			if err != nil {
+				return count, fmt.Errorf("refusing archive entry %q: %w", hdr.Name, err)
+			}
+			skip = o.skipsCluster(at)
+		}
+		if !skip && hdr.Typeflag == tar.TypeLink {
+			// A target that cannot be resolved is refused below.
+			src := filepath.Join(root, filepath.FromSlash(hdr.Linkname))
+			at, err := landsAt(root, rootReal, src)
+			skip = o.skipsCluster(relOf(hdr.Linkname)) || (err == nil && o.skipsCluster(at))
+		}
+		if skip {
+			clusterSkipped++
+			continue
+		}
 		// The lexical guard sees a path under the root; the filesystem follows
 		// symlinks. An earlier symlink entry pointing outside, followed by a
 		// regular entry beneath it, would land outside — so the parent is
@@ -558,6 +739,7 @@ func restoreFrom(root string, r io.Reader, o restoreOpts) (int, error) {
 		}
 		switch hdr.Typeflag {
 		case tar.TypeDir:
+			wrote()
 			if err := os.MkdirAll(target, os.FileMode(hdr.Mode)); err != nil {
 				return count, err
 			}
@@ -566,6 +748,7 @@ func restoreFrom(root string, r io.Reader, o restoreOpts) (int, error) {
 				fmt.Fprintf(os.Stderr, "skipped %s: %v\n", hdr.Name, err)
 				continue
 			}
+			wrote()
 			os.MkdirAll(filepath.Dir(target), 0o755)
 			os.Remove(target)
 			if err := os.Symlink(hdr.Linkname, target); err != nil {
@@ -578,6 +761,7 @@ func restoreFrom(root string, r io.Reader, o restoreOpts) (int, error) {
 				fmt.Fprintf(os.Stderr, "skipped %s: hard link target %q leaves the data root\n", hdr.Name, hdr.Linkname)
 				continue
 			}
+			wrote()
 			os.MkdirAll(filepath.Dir(target), 0o755)
 			os.Remove(target)
 			if err := os.Link(src, target); err != nil {
@@ -585,7 +769,15 @@ func restoreFrom(root string, r io.Reader, o restoreOpts) (int, error) {
 				continue
 			}
 		case tar.TypeReg:
+			wrote()
 			os.MkdirAll(filepath.Dir(target), 0o755)
+			// A link restored earlier under this name is replaced, never
+			// written through.
+			if fi, err := os.Lstat(target); err == nil && fi.Mode()&fs.ModeSymlink != 0 {
+				if err := os.Remove(target); err != nil {
+					return count, err
+				}
+			}
 			out, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, os.FileMode(hdr.Mode))
 			if err != nil {
 				return count, err

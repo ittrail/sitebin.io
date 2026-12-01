@@ -38,14 +38,26 @@ var writeCensus = map[string]string{
 	"internal/store/replace.go:Replacement.Symlink:Symlink":          "a link a container site's restore keeps inside its tree: no bytes to scan, never followed out",
 	"internal/httpapi/backups.go:API.restoreBackup:Symlink":          "Replacement.Symlink above, from a container site's restore",
 	// surfaces that reach site content only through the guarded paths
-	"internal/httpapi/webdavfs.go:siteFS.OpenFile:OpenFile":   "read-only opens; writes go to Store.OpenStaged above it",
-	"internal/ftp/quota.go:quotaFs.Create:OpenFile":           "goes through quotaFs.OpenFile",
-	"internal/ftp/quota.go:quotaFs.OpenFile:OpenFile":         "reads, and the guard-less fallback of the quota unit tests; FTPAuth always sets the guard",
-	"internal/ftp/quota.go:quotaFs.Rename:Rename":             "Guard.Rename, and the guard-less fallback of the quota unit tests",
-	"internal/ftp/rootfs.go:rootFs.Create:OpenFile":           "the confinement layer under quotaFs, reached only through it",
-	"internal/ftp/rootfs.go:rootFs.Open:OpenFile":             "read-only",
-	"internal/ftp/rootfs.go:rootFs.OpenFile:OpenFile":         "the confinement layer under quotaFs, reached only through it",
-	"internal/ftp/rootfs.go:rootFs.Rename:Rename":             "the confinement layer under quotaFs, reached only through it",
+	"internal/httpapi/webdavfs.go:siteFS.OpenFile:OpenFile": "read-only opens; writes go to Store.OpenStaged above it",
+	"internal/ftp/quota.go:quotaFs.Create:OpenFile":         "goes through quotaFs.OpenFile",
+	"internal/ftp/quota.go:quotaFs.OpenFile:OpenFile":       "reads, and the guard-less fallback of the quota unit tests; FTPAuth always sets the guard",
+	"internal/ftp/quota.go:quotaFs.Rename:Rename":           "Guard.Rename, and the guard-less fallback of the quota unit tests",
+	"internal/ftp/rootfs.go:rootFs.Create:OpenFile":         "the confinement layer under quotaFs, reached only through it",
+	"internal/ftp/rootfs.go:rootFs.Open:OpenFile":           "read-only",
+	"internal/ftp/rootfs.go:rootFs.OpenFile:OpenFile":       "the confinement layer under quotaFs, reached only through it",
+	"internal/ftp/rootfs.go:rootFs.Rename:Rename":           "the confinement layer under quotaFs, reached only through it",
+	// a mode, an owner or a time: no bytes to scan
+	"internal/ftp/quota.go:quotaFs.Chmod:Chmod":               noBytes,
+	"internal/ftp/quota.go:quotaFs.Chown:Chown":               noBytes,
+	"internal/ftp/quota.go:quotaFs.Chtimes:Chtimes":           noBytes,
+	"internal/ftp/rootfs.go:rootFs.Chmod:Chmod":               noBytes,
+	"internal/ftp/rootfs.go:rootFs.Chown:Chown":               noBytes,
+	"internal/ftp/rootfs.go:rootFs.Chtimes:Chtimes":           noBytes,
+	"internal/httpapi/backups.go:API.keepTimes:Chtimes":       noBytes,
+	"internal/store/replace.go:Replacement.SetMode:Chmod":     noBytes,
+	"internal/store/backupmark.go:WriteBackupMark:Chmod":      "the last backup's note, in the data folder's root",
+	"internal/store/staged.go:StagedFile.Truncate:Truncate":   "the staged write's own temp file, scanned when it is committed",
+	"internal/httpapi/apex.go:API.securityTxt:Truncate":       "time.Time.Truncate, not a file",
 	"internal/httpapi/sites.go:API.extractZipPart:CreateTemp": "the zip spool under tmp/, extracted through the store",
 	// not site content
 	"internal/httpapi/sites.go:API.createSiteWith:Create":     "store.Create: a new, empty site",
@@ -58,10 +70,12 @@ var writeCensus = map[string]string{
 	"internal/store/stats.go:Store.writeStats:Rename":         "stats.json",
 	"internal/store/store.go:Store.SetTrusted:OpenFile":       "Sitebin's own empty trust marker",
 	"internal/store/store.go:Store.WriteSPAMarker:OpenFile":   "Sitebin's own empty SPA marker",
-	"internal/store/zones.go:Store.writeZone:WriteFile":       "an account zone record",
-	"internal/store/zones.go:Store.writeZone:Rename":          "an account zone record",
+	"internal/store/zones.go:op.writeZone:WriteFile":          "an account zone record",
+	"internal/store/zones.go:op.writeZone:Rename":             "an account zone record",
 	"internal/store/backupmark.go:WriteBackupMark:CreateTemp": "the last backup's note, in the data folder's root",
 	"internal/store/backupmark.go:WriteBackupMark:Rename":     "the last backup's note, in the data folder's root",
+	"internal/store/cluster.go:WriteClusterRestored:OpenFile": "the node's restore marker below cluster/",
+	"internal/store/cluster.go:WriteClusterRestored:Chmod":    "the node's restore marker below cluster/, kept owner-only",
 	"internal/viewer/viewer.go:generate:WriteFile":            "the viewer's own wrapper page",
 	"internal/viewer/viewer.go:Apply:Rename":                  "a mode switch moving files into _raw/ under their own names; scanned when written",
 	"internal/viewer/viewer.go:Remove:Rename":                 "a mode switch moving files out of _raw/ under their own names; scanned when written",
@@ -76,7 +90,19 @@ var writeCensus = map[string]string{
 	"internal/store/apply.go:Staged.place:Symlink":         applierWrite,
 	"internal/store/apply.go:Staged.createTrust:OpenFile":  applierWrite,
 	"internal/store/apply.go:syncFile:OpenFile":            applierWrite,
+	"internal/store/apply.go:Applier.ensureParents:Chmod":  applierWrite,
+	"internal/store/apply.go:Applier.removeTree:Chmod":     applierWrite,
+	"internal/store/apply.go:Staged.createTrust:Chmod":     applierWrite,
+	"internal/store/apply.go:Staged.createTrust:Chtimes":   applierWrite,
+	"internal/store/apply.go:Staged.place:Chmod":           applierWrite,
+	"internal/store/apply.go:Staged.place:Chtimes":         applierWrite,
+	"internal/store/apply.go:Staged.run:Chmod":             applierWrite,
+	"internal/store/apply.go:Staged.widen:Chmod":           applierWrite,
+	"internal/store/apply.go:Staged.writeMeta:Chmod":       applierWrite,
+	"internal/store/apply.go:Staged.writeMeta:Chtimes":     applierWrite,
 }
+
+const noBytes = "a mode, an owner or a time: no bytes, nothing to scan"
 
 const applierWrite = "the replication applier: bytes the writer already scanned; confined to the data root, never through a link"
 
@@ -85,7 +111,8 @@ const applierWrite = "the replication applier: bytes the writer already scanned;
 var writeCalls = map[string]bool{
 	"OpenFile": true, "Create": true, "WriteFile": true, "Rename": true,
 	"Symlink": true, "Link": true, "CreateTemp": true, "commitRename": true,
-	"applyRename": true,
+	"applyRename": true, "Chmod": true, "Chown": true, "Chtimes": true,
+	"Truncate": true,
 }
 
 func TestWritePathCensus(t *testing.T) {

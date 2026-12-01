@@ -99,6 +99,13 @@ type stagedGuard struct{ r *Replacement }
 
 func (g stagedGuard) scan(rel string) *abuse.Scan { return g.r.s.newScan(rel) }
 
+// commit runs fn as it is: the staging folder is below tmp/, node-local; the
+// replacement's Commit is the change.
+func (g stagedGuard) commit(fn func() error) error { return fn() }
+
+// cut never stops a staged file: the staging folder holds no site lock.
+func (g stagedGuard) cut() error { return nil }
+
 func (g stagedGuard) settle(res abuse.Result) error {
 	// A path staged twice is committed with its last content: drop what the
 	// earlier write found.
@@ -147,9 +154,11 @@ func (s *Store) BeginMerge(site *Site) (*Replacement, error) {
 }
 
 func (s *Store) beginStaged(site *Site, merge bool) (*Replacement, error) {
-	if err := s.writable(); err != nil {
+	o, err := s.begin()
+	if err != nil {
 		return nil, err
 	}
+	defer o.done()
 	if !s.claimReplace(site.ViewID) {
 		return nil, ErrReplaceBusy
 	}
@@ -378,7 +387,13 @@ func (r *Replacement) Commit() error {
 	// once it has been moved this is a no-op.
 	defer os.RemoveAll(r.dir)
 
-	l := r.s.lockSite(r.site.ViewID)
+	// The commit is an op of its own: the upload streamed outside any.
+	o, err := r.s.begin()
+	if err != nil {
+		return err
+	}
+	defer o.done()
+	l := o.lockSite(r.site.ViewID)
 	l.Lock()
 	defer l.Unlock()
 
@@ -406,14 +421,14 @@ func (r *Replacement) Commit() error {
 	// it was when the upload began.
 	r.site.Meta = meta
 	if r.merge {
-		return r.commitMerge()
+		return r.commitMerge(&o)
 	}
 	// The abuse guard's verdict on what is about to go live, settled in
 	// meta.json before a single staged file moves in: a held replacement is
 	// committed, as evidence, into a site nobody is served.
 	var held error
 	if len(r.pending) > 0 {
-		ev, err := r.s.settleLocked(r.site, r.pending, FindingUpload, "", false)
+		ev, err := r.s.settleLocked(&o, r.site, r.pending, FindingUpload, "", false)
 		if err != nil && !errors.Is(err, ErrHeld) {
 			return err
 		}
@@ -422,48 +437,55 @@ func (r *Replacement) Commit() error {
 	}
 
 	moved := filepath.Join(r.site.dir, replaceCommitPrefix+randomSuffix())
-	if err := commitRename(r.dir, moved); err != nil {
-		return fmt.Errorf("commit replacement: %w", err)
-	}
-	// Until the live content is touched, the moved staging directory goes
-	// when Commit does. Once clearing has begun it is the only copy of the
-	// part of the upload not yet in place, so a failure from there on keeps
-	// it — until the next replace of the site, which removes it.
-	keep := false
-	defer func() {
-		if !keep {
-			os.RemoveAll(moved)
+	err = o.change(func() error {
+		if err := commitRename(r.dir, moved); err != nil {
+			return fmt.Errorf("commit replacement: %w", err)
 		}
-	}()
-	entries, err := os.ReadDir(moved)
-	if err != nil {
-		return fmt.Errorf("commit replacement: %w", err)
-	}
+		// Until the live content is touched, the moved staging directory
+		// goes when Commit does. Once clearing has begun it is the only copy
+		// of the part of the upload not yet in place, so a failure from
+		// there on keeps it — until the next replace of the site, which
+		// removes it.
+		keep := false
+		defer func() {
+			if !keep {
+				os.RemoveAll(moved)
+			}
+		}()
+		entries, err := os.ReadDir(moved)
+		if err != nil {
+			return fmt.Errorf("commit replacement: %w", err)
+		}
 
-	// The site folder is known to exist; the content directory (and, in
-	// viewer mode, files/ above it) is recreated if it went missing, but
-	// never the site folder itself.
-	dst := r.site.ContentDir()
-	for _, d := range []string{r.site.FilesDir(), dst} {
-		if err := os.Mkdir(d, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
-			return err
+		// The site folder is known to exist; the content directory (and, in
+		// viewer mode, files/ above it) is recreated if it went missing, but
+		// never the site folder itself.
+		dst := r.site.ContentDir()
+		for _, d := range []string{r.site.FilesDir(), dst} {
+			if err := os.Mkdir(d, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
+				return err
+			}
 		}
-	}
-	keep = true
-	if err := clearContentDir(dst); err != nil {
-		return fmt.Errorf("commit replacement: %w (the upload is kept in %s)", err, moved)
-	}
-	for _, e := range entries {
-		if err := commitRename(filepath.Join(moved, e.Name()), filepath.Join(dst, e.Name())); err != nil {
-			return fmt.Errorf("commit replacement: %w (the rest of the upload is kept in %s)", err, moved)
+		keep = true
+		if err := clearContentDir(dst); err != nil {
+			return fmt.Errorf("commit replacement: %w (the upload is kept in %s)", err, moved)
 		}
+		for _, e := range entries {
+			if err := commitRename(filepath.Join(moved, e.Name()), filepath.Join(dst, e.Name())); err != nil {
+				return fmt.Errorf("commit replacement: %w (the rest of the upload is kept in %s)", err, moved)
+			}
+		}
+		keep = false
+		return nil
+	})
+	if err != nil {
+		return err
 	}
-	keep = false
 	r.s.acct.note(r.site, r.used+r.gitBytes)
 	if held != nil {
 		return held
 	}
-	return r.s.renewExpiryLocked(r.site)
+	return r.s.renewExpiryLocked(&o, r.site)
 }
 
 // mergeMoved, when set, is told each path a merge commit moved into place,
@@ -485,12 +507,20 @@ var mergeMoved func(rel string)
 //     each file is renamed into place in the order it came. Should a rename
 //     fail, the rest stays in the site's .replace-commit-* directory (the
 //     next staged upload removes it), as a replace's does.
-func (r *Replacement) commitMerge() error {
+func (r *Replacement) commitMerge(o *op) error {
 	dst := r.site.ContentDir()
-	for _, d := range []string{r.site.FilesDir(), dst} {
-		if err := os.Mkdir(d, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
-			return err
+	if err := o.changeIf(func() (bool, error) {
+		made := false
+		for _, d := range []string{r.site.FilesDir(), dst} {
+			if err := os.Mkdir(d, 0o755); err == nil {
+				made = true
+			} else if !errors.Is(err, fs.ErrExist) {
+				return made, err
+			}
 		}
+		return made, nil
+	}); err != nil {
+		return err
 	}
 	root, err := os.OpenRoot(r.site.dir)
 	if err != nil {
@@ -533,7 +563,7 @@ func (r *Replacement) commitMerge() error {
 
 	var held error
 	if len(r.pending) > 0 {
-		ev, err := r.s.settleLocked(r.site, r.pending, FindingUpload, "", false)
+		ev, err := r.s.settleLocked(o, r.site, r.pending, FindingUpload, "", false)
 		if err != nil && !errors.Is(err, ErrHeld) {
 			return err
 		}
@@ -542,36 +572,42 @@ func (r *Replacement) commitMerge() error {
 	}
 
 	moved := replaceCommitPrefix + randomSuffix()
-	if err := commitRename(r.dir, filepath.Join(r.site.dir, moved)); err != nil {
-		return fmt.Errorf("commit upload: %w", err)
-	}
-	keep := false
-	defer func() {
-		if !keep {
-			os.RemoveAll(filepath.Join(r.site.dir, moved))
+	err = o.change(func() error {
+		if err := commitRename(r.dir, filepath.Join(r.site.dir, moved)); err != nil {
+			return fmt.Errorf("commit upload: %w", err)
 		}
-	}()
-	keep = true
-	for _, rel := range r.order {
-		target := filepath.Join(content, filepath.FromSlash(rel))
-		if d := filepath.Dir(target); d != content {
-			if err := root.MkdirAll(d, 0o755); err != nil {
+		keep := false
+		defer func() {
+			if !keep {
+				os.RemoveAll(filepath.Join(r.site.dir, moved))
+			}
+		}()
+		keep = true
+		for _, rel := range r.order {
+			target := filepath.Join(content, filepath.FromSlash(rel))
+			if d := filepath.Dir(target); d != content {
+				if err := root.MkdirAll(d, 0o755); err != nil {
+					return fmt.Errorf("commit upload: %w (the rest of the upload is kept in %s)", err, moved)
+				}
+			}
+			if err := root.Rename(filepath.Join(moved, filepath.FromSlash(rel)), target); err != nil {
 				return fmt.Errorf("commit upload: %w (the rest of the upload is kept in %s)", err, moved)
 			}
+			if mergeMoved != nil {
+				mergeMoved(rel)
+			}
 		}
-		if err := root.Rename(filepath.Join(moved, filepath.FromSlash(rel)), target); err != nil {
-			return fmt.Errorf("commit upload: %w (the rest of the upload is kept in %s)", err, moved)
-		}
-		if mergeMoved != nil {
-			mergeMoved(rel)
-		}
+		keep = false
+		return nil
+	})
+	if err != nil {
+		return err
 	}
-	keep = false
 	r.s.acct.note(r.site, after)
 	if held != nil {
 		return held
 	}
-	return r.s.renewExpiryLocked(r.site)
+	return r.s.renewExpiryLocked(o, r.site)
 }
 
 // randomSuffix names a commit's directory inside the site folder.

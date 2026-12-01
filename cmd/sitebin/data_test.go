@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"log/slog"
 	"maps"
 	"net"
@@ -927,5 +928,54 @@ func TestServeWiringCommunity(t *testing.T) {
 	}
 	if env := caddyEnv(api.StorageToken()); env != nil {
 		t.Errorf("Caddy's extra environment = %q, want none", env)
+	}
+}
+
+// writerNode is a node with the writer gate (ext.ClusterWriter), whose
+// Writer answers what the test sets.
+type writerNode struct {
+	gateNode
+	writer *bool
+}
+
+func (n writerNode) Writer() bool { return *n.writer }
+func (writerNode) AdmitWrite(context.Context) (ext.Admission, func()) {
+	return ext.AdmitHere, func() {}
+}
+
+// The sweep's gate is the node's writer gate: none without a node (a single
+// instance sweeps as ever) or without the gate, and the node's own Writer
+// with it, asked afresh on every tick.
+func TestSweepGate(t *testing.T) {
+	if g := sweepGate(nil); g != nil {
+		t.Fatal("a single instance's sweep has a gate")
+	}
+	if g := sweepGate(gateNode{}); g != nil {
+		t.Fatal("a node without ext.ClusterWriter gave the sweep a gate")
+	}
+	on := true
+	g := sweepGate(writerNode{writer: &on})
+	if g == nil || !g() {
+		t.Fatal("the writer's gate does not answer true")
+	}
+	on = false
+	if g() {
+		t.Fatal("the gate still answers true once the node is no longer the writer")
+	}
+}
+
+// A role change ends the run on purpose: main logs it at WARN with the line
+// that says the restart policy starts the node again, never as "fatal", and
+// still exits 1. Any other end is the ERROR "fatal" it always was.
+func TestRoleChangeIsAWarnExit(t *testing.T) {
+	role := fmt.Errorf("the cluster's writer is now node-b (epoch 3): %w", ext.ErrRoleChanged)
+	if lvl, msg := exitLog(role); lvl != slog.LevelWarn ||
+		msg != "cluster: this node's role changed; it ends to start again (needs a restart policy such as unless-stopped)" {
+		t.Errorf("a role change: %v %q", lvl, msg)
+	}
+	for _, err := range []error{errors.New("public listener: address in use"), errors.New("this node left cluster x")} {
+		if lvl, msg := exitLog(err); lvl != slog.LevelError || msg != "fatal" {
+			t.Errorf("%v: %v %q, want ERROR fatal", err, lvl, msg)
+		}
 	}
 }

@@ -19,22 +19,9 @@ func NewFollower(dataDir, baseDomain string, maxSiteBytes int64, maxFiles int) (
 	return s, nil
 }
 
-// SetFollower turns follower mode on or off. Off is a promotion: writes
-// work again.
-func (s *Store) SetFollower(on bool) { s.follower.Store(on) }
-
-// Follower reports whether the store refuses writes.
+// Follower reports whether the store refuses writes. SetFollower, which
+// turns it on or off, is the write barrier's (barrier.go).
 func (s *Store) Follower() bool { return s.follower.Load() }
-
-// writable is nil on a writer and ErrFollower on a follower. Every exported
-// method that creates, changes, renames or removes anything under the data
-// root asks it first.
-func (s *Store) writable() error {
-	if s.follower.Load() {
-		return ErrFollower
-	}
-	return nil
-}
 
 // openContent opens the site's content directory as an os.Root, creating it
 // if it is missing on a writer; on a follower a missing folder is

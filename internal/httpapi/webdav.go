@@ -168,14 +168,22 @@ func (a *API) webdav(w http.ResponseWriter, r *http.Request) {
 		FileSystem: fsys,
 		LockSystem: a.davLockSystems.get(site.ViewID),
 	}
-	hw := &heldWriter{ResponseWriter: w, fs: fsys}
+	hw := &heldWriter{ResponseWriter: w, fs: fsys, unavailable: a.unavailable}
 	if davMutating[r.Method] {
 		// serialize with API writes / mode switches on the same site
 		sw := &statusWriter{ResponseWriter: hw, code: 200}
 		if err := a.st.WithLock(site.ViewID, func() error { h.ServeHTTP(sw, r); return nil }); err != nil {
-			// fn never ran (a cluster follower): nothing was written, so
-			// there is nothing to record, renew or regenerate.
-			writeError(w, http.StatusServiceUnavailable, msgFollowerReadOnly)
+			// fn never ran (a cluster follower, or a store turning into
+			// one): nothing was written, so there is nothing to record,
+			// renew or regenerate. The answer is the one heldWriter gives a
+			// request cut later.
+			a.unavailable(w)
+			return
+		}
+		if _, cut := fsys.refusal(); cut {
+			// The switchover cut the request (answered 503): the store
+			// refuses every write from now on, so a renewal or a viewer
+			// page would only fail.
 			return
 		}
 		if sw.code < 300 {
@@ -197,9 +205,6 @@ func (a *API) webdav(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 }
-
-// msgFollowerReadOnly answers a write sent to a cluster follower.
-const msgFollowerReadOnly = "this node is a read-only cluster follower; send writes to the writer"
 
 // davExists reports whether sub names an existing regular file in the site's
 // content root. A name the store would refuse is reported as absent.

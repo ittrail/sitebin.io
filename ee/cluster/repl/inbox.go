@@ -110,8 +110,10 @@ func syncDir(dir string) error {
 // given) until ctx ends: each <units.InboxDir>/*.json is read, every unit
 // name units.Parse accepts is marked in the journal, and the note is removed.
 // A note that does not parse is removed with a warning, as is a name that is
-// no unit; reconciliation covers whatever a lost note named.
-func (w *Writer) RunInbox(ctx context.Context, every time.Duration) {
+// no unit; reconciliation covers whatever a lost note named. A round runs
+// only while gate answers true (nil: always): a switchover holds the writer
+// from its first step, and the notes then wait for DrainInbox.
+func (w *Writer) RunInbox(ctx context.Context, every time.Duration, gate func() bool) {
 	if every <= 0 {
 		every = defaultInboxEvery
 	}
@@ -122,10 +124,17 @@ func (w *Writer) RunInbox(ctx context.Context, every time.Duration) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			w.drainInbox()
+			if gate == nil || gate() {
+				w.drainInbox()
+			}
 		}
 	}
 }
+
+// DrainInbox drains the CLI's change notes once, now, whatever RunInbox's
+// gate says: a switchover's last drain, once no command writes any more
+// (it holds the CLI lock) and before the journal is sealed.
+func (w *Writer) DrainInbox() { w.drainInbox() }
 
 func (w *Writer) drainInbox() {
 	dir := filepath.Join(w.o.DataDir, filepath.FromSlash(units.InboxDir))
@@ -189,8 +198,9 @@ func readNote(p string) ([]byte, error) {
 // RunContainerTimer marks every running container site's unit every interval
 // (15 min when none is given) until ctx ends: the apps' own writes are
 // invisible to the store. An error of containerSites is logged and marks
-// nothing that round.
-func (w *Writer) RunContainerTimer(ctx context.Context, every time.Duration, containerSites func() ([]string, error)) {
+// nothing that round. A round runs only while gate answers true (nil:
+// always), as RunInbox's.
+func (w *Writer) RunContainerTimer(ctx context.Context, every time.Duration, containerSites func() ([]string, error), gate func() bool) {
 	if every <= 0 {
 		every = defaultContainerEvery
 	}
@@ -201,6 +211,9 @@ func (w *Writer) RunContainerTimer(ctx context.Context, every time.Duration, con
 		case <-ctx.Done():
 			return
 		case <-t.C:
+			if gate != nil && !gate() {
+				continue
+			}
 			list, err := containerSites()
 			if err != nil {
 				w.log.Error("repl: the running container sites cannot be listed; their data is not marked this round", "err", err)

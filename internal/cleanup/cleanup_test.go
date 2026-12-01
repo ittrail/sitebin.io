@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -879,5 +880,64 @@ func TestSweepKeepsEverySiteTrustedWithoutAnExtension(t *testing.T) {
 	}
 	if !st.Trusted(stripped) {
 		t.Error("the sweep did not restore it")
+	}
+}
+
+// TestRunSkipsWhileNotWriter: while Writer answers false, a tick runs no
+// sweep and no git collection; once it answers true, the next tick sweeps.
+func TestRunSkipsWhileNotWriter(t *testing.T) {
+	st, err := store.New(t.TempDir(), "sitebin.example", 1<<20, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expired, _, err := st.Create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	past := time.Now().Add(-48 * time.Hour)
+	if err := st.Update(expired, func(m *store.Meta) error { m.ExpiresAt = &past; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	ticks := make(chan time.Time)
+	oldTicker, oldAfter := newTicker, afterPass
+	newTicker = func(time.Duration) (<-chan time.Time, func()) { return ticks, func() {} }
+	passes := make(chan bool, 4)
+	afterPass = func(ran bool) { passes <- ran }
+	t.Cleanup(func() { newTicker, afterPass = oldTicker, oldAfter })
+
+	var writer atomic.Bool
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { Run(ctx, st, time.Hour, nil, Options{Writer: writer.Load}); close(done) }()
+	defer func() { cancel(); <-done }()
+	pass := func() bool {
+		t.Helper()
+		select {
+		case ticks <- time.Now():
+		case <-time.After(10 * time.Second):
+			t.Fatal("Run took no tick")
+		}
+		select {
+		case ran := <-passes:
+			return ran
+		case <-time.After(10 * time.Second):
+			t.Fatal("the tick's pass never ended")
+			return false
+		}
+	}
+	for i := 0; i < 2; i++ {
+		if pass() {
+			t.Fatalf("tick %d ran a pass while not the writer", i+1)
+		}
+	}
+	if _, err := st.ByViewID(expired.ViewID); err != nil {
+		t.Fatalf("a skipped pass swept: %v", err)
+	}
+	writer.Store(true)
+	if !pass() {
+		t.Fatal("the writer's tick ran no pass")
+	}
+	if _, err := st.ByViewID(expired.ViewID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("the writer's pass did not sweep the expired site: %v", err)
 	}
 }

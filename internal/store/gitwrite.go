@@ -31,6 +31,10 @@ var ErrGitBusy = errors.New("another push to this site is running")
 // from holding the site lock forever. A variable for the tests.
 var gitStopWait = 30 * time.Second
 
+// afterGitEnd, when set, runs at the end of a push's end, after its waiters
+// were let go: the moment a test holds to show the end's mark came first.
+var afterGitEnd func()
+
 // gitWrite is one registered push: how to cancel it, and done, closed by
 // its end.
 type gitWrite struct {
@@ -48,15 +52,26 @@ type gitWrite struct {
 // end takes only the registry's own mutex, never the site lock or the stats
 // lock: a delete or a lock waits for it while holding the site lock. So
 // nothing between BeginGitWrite and end may take the site lock either.
+//
+// The registration is not an op of the write barrier (barrier.go): a push
+// streams for minutes. SetFollower(true) refuses new registrations instead,
+// cancels the running pushes and waits for their ends before the freeze, so
+// their marks are made while the barrier still lets them through.
 func (s *Store) BeginGitWrite(site *Site, cancel context.CancelFunc) (end func(), err error) {
-	if err := s.writable(); err != nil {
+	o, err := s.begin()
+	if err != nil {
 		return nil, err
 	}
+	o.done()
 	if cancel == nil {
 		cancel = func() {}
 	}
 	w := &gitWrite{cancel: cancel, done: make(chan struct{})}
 	s.gitMu.Lock()
+	if s.gitFrozen {
+		s.gitMu.Unlock()
+		return nil, ErrFollower
+	}
 	if err := s.gitBarred[site.ViewID]; err != nil {
 		s.gitMu.Unlock()
 		return nil, err
@@ -76,9 +91,14 @@ func (s *Store) BeginGitWrite(site *Site, cancel context.CancelFunc) (end func()
 				delete(s.gitRunning, site.ViewID)
 			}
 			s.gitMu.Unlock()
-			close(w.done)
-			// The push wrote the repository without any store lock.
+			// The push wrote the repository without any store lock. Marked
+			// before its waiters go: SetFollower(true) freezes the moment
+			// stopGitWrites stops waiting, and a mark after that is dropped.
 			s.MarkChanged(SiteGitUnit(site.ViewID), true)
+			close(w.done)
+			if afterGitEnd != nil {
+				afterGitEnd()
+			}
 		})
 	}
 	// Registered first, meta.json read second. A lock writes meta.json and
@@ -126,6 +146,44 @@ func (s *Store) stopGitWrite(viewID string) {
 	}
 }
 
+// freezeGitWrites refuses every new registration with ErrFollower (on), or
+// lets them through again (off).
+func (s *Store) freezeGitWrites(on bool) {
+	s.gitMu.Lock()
+	s.gitFrozen = on
+	s.gitMu.Unlock()
+}
+
+// stopGitWrites refuses every new registration, cancels every push running
+// and waits for their ends, at most wait in all: SetFollower(true), before
+// the freeze. A push that has not ended by then is left to end on its own;
+// its end's mark is then made only if the barrier is still open.
+func (s *Store) stopGitWrites(wait time.Duration) {
+	s.gitMu.Lock()
+	s.gitFrozen = true
+	running := make(map[string]*gitWrite, len(s.gitRunning))
+	for id, w := range s.gitRunning {
+		running[id] = w
+	}
+	s.gitMu.Unlock()
+	if len(running) == 0 {
+		return
+	}
+	for _, w := range running {
+		w.cancel()
+	}
+	t := time.NewTimer(wait)
+	defer t.Stop()
+	for id, w := range running {
+		select {
+		case <-w.done:
+		case <-t.C:
+			slog.Warn("git: a push cancelled for follower mode did not end in time; going on without it", "site", id, "waited", wait)
+			return
+		}
+	}
+}
+
 // barGitWrites refuses every new registration on viewID with err until the
 // returned function is called. A delete sets it before it stops the running
 // push and lifts it once the folder is gone: a push registering after the
@@ -157,10 +215,12 @@ func (s *Store) stopGitWriteIfLocked(site *Site) {
 // repository is evidence — and a running push is cancelled and waited for
 // first. A site with no repository is not an error.
 func (s *Store) DeleteGitRepo(site *Site) error {
-	if err := s.writable(); err != nil {
+	o, err := s.begin()
+	if err != nil {
 		return err
 	}
-	l := s.lockSite(site.ViewID)
+	defer o.done()
+	l := o.lockSite(site.ViewID)
 	l.Lock()
 	defer l.Unlock()
 	if err := s.CheckUnlocked(site); err != nil {
@@ -169,8 +229,14 @@ func (s *Store) DeleteGitRepo(site *Site) error {
 	unbar := s.barGitWrites(site.ViewID, ErrGitBusy)
 	defer unbar()
 	s.stopGitWrite(site.ViewID)
-	rmErr := os.RemoveAll(site.GitDir())
-	s.MarkChanged(SiteGitUnit(site.ViewID), true)
+	var rmErr error
+	if err := o.change(func() error {
+		rmErr = os.RemoveAll(site.GitDir())
+		o.mark(SiteGitUnit(site.ViewID), true)
+		return nil
+	}); err != nil {
+		return err
+	}
 	if rmErr != nil {
 		return fmt.Errorf("delete repository: %w", rmErr)
 	}

@@ -85,6 +85,15 @@ type pend struct {
 // containerFiles: only a container site's files are left.
 func (p *pend) containerFiles() bool { return p.metaVer != 0 && p.metaVer == p.ver }
 
+// Resets is how often the follower took a writer's head as its new start
+// (a 410, a boot or epoch change, its own start) since it was made. It
+// reads memory only.
+func (f *Follower) Resets() uint64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.resetGen
+}
+
 // Progress reports where the follower stands. It reads memory only.
 func (f *Follower) Progress() Progress {
 	f.mu.Lock()
@@ -141,6 +150,16 @@ func readApplied(dataDir string) (appliedState, bool) {
 		return appliedState{}, false
 	}
 	return s, true
+}
+
+// WriteApplied records in units.AppliedFile of dataDir that the folder holds
+// every record up to p, with no writer boot and nothing owed: what a writer
+// that handed over at p writes before it starts again as a follower, so
+// that its follower continues into the new writer's epoch instead
+// of resetting. Durable, 0600, like the follower's own writes; call it only
+// while no follower runs on dataDir.
+func WriteApplied(dataDir string, p journal.Position) error {
+	return writeApplied(dataDir, appliedState{Epoch: p.Epoch, Seq: p.Seq})
 }
 
 // writeApplied writes units.AppliedFile durably: a temp file in its folder

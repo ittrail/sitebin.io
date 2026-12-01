@@ -137,7 +137,7 @@ func (m *Manager) sample(ctx context.Context) {
 	)
 	for _, c := range list {
 		site, service := c.Labels[labelSite], c.Labels[labelService]
-		if c.State != "running" || site == "" || service == "" {
+		if c.State != "running" || site == "" || service == "" || !m.own(c.Labels) {
 			continue
 		}
 		name := containerName(site, service)
@@ -256,6 +256,7 @@ func (m *Manager) webCounters(ctx context.Context) map[string]IfCounters {
 	out := map[string]IfCounters{}
 	for name, ep := range in.NetworkSettings.Networks {
 		site, ok := strings.CutPrefix(name, "sb-")
+		site, _, _ = strings.Cut(site, ".") // a cluster node's own name (nodeNetName)
 		if !ok || strings.HasSuffix(site, "-egress") {
 			continue
 		}

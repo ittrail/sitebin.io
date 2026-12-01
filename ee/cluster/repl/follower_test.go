@@ -150,6 +150,9 @@ type frig struct {
 	between atomic.Pointer[func(unit, step string) error]
 	id, fp  string
 	fEpoch  atomic.Uint64 // the follower's Epoch()
+	// start is the follower's EpochStart, swappable while it runs; nil
+	// answers no epoch (setStart, handover_test.go).
+	start atomic.Pointer[func(uint64) (journal.Position, bool)]
 }
 
 func newFrig(t *testing.T, o frigOpts) *frig {
@@ -238,9 +241,15 @@ func (r *frig) startWriter() {
 func (r *frig) newFollower() *Follower {
 	r.t.Helper()
 	f, err := NewFollower(FollowerOptions{
-		DataDir:       r.fdir,
-		Deny:          units.NodeLocal(),
-		Epoch:         r.fEpoch.Load,
+		DataDir: r.fdir,
+		Deny:    units.NodeLocal(),
+		Epoch:   r.fEpoch.Load,
+		EpochStart: func(epoch uint64) (journal.Position, bool) {
+			if fn := r.start.Load(); fn != nil {
+				return (*fn)(epoch)
+			}
+			return journal.Position{}, false
+		},
 		Caller:        r.caller,
 		ClusterID:     r.id,
 		CAFingerprint: r.fp,
@@ -390,7 +399,13 @@ func (r *frig) more(key string, n int) func() bool {
 // loaded the host is.
 func untilReached(t *testing.T, what string, call func(ctx context.Context) error, reached func() bool) error {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	return untilReachedWithin(t, time.Minute, what, call, reached)
+}
+
+// untilReachedWithin is untilReached with its deadline d.
+func untilReachedWithin(t *testing.T, d time.Duration, what string, call func(ctx context.Context) error, reached func() bool) error {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), d)
 	defer cancel()
 	errc := make(chan error, 1)
 	go func() { errc <- call(ctx) }()
@@ -474,11 +489,22 @@ func (r *frig) settle(f *Follower, what string) Progress {
 // runSynced starts Run and waits for the first reconciliation.
 func (r *frig) runSynced() (stop func()) {
 	r.t.Helper()
+	return r.runSyncedWithin(30 * time.Second)
+}
+
+// runSyncedWithin is runSynced with each wait bounded at d.
+func (r *frig) runSyncedWithin(d time.Duration) (stop func()) {
+	r.t.Helper()
 	stop = r.run(r.f)
-	waitUntil(r.t, 30*time.Second, "the first reconciliation", func() bool { return r.f.Progress().Reconciled })
-	r.waitEqual(30 * time.Second)
+	waitUntil(r.t, d, "the first reconciliation", func() bool { return r.f.Progress().Reconciled })
+	r.waitEqual(d)
 	return stop
 }
+
+// loadedWait bounds each wait for an event in the two tests a loaded host
+// tripped at about 55 s: each waits for its event, and only a
+// stall of minutes fails it.
+const loadedWait = 3 * time.Minute
 
 // waitApplied waits until the follower applied everything up to the
 // writer's head and the trees are equal.
@@ -718,6 +744,12 @@ func TestReconcileRepairsMissedChanges(t *testing.T) {
 // read (the rig needs SegmentBytes 512, MaxBytes 2048). The returned release
 // lets the held poll go on: it gets a 410.
 func (r *frig) gap(change func()) (release func()) {
+	r.t.Helper()
+	return r.gapWithin(10*time.Second, change)
+}
+
+// gapWithin is gap with its wait for the held poll bounded at d.
+func (r *frig) gapWithin(d time.Duration, change func()) (release func()) {
 	t := r.t
 	t.Helper()
 	gate := make(chan struct{})
@@ -732,7 +764,7 @@ func (r *frig) gap(change func()) (release func()) {
 	// A record ends the poll that is parked now; the next one is held.
 	r.j.Mark(store.UnitReports, true)
 	r.flushHead()
-	waitUntil(t, 10*time.Second, "a held poll", func() bool { return held.Load() > 0 })
+	waitUntil(t, d, "a held poll", func() bool { return held.Load() > 0 })
 	change()
 	for i := range 300 {
 		r.j.Mark(fmt.Sprintf("index/edit-index/k%04d", i), true)
@@ -747,12 +779,13 @@ func (r *frig) gap(change func()) (release func()) {
 	}
 }
 
+// Every wait for an event here is bounded at loadedWait.
 func Test410LeadsToFullReconcile(t *testing.T) {
 	t.Parallel()
 	r := newFrig(t, frigOpts{reconcile: 24 * time.Hour, journal: journal.Options{SegmentBytes: 512, MaxBytes: 2048}})
-	r.runSynced()
+	r.runSyncedWithin(loadedWait)
 	plain := r.site("plain")
-	release := r.gap(func() {
+	release := r.gapWithin(loadedWait, func() {
 		mustDo(t, os.WriteFile(filepath.Join(plain.FilesDir(), "missed.txt"), []byte("only a reconciliation brings this"), 0o644))
 	})
 	var sawFalse atomic.Bool
@@ -763,13 +796,13 @@ func Test410LeadsToFullReconcile(t *testing.T) {
 		return nil
 	})
 	release()
-	waitUntil(t, 30*time.Second, "a reconciliation after the 410", func() bool {
+	waitUntil(t, loadedWait, "a reconciliation after the 410", func() bool {
 		p := r.f.Progress()
 		return sawFalse.Load() && p.Reconciled && len(r.diff()) == 0
 	})
 	// The reconciliation went on from the head the 410 carried.
 	head := r.flushHead()
-	waitUntil(t, 10*time.Second, "applied at the head", func() bool { return r.f.Progress().Applied.Seq >= head })
+	waitUntil(t, loadedWait, "applied at the head", func() bool { return r.f.Progress().Applied.Seq >= head })
 }
 
 // A reset drops the journal's records up to H, so its reconciliation
@@ -1759,7 +1792,7 @@ func TestJournalAnswersRefused(t *testing.T) {
 }
 
 // A writer whose serving format is newer than this binary's is not applied
-// from.
+// from. Every wait for an event here is bounded at loadedWait.
 func TestNewerServingFormatAppliesNothing(t *testing.T) {
 	t.Parallel()
 	r := newFrig(t, frigOpts{reconcile: 24 * time.Hour})
@@ -1773,13 +1806,13 @@ func TestNewerServingFormatAppliesNothing(t *testing.T) {
 		return rewriteJSON(resp, func(a *JournalAnswer) { a.ServingFormat = store.ServingFormat + 1 }), nil
 	})
 	before := snap(t, r.fdir)
-	if err := untilReached(t, "newer format", r.f.ReconcileNow, r.more(JournalPath, 1)); err == nil {
+	if err := untilReachedWithin(t, loadedWait, "newer format", r.f.ReconcileNow, r.more(JournalPath, 1)); err == nil {
 		t.Fatal("ReconcileNow succeeded against a newer serving format")
 	}
 	r.run(r.f)
 	// Deterministic: Run has received and refused two answers since.
 	n := newer.Load()
-	waitUntil(t, 30*time.Second, "two refused answers", func() bool { return newer.Load() >= n+2 })
+	waitUntil(t, loadedWait, "two refused answers", func() bool { return newer.Load() >= n+2 })
 	if c := r.caller.calls(DigestsPath) + r.caller.calls(ManifestPath) + r.caller.calls(SitePath) + r.caller.calls(FilePath); c != 0 {
 		t.Fatalf("%d calls to apply something from a newer format", c)
 	}
@@ -1794,7 +1827,7 @@ func TestNewerServingFormatAppliesNothing(t *testing.T) {
 	}
 	// Once the writer's format is this node's again, it catches up.
 	r.caller.setHook(nil)
-	waitUntil(t, 30*time.Second, "the catch-up", func() bool { return r.f.Progress().Reconciled && len(r.diff()) == 0 })
+	waitUntil(t, loadedWait, "the catch-up", func() bool { return r.f.Progress().Reconciled && len(r.diff()) == 0 })
 }
 
 // goneAnswer is the journal's 410 RECONCILE body.

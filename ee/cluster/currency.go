@@ -4,6 +4,7 @@ package cluster
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -52,11 +53,28 @@ type Currency struct {
 	// judged on Reconciled, ReconcileClean, the contact and the pending
 	// units' receipt times; the two count only when nothing is pending and
 	// Applied is short of Head, which is records not received yet.
-	Head        uint64        `json:"head"`
-	Applied     uint64        `json:"applied"`
-	Behind      int           `json:"behind"` // the pending units
-	Lag         time.Duration `json:"lag"`    // the age of the oldest pending record, by receipt
-	LastContact time.Time     `json:"last_contact,omitzero"`
+	// AppliedEpoch is the epoch of the follower's position (Applied's): with
+	// it, a report names the position whole. 0 on the writer, as Head and
+	// Applied are.
+	Head         uint64        `json:"head"`
+	Applied      uint64        `json:"applied"`
+	AppliedEpoch uint64        `json:"applied_epoch"`
+	Behind       int           `json:"behind"` // the pending units
+	Lag          time.Duration `json:"lag"`    // the age of the oldest pending record, by receipt
+	LastContact  time.Time     `json:"last_contact,omitzero"`
+	// Warnings never cost anything (a missing container image).
+	Warnings []string `json:"warnings,omitempty"`
+	// ConfigDiffers names the configuration groups in which a follower
+	// differs from its writer; never a digest.
+	ConfigDiffers []string `json:"config_differs,omitempty"`
+}
+
+// clone copies c and its lists.
+func (c Currency) clone() Currency {
+	c.Reasons = slices.Clone(c.Reasons)
+	c.Warnings = slices.Clone(c.Warnings)
+	c.ConfigDiffers = slices.Clone(c.ConfigDiffers)
+	return c
 }
 
 // Currency decides afresh, for the console and the CLI.
@@ -149,9 +167,10 @@ func (n *Node) decide(now time.Time, st *State) Currency {
 	if st != nil {
 		self, _ = st.Node(n.id.NodeID)
 	}
+	warnings := n.imageWarnings()
 	if st != nil && st.Writer == n.id.NodeID {
 		c := Currency{Role: RoleWriter.String(), ServingCurrent: true, InRotation: self.Serving,
-			Reasons: []string{"this node is the writer"}}
+			Reasons: []string{"this node is the writer"}, Warnings: warnings}
 		if !self.Serving {
 			c.Reasons = append(c.Reasons, "serving switch is off")
 		}
@@ -161,8 +180,8 @@ func (n *Node) decide(now time.Time, st *State) Currency {
 	if n.progress != nil {
 		p = n.progress()
 	}
-	c := Currency{Role: RoleFollower.String(), Head: p.Head.Seq, Applied: p.Applied.Seq,
-		Behind: len(p.Pending), LastContact: p.Contact}
+	c := Currency{Role: RoleFollower.String(), Head: p.Head.Seq, Applied: p.Applied.Seq, AppliedEpoch: p.Applied.Epoch,
+		Behind: len(p.Pending), LastContact: p.Contact, Warnings: warnings}
 	var oldest time.Time
 	for _, u := range p.Pending {
 		if oldest.IsZero() || u.Received.Before(oldest) {
@@ -266,6 +285,14 @@ func (n *Node) decide(now time.Time, st *State) Currency {
 		promote = append(promote, "version unknown")
 	case cmp < 0:
 		promote = append(promote, fmt.Sprintf("version %s is older than the writer's %s", n.o.Version, writerVersion))
+	}
+	// The configuration rule: a writer that runs another configuration,
+	// or one this node does not know, cannot be taken over from as it is.
+	if wfp, ok := n.writerFingerprint(st); !ok {
+		promote = append(promote, "the writer's configuration is not known yet")
+	} else if d := n.fp.Differs(wfp); d != nil {
+		c.ConfigDiffers = d
+		promote = append(promote, "configuration differs from the writer's: "+strings.Join(d, ", "))
 	}
 	c.Promotable = c.ServingCurrent && len(promote) == 0
 

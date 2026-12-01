@@ -149,20 +149,22 @@ func (s *Store) EffMaxFiles(site *Site) int {
 // SaveFile stores one file at relPath inside the site's content root,
 // enforcing the per-site byte and file-count limits.
 func (s *Store) SaveFile(site *Site, relPath string, r io.Reader) error {
-	if err := s.writable(); err != nil {
+	o, err := s.begin()
+	if err != nil {
 		return err
 	}
+	defer o.done()
 	rel, err := CleanRelPath(relPath)
 	if err != nil {
 		return err
 	}
-	l := s.lockSite(site.ViewID)
+	l := o.lockSite(site.ViewID)
 	l.Lock()
 	defer l.Unlock()
-	return s.saveFileLocked(site, rel, r)
+	return s.saveFileLocked(&o, site, rel, r)
 }
 
-func (s *Store) saveFileLocked(site *Site, rel string, r io.Reader) error {
+func (s *Store) saveFileLocked(o *op, site *Site, rel string, r io.Reader) error {
 	// The gate let the request in before it took the site lock; a hold (or
 	// the operator's lock) placed since then — by a parallel upload, say —
 	// freezes the content this write would change.
@@ -176,25 +178,25 @@ func (s *Store) saveFileLocked(site *Site, rel string, r io.Reader) error {
 		return err
 	}
 	maxBytes, account := s.ByteCap(site)
-	written, existing, err := s.writeFileLocked(site, rel, r, u.Bytes(), u.Files, maxBytes, s.EffMaxFiles(site))
+	written, existing, err := s.writeFileLocked(o, site, rel, r, u.Bytes(), u.Files, maxBytes, s.EffMaxFiles(site))
 	if err != nil {
 		return refusal(err, account)
 	}
 	s.acct.note(site, u.Bytes()-existing+written)
-	return s.renewExpiryLocked(site)
+	return s.renewExpiryLocked(o, site)
 }
 
 // writeFileLocked writes one file into the site's content root against a
 // budget the CALLER has measured; see writeFileIn. The caller holds the site
 // lock, which is what lets the abuse guard settle its verdict in meta.json
 // before the file is renamed into place.
-func (s *Store) writeFileLocked(site *Site, rel string, r io.Reader, used int64, count int, maxBytes int64, maxFiles int) (written, existing int64, err error) {
+func (s *Store) writeFileLocked(o *op, site *Site, rel string, r io.Reader, used int64, count int, maxBytes int64, maxFiles int) (written, existing int64, err error) {
 	root, err := s.openContent(site)
 	if err != nil {
 		return 0, 0, err
 	}
 	defer root.Close()
-	return writeFileIn(root, rel, r, used, count, maxBytes, maxFiles, liveGuard{s: s, site: site})
+	return writeFileIn(root, rel, r, used, count, maxBytes, maxFiles, liveGuard{o: o, s: s, site: site})
 }
 
 // fileGuard sees one file between being written and becoming visible: it
@@ -208,6 +210,41 @@ type fileGuard interface {
 	// the file is still put in place, as evidence, and the write fails.
 	// Any other error discards the file.
 	settle(res abuse.Result) error
+	// commit runs the verdict and the rename that makes the file visible:
+	// on a live site as one change of the write barrier, which a freeze
+	// refuses (barrier.go); in a replacement's node-local staging folder
+	// as it is.
+	commit(fn func() error) error
+	// cut is asked after each chunk of the file is read and before it is
+	// written: an error stops the write, which then removes its temp file. A
+	// live site's write is cut once the freeze has begun (barrier.go's
+	// cutAtFreeze).
+	cut() error
+}
+
+// cutReader is the file's source as writeFileIn reads it: io.LimitReader's
+// limit, plus the guard's cut after each chunk, so a chunk that arrives
+// after the freeze is never written. It takes the place of the
+// LimitedReader, so the cut costs a write no allocation of its own.
+type cutReader struct {
+	r io.Reader
+	n int64 // bytes left to read
+	g fileGuard
+}
+
+func (c *cutReader) Read(p []byte) (int, error) {
+	if c.n <= 0 {
+		return 0, io.EOF
+	}
+	if int64(len(p)) > c.n {
+		p = p[:c.n]
+	}
+	n, err := c.r.Read(p)
+	c.n -= int64(n)
+	if cerr := c.g.cut(); cerr != nil {
+		return 0, cerr
+	}
+	return n, err
 }
 
 // writeFileIn writes one file into root against a budget the CALLER has
@@ -217,9 +254,10 @@ type fileGuard interface {
 // the totals current without walking the tree again. root is the live content
 // root or a replacement's staging root; the rules are the same for both.
 //
-// g, when not nil, scans the file as it is written and settles the verdict
-// after the last byte and before the rename, so nothing it holds is ever
-// visible under its real name.
+// g scans the file as it is written and settles the verdict after the last
+// byte and before the rename, so nothing it holds is ever visible under its
+// real name. The verdict and the rename are g's commit; a refused commit
+// removes the temp file and changes nothing.
 func writeFileIn(root *os.Root, rel string, r io.Reader, used int64, count int, maxBytes int64, maxFiles int, g fileGuard) (written, existing int64, err error) {
 	dst := filepath.FromSlash(rel)
 	if fi, err := root.Lstat(dst); err == nil {
@@ -248,17 +286,14 @@ func writeFileIn(root *os.Root, rel string, r io.Reader, used int64, count int, 
 	if err != nil {
 		return 0, existing, fmt.Errorf("create file: %w", err)
 	}
-	var sc *abuse.Scan
-	if g != nil {
-		sc = g.scan(rel)
-	}
+	sc := g.scan(rel)
 	var w io.Writer = f
 	if sc != nil {
 		w = io.MultiWriter(f, sc)
 	}
-	written, err = io.Copy(w, io.LimitReader(r, budget+1))
+	written, err = io.Copy(w, &cutReader{r: r, n: budget + 1, g: g})
 	if err == nil && written > budget {
-		// LimitReader stops silently at budget+1: past the budget by one is
+		// The reader stops silently at budget+1: past the budget by one is
 		// past the budget.
 		err = ErrTooLarge
 	}
@@ -270,32 +305,39 @@ func writeFileIn(root *os.Root, rel string, r io.Reader, used int64, count int, 
 		return 0, existing, err
 	}
 	var held error
-	if sc != nil {
-		if err := g.settle(sc.Result()); err != nil {
-			if !errors.Is(err, ErrHeld) {
-				root.Remove(tmp)
-				return 0, existing, err
+	err = g.commit(func() error {
+		if sc != nil {
+			if err := g.settle(sc.Result()); err != nil {
+				if !errors.Is(err, ErrHeld) {
+					return err
+				}
+				held = err
 			}
-			held = err
 		}
-	}
-	if err := root.Rename(tmp, dst); err != nil {
+		if err := root.Rename(tmp, dst); err != nil {
+			return fmt.Errorf("commit file: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
 		root.Remove(tmp)
-		return 0, existing, fmt.Errorf("commit file: %w", err)
+		return 0, existing, err
 	}
 	return written, existing, held
 }
 
 // DeleteFile removes one file and prunes now-empty parent directories.
 func (s *Store) DeleteFile(site *Site, relPath string) error {
-	if err := s.writable(); err != nil {
+	o, err := s.begin()
+	if err != nil {
 		return err
 	}
+	defer o.done()
 	rel, err := CleanRelPath(relPath)
 	if err != nil {
 		return err
 	}
-	l := s.lockSite(site.ViewID)
+	l := o.lockSite(site.ViewID)
 	l.Lock()
 	defer l.Unlock()
 	if err := s.CheckUnlocked(site); err != nil {
@@ -316,29 +358,36 @@ func (s *Store) DeleteFile(site *Site, relPath string) error {
 	} else if fi.IsDir() {
 		return ErrBadPath
 	}
-	if err := root.Remove(dst); err != nil {
+	if err := o.change(func() error {
+		if err := root.Remove(dst); err != nil {
+			return err
+		}
+		for d := filepath.Dir(dst); d != "."; d = filepath.Dir(d) {
+			if root.Remove(d) != nil { // fails when non-empty — that's the stop signal
+				break
+			}
+		}
+		return nil
+	}); err != nil {
 		return err
 	}
-	for d := filepath.Dir(dst); d != "."; d = filepath.Dir(d) {
-		if root.Remove(d) != nil { // fails when non-empty — that's the stop signal
-			break
-		}
-	}
-	return s.renewExpiryLocked(site)
+	return s.renewExpiryLocked(&o, site)
 }
 
 // ClearFiles wipes the site's content root.
 func (s *Store) ClearFiles(site *Site) error {
-	if err := s.writable(); err != nil {
+	o, err := s.begin()
+	if err != nil {
 		return err
 	}
-	l := s.lockSite(site.ViewID)
+	defer o.done()
+	l := o.lockSite(site.ViewID)
 	l.Lock()
 	defer l.Unlock()
-	if err := clearContentDir(site.ContentDir()); err != nil {
+	if err := o.change(func() error { return clearContentDir(site.ContentDir()) }); err != nil {
 		return err
 	}
-	return s.renewExpiryLocked(site)
+	return s.renewExpiryLocked(&o, site)
 }
 
 // clearContentDir empties a content root. The caller holds the site lock.

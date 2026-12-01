@@ -1493,3 +1493,68 @@ func TestPeerDeleteOfAFolderOnlyWhenEmpty(t *testing.T) {
 		t.Errorf("tmponly went: %v", err)
 	}
 }
+
+// A switchover's freeze: Quiesce returns only once a store that
+// holds the writer's lock has finished, its mark included, so the journal
+// the freeze then seals holds it; with the fence shut, a store after it is
+// refused and marks nothing.
+func TestQuiesceWaitsForAStore(t *testing.T) {
+	var shut atomic.Bool
+	entered, release := make(chan struct{}), make(chan struct{})
+	ms := &marks{}
+	w, err := NewWriter(WriterOptions{Dir: filepath.Join(t.TempDir(), "caddy"), Logger: quiet(),
+		Fence: func() bool { return !shut.Load() },
+		Mark: func(key string) {
+			if key == "slow.crt" {
+				close(entered)
+				<-release
+			}
+			ms.mark(key)
+		}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(w.Handler(LocalPrefix))
+	t.Cleanup(srv.Close)
+	cli := &http.Client{Timeout: 10 * time.Second}
+	stored := make(chan answer, 1)
+	go func() {
+		a, err := tryDo(cli, srv.URL+LocalPrefix+"/store?"+key("slow.crt").Encode(), "PUT", []byte("slow"))
+		if err != nil {
+			a = answer{body: []byte(err.Error())}
+		}
+		stored <- a
+	}()
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the store never reached its mark")
+	}
+	quiesced := make(chan struct{})
+	go func() { w.Quiesce(); close(quiesced) }()
+	select {
+	case <-quiesced:
+		t.Fatal("Quiesce returned while a store held the lock")
+	case <-time.After(200 * time.Millisecond):
+	}
+	shut.Store(true) // the freeze: Writer() is false from holding on
+	close(release)
+	select {
+	case <-quiesced:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Quiesce never returned")
+	}
+	if m := ms.take(); !slices.Equal(m, []string{"caddy/slow.crt"}) {
+		t.Errorf("marks when Quiesce returned = %q", m)
+	}
+	if a := <-stored; a.status != http.StatusNoContent {
+		t.Errorf("the store = %d %s", a.status, a.body)
+	}
+	a, err := tryDo(cli, srv.URL+LocalPrefix+"/store?"+key("late.crt").Encode(), "PUT", []byte("late"))
+	if err != nil || a.status != http.StatusConflict || a.code() != "NOT_WRITER" {
+		t.Errorf("a store after the freeze = %d %s %v", a.status, a.body, err)
+	}
+	if m := ms.take(); len(m) != 0 {
+		t.Errorf("a store after the freeze marked %q", m)
+	}
+}

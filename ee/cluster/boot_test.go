@@ -9,27 +9,62 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/ittrail/sitebin.io/ee/cluster/pki"
 	"github.com/ittrail/sitebin.io/ee/cluster/repl"
+	"github.com/ittrail/sitebin.io/internal/ext"
 	"github.com/ittrail/sitebin.io/internal/ids"
 )
 
 func freeAddr(t *testing.T) string {
 	t.Helper()
-	ln := listenLoopback(t)
-	a := ln.Addr().String()
-	ln.Close()
-	return a
+	freeAddrMu.Lock()
+	defer freeAddrMu.Unlock()
+	for range freeAddrTries {
+		p := freeAddrLow + rand.IntN(freeAddrHigh-freeAddrLow+1)
+		if freeAddrUsed[p] {
+			continue
+		}
+		freeAddrUsed[p] = true
+		ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(p)))
+		if err != nil {
+			continue // in use, or reserved (Windows' excluded port ranges)
+		}
+		a := ln.Addr().String()
+		ln.Close()
+		return a
+	}
+	t.Fatalf("no free loopback port in %d-%d after %d tries", freeAddrLow, freeAddrHigh, freeAddrTries)
+	return ""
 }
+
+// freeAddr picks its ports from freeAddrLow-freeAddrHigh, below every
+// ephemeral range (Linux 32768-60999, Windows 49152-65535): a port it found
+// free is bound by a node only later, and in between neither a listener on
+// :0 nor an outgoing connection's local port may take it (a node of a
+// parallel test once could not bind its port for 30 s). It hands out each
+// port once per process, so two of its callers never share one.
+const (
+	freeAddrLow   = 20000
+	freeAddrHigh  = 32767
+	freeAddrTries = 1000
+)
+
+var (
+	freeAddrMu   sync.Mutex
+	freeAddrUsed = map[int]bool{}
+)
 
 func TestBootSingleInstance(t *testing.T) {
 	dir := preClusterFolder(t)
@@ -446,7 +481,9 @@ func TestOpenWriterWithoutID(t *testing.T) {
 // A writer that adopts a state naming another writer stops its writers
 // (onDemote) and then ends, so the process starts again as a follower.
 func TestRoleChangeEndsTheNode(t *testing.T) {
-	w := newWriter(t, "node-w", Options{PollEvery: 50 * time.Millisecond})
+	var logs syncBuf
+	w := newWriter(t, "node-w", Options{PollEvery: 50 * time.Millisecond,
+		Logger: slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn}))})
 	we, _ := mustState(t, w).Node(w.node.Self().NodeID)
 	cid := mustState(t, w).ClusterID
 	var demotes atomic.Int32
@@ -465,6 +502,11 @@ func TestRoleChangeEndsTheNode(t *testing.T) {
 		if err == nil || err.Error() != want {
 			t.Fatalf("Ended = %v, want %q", err, want)
 		}
+		// The core tells a role change from a failure by the sentinel,
+		// which is the core's own.
+		if !errors.Is(err, ErrRoleChanged) || !errors.Is(err, ext.ErrRoleChanged) {
+			t.Fatalf("Ended = %v, which does not wrap ErrRoleChanged", err)
+		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Ended never yielded")
 	}
@@ -478,6 +520,18 @@ func TestRoleChangeEndsTheNode(t *testing.T) {
 	}
 	if demotes.Load() != 1 {
 		t.Fatalf("onDemote ran %d times", demotes.Load())
+	}
+	// The node says once which way its role went and who writes now; main's
+	// exit line adds the restart policy.
+	var lines []string
+	for _, l := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+		if strings.Contains(l, "level=WARN") && strings.Contains(l, "start again") {
+			lines = append(lines, l)
+		}
+	}
+	if len(lines) != 1 || !strings.Contains(lines[0], "this node is no longer the writer") ||
+		!strings.Contains(lines[0], "writer=node-d") || !strings.Contains(lines[0], "epoch=2") {
+		t.Fatalf("want one WARN line naming the demotion and the new writer, got:\n%s", strings.Join(lines, "\n"))
 	}
 }
 

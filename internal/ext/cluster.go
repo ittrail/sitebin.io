@@ -77,6 +77,33 @@ type ClusterRouter interface {
 	PeerToken() string
 }
 
+// ClusterWriter is OPTIONAL on ClusterNode: the writer gate.
+// API.SetCluster asserts it on a node that booted as the writer, and asks it
+// only there: a follower and a single instance never ask. Without it the
+// writer answers every request itself.
+type ClusterWriter interface {
+	// Writer reports whether this node is the writer of the current epoch and
+	// takes writes now: false on a follower, and on a writer handing over or
+	// handed over.
+	Writer() bool
+	// AdmitWrite is asked on a node that booted as the writer, before a request
+	// the route table gives the writer is handled. It blocks while this node
+	// hands over, at most 15 s and until ctx ends. done is never nil; call it
+	// once the answer is complete. In authz the answer is authz's decision
+	// only: a container site admitted here is proxied to its app by Caddy
+	// after done ran, so done does not cover the app's answer.
+	AdmitWrite(ctx context.Context) (a Admission, done func())
+}
+
+// Admission is the writer gate's answer to a request (ClusterWriter.AdmitWrite).
+type Admission int
+
+const (
+	AdmitHere    Admission = iota // handle it here
+	AdmitForward                  // this node handed over: forward it to the writer
+	AdmitRefuse                   // the hold ran out, ctx ended, or no handover explains why this node is no longer the writer: the gate's 503
+)
+
 // EdgeReady is OPTIONAL on ClusterNode, asserted by serve() once this
 // node's edge runs: its Caddy listens, with forwarding already on. Until
 // then the node's health listener answers 503 on every path, so that a
@@ -100,6 +127,13 @@ type Forwarded struct {
 // wraps too may be the visitor's side, such as a body that could not be
 // read; the core tells that from the body itself.
 var ErrWriterUnreachable = errors.New("ext: the cluster's writer did not answer")
+
+// ErrRoleChanged is what the run's end (ClusterBooter.Ended) wraps when this
+// node's role changed: it ends on purpose, so that its restart policy starts
+// it again in the new role. The core logs such an end at WARN, not as a
+// failure, and still exits 1. It is the core's own value, so that a
+// community build names it too.
+var ErrRoleChanged = errors.New("cluster: this node's role changed")
 
 // ClusterHits is OPTIONAL on ClusterNode: a follower's statistics link to the writer.
 //
@@ -140,11 +174,25 @@ type ClusterStorage interface {
 // app sees the request.
 const PeerTokenHeader = "X-Sitebin-Peer"
 
+// CLIWrites is what the CLI write gate gives a writing command that may
+// run. Every field is nil on a single instance.
+type CLIWrites struct {
+	// Observe hears each unit the command changed.
+	Observe func(unit string, fast bool)
+	// Finish hands the units to the running writer, then releases the
+	// node's CLI lock the gate took. The command calls it once it is done.
+	Finish func() error
+	// Check is nil while this node is still the writer and no switchover
+	// runs, else the refusal; the command's store asks it before every
+	// write (store.SetWriteCheck).
+	Check func() error
+}
+
 // CLIWriteGate is OPTIONAL on the Provider. A writing CLI command asks it
 // before it opens the store, and it reads the role from the cluster files
-// alone: err refuses the command (on a follower), observe hears each unit
-// the command changed, and finish hands them to the running writer once the
-// command is done. All three are nil on a single instance.
+// alone: an error refuses the command (on a follower, a node waiting to
+// resume, or during a switchover); else the command runs with what CLIWrites
+// gives it.
 type CLIWriteGate interface {
-	CLIWrites(dataDir string) (observe func(unit string, fast bool), finish func() error, err error)
+	CLIWrites(dataDir string) (CLIWrites, error)
 }

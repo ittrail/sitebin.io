@@ -1540,7 +1540,7 @@ func TestInboxDrained(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	go func() { rg.w.RunInbox(ctx, 10*time.Millisecond); close(done) }()
+	go func() { rg.w.RunInbox(ctx, 10*time.Millisecond, nil); close(done) }()
 	waitFor(t, func() bool { e, _ := os.ReadDir(inbox); return len(e) == 0 })
 	cancel()
 	<-done
@@ -1581,7 +1581,7 @@ func TestContainerTimerMarks(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	go func() { rg.w.RunContainerTimer(ctx, 10*time.Millisecond, sites); close(done) }()
+	go func() { rg.w.RunContainerTimer(ctx, 10*time.Millisecond, sites, nil); close(done) }()
 	defer func() { cancel(); <-done }()
 
 	waitFor(t, func() bool { return calls.Load() >= 3 })
@@ -1607,6 +1607,67 @@ func TestContainerTimerMarks(t *testing.T) {
 	}
 	if !strings.Contains(rg.logs.String(), "docker is away") {
 		t.Error("the error was not logged")
+	}
+}
+
+// A switchover's holding: while the gate says no, the inbox and
+// the container timer skip their rounds: no note is drained and no site
+// marked over three rounds and more. Once the gate says yes, both run, and
+// DrainInbox drains at once, whatever the gate.
+func TestInboxAndContainerTimerGated(t *testing.T) {
+	rg := newRig(t, rigOpts{noFeatured: true})
+	site, running := ids.New(), ids.New()
+	if err := WriteInbox(rg.dir, []InboxUnit{{Unit: store.SiteUnit(site), Fast: true}}); err != nil {
+		t.Fatal(err)
+	}
+	inbox := filepath.Join(rg.dir, filepath.FromSlash(units.InboxDir))
+	var open atomic.Bool
+	var inboxAsked, timerAsked, listed atomic.Int32
+	inboxGate := func() bool { inboxAsked.Add(1); return open.Load() }
+	timerGate := func() bool { timerAsked.Add(1); return open.Load() }
+	sites := func() ([]string, error) { listed.Add(1); return []string{running}, nil }
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); rg.w.RunInbox(ctx, 10*time.Millisecond, inboxGate) }()
+	go func() { defer wg.Done(); rg.w.RunContainerTimer(ctx, 10*time.Millisecond, sites, timerGate) }()
+	defer func() { cancel(); wg.Wait() }()
+
+	waitFor(t, func() bool { return inboxAsked.Load() >= 3 && timerAsked.Load() >= 3 })
+	rg.j.Flush()
+	if h, _ := rg.j.Head(); h.Seq != 0 {
+		t.Fatalf("%d units marked while the gate was shut", h.Seq)
+	}
+	if ents, _ := os.ReadDir(inbox); len(ents) != 1 {
+		t.Fatalf("the inbox holds %d notes while the gate was shut, want 1", len(ents))
+	}
+	if n := listed.Load(); n != 0 {
+		t.Fatalf("the container sites were listed %d times while the gate was shut", n)
+	}
+
+	// DrainInbox ignores the gate (the switch's last drain).
+	rg.w.DrainInbox()
+	if ents, _ := os.ReadDir(inbox); len(ents) != 0 {
+		t.Fatalf("DrainInbox left %d notes", len(ents))
+	}
+	if err := WriteInbox(rg.dir, []InboxUnit{{Unit: store.UnitZones, Fast: true}}); err != nil {
+		t.Fatal(err)
+	}
+	open.Store(true)
+	waitFor(t, func() bool { e, _ := os.ReadDir(inbox); return len(e) == 0 && listed.Load() > 0 })
+	var got []string
+	waitFor(t, func() bool {
+		recs, _, err := rg.j.After(journal.Position{Epoch: 1}, 100)
+		if err != nil {
+			return false
+		}
+		got = slices.Compact(func() []string { u := unitsOf(recs); slices.Sort(u); return u }())
+		return len(got) >= 3
+	})
+	want := []string{store.SiteUnit(site), store.SiteUnit(running), store.UnitZones}
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("journal = %v, want %v", got, want)
 	}
 }
 

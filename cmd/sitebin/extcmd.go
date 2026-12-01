@@ -72,18 +72,19 @@ func clusterBooter() ext.ClusterBooter {
 }
 
 // cliWrites asks the provider's CLI write gate about the data folder dataDir:
-// on a cluster follower it refuses, on the writer observe hears every unit
-// the command changes and finish hands them to the running server. Without
-// a provider or without the seam it is nil, nil, nil: a single instance,
-// exactly as before cluster mode.
-func cliWrites(dataDir string) (observe func(string, bool), finish func() error, err error) {
+// on a cluster follower it refuses; on the writer Observe hears every unit
+// the command changes, Finish hands them to the running server and releases
+// the node's CLI lock, and Check stops the command's writes once the node is
+// no longer the writer. Without a provider or without the seam every field
+// is nil: a single instance, exactly as before cluster mode.
+func cliWrites(dataDir string) (ext.CLIWrites, error) {
 	p, ok := ext.Get()
 	if !ok {
-		return nil, nil, nil
+		return ext.CLIWrites{}, nil
 	}
 	g, ok := p.(ext.CLIWriteGate)
 	if !ok {
-		return nil, nil, nil
+		return ext.CLIWrites{}, nil
 	}
 	return g.CLIWrites(dataDir)
 }

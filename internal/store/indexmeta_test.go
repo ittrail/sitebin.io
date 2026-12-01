@@ -44,7 +44,7 @@ func linkOnly(t *testing.T, s *Store, addr string, site *Site) {
 	if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.link(rel, site.ViewID); err != nil {
+	if err := opLink(s, rel, site.ViewID); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -108,10 +108,10 @@ func TestEditIndexNeedsMatchingMeta(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.unlink(rel); err != nil {
+	if err := opUnlink(s, rel); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.link(rel, a.ViewID); err != nil {
+	if err := opLink(s, rel, a.ViewID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.ByEditID(b.EditID); !errors.Is(err, ErrNotFound) {

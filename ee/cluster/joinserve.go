@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -28,6 +29,27 @@ const (
 	maxJoinBody     = 64 << 10
 	joinReadTimeout = 30 * time.Second
 )
+
+// codeSwitching answers a join or a leave while a switchover holds the
+// writer's state frozen (409).
+const codeSwitching = "SWITCHING"
+
+// otherUser reports whether a joiner's id differs from this node's; an id
+// either side does not know (Windows) is not compared.
+func otherUser(theirs, ours *int) bool {
+	return theirs != nil && ours != nil && *theirs != *ours
+}
+
+// userIDs prints a uid and a gid as uid:gid, "?" for one not known.
+func userIDs(uid, gid *int) string {
+	s := func(p *int) string {
+		if p == nil {
+			return "?"
+		}
+		return strconv.Itoa(*p)
+	}
+	return s(uid) + ":" + s(gid)
+}
 
 // printable reports whether s is at most max bytes with no control character.
 func printable(s string, max int) bool {
@@ -48,6 +70,8 @@ type joinRequest struct {
 	Address  string `json:"address"`
 	Version  string `json:"version"`
 	CSR      string `json:"csr"`
+	UID      *int   `json:"uid,omitempty"`
+	GID      *int   `json:"gid,omitempty"`
 }
 
 type joinResponse struct {
@@ -78,7 +102,9 @@ func bearer(r *http.Request) string {
 // handleJoin admits a new node on the writer. The token is spent, the node
 // listed (serving off) and its certificate issued under one node lock, so two
 // joins with one token cannot both succeed and no concurrent state or token
-// change is lost.
+// change is lost. Every refusal after the token's check keeps the token: a
+// running switchover (409 SWITCHING), a name taken, and a joiner
+// that runs as another uid or gid than this node (409 WRONG_USER).
 func (n *Node) handleJoin(w http.ResponseWriter, r *http.Request) {
 	// The route is open to anyone: a trickled body must not hold the
 	// connection, so the deadline comes first. An error means the connection
@@ -138,6 +164,9 @@ func (n *Node) handleJoin(w http.ResponseWriter, r *http.Request) {
 		fail = func() { n.refuse(w, r, status, code, msg) }
 		return errors.New(code)
 	}
+	refuseSwitching := func() error {
+		return refuse(http.StatusConflict, codeSwitching, "a switchover is running on the writer; try the join again once it has ended")
+	}
 	err = withNodeLock(n.dir, func() error {
 		ok, err := tokenValidLocked(n.dir, tok.Secret, nowAt)
 		if err != nil {
@@ -145,6 +174,14 @@ func (n *Node) handleJoin(w http.ResponseWriter, r *http.Request) {
 		}
 		if !ok {
 			return refuse(http.StatusUnauthorized, "TOKEN_INVALID", "the join token is unknown, used or expired")
+		}
+		// The state is frozen while a switchover runs: refused
+		// before the token is spent.
+		switch running, err := n.store.handoverRunning(); {
+		case err != nil:
+			return err
+		case running:
+			return refuseSwitching()
 		}
 		cur, err := n.store.readMember()
 		if err != nil {
@@ -158,6 +195,13 @@ func (n *Node) handleJoin(w http.ResponseWriter, r *http.Request) {
 			return refuse(http.StatusConflict, "NAME_TAKEN", fmt.Sprintf(
 				"a node named %s is already a member; if it is this node from an earlier attempt, remove it on the writer with: sitebin cluster remove %s",
 				req.Name, req.Name))
+		}
+		// Every member reads the files the others wrote. The token is
+		// kept: the joiner can retry once it runs as this node's user.
+		if otherUser(req.UID, n.uid) || otherUser(req.GID, n.gid) {
+			return refuse(http.StatusConflict, "WRONG_USER", fmt.Sprintf(
+				"this node runs as uid:gid %s and the writer as %s; run every node of a cluster as the same user",
+				userIDs(req.UID, req.GID), userIDs(n.uid, n.gid)))
 		}
 		// Issue before the token is spent: signing has no side effect and an
 		// unlisted certificate grants nothing, so only the durable writes can
@@ -178,6 +222,13 @@ func (n *Node) handleJoin(w http.ResponseWriter, r *http.Request) {
 			s.Nodes = append(s.Nodes, entry)
 			return nil
 		})
+		if errors.Is(err, ErrHandover) {
+			// A switchover writes HandoverFile under the node lock, which
+			// this join has held since the check above, so this is not
+			// reached; were it, the token is spent and the joiner needs a
+			// new one.
+			return refuseSwitching()
+		}
 		if err != nil {
 			return err
 		}

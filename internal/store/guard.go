@@ -356,10 +356,10 @@ func (s *Store) ClearFindings(site *Site) (cleared bool, err error) {
 	return cleared, err
 }
 
-// settleLocked applies the verdict on results to the site's meta.json. The
-// caller holds the site lock. It returns the event (for emit) and, when the
-// site was held by this verdict, a *HeldError.
-func (s *Store) settleLocked(site *Site, results []abuse.Result, source, blocked string, asServed bool) (ScanEvent, error) {
+// settleLocked applies the verdict on results to the site's meta.json, as a
+// change of o. The caller holds the site lock. It returns the event (for
+// emit) and, when the site was held by this verdict, a *HeldError.
+func (s *Store) settleLocked(o *op, site *Site, results []abuse.Result, source, blocked string, asServed bool) (ScanEvent, error) {
 	meta, err := readMeta(site.dir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -373,7 +373,7 @@ func (s *Store) settleLocked(site *Site, results []abuse.Result, source, blocked
 	}
 	if changed {
 		meta.UpdatedAt = time.Now().UTC()
-		if err := writeMeta(site.dir, meta); err != nil {
+		if err := o.change(func() error { return writeMeta(site.dir, meta) }); err != nil {
 			return ScanEvent{}, err
 		}
 		site.Meta = meta
@@ -389,8 +389,10 @@ func (s *Store) settleLocked(site *Site, results []abuse.Result, source, blocked
 }
 
 // liveGuard settles each file of a live write as it completes, before it
-// is renamed into place. The caller holds the site lock.
+// is renamed into place. The caller holds the site lock; each file's verdict
+// and rename are one change of the write's op.
 type liveGuard struct {
+	o    *op
 	s    *Store
 	site *Site
 }
@@ -401,10 +403,14 @@ func (g liveGuard) settle(res abuse.Result) error {
 	if len(res.Hits) == 0 {
 		return nil
 	}
-	ev, err := g.s.settleLocked(g.site, []abuse.Result{res}, FindingUpload, "", false)
+	ev, err := g.s.settleLocked(g.o, g.site, []abuse.Result{res}, FindingUpload, "", false)
 	g.s.emit(ev)
 	return err
 }
+
+func (g liveGuard) commit(fn func() error) error { return g.o.change(fn) }
+
+func (g liveGuard) cut() error { return g.o.cutAtFreeze() }
 
 // ---- scanning what is already on disk: the tripwire and the CLI ----
 
@@ -499,14 +505,16 @@ func feed(sc *abuse.Scan, r io.Reader) (int64, error) { return io.Copy(sc, r) }
 // lockable, the site is held. With no referencing file the event is
 // DecisionUnverified and nothing is recorded.
 func (s *Store) CheckExfil(site *Site, d abuse.Destination, blocked string) (ScanEvent, error) {
-	if err := s.writable(); err != nil {
+	o, err := s.begin()
+	if err != nil {
 		return ScanEvent{}, err
 	}
+	defer o.done()
 	results, err := s.scanContent(site, abuse.DestinationRules(d), exfilMaxFiles, exfilMaxBytes)
 	if err != nil {
 		return ScanEvent{}, err
 	}
-	l := s.lockSite(site.ViewID)
+	l := o.lockSite(site.ViewID)
 	l.Lock()
 	defer l.Unlock()
 	if len(results) == 0 {
@@ -520,7 +528,7 @@ func (s *Store) CheckExfil(site *Site, d abuse.Destination, blocked string) (Sca
 		s.emit(ev)
 		return ev, nil
 	}
-	ev, err := s.settleLocked(site, results, FindingCSP, blocked, false)
+	ev, err := s.settleLocked(&o, site, results, FindingCSP, blocked, false)
 	if err != nil && !errors.Is(err, ErrHeld) {
 		return ScanEvent{}, err
 	}
@@ -556,13 +564,15 @@ func (s *Store) ApplyScan(site *Site, results []abuse.Result) (ScanEvent, error)
 }
 
 func (s *Store) applyScan(site *Site, results []abuse.Result, asServed bool) (ScanEvent, error) {
-	if err := s.writable(); err != nil {
+	o, err := s.begin()
+	if err != nil {
 		return ScanEvent{}, err
 	}
-	l := s.lockSite(site.ViewID)
+	defer o.done()
+	l := o.lockSite(site.ViewID)
 	l.Lock()
 	defer l.Unlock()
-	ev, err := s.settleLocked(site, results, FindingScan, "", asServed)
+	ev, err := s.settleLocked(&o, site, results, FindingScan, "", asServed)
 	if err != nil && !errors.Is(err, ErrHeld) {
 		return ScanEvent{}, err
 	}
@@ -577,9 +587,11 @@ func (s *Store) applyScan(site *Site, results []abuse.Result, asServed bool) (Sc
 // *HeldError when the site is now held; the caller must not switch the mode
 // then (the site is locked either way).
 func (s *Store) ScanBeforeServing(site *Site) error {
-	if err := s.writable(); err != nil {
+	o, err := s.begin()
+	if err != nil {
 		return err
 	}
+	defer o.done()
 	results, err := s.ScanSite(site)
 	if err != nil || len(results) == 0 {
 		return err
@@ -599,7 +611,12 @@ func (s *Store) ScanBeforeServing(site *Site) error {
 // and reports whether it did. The cleanup sweep asks for every warned site,
 // so no write path has to. It reads up to the first file that still warns.
 func (s *Store) RecheckWarning(site *Site) (lifted bool, err error) {
-	l := s.lockSite(site.ViewID)
+	o, err := s.begin()
+	if err != nil {
+		return false, err
+	}
+	defer o.done()
+	l := o.lockSite(site.ViewID)
 	l.Lock()
 	defer l.Unlock()
 	meta, err := readMeta(site.dir)
@@ -620,7 +637,7 @@ func (s *Store) RecheckWarning(site *Site) (lifted bool, err error) {
 	if meta.Abuse != nil {
 		meta.Abuse.Findings = slices.DeleteFunc(meta.Abuse.Findings, func(f Finding) bool { return f.Severity == string(abuse.Warn) })
 	}
-	if err := writeMeta(site.dir, meta); err != nil {
+	if err := o.change(func() error { return writeMeta(site.dir, meta) }); err != nil {
 		return false, err
 	}
 	site.Meta = meta

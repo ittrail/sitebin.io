@@ -182,7 +182,7 @@ func TestIndexLinksBecomeSiteEntries(t *testing.T) {
 			t.Fatal(err)
 		}
 		if !linkExists(filepath.Join(s.Root(), filepath.FromSlash(rel))) { // Create already linked the edit id
-			if err := s.link(rel, site.ViewID); err != nil {
+			if err := opLink(s, rel, site.ViewID); err != nil {
 				t.Fatalf("link %s: %v", rel, err)
 			}
 		}

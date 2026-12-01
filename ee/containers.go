@@ -5,7 +5,10 @@ package ee
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"strings"
+	"time"
 
 	"github.com/ittrail/sitebin.io/ee/account"
 	"github.com/ittrail/sitebin.io/ee/cluster/units"
@@ -33,10 +36,7 @@ func (p *provider) initContainers() error {
 	if c == nil {
 		return nil
 	}
-	m, err := containers.New(containers.Config{
-		DockerHost: c.DockerHost, DataDir: p.host.DataDir(), DataMount: c.DataMount, Self: c.Self,
-		Runtime: c.Runtime, MemoryMB: c.MemoryMB, CPUs: c.CPUs, Pids: c.Pids,
-	}, p.host.Sites(), p.containerCap)
+	m, err := containers.New(p.containerConfig(), p.host.Sites(), p.containerCap)
 	if err != nil {
 		return err
 	}
@@ -51,9 +51,111 @@ func (p *provider) initContainers() error {
 	if err := m.Limits().Err(); err != nil {
 		slog.Error("containers: the saved default limits could not be read; running containers keep theirs until defaults are saved again", "err", err)
 	}
-	go m.Run(context.Background())
+	ctx, cancel := context.WithCancel(context.Background())
+	p.stopContainers = cancel
+	go m.Run(ctx)
 	slog.Info("containers enabled", "docker", c.DockerHost, "memory_mb", c.MemoryMB, "cpus", c.CPUs, "pids", c.Pids)
 	return nil
+}
+
+// containerConfig is the runtime's configuration. In a cluster it names
+// this node, whose label every object it creates carries, and the writer
+// gate every apply asks; a single instance has neither and labels nothing,
+// as before.
+func (p *provider) containerConfig() containers.Config {
+	c := p.cfg.Containers
+	cfg := containers.Config{
+		DockerHost: c.DockerHost, DataDir: p.host.DataDir(), DataMount: c.DataMount, Self: c.Self,
+		Runtime: c.Runtime, MemoryMB: c.MemoryMB, CPUs: c.CPUs, Pids: c.Pids,
+	}
+	if p.cluster != nil {
+		cfg.Node = p.cluster.Self().NodeID
+		cfg.Writer = p.writer
+	}
+	return cfg
+}
+
+// removeMax bounds the removal of this node's containers on a demotion and
+// at a follower's start: an Engine that hangs must not hold the node's end
+// or the follower's cleanup forever.
+const removeMax = 2 * time.Minute
+
+// removeOwnContainers removes this node's containers and networks from its
+// Docker Engine, and with unlabelled also those no node labelled (what ran
+// before the cluster), within removeMax. Sitebin's own container
+// (SITEBIN_CONTAINERS_SELF, "" = detected) is detached from the networks,
+// never removed. why names the occasion in the log.
+func (p *provider) removeOwnContainers(ctx context.Context, unlabelled bool, why string) {
+	c := p.cfg.Containers
+	ctx, cancel := context.WithTimeout(ctx, removeMax)
+	defer cancel()
+	n, err := containers.RemoveNodeContainers(ctx, c.DockerHost, p.cluster.Self().NodeID, unlabelled, c.Self)
+	if err != nil {
+		slog.Error("cluster: "+why+": this node's containers could not all be removed", "removed", n, "unlabelled", unlabelled, "err", err)
+		return
+	}
+	slog.Info(fmt.Sprintf("cluster: %s: %d container(s) of this node removed", why, n), "unlabelled", unlabelled)
+}
+
+// startFollowerContainers is a cluster follower's container start, with
+// containers configured: in the background, on the cluster's context, it
+// first removes what this node's Engine still runs of its own (and what no
+// node labelled, when this node was the writer before), then keeps
+// the enabled projects' images pulled, so that a switchover to this node
+// starts them without a pull. What is still missing is a warning in the
+// node's report, never a cost to its promotability.
+func (p *provider) startFollowerContainers() {
+	if p.cfg.Containers == nil || p.cluster == nil {
+		return
+	}
+	former := p.cluster.FormerWriter()
+	if p.formerWriter != nil {
+		former = p.formerWriter()
+	}
+	puller, err := containers.NewPuller(p.containerConfig(), p.host.Sites(), p.reportImages)
+	if err != nil {
+		slog.Error("cluster: the images of enabled projects are not pulled ahead on this follower", "err", err)
+	}
+	p.puller = puller
+	ctx := p.clusterCtx
+	go func() {
+		p.removeOwnContainers(ctx, former, "follower start")
+		if puller != nil {
+			puller.Run(ctx)
+		}
+	}()
+}
+
+// reportImages puts what the pre-pull found missing into the node's report.
+func (p *provider) reportImages(missing []string) {
+	msg := ""
+	if len(missing) > 0 {
+		msg = fmt.Sprintf("%d image(s) of enabled projects are not pulled yet: %s", len(missing), strings.Join(missing, ", "))
+	}
+	p.cluster.SetImageWarning(msg)
+}
+
+// restartContainersIfDue is a fresh writer's start: when its promotion left
+// StartContainersFile, every project that should run is asked to start
+// again (the old writer stopped them, each keeping what it had applied),
+// and only then is the marker removed. A restart that fails leaves
+// the marker, so the next start asks again. It runs whether or not this
+// node runs containers: the request is the cluster's, and a runtime turned
+// on later finds it. Nothing on a single instance or a follower.
+func (p *provider) restartContainersIfDue() {
+	if !p.clusterWriter() || !p.cluster.StartContainersDue() {
+		return
+	}
+	n, err := p.host.Sites().RestartContainers()
+	if err != nil {
+		slog.Error("cluster: this node starts as the writer, but its container projects could not all be asked to start again; the next start asks again",
+			"started", n, "err", err)
+		return
+	}
+	if err := p.cluster.StartContainersDone(); err != nil {
+		slog.Error("cluster: the container start marker could not be removed; the next start asks the projects to start again", "err", err)
+	}
+	slog.Info(fmt.Sprintf("cluster: this node starts as the writer; %d container project(s) start again", n))
 }
 
 // containerCap is an account's max_containers. It resolves the tier strictly:

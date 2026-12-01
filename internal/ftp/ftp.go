@@ -58,6 +58,11 @@ type Guard interface {
 	// asks about the lock only at login, and the evidence must not change
 	// under a session that began before it.
 	Check() error
+	// Change runs fn, a change to the tree that is not a transfer (a
+	// delete, a folder, a mode or a time), as the store's change of the
+	// site: refused once the store is a cluster follower, or turning into
+	// one, with nothing changed; marked for the cluster when it ran.
+	Change(fn func() error) error
 }
 
 // Recorder is implemented by an Authenticator that keeps a record of every

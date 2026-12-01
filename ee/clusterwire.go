@@ -12,7 +12,10 @@ import (
 
 	"github.com/ittrail/sitebin.io/ee/cluster"
 	"github.com/ittrail/sitebin.io/ee/cluster/repl"
+	"github.com/ittrail/sitebin.io/ee/containers"
+	"github.com/ittrail/sitebin.io/ee/eeconfig"
 	"github.com/ittrail/sitebin.io/internal/ext"
+	"github.com/ittrail/sitebin.io/internal/store"
 )
 
 var (
@@ -36,7 +39,129 @@ func (p *provider) Command(name string) (ext.Command, bool) {
 	if name != "cluster" {
 		return ext.Command{}, false
 	}
-	return cluster.Command(Version), true
+	return cluster.Command(Version, cluster.CommandDeps{DatabaseSites: databaseSites}), true
+}
+
+// databaseSites lists the enabled container sites in the data folder whose
+// projects run a database (cluster.CommandDeps). It reads the folder
+// through a follower store, which creates and writes nothing, so a command
+// may ask it of any node's folder.
+func databaseSites(dataDir string) ([]string, error) {
+	st, err := store.NewFollower(dataDir, "", 0, 0)
+	if err != nil {
+		return nil, err
+	}
+	sites, err := st.AllSites()
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	var list []ext.ContainerSite
+	for _, s := range sites {
+		if s.Meta.Mode != store.ModeContainer {
+			continue
+		}
+		cs := ext.ContainerSite{
+			ViewID:    s.ViewID,
+			Container: true,
+			Enabled:   s.Meta.Container != nil && s.Meta.Container.Enabled,
+			Expired:   s.Meta.Expired(now),
+			Locked:    s.Meta.IsLocked(),
+		}
+		if b, err := st.ReadCompose(s); err != nil {
+			cs.ComposeErr = err.Error()
+		} else {
+			cs.Compose = b
+		}
+		list = append(list, cs)
+	}
+	return containers.DatabaseSites(list), nil
+}
+
+// containersBeforeInit reads what a container step of Boot needs, which
+// runs before Init: the containers' settings (nil with containers off)
+// and this node's identity.
+func containersBeforeInit(dataDir string) (*eeconfig.ContainersConfig, cluster.Identity, error) {
+	cfg, err := eeconfig.Load(os.Getenv, os.ReadFile)
+	if err != nil {
+		return nil, cluster.Identity{}, fmt.Errorf("the enterprise config cannot be read: %w", err)
+	}
+	if cfg.Containers == nil {
+		return nil, cluster.Identity{}, nil
+	}
+	id, err := cluster.LoadIdentity(dataDir)
+	if err != nil {
+		return nil, cluster.Identity{}, fmt.Errorf("this node's identity cannot be read: %w", err)
+	}
+	return cfg.Containers, id, nil
+}
+
+// removeBeforeInit removes what this node's Engine runs of this node, the
+// containers no node labelled included, within removeMax.
+func removeBeforeInit(ctx context.Context, c *eeconfig.ContainersConfig, id cluster.Identity) (int, error) {
+	ctx, cancel := context.WithTimeout(ctx, removeMax)
+	defer cancel()
+	n, err := containers.RemoveNodeContainers(ctx, c.DockerHost, id.NodeID, true, c.Self)
+	if err != nil {
+		return n, fmt.Errorf("%d container(s) removed, then: %w", n, err)
+	}
+	return n, nil
+}
+
+// pendingContainers is a waiting writer start's container step
+// (Options.OnPending). With containers on, the next writer start is told to
+// start every enabled project again, and then what this node's Engine runs
+// is removed, the containers no node labelled included: an app that kept
+// running on a writer that may no longer be one could write what the
+// cluster never sees. An error is the wait's to log; it tries again.
+func pendingContainers(ctx context.Context, dataDir string) error {
+	c, id, err := containersBeforeInit(dataDir)
+	if err != nil || c == nil {
+		return err
+	}
+	if err := cluster.MarkStartContainers(dataDir); err != nil {
+		return fmt.Errorf("the container start marker cannot be written: %w", err)
+	}
+	n, err := removeBeforeInit(ctx, c, id)
+	if err != nil {
+		return err
+	}
+	slog.Warn(fmt.Sprintf("cluster: this writer still waits in its start check: %d container(s) of this node removed; its projects start again once it is the writer", n))
+	return nil
+}
+
+// setAsideContainers is a former writer's step before its follower start
+// copies what it wrote as the writer (Options.BeforeSetAside): with
+// containers on, what this node's Engine runs is removed first, so that no
+// app writes into what is copied. The unlabelled go too: Boot asks this
+// only of a node that holds an older epoch's journal, which was a writer
+// (FormerWriter), and ran its projects unlabelled before it was clustered.
+// An error stops Boot with nothing set aside.
+func setAsideContainers(ctx context.Context, dataDir string) error {
+	c, id, err := containersBeforeInit(dataDir)
+	if err != nil || c == nil {
+		return err
+	}
+	n, err := removeBeforeInit(ctx, c, id)
+	if err != nil {
+		return err
+	}
+	slog.Info(fmt.Sprintf("cluster: %d container(s) of this node removed before what it wrote as the writer is set aside", n))
+	return nil
+}
+
+// bootOptions are the cluster options Boot starts with: the provider's,
+// with the version, and Boot's container steps where they leave them nil.
+func (p *provider) bootOptions(dataDir string) cluster.Options {
+	o := p.clusterOptions
+	o.Version = Version
+	if o.OnPending == nil {
+		o.OnPending = func(ctx context.Context) error { return pendingContainers(ctx, dataDir) }
+	}
+	if o.BeforeSetAside == nil {
+		o.BeforeSetAside = func(ctx context.Context) error { return setAsideContainers(ctx, dataDir) }
+	}
+	return o
 }
 
 // Boot joins a cluster and opens the cluster listener before the data folder
@@ -44,9 +169,7 @@ func (p *provider) Command(name string) (ext.Command, bool) {
 // once it holds the cluster's secret, CA key and id, which its initial sync
 // takes from the writer; a signal meanwhile returns nil with no node.
 func (p *provider) Boot(ctx context.Context, dataDir string) error {
-	o := p.clusterOptions
-	o.Version = Version
-	node, err := cluster.Boot(ctx, dataDir, os.Getenv, o)
+	node, err := cluster.Boot(ctx, dataDir, os.Getenv, p.bootOptions(dataDir))
 	// The token is read; nothing else in this process needs it.
 	os.Unsetenv("SITEBIN_CLUSTER_JOIN_TOKEN")
 	if err != nil {
@@ -118,7 +241,7 @@ func (p *provider) Cluster() ext.ClusterNode {
 // a process of its own asks it before it opens anything. It reads the role
 // from the data folder's cluster files, never from this process's node, which
 // a CLI command never boots.
-func (p *provider) CLIWrites(dataDir string) (func(unit string, fast bool), func() error, error) {
+func (p *provider) CLIWrites(dataDir string) (ext.CLIWrites, error) {
 	return cluster.CLIWrites(dataDir)
 }
 
@@ -137,8 +260,9 @@ func (p *provider) markUnit(unit string) func() {
 
 // wireClusterWriter gives the writer's replication routes the stores' locks,
 // makes a demotion stop every writer, and marks the container sites' units
-// on a timer. The ee stores' observers are set where each is built, before
-// its first write.
+// on a timer, which skips its rounds while a switchover holds the writer
+// (Writer false). The ee stores' observers are set where each is built,
+// before its first write.
 func (p *provider) wireClusterWriter(h ext.Host) error {
 	ch, ok := h.(ext.ClusterHost)
 	if !ok {
@@ -146,6 +270,9 @@ func (p *provider) wireClusterWriter(h ext.Host) error {
 	}
 	p.cluster.AttachLocks(repl.NewLocks(ch.ReadUnit, p.accounts.WithLock, p.owner.WithLock))
 	p.cluster.SetOnDemote(func() { p.demote(ch) })
+	hooks := p.handoverHooks(ch, pauseMax)
+	p.handover = &hooks
+	p.cluster.SetHandoverHooks(hooks)
 	sites := h.Sites()
 	go p.cluster.ReplWriter().RunContainerTimer(p.clusterCtx, containerMarkEvery, func() ([]string, error) {
 		all, err := sites.ContainerSites()
@@ -159,7 +286,7 @@ func (p *provider) wireClusterWriter(h ext.Host) error {
 			}
 		}
 		return ids, nil
-	})
+	}, p.cluster.Writer)
 	return nil
 }
 
@@ -185,28 +312,95 @@ func (p *provider) wireClusterServing(h ext.Host) {
 	slog.Error("cluster: the host offers no statistics side (ext.HitsHost); the hits and salt routes answer followers NOT_READY, and they retry")
 }
 
-// demote runs when this writer finds itself a follower, before the node
-// ends the run: from then on nothing in this process writes a replicated
-// unit. The stores refuse every write, the licence manager and the limit
-// book are read-only, and the licence refresh and the ownership loop stop.
-func (p *provider) demote(ch ext.ClusterHost) {
-	ch.SetFollower(true)
+// pauseMax bounds a switchover's pause of the projects. It applies inside
+// the hook only: the switchover hands Pause the node's run context, which
+// has no deadline, and reads that context's end as the node stopping (then
+// it undoes nothing), so the bound must never end it.
+const pauseMax = 2 * time.Minute
+
+// handoverHooks are what a switchover does to the rest of this process
+// (cluster.HandoverHooks): Pause stops the projects within pauseBound
+// (pauseMax; a test passes less), Freeze makes every store refuse writes,
+// Thaw and Unpause undo them on an abort. Without containers there is
+// nothing to pause.
+func (p *provider) handoverHooks(ch ext.ClusterHost, pauseBound time.Duration) cluster.HandoverHooks {
+	h := cluster.HandoverHooks{
+		Freeze: func() { p.setFrozen(ch, true) },
+		Thaw:   func() { p.setFrozen(ch, false) },
+	}
+	if p.containers != nil {
+		h.Pause = func(ctx context.Context) error {
+			ctx, cancel := context.WithTimeout(ctx, pauseBound)
+			defer cancel()
+			return p.containers.Suspend(ctx)
+		}
+		h.Unpause = p.unpause
+	}
+	return h
+}
+
+// setFrozen turns every writer of this process to follower mode, or back:
+// the core store (through its barrier, which waits for the writes in
+// flight), the ee stores, the licence manager's files and the limit book.
+// The licence refresh and the ownership loop are not stopped: they ask
+// writer(), which answers false while the node hands over.
+func (p *provider) setFrozen(ch ext.ClusterHost, on bool) {
+	ch.SetFollower(on)
 	if p.accounts != nil {
-		p.accounts.SetFollower(true)
+		p.accounts.SetFollower(on)
 	}
 	if p.owner != nil {
-		p.owner.SetFollower(true)
+		p.owner.SetFollower(on)
 	}
 	if p.events != nil {
-		p.events.SetFollower(true)
+		p.events.SetFollower(on)
 	}
 	if p.license != nil {
-		p.license.SetReadOnly(true)
-		p.license.Stop()
+		p.license.SetReadOnly(on)
 	}
 	if p.containerLimits != nil {
-		p.containerLimits.SetReadOnly(true)
+		p.containerLimits.SetReadOnly(on)
+	}
+}
+
+// unpause ends a pause, on an aborted switchover: the runtime may apply
+// again, and exactly the projects the pause stopped are asked to start
+// again (their restart sequence moves; each kept what it had applied). The
+// list is read before Unsuspend, which clears it.
+func (p *provider) unpause() {
+	ids := p.containers.SuspendedSites()
+	p.containers.Unsuspend()
+	if len(ids) == 0 {
+		return
+	}
+	n, err := p.host.Sites().RestartContainerSites(ids)
+	if err != nil {
+		slog.Error("cluster: the switchover was aborted, but the projects it stopped could not all be asked to start again; start them from their sites",
+			"stopped", len(ids), "started", n, "err", err)
+		return
+	}
+	slog.Info(fmt.Sprintf("cluster: the switchover was aborted; %d container project(s) start again", n))
+}
+
+// demote runs when this writer finds itself a follower, before the node
+// ends the run: from then on nothing in this process writes a replicated
+// unit or runs a project. The stores refuse every write, the licence
+// manager and the limit book are read-only, the licence refresh and the
+// ownership loop stop, and the runtime ends and this node's containers are
+// removed at once, within removeMax: another node is the writer, and only
+// the writer runs projects.
+func (p *provider) demote(ch ext.ClusterHost) {
+	p.setFrozen(ch, true)
+	if p.license != nil {
+		p.license.Stop()
 	}
 	p.stopOwnershipLoop()
-	slog.Warn("cluster: this node is no longer the writer; it stopped writing and ends to start again as a follower")
+	if p.stopContainers != nil {
+		p.stopContainers()
+	}
+	if p.cfg.Containers != nil {
+		p.removeOwnContainers(context.Background(), true, "demotion")
+	}
+	// No line of its own: the node's role-change line (checkRole) and main's
+	// exit line say it.
 }

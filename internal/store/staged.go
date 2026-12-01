@@ -44,9 +44,11 @@ type StagedFile struct {
 // site lock (the WebDAV handler does for its mutating methods), so Close
 // must not take it again.
 func (s *Store) OpenStaged(site *Site, rel string, flag int, perm os.FileMode, lockHeld bool) (*StagedFile, error) {
-	if err := s.writable(); err != nil {
+	o, err := s.begin()
+	if err != nil {
 		return nil, err
 	}
+	defer o.done()
 	root, err := s.openContent(site)
 	if err != nil {
 		return nil, err
@@ -195,12 +197,23 @@ func (f *StagedFile) Close() error {
 		f.discard()
 		return nil
 	}
-	if !f.lockHeld {
-		l := f.s.lockSite(f.site.ViewID)
+	// The commit is an op of its own: the handle may be written for as long
+	// as the client streams, and no op stays in flight for that.
+	o, err := f.s.begin()
+	if err != nil {
+		f.discard()
+		return err
+	}
+	defer o.done()
+	if f.lockHeld {
+		o.borrowSite(f.site.ViewID)
+		defer o.release(f.site.ViewID)
+	} else {
+		l := o.lockSite(f.site.ViewID)
 		l.Lock()
 		defer l.Unlock()
 	}
-	return f.s.commitStagedLocked(f.site, f.tmp, f.rel)
+	return f.s.commitStagedLocked(&o, f.site, f.tmp, f.rel)
 }
 
 func (f *StagedFile) discard() {
@@ -211,8 +224,8 @@ func (f *StagedFile) discard() {
 }
 
 // commitStagedLocked scans tmp as the file rel, settles the verdict and
-// renames tmp to rel. The caller holds the site lock.
-func (s *Store) commitStagedLocked(site *Site, tmp, rel string) error {
+// renames tmp to rel, as changes of o. The caller holds the site lock.
+func (s *Store) commitStagedLocked(o *op, site *Site, tmp, rel string) error {
 	root, err := s.openContent(site)
 	if err != nil {
 		return err
@@ -232,12 +245,12 @@ func (s *Store) commitStagedLocked(site *Site, tmp, rel string) error {
 		root.Remove(tmp)
 		return ErrLocked
 	}
-	held, err := s.checkLocked(site, root, tmp, rel)
+	held, err := s.checkLocked(o, site, root, tmp, rel)
 	if err != nil {
 		root.Remove(tmp)
 		return err
 	}
-	if err := root.Rename(tmp, rel); err != nil {
+	if err := o.change(func() error { return root.Rename(tmp, rel) }); err != nil {
 		root.Remove(tmp)
 		return err
 	}
@@ -250,7 +263,7 @@ func (s *Store) commitStagedLocked(site *Site, tmp, rel string) error {
 // checkLocked scans the file at src in root as if it were at dst and
 // settles the verdict. It returns the hold when the site is now held, and an
 // error when the check itself failed. The caller holds the site lock.
-func (s *Store) checkLocked(site *Site, root *os.Root, src, dst string) (*HeldError, error) {
+func (s *Store) checkLocked(o *op, site *Site, root *os.Root, src, dst string) (*HeldError, error) {
 	sc := s.newScan(filepath.ToSlash(dst))
 	if sc == nil {
 		return nil, nil
@@ -268,7 +281,7 @@ func (s *Store) checkLocked(site *Site, root *os.Root, src, dst string) (*HeldEr
 	if len(res.Hits) == 0 {
 		return nil, nil
 	}
-	ev, err := s.settleLocked(site, []abuse.Result{res}, FindingUpload, "", false)
+	ev, err := s.settleLocked(o, site, []abuse.Result{res}, FindingUpload, "", false)
 	s.emit(ev)
 	var held *HeldError
 	if errors.As(err, &held) {
@@ -285,11 +298,16 @@ func (s *Store) checkLocked(site *Site, root *os.Root, src, dst string) (*HeldEr
 // extension, are renamed as they are: their content was scanned under a
 // name of the same kind when it was written.
 func (s *Store) RenameChecked(site *Site, oldRel, newRel string, lockHeld bool) error {
-	if err := s.writable(); err != nil {
+	o, err := s.begin()
+	if err != nil {
 		return err
 	}
-	if !lockHeld {
-		l := s.lockSite(site.ViewID)
+	defer o.done()
+	if lockHeld {
+		o.borrowSite(site.ViewID)
+		defer o.release(site.ViewID)
+	} else {
+		l := o.lockSite(site.ViewID)
 		l.Lock()
 		defer l.Unlock()
 	}
@@ -306,11 +324,11 @@ func (s *Store) RenameChecked(site *Site, oldRel, newRel string, lockHeld bool) 
 	var held *HeldError
 	if fi, err := root.Lstat(oldRel); err == nil && fi.Mode().IsRegular() &&
 		path.Ext(filepath.ToSlash(oldRel)) != path.Ext(filepath.ToSlash(newRel)) {
-		if held, err = s.checkLocked(site, root, oldRel, newRel); err != nil {
+		if held, err = s.checkLocked(&o, site, root, oldRel, newRel); err != nil {
 			return err
 		}
 	}
-	if err := root.Rename(oldRel, newRel); err != nil {
+	if err := o.change(func() error { return root.Rename(oldRel, newRel) }); err != nil {
 		return err
 	}
 	if held != nil {

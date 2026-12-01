@@ -69,13 +69,18 @@ func listenLoopback(t *testing.T) net.Listener {
 // startNode opens the node in dir, prepares its replication (the writer's
 // journal and routes, or a follower's replicator, not started) and its
 // serving (the forward route, not attached) and serves it on ln until
-// cleanup. Later tasks extend this helper; nobody writes a
+// cleanup. Unless o names one, the node's configuration fingerprint is
+// testFingerprint, as Boot would compute it for nodes that share their
+// configuration. Later tasks extend this helper; nobody writes a
 // second one.
 func startNode(t *testing.T, dir string, ln net.Listener, o Options) *testNode {
 	t.Helper()
 	addr := ln.Addr().String()
 	if o.Logger == nil {
 		o.Logger = quietLogger()
+	}
+	if o.fingerprint == nil {
+		o.fingerprint = testFingerprint()
 	}
 	n, err := Open(dir, Config{Listen: addr}, o)
 	if err != nil {

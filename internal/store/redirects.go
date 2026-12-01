@@ -240,9 +240,11 @@ func ruleTarget(mode, to string, code int) (string, int, error) {
 // the site's attached custom domains with code (0: 301), keeping path and
 // query. An empty to makes the domain serve the site again.
 func (s *Store) SetDomainRedirect(site *Site, domain, to string, code int) error {
-	if err := s.writable(); err != nil {
+	o, err := s.begin()
+	if err != nil {
 		return err
 	}
+	defer o.done()
 	d, err := normalizeAddress(domain)
 	if err != nil {
 		return fmt.Errorf("%w: %q is not an attached custom domain of this site", ErrNotFound, domain)
@@ -288,9 +290,11 @@ func (s *Store) SetDomainRedirect(site *Site, domain, to string, code int) error
 // ViewOff — refused while no custom domain serves the site — or ViewRedirect
 // to an attached custom domain that serves it, with code (0: 301).
 func (s *Store) SetViewAddress(site *Site, mode, to string, code int) error {
-	if err := s.writable(); err != nil {
+	o, err := s.begin()
+	if err != nil {
 		return err
 	}
+	defer o.done()
 	target, code, err := ruleTarget(mode, to, code)
 	if err != nil {
 		return err

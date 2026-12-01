@@ -483,3 +483,73 @@ func TestJoinPinMismatchForeignLeafWithRealCA(t *testing.T) {
 		t.Fatalf("the impostor saw %d requests", calls.Load())
 	}
 }
+
+// A node that runs as another user than the writer is refused, and
+// nothing is written; an unknown uid (Windows) is not compared.
+func TestJoinRefusesAnotherUser(t *testing.T) {
+	if os.Getuid() < 0 {
+		t.Skip("this platform has no uid")
+	}
+	w := newWriter(t, "node-a", Options{})
+	tok := newToken(t, w)
+	before := mustState(t, w)
+	key, _ := pki.NewKey()
+	uid, gid := os.Getuid(), os.Getgid()
+	otherUID, otherGID := uid+1, gid+1
+	for name, req := range map[string]joinRequest{
+		"another uid": {Protocol: 1, Name: "node-b", CSR: csrPEM(t, key), UID: &otherUID, GID: &gid},
+		"another gid": {Protocol: 1, Name: "node-b", CSR: csrPEM(t, key), UID: &uid, GID: &otherGID},
+	} {
+		if st, code := postJoin(t, w, tok, req); st != 409 || code != "WRONG_USER" {
+			t.Fatalf("%s: %d %s", name, st, code)
+		}
+	}
+	if after := mustState(t, w); after.Revision != before.Revision || len(after.Nodes) != len(before.Nodes) {
+		t.Fatalf("a refused join changed the state: revision %d -> %d", before.Revision, after.Revision)
+	}
+	parsed, _ := ParseToken(tok)
+	if f, _ := readTokens(w.dir); f.find(parsed.Secret, time.Now()) < 0 {
+		t.Fatal("a refused join spent the token")
+	}
+	// A joiner that reports no uid is not compared.
+	if st, code := postJoin(t, w, tok, joinRequest{Protocol: 1, Name: "node-b", CSR: csrPEM(t, key)}); st != 200 {
+		t.Fatalf("a joiner without a uid: %d %s", st, code)
+	}
+	// The real join reports this process's own, which the writer shares.
+	if _, err := Join(context.Background(), t.TempDir(), joinCfg(w, newToken(t, w), "node-c", ""), ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// While a switchover holds the writer's state, a join is
+// refused before its token is spent.
+func TestJoinRefusedDuringASwitchover(t *testing.T) {
+	w := newWriter(t, "node-a", Options{})
+	tok := newToken(t, w)
+	if err := writeMarker(w.dir, HandoverFile, map[string]string{"step": "holding"}); err != nil {
+		t.Fatal(err)
+	}
+	before := mustState(t, w)
+	dir := t.TempDir()
+	_, err := Join(context.Background(), dir, joinCfg(w, tok, "node-b", ""), "")
+	if pe := peerCode(t, err); pe.Status != 409 || pe.Code != "SWITCHING" {
+		t.Fatalf("%+v", pe)
+	}
+	if after := mustState(t, w); after.Revision != before.Revision {
+		t.Fatalf("the frozen state moved to revision %d", after.Revision)
+	}
+	parsed, _ := ParseToken(tok)
+	if f, _ := readTokens(w.dir); f.find(parsed.Secret, time.Now()) < 0 {
+		t.Fatal("the join spent the token during a switchover")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "cluster")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a refused join left a cluster folder: %v", err)
+	}
+	// Once it ended, the same token joins.
+	if err := os.Remove(abs(w.dir, HandoverFile)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Join(context.Background(), dir, joinCfg(w, tok, "node-b", ""), ""); err != nil {
+		t.Fatalf("the token did not survive the switchover: %v", err)
+	}
+}

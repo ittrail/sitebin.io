@@ -368,9 +368,11 @@ func claimIndex(m *Meta, d string) int {
 // A verified domain with no claim record predates verification and is left
 // alone: there is no token to check it against.
 func (s *Store) ReconcileDomains(ctx context.Context, site *Site, now time.Time) error {
-	if err := s.writable(); err != nil {
+	o, err := s.begin()
+	if err != nil {
 		return err
 	}
+	defer o.done()
 	// Read the claims under the lock, look them up outside it — DNS is slow
 	// and the site lock serializes uploads — then apply each answer through
 	// its own locked write.
@@ -425,7 +427,7 @@ func (s *Store) ReconcileDomains(ctx context.Context, site *Site, now time.Time)
 				s.stampCheck(site, c.Domain, now, found)
 				continue
 			}
-			switch err := s.attach(site, c.Domain, now, viaHost); {
+			switch err := o.attach(site, c.Domain, now, viaHost); {
 			case errors.Is(err, ErrDomainTaken):
 				// Another site proved control in the meantime; this claim can
 				// never verify and only occupies a cap slot.
@@ -464,7 +466,7 @@ func (s *Store) ReconcileDomains(ctx context.Context, site *Site, now time.Time)
 			clock = &now
 		}
 		if now.Sub(*clock) >= revokeAfter {
-			if err := s.detach(site, c.Domain, now); err != nil {
+			if err := o.detach(site, c.Domain, now); err != nil {
 				slog.Error("custom domain: could not detach", "site", site.ViewID, "domain", c.Domain, "err", err)
 				continue
 			}
@@ -550,8 +552,9 @@ func (s *Store) dropClaim(site *Site, d string) {
 // detach turns a verified domain back into a pending claim: the index link
 // goes, the name leaves CustomDomains, the token stays so the record the
 // owner once created is still the one that would prove it again.
-func (s *Store) detach(site *Site, d string, now time.Time) error {
-	if err := s.removeLink(d); err != nil {
+func (o *op) detach(site *Site, d string, now time.Time) error {
+	s := o.s
+	if err := o.removeLink(d); err != nil {
 		return err
 	}
 	return s.Update(site, func(m *Meta) error {

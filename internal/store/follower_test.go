@@ -116,6 +116,9 @@ var followerWrites = map[string]func(s *Store, site *Site) error{
 	"WithLock": func(s *Store, site *Site) error {
 		return s.WithLock(site.ViewID, func() error { return errors.New("fn ran") })
 	},
+	"ChangeContent": func(s *Store, site *Site) error {
+		return s.ChangeContent(site, false, func() error { return os.Remove(filepath.Join(site.ContentDir(), "index.html")) })
+	},
 	"Create":          func(s *Store, site *Site) error { _, _, err := s.Create(); return err },
 	"SetEditPassword": func(s *Store, site *Site) error { _, err := s.SetEditPassword(site); return err },
 	"Update": func(s *Store, site *Site) error {
@@ -135,8 +138,9 @@ var followerWrites = map[string]func(s *Store, site *Site) error{
 		_, err := s.ClaimZone(context.Background(), "acct", "example.org")
 		return err
 	},
-	"ReleaseZone":  func(s *Store, site *Site) error { return s.ReleaseZone("acct", "example.org") },
-	"ReleaseZones": func(s *Store, site *Site) error { return s.ReleaseZones("acct") },
+	"ReleaseZone":        func(s *Store, site *Site) error { return s.ReleaseZone("acct", "example.org") },
+	"ReleaseZones":       func(s *Store, site *Site) error { return s.ReleaseZones("acct") },
+	"PruneDanglingLinks": func(s *Store, site *Site) error { _, err := s.PruneDanglingLinks(); return err },
 }
 
 // followerSilent are the writing methods with no error result: on a
@@ -162,7 +166,7 @@ var notWriting = []string{
 	"OnUnitChanged", "OpenContentRoot", "OperatorOwns", "Preview", "Provenance", "ReadCompose", "ReadContentFile", "ReadUnit", "ReserveDomains",
 	"ResolveAddress", "Root", "ScanSite", "SetDomainVerifier", "SetFollower", "SetLockRetention",
 	"SetOperatorCheck", "SetOperatorZones", "SetPurgeHook", "SetScanHook", "SetScanner",
-	"SetZoneCheck", "SetZoneNamesPerHour", "SiteOwners", "SiteUsage", "Stats", "Trusted", "Usage",
+	"SetWriteCheck", "SetZoneCheck", "SetZoneNamesPerHour", "SiteOwners", "SiteUsage", "Stats", "Trusted", "Usage",
 	"ZipContent", "ZoneDomains", "ZoneOf", "Zones",
 }
 

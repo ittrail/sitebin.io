@@ -181,7 +181,8 @@ func askWriterToRemoveUs(ctx context.Context, dataDir string, o Options, st Stat
 }
 
 // handleLeave removes the calling member from the state; only the writer
-// answers, and it never removes itself.
+// answers, and it never removes itself. While a switchover holds the state
+// it answers 409 SWITCHING, and the member stays.
 func (n *Node) handleLeave(w http.ResponseWriter, r *http.Request) {
 	peer, ok := PeerFrom(r.Context())
 	if !ok {
@@ -217,6 +218,10 @@ func (n *Node) handleLeave(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case errors.Is(err, ErrNotWriter):
 		n.refuse(w, r, http.StatusConflict, "NOT_WRITER", "only the writer removes a member")
+		return
+	case errors.Is(err, ErrHandover):
+		// The state is frozen while a switchover runs.
+		n.refuse(w, r, http.StatusConflict, codeSwitching, "a switchover is running on the writer; leave again once it has ended")
 		return
 	case errors.Is(err, ErrNotMember):
 		n.refuse(w, r, http.StatusForbidden, "NOT_A_MEMBER", "this certificate is not listed in the cluster state")

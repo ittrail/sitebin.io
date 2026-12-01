@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"os"
 	"path"
@@ -38,6 +39,15 @@ type Config struct {
 	MemoryMB int
 	CPUs     float64
 	Pids     int
+	// Node is this cluster node's id; "" on a single instance, which labels
+	// nothing, as before. In a cluster every object the manager creates
+	// carries it (labelNode), and the manager acts only on its own objects
+	// and on those no node labelled.
+	Node string
+	// Writer reports whether this node is the cluster's writer now; nil on a
+	// single instance, which always is. Only the writer runs projects: Run
+	// waits for it, and every apply asks first.
+	Writer func() bool
 }
 
 // engine is the part of the Docker Engine the manager uses; *Client
@@ -64,12 +74,81 @@ type engine interface {
 }
 
 // Labels every object the manager creates carries. Orphan cleanup finds its
-// own objects by them and touches nothing else on the host.
+// own objects by them and touches nothing else on the host. labelNode is set
+// in a cluster only: it names the node that created the object.
 const (
 	labelManaged = "io.sitebin.managed"
 	labelSite    = "io.sitebin.site"
 	labelService = "io.sitebin.service"
+	labelNode    = "io.sitebin.node"
 )
+
+// ownObject reports whether one of Sitebin's objects, labelled so, is the
+// cluster node `node`'s: it carries node's label, or no node's when
+// unlabelled is set. With node "" (a single instance) every one of
+// Sitebin's objects is, whatever it carries.
+func ownObject(labels map[string]string, node string, unlabelled bool) bool {
+	if labels[labelManaged] != "true" {
+		return false
+	}
+	n := labels[labelNode]
+	return node == "" || n == node || (unlabelled && n == "")
+}
+
+// own reports whether an object is this manager's to act on: its node's, or
+// no node's. Another node's objects are never removed, counted or used.
+func (m *Manager) own(labels map[string]string) bool { return ownObject(labels, m.cfg.Node, true) }
+
+// objectLabels are the labels of the site's containers and networks: with
+// this node's in a cluster.
+func (m *Manager) objectLabels(id string) map[string]string {
+	l := map[string]string{labelManaged: "true", labelSite: id}
+	if m.cfg.Node != "" {
+		l[labelNode] = m.cfg.Node
+	}
+	return l
+}
+
+// wanted reports whether a site's project should run: a container site that
+// is enabled, not expired and not locked.
+func wanted(cs ext.ContainerSite) bool {
+	return cs.Container && cs.Enabled && !cs.Expired && !cs.Locked
+}
+
+// runs reports whether a project's recorded state is that it runs or is
+// starting: the projects Suspend stops, and the ones a plan counts.
+func runs(st ext.ContainerState) bool {
+	return st.Status == store.ContainerRunning || st.Status == store.ContainerStarting
+}
+
+// siteMutex is a site's lock: everything about one site runs under it, one
+// at a time. Suspend waits for it with a deadline (lockCtx), which a
+// sync.Mutex cannot do.
+type siteMutex chan struct{}
+
+func (l siteMutex) Lock() { l <- struct{}{} }
+
+func (l siteMutex) Unlock() {
+	select {
+	case <-l:
+	default:
+		panic("containers: unlock of an unlocked site lock")
+	}
+}
+
+// lockCtx takes the lock, or returns ctx's error once ctx ends first. An
+// ended ctx never takes it.
+func (l siteMutex) lockCtx(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case l <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
 
 // Timings. Vars so the tests can shorten them.
 var (
@@ -96,6 +175,24 @@ func egressName(site string) string             { return "sb-" + site + "-egress
 // https://sitebin.io/docs/containers/#host-firewall). Linux caps interface
 // names at 15 characters.
 func egressBridge(site string) string { return "sbe" + site[:min(12, len(site))] }
+
+// nodeNetName is a cluster node's own name for one of the site's networks
+// (networkName or egressName), for when another node holds that name on a
+// shared Docker Engine: the name, a dot, the node. A site id has no dot, so
+// the site is still what comes before it.
+func nodeNetName(name, node string) string { return name + "." + node }
+
+// egressBridgeOf is the host interface of the site's egress network called
+// name: egressBridge for the site's own name, as ever, and for a node's own
+// name one derived from it, since the site's may be another node's on the
+// same host. Both start with "sbe".
+func egressBridgeOf(site, name string) string {
+	if name == egressName(site) {
+		return egressBridge(site)
+	}
+	sum := sha256.Sum256([]byte(name))
+	return "sbe" + hex.EncodeToString(sum[:6])
+}
 
 // egressIf is a service's interface on its project's egress network, named
 // so its counters are the service's internet traffic. A container created
@@ -128,11 +225,13 @@ type Manager struct {
 	known     map[string]bool
 	busy      map[string]bool
 	retryAt   map[string]time.Time
-	locks     map[string]*sync.Mutex
-	cancels   map[string]context.CancelFunc
-	updateErr map[string]string // the last failed limits update, by site
+	locks     map[string]siteMutex
+	cancels   map[string]context.CancelFunc // the running applies, by site
+	updateErr map[string]string             // the last failed limits update, by site
 	lastQuota time.Time
 	kick      chan string
+	suspended bool            // Suspend's: nothing applies until Unsuspend
+	stopped   map[string]bool // the projects Suspend stopped, until Unsuspend
 }
 
 // New builds a manager. capFor answers an account's max_containers; an error
@@ -159,8 +258,9 @@ func newManager(cfg Config, eng engine, sites ext.SiteService, capFor func(strin
 		usage:     newUsageBook(),
 		setupErr:  errors.New("the container runtime is starting"),
 		known:     map[string]bool{}, busy: map[string]bool{}, retryAt: map[string]time.Time{},
-		locks: map[string]*sync.Mutex{}, cancels: map[string]context.CancelFunc{},
-		kick: make(chan string, 64),
+		locks: map[string]siteMutex{}, cancels: map[string]context.CancelFunc{},
+		stopped: map[string]bool{},
+		kick:    make(chan string, 64),
 	}
 }
 
@@ -237,6 +337,194 @@ func (m *Manager) Stop(viewID string) error {
 	return m.sites.SetContainerState(viewID, obs)
 }
 
+// suspendMessage is what a project Suspend stopped says on its edit page.
+const suspendMessage = "the cluster's writer is changing"
+
+// suspendParallel is how many sites Suspend stops at once. Each removal of
+// a container may wait out its stop grace, and writes are held meanwhile.
+const suspendParallel = 4
+
+// Suspend stops this node's projects for a switchover of the cluster's
+// writer: it is the handover's Pause, which runs before the store freezes,
+// so the states it records still land. From its call on no apply starts,
+// and the running ones are cancelled.
+//
+// Then, for every site that has objects of this node's, a project that runs
+// or is starting, and one whose apply was running, it takes the site's lock
+// (which waits for that apply and anything else on the site) and, at most
+// suspendParallel sites at once:
+//   - a project that should run and runs or is starting is reported stopped
+//     with suspendMessage (what was applied is kept, so nothing starts again
+//     by itself) and is one SuspendedSites names;
+//   - every object of the site's that is this node's is torn down. A
+//     project in error, held for its plan or storage, or never started
+//     keeps its state and its reason; anything of it left on the Engine
+//     still goes, since nothing of this node's may run on.
+//
+// Another node's objects are never touched.
+//
+// It returns an error only when it could not stop the projects, and names
+// what may still run:
+//   - a listing (the sites, the Engine's objects) that fails: no running
+//     project was stopped;
+//   - a site whose lock is not free before ctx ends (an apply deaf to its
+//     cancellation, a teardown that hangs), or whose containers cannot be
+//     removed: that site is named and keeps the state it had, and the
+//     others were stopped.
+//
+// Every wait honours ctx: a cancelled apply's own cleanup may go on after
+// Suspend returned, under the site's lock, but Suspend does not wait for it
+// past ctx. The manager stays suspended, error or not, until Unsuspend.
+func (m *Manager) Suspend(ctx context.Context) error {
+	m.mu.Lock()
+	m.suspended = true
+	ids := map[string]bool{}
+	for id, cancel := range m.cancels {
+		cancel()
+		ids[id] = true
+	}
+	m.mu.Unlock()
+	all, err := m.sites.ContainerSites()
+	if err != nil {
+		return fmt.Errorf("the container sites could not be listed, so no running project was stopped: %w", err)
+	}
+	own, err := m.ownSites(ctx)
+	if err != nil {
+		return fmt.Errorf("the Docker Engine's projects could not be listed, so no running project was stopped: %w", err)
+	}
+	maps.Copy(ids, own)
+	for _, cs := range all {
+		if wanted(cs) && runs(cs.Observed) {
+			ids[cs.ViewID] = true
+		}
+	}
+
+	var (
+		mu      sync.Mutex
+		stopped []string
+		failed  = map[string]error{}
+		wg      sync.WaitGroup
+		sem     = make(chan struct{}, suspendParallel)
+	)
+	for _, id := range slices.Sorted(maps.Keys(ids)) {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer func() { <-sem; wg.Done() }()
+			ran, err := m.suspendSite(ctx, id)
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case err != nil:
+				failed[id] = err
+			case ran:
+				stopped = append(stopped, id)
+			}
+		}()
+	}
+	wg.Wait()
+	m.mu.Lock()
+	for _, id := range stopped {
+		m.stopped[id] = true
+	}
+	m.mu.Unlock()
+	if len(failed) > 0 {
+		names := slices.Sorted(maps.Keys(failed))
+		errs := make([]error, 0, len(names))
+		for _, id := range names {
+			errs = append(errs, failed[id])
+		}
+		return fmt.Errorf("%d project(s) could not be stopped and may still run (%s), the others were stopped: %w",
+			len(names), strings.Join(names, ", "), errors.Join(errs...))
+	}
+	slog.Info("containers: projects stopped for the change of the cluster's writer", "projects", len(stopped))
+	return nil
+}
+
+// SuspendedSites are the view ids of the projects Suspend stopped, sorted:
+// those that ran or were starting. They are what an aborted switchover
+// starts again (by moving their restart sequence), since each kept what it
+// had applied. The list grows with every Suspend until Unsuspend clears it.
+func (m *Manager) SuspendedSites() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Sorted(maps.Keys(m.stopped))
+}
+
+// ownSites are the sites this node has containers or networks of.
+func (m *Manager) ownSites(ctx context.Context) (map[string]bool, error) {
+	out := map[string]bool{}
+	list, err := m.eng.ContainerList(ctx, labelManaged+"=true")
+	if err != nil {
+		return nil, err
+	}
+	for _, c := range list {
+		if site := c.Labels[labelSite]; site != "" && m.own(c.Labels) {
+			out[site] = true
+		}
+	}
+	nets, err := m.eng.NetworkList(ctx, labelManaged+"=true")
+	if err != nil {
+		return nil, err
+	}
+	for _, n := range nets {
+		if site := n.Labels[labelSite]; site != "" && m.own(n.Labels) {
+			out[site] = true
+		}
+	}
+	return out, nil
+}
+
+// suspendSite stops one site for Suspend, under its lock, taken with ctx:
+// a project that should run and runs or is starting is reported stopped
+// first (ran), then everything of the site's that is this node's is torn
+// down. A lock not taken in time changes nothing. Containers that cannot be
+// removed put the state the project had back, because it may still run; a
+// network that cannot be removed is only logged, since no app runs on it
+// any more.
+func (m *Manager) suspendSite(ctx context.Context, id string) (ran bool, err error) {
+	l := m.siteLock(id)
+	if err := l.lockCtx(ctx); err != nil {
+		slog.Error("containers: a project was still busy when the change of the cluster's writer stopped waiting", "site", id, "err", err)
+		return false, fmt.Errorf("%s: still busy when the wait ended: %w", id, err)
+	}
+	defer l.Unlock()
+	cs, err := m.sites.ContainerSite(id)
+	if err != nil && !errors.Is(err, ext.ErrSiteGone) {
+		slog.Error("containers: read site", "site", id, "err", err)
+	}
+	ran = err == nil && wanted(cs) && runs(cs.Observed)
+	if ran {
+		obs := cs.Observed
+		obs.Status, obs.Message = store.ContainerStopped, suspendMessage
+		obs.Services = stateless(obs.Services, "")
+		m.report(id, obs)
+	}
+	if err := m.removeContainers(ctx, id); err != nil {
+		if ran {
+			m.report(id, cs.Observed)
+		}
+		slog.Error("containers: stop for the change of the cluster's writer", "site", id, "err", err)
+		return false, fmt.Errorf("%s: %w", id, err)
+	}
+	if err := m.removeNetworks(ctx, id); err != nil {
+		slog.Warn("containers: a stopped project's network is left", "site", id, "err", err)
+	}
+	return ran, nil
+}
+
+// Unsuspend ends Suspend, after an aborted switchover: applies may start
+// again, and SuspendedSites is empty. A project Suspend stopped kept what it
+// had applied, so it starts again once its restart sequence moves, which
+// the abort asks the core for (for SuspendedSites, read before this call).
+func (m *Manager) Unsuspend() {
+	m.mu.Lock()
+	m.suspended = false
+	clear(m.stopped)
+	m.mu.Unlock()
+	slog.Info("containers: projects may start again")
+}
+
 var serviceRe = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
 
 // Logs returns the recent output of one service.
@@ -256,7 +544,9 @@ func (m *Manager) Logs(ctx context.Context, viewID, service string, tail int) (s
 
 // ---- the loop ----
 
-// Run reconciles until ctx ends.
+// Run reconciles until ctx ends. In a cluster it first waits until this
+// node is the writer, and it leaves every project alone while the node is
+// not the writer or Suspend holds it.
 func (m *Manager) Run(ctx context.Context) {
 	for !m.setup(ctx) {
 		select {
@@ -264,6 +554,9 @@ func (m *Manager) Run(ctx context.Context) {
 			return
 		case <-time.After(setupRetry):
 		}
+	}
+	if !m.awaitWriter(ctx) {
+		return
 	}
 	m.fullScan(ctx)
 	go m.sampleLoop(ctx)
@@ -276,8 +569,13 @@ func (m *Manager) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case id := <-m.kick:
-			m.spawn(ctx, id, true)
+			if !m.halted() { // a kicked site is known: the tick takes it up later
+				m.spawn(ctx, id, true)
+			}
 		case <-tick.C:
+			if m.halted() {
+				continue
+			}
 			m.mu.Lock()
 			ids := make([]string, 0, len(m.known))
 			for id := range m.known {
@@ -289,6 +587,41 @@ func (m *Manager) Run(ctx context.Context) {
 			}
 		case <-scan.C:
 			m.fullScan(ctx)
+		}
+	}
+}
+
+// writer reports whether this node runs projects now: the cluster's writer,
+// or a single instance.
+func (m *Manager) writer() bool { return m.cfg.Writer == nil || m.cfg.Writer() }
+
+// halted reports whether the manager leaves every project alone now:
+// suspended for a switchover, or not the cluster's writer.
+func (m *Manager) halted() bool {
+	m.mu.Lock()
+	s := m.suspended
+	m.mu.Unlock()
+	return s || !m.writer()
+}
+
+// awaitWriter waits until this node is the cluster's writer, and reports
+// false when ctx ends first. A single instance is at once.
+func (m *Manager) awaitWriter(ctx context.Context) bool {
+	if m.writer() {
+		return true
+	}
+	slog.Info("containers: this node is not the cluster's writer; projects run on the writer")
+	t := time.NewTicker(tickEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-t.C:
+			if m.writer() {
+				slog.Info("containers: this node is the cluster's writer; starting its projects")
+				return true
+			}
 		}
 	}
 }
@@ -344,10 +677,7 @@ func (m *Manager) resolveSetup(ctx context.Context) error {
 	} else {
 		slog.Warn("containers: the Docker Engine did not say how large its host is", "err", err)
 	}
-	self := m.cfg.Self
-	if self == "" {
-		self = detectSelf()
-	}
+	self := selfOrDetect(m.cfg.Self)
 	if self == "" {
 		return errors.New("Sitebin is not running in a container on this Docker Engine (set SITEBIN_CONTAINERS_SELF)")
 	}
@@ -378,6 +708,15 @@ func (m *Manager) resolveSetup(ctx context.Context) error {
 	m.self, m.mount = in.ID, mount
 	m.mu.Unlock()
 	return nil
+}
+
+// selfOrDetect is Sitebin's own container: the one configured
+// (SITEBIN_CONTAINERS_SELF), else the one detectSelf finds ("" when none).
+func selfOrDetect(configured string) string {
+	if configured != "" {
+		return configured
+	}
+	return detectSelf()
 }
 
 // detectSelf finds this process's container id: /proc/self/mountinfo names
@@ -427,12 +766,12 @@ func (d dataMount) mountFor(rel, target string, ro bool) Mount {
 	return Mount{Type: "bind", Source: strings.TrimSuffix(d.source, "/") + "/" + rel, Target: target, ReadOnly: ro}
 }
 
-func (m *Manager) siteLock(id string) *sync.Mutex {
+func (m *Manager) siteLock(id string) siteMutex {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	l, ok := m.locks[id]
 	if !ok {
-		l = &sync.Mutex{}
+		l = make(siteMutex, 1)
 		m.locks[id] = l
 	}
 	return l
@@ -453,6 +792,9 @@ func (m *Manager) reconcileID(ctx context.Context, id string, kicked bool) {
 	l := m.siteLock(id)
 	l.Lock()
 	defer l.Unlock()
+	if m.halted() {
+		return
+	}
 	cs, err := m.sites.ContainerSite(id)
 	if errors.Is(err, ext.ErrSiteGone) {
 		m.forget(id)
@@ -467,8 +809,14 @@ func (m *Manager) reconcileID(ctx context.Context, id string, kicked bool) {
 }
 
 // reconcile converges one site. present is the site's containers when the
-// caller already listed them (the full scan), or nil.
+// caller already listed them (the full scan), or nil. The caller holds the
+// site lock, which is also what Suspend takes before it stops the site: a
+// halted manager changes nothing here, so nothing it records can land over
+// Suspend's.
 func (m *Manager) reconcile(ctx context.Context, cs ext.ContainerSite, kicked bool, present []ContainerSummary) {
+	if m.halted() {
+		return
+	}
 	id := cs.ViewID
 	if !cs.Container {
 		m.forget(id)
@@ -526,17 +874,32 @@ func (m *Manager) reconcile(ctx context.Context, cs ext.ContainerSite, kicked bo
 	if wait {
 		return
 	}
-	actx, cancel := context.WithTimeout(ctx, applyTimeout)
+	m.apply(ctx, cs, hash)
+}
+
+// beginApply admits one apply of the site: on the cluster's writer only,
+// and never while suspended. Refused, nothing starts and nothing is
+// recorded, so no back-off is left behind either. Its context ends after
+// applyTimeout, or when Stop or Suspend cancels it; done ends it. Every
+// apply runs under its site's lock, which keeps a site to one apply at a
+// time and is what Suspend waits for. The check and the registration are
+// one hold of m.mu, as Suspend's flag and its reading of the running
+// applies are: an apply is either one Suspend knows of, or refused.
+func (m *Manager) beginApply(ctx context.Context, id string) (context.Context, func(), bool) {
+	writer := m.writer()
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.suspended || !writer {
+		return nil, nil, false
+	}
+	actx, cancel := context.WithTimeout(ctx, applyTimeout)
 	m.cancels[id] = cancel
-	m.mu.Unlock()
-	defer func() {
+	return actx, func() {
 		cancel()
 		m.mu.Lock()
+		defer m.mu.Unlock()
 		delete(m.cancels, id)
-		m.mu.Unlock()
-	}()
-	m.apply(actx, cs, hash)
+	}, true
 }
 
 func (m *Manager) forget(id string) {
@@ -568,7 +931,15 @@ func stateless(in []ext.ContainerService, s string) []ext.ContainerService {
 // recorded against this file and restart sequence, and not retried until
 // one of them changes. Anything else — Docker, the plan lookup — is
 // transient and retried after a pause.
+//
+// Every apply asks beginApply first, whoever calls it: only the cluster's
+// writer starts a project, and none starts while suspended.
 func (m *Manager) apply(ctx context.Context, cs ext.ContainerSite, hash string) {
+	ctx, done, ok := m.beginApply(ctx, cs.ViewID)
+	if !ok {
+		return
+	}
+	defer done()
 	id := cs.ViewID
 	obs := cs.Observed
 	fail := func(msg string, permanent bool) {
@@ -689,10 +1060,7 @@ func (m *Manager) ServicesOf(owner string) int {
 }
 
 // counts reports whether a site's services count against its owner's cap.
-func counts(s ext.ContainerSite) bool {
-	return s.Container && s.Enabled && !s.Expired && !s.Locked &&
-		(s.Observed.Status == store.ContainerRunning || s.Observed.Status == store.ContainerStarting)
-}
+func counts(s ext.ContainerSite) bool { return wanted(s) && runs(s.Observed) }
 
 // Counts reports whether a site's services count against its owner's cap: the
 // rule ServicesOfErr applies, for a caller adding the services of sites that
@@ -731,22 +1099,29 @@ func (m *Manager) deploy(ctx context.Context, id string, spec *Spec, limits map[
 	if err := m.removeContainers(ctx, id); err != nil {
 		return err
 	}
-	labels := map[string]string{labelManaged: "true", labelSite: id}
-	net := networkName(id)
-	if err := m.ensureNetwork(ctx, net, true, labels, nil); err != nil {
+	labels := m.objectLabels(id)
+	net, err := m.siteNetName(ctx, id, networkName(id))
+	if err != nil {
+		return err
+	}
+	if err := m.ensureNetwork(ctx, id, net, true, labels, nil); err != nil {
+		return err
+	}
+	egressNet, err := m.siteNetName(ctx, id, egressName(id))
+	if err != nil {
 		return err
 	}
 	egress := slices.ContainsFunc(spec.Services, func(s Service) bool { return s.Egress })
 	if egress {
 		// No inter-container traffic on it: services talk over the internal
 		// network, and this one exists only to reach out.
-		if err := m.ensureNetwork(ctx, egressName(id), false, labels, map[string]string{
+		if err := m.ensureNetwork(ctx, id, egressNet, false, labels, map[string]string{
 			"com.docker.network.bridge.enable_icc": "false",
-			"com.docker.network.bridge.name":       egressBridge(id),
+			"com.docker.network.bridge.name":       egressBridgeOf(id, egressNet),
 		}); err != nil {
 			return err
 		}
-	} else if err := m.eng.NetworkRemove(ctx, egressName(id)); err != nil {
+	} else if err := m.removeNetwork(ctx, id, egressNet); err != nil {
 		return err
 	}
 	m.mu.Lock()
@@ -756,7 +1131,7 @@ func (m *Manager) deploy(ctx context.Context, id string, spec *Spec, limits map[
 		return fmt.Errorf("attach Sitebin to the project network: %w", err)
 	}
 	for _, sv := range spec.Services {
-		body, err := m.createBody(id, sv, mount, limits[sv.Name])
+		body, err := m.createBody(id, sv, mount, limits[sv.Name], net)
 		if err != nil {
 			return err
 		}
@@ -765,7 +1140,7 @@ func (m *Manager) deploy(ctx context.Context, id string, spec *Spec, limits map[
 			return fmt.Errorf("service %s: %w", sv.Name, err)
 		}
 		if sv.Egress {
-			if err := m.eng.NetworkConnect(ctx, egressName(id), cid, egressIf); err != nil {
+			if err := m.eng.NetworkConnect(ctx, egressNet, cid, egressIf); err != nil {
 				return fmt.Errorf("service %s: %w", sv.Name, err)
 			}
 		}
@@ -786,18 +1161,77 @@ func uniqueImages(spec *Spec) []Image {
 	return out
 }
 
-func (m *Manager) ensureNetwork(ctx context.Context, name string, internal bool, labels, options map[string]string) error {
+// siteNetName is this node's name for the site's network called name
+// (networkName or egressName). A single instance's is name, with no
+// question asked. A cluster node keeps name while it is free or its own,
+// also a network from before the cluster (no node label), so a running
+// project keeps its network. Once another node holds it, or anything that
+// is not Sitebin's, the node uses its own name (nodeNetName), and keeps that
+// one while it has it: a network another node holds on a shared Docker
+// Engine is never joined.
+func (m *Manager) siteNetName(ctx context.Context, id, name string) (string, error) {
+	if m.cfg.Node == "" {
+		return name, nil
+	}
+	nets, err := m.eng.NetworkList(ctx, labelManaged+"=true", labelSite+"="+id)
+	if err != nil {
+		return "", err
+	}
+	own, held := nodeNetName(name, m.cfg.Node), false
+	for _, n := range nets {
+		if n.Labels[labelSite] != id || !m.own(n.Labels) {
+			continue
+		}
+		switch n.Name {
+		case own:
+			return own, nil
+		case name:
+			held = true
+		}
+	}
+	if held {
+		return name, nil
+	}
+	taken, err := m.eng.NetworkExists(ctx, name)
+	if err != nil {
+		return "", err
+	}
+	if taken {
+		return own, nil
+	}
+	return name, nil
+}
+
+// ensureNetwork creates the site's network called name, or takes the one of
+// that name there is. A single instance takes it whoever made it, as ever.
+// A cluster node takes only its own: one another node created since
+// siteNetName chose the name is an error, which the apply retries.
+func (m *Manager) ensureNetwork(ctx context.Context, id, name string, internal bool, labels, options map[string]string) error {
 	ok, err := m.eng.NetworkExists(ctx, name)
-	if err != nil || ok {
+	if err != nil {
 		return err
 	}
-	return m.eng.NetworkCreate(ctx, name, internal, labels, options)
+	if !ok {
+		return m.eng.NetworkCreate(ctx, name, internal, labels, options)
+	}
+	if m.cfg.Node == "" {
+		return nil
+	}
+	own, err := m.siteNetworks(ctx, id)
+	if err != nil {
+		return err
+	}
+	if !slices.Contains(own, name) {
+		return fmt.Errorf("network %s is another node's or not Sitebin's", name)
+	}
+	return nil
 }
 
 // createBody is one service's container: Sitebin's uid, no capabilities, no
 // privilege escalation, a read-only root with bounded scratch space, the
-// limits it was given (lim), capped logs, and no published port.
-func (m *Manager) createBody(id string, sv Service, mount dataMount, lim ext.ContainerLimits) (CreateBody, error) {
+// limits it was given (lim), capped logs, and no published port. It runs on
+// the project network net.
+func (m *Manager) createBody(id string, sv Service, mount dataMount, lim ext.ContainerLimits, net string) (CreateBody, error) {
 	img := sv.Image
 	var mounts []Mount
 	for _, v := range sv.Volumes {
@@ -846,6 +1280,8 @@ func (m *Manager) createBody(id string, sv Service, mount dataMount, lim ext.Con
 		}
 	}
 	res := resources(lim)
+	labels := m.objectLabels(id)
+	labels[labelService] = sv.Name
 	return CreateBody{
 		Image:      img.Ref(),
 		Hostname:   sv.Name,
@@ -853,7 +1289,7 @@ func (m *Manager) createBody(id string, sv Service, mount dataMount, lim ext.Con
 		Env:        env,
 		Cmd:        cmd,
 		WorkingDir: wd,
-		Labels:     map[string]string{labelManaged: "true", labelSite: id, labelService: sv.Name},
+		Labels:     labels,
 		HostConfig: HostConfig{
 			Memory:         res.Memory,
 			MemorySwap:     res.MemorySwap,
@@ -866,17 +1302,19 @@ func (m *Manager) createBody(id string, sv Service, mount dataMount, lim ext.Con
 			Mounts:         mounts,
 			RestartPolicy:  RestartPolicy{Name: "unless-stopped"},
 			LogConfig:      LogConfig{Type: "json-file", Config: map[string]string{"max-size": "10m", "max-file": "2"}},
-			NetworkMode:    networkName(id),
+			NetworkMode:    net,
 			Runtime:        m.cfg.Runtime,
 			Init:           true,
 		},
 		NetworkingConfig: &NetworkingConfig{EndpointsConfig: map[string]EndpointConfig{
-			networkName(id): {Aliases: []string{sv.Name}},
+			net: {Aliases: []string{sv.Name}},
 		}},
 	}, nil
 }
 
-// removeContainers removes the site's containers.
+// removeContainers removes the site's containers: this node's, never another
+// node's. What is removed is decided here from the labels, not left to the
+// Engine's filter alone.
 func (m *Manager) removeContainers(ctx context.Context, id string) error {
 	list, err := m.eng.ContainerList(ctx, labelManaged+"=true", labelSite+"="+id)
 	if err != nil {
@@ -884,6 +1322,9 @@ func (m *Manager) removeContainers(ctx context.Context, id string) error {
 	}
 	var errs []error
 	for _, c := range list {
+		if c.Labels[labelSite] != id || !m.own(c.Labels) {
+			continue
+		}
 		if err := m.eng.ContainerRemove(ctx, c.ID); err != nil {
 			errs = append(errs, err)
 		}
@@ -891,17 +1332,64 @@ func (m *Manager) removeContainers(ctx context.Context, id string) error {
 	return errors.Join(errs...)
 }
 
-// teardown removes everything the site had: containers, Sitebin's
-// attachment, networks. The site's files are never touched.
+// siteNetworks are the site's networks this node may remove. On a single
+// instance they are its two names, as ever, and the Engine answers whether
+// they exist. In a cluster they are the site's networks that are this
+// node's: another node's network of the same name is never removed.
+func (m *Manager) siteNetworks(ctx context.Context, id string) ([]string, error) {
+	if m.cfg.Node == "" {
+		return []string{networkName(id), egressName(id)}, nil
+	}
+	nets, err := m.eng.NetworkList(ctx, labelManaged+"=true", labelSite+"="+id)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, n := range nets {
+		if n.Labels[labelSite] == id && m.own(n.Labels) {
+			out = append(out, n.Name)
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// removeNetwork removes one of the site's networks, if it is this node's.
+func (m *Manager) removeNetwork(ctx context.Context, id, name string) error {
+	if m.cfg.Node != "" {
+		nets, err := m.siteNetworks(ctx, id)
+		if err != nil {
+			return err
+		}
+		if !slices.Contains(nets, name) {
+			return nil
+		}
+	}
+	return m.eng.NetworkRemove(ctx, name)
+}
+
+// teardown removes everything of the site's that is this node's:
+// containers, Sitebin's attachment, networks. The site's files are never
+// touched.
 func (m *Manager) teardown(ctx context.Context, id string) error {
 	if err := m.removeContainers(ctx, id); err != nil {
+		return err
+	}
+	return m.removeNetworks(ctx, id)
+}
+
+// removeNetworks detaches Sitebin from the site's networks that are this
+// node's and removes them.
+func (m *Manager) removeNetworks(ctx context.Context, id string) error {
+	nets, err := m.siteNetworks(ctx, id)
+	if err != nil {
 		return err
 	}
 	m.mu.Lock()
 	self := m.self
 	m.mu.Unlock()
 	var errs []error
-	for _, n := range []string{networkName(id), egressName(id)} {
+	for _, n := range nets {
 		if self != "" {
 			if err := m.eng.NetworkDisconnect(ctx, n, self); err != nil {
 				errs = append(errs, err)
@@ -942,7 +1430,11 @@ func (m *Manager) refresh(ctx context.Context, cs ext.ContainerSite, present []C
 	m.mu.Lock()
 	self := m.self
 	m.mu.Unlock()
-	if err := m.eng.NetworkConnect(ctx, networkName(id), self, ""); err != nil {
+	net, err := m.siteNetName(ctx, id, networkName(id))
+	if err == nil {
+		err = m.eng.NetworkConnect(ctx, net, self, "")
+	}
+	if err != nil {
 		slog.Error("containers: re-attach Sitebin", "site", id, "err", err)
 	}
 	changed := false
@@ -1022,8 +1514,12 @@ func (m *Manager) updateLimits(ctx context.Context, cs ext.ContainerSite) {
 
 // fullScan reconciles every container site, removes what belongs to no
 // running site, holds each owner to their plan, and now and then measures
-// running sites against their storage cap.
+// running sites against their storage cap. It sees this node's objects
+// only: another node's are neither removed nor counted.
 func (m *Manager) fullScan(ctx context.Context) {
+	if m.halted() {
+		return
+	}
 	all, err := m.sites.ContainerSites()
 	if err != nil {
 		slog.Error("containers: list sites", "err", err)
@@ -1036,12 +1532,14 @@ func (m *Manager) fullScan(ctx context.Context) {
 	}
 	bySite := map[string][]ContainerSummary{}
 	for _, c := range present {
-		bySite[c.Labels[labelSite]] = append(bySite[c.Labels[labelSite]], c)
+		if m.own(c.Labels) {
+			bySite[c.Labels[labelSite]] = append(bySite[c.Labels[labelSite]], c)
+		}
 	}
-	wanted := map[string]bool{}
+	running := map[string]bool{}
 	for _, cs := range all {
-		if cs.Container && cs.Enabled && !cs.Expired && !cs.Locked {
-			wanted[cs.ViewID] = true
+		if wanted(cs) {
+			running[cs.ViewID] = true
 		}
 	}
 
@@ -1049,13 +1547,13 @@ func (m *Manager) fullScan(ctx context.Context) {
 	// of container mode, stopped or expired.
 	orphans := map[string]bool{}
 	for site := range bySite {
-		if !wanted[site] {
+		if !running[site] {
 			orphans[site] = true
 		}
 	}
 	if nets, err := m.eng.NetworkList(ctx, labelManaged+"=true"); err == nil {
 		for _, n := range nets {
-			if site := n.Labels[labelSite]; site != "" && !wanted[site] {
+			if site := n.Labels[labelSite]; site != "" && !running[site] && m.own(n.Labels) {
 				orphans[site] = true
 			}
 		}
@@ -1112,6 +1610,9 @@ func (m *Manager) holdOff(ctx context.Context, cs ext.ContainerSite, msg string)
 	l := m.siteLock(cs.ViewID)
 	l.Lock()
 	defer l.Unlock()
+	if m.halted() {
+		return
+	}
 	if err := m.teardown(ctx, cs.ViewID); err != nil {
 		slog.Error("containers: stop", "site", cs.ViewID, "err", err)
 		return
