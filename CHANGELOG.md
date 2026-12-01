@@ -8,6 +8,8 @@ edition) and a GitHub release carrying this section as its notes.
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-01
+
 ### Changed
 
 - The redirect examples in the edit page's and the workspace's help, and in the
