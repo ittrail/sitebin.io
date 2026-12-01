@@ -7,13 +7,20 @@
 #
 # Without a list (no rule in LEAK_BLOCKLIST) the check passes with a notice only
 # on a pull request (GITHUB_EVENT_NAME=pull_request: a fork's pull request gets
-# no secrets) and in a local run (GITHUB_EVENT_NAME unset); on every other
-# event it fails.
+# no secrets), in a local run (GITHUB_EVENT_NAME unset) and in any repository
+# other than the upstream one (GITHUB_REPOSITORY set and not LEAK_UPSTREAM,
+# default ittrail/sitebin.io: a fork's own pushes have no secret either); in
+# the upstream repository it fails on every other event.
 # Exit 0 = no hit, 1 = hit or no list where one is required, 2 = cannot run.
 set -u
 
 bl="${LEAK_BLOCKLIST:-}"
 if [ -z "$(printf '%s\n' "$bl" | sed -e 's/^[[:space:]]*//' -e '/^#/d' | tr -d '[:space:]')" ]; then
+  repo="${GITHUB_REPOSITORY:-}"
+  if [ -n "$repo" ] && [ "$repo" != "${LEAK_UPSTREAM:-ittrail/sitebin.io}" ]; then
+    echo "::notice::LEAK_BLOCKLIST is not available in $repo (a fork); the blocklist step is skipped"
+    exit 0
+  fi
   case "${GITHUB_EVENT_NAME:-}" in
     "" | pull_request)
       echo "::notice::LEAK_BLOCKLIST is not available here (a pull request from a fork, or a local run); the blocklist step is skipped"

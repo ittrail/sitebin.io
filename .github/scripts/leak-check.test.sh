@@ -24,10 +24,12 @@ newrepo() { # newrepo name -> prints dir
 track() { git -C "$1" add -A >/dev/null; }
 
 run_bl() { # run_bl repo [list] -> sets out, code; no list = LEAK_BLOCKLIST unset.
-  # GITHUB_EVENT_NAME is unset (a local run) unless EV names an event.
+  # GITHUB_EVENT_NAME is unset (a local run) unless EV names an event, and
+  # GITHUB_REPOSITORY unless REPO names one (CI sets both for the real run).
   local repo="$1"; shift
-  local vars=(-u GITHUB_EVENT_NAME -u LEAK_BLOCKLIST)
+  local vars=(-u GITHUB_EVENT_NAME -u GITHUB_REPOSITORY -u LEAK_UPSTREAM -u LEAK_BLOCKLIST)
   [ -n "${EV:-}" ] && vars+=("GITHUB_EVENT_NAME=$EV")
+  [ -n "${REPO:-}" ] && vars+=("GITHUB_REPOSITORY=$REPO")
   [ $# -ge 1 ] && vars+=("LEAK_BLOCKLIST=$1")
   out="$(cd "$repo" && env "${vars[@]}" bash "$here/leak-blocklist.sh" 2>&1)"; code=$?
 }
@@ -57,6 +59,17 @@ for ev in push schedule workflow_dispatch; do
 done
 EV=push run_bl "$r"
 if [ "$code" = 1 ]; then ok "unset list fails on push"; else fail "unset list on push (code=$code)"; fi
+
+# 2d. no list in a fork's own repository: notice, exit 0, on any event; in the
+# upstream repository a push without the list still fails.
+for ev in push schedule; do
+  EV=$ev REPO=someone/sitebin.io run_bl "$r" ''
+  if [ "$code" = 0 ] && grep -q '::notice::.*someone/sitebin.io' <<<"$out"; then ok "empty list skips in a fork on $ev"; else fail "empty list in a fork on $ev (code=$code out=$out)"; fi
+done
+EV=push REPO=ittrail/sitebin.io run_bl "$r" ''
+if [ "$code" = 1 ] && [ "$out" = "::error::LEAK_BLOCKLIST secret is not set" ]; then ok "empty list fails upstream on push"; else fail "empty list upstream on push (code=$code out=$out)"; fi
+EV=push REPO=someone/sitebin.io run_bl "$r" forbidden-word-xyz
+if [ "$code" = 1 ] && [ "$out" = "a.txt:2: rule 1" ]; then ok "a fork with a list still checks it"; else fail "fork with a list (code=$code out=$out)"; fi
 EV=push run_bl "$r" "$(printf '%s\n' '# only a comment' '   ')"
 if [ "$code" = 1 ]; then ok "comment-only list fails on push"; else fail "comment-only list on push (code=$code)"; fi
 

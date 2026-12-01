@@ -214,7 +214,8 @@ and `latest-ee`; the `sha-<7>` tags stay as first published.
 `.github/workflows/leak-check.yml` runs on every push and pull request. It
 refuses secrets (gitleaks, over the whole history, configured in
 `.gitleaks.toml`), agent guides or design-document paths in the tracked tree,
-and names from a private blocklist (the `LEAK_BLOCKLIST` secret). A pull
-request from a fork gets no secrets, so there the blocklist step only leaves a
-notice; on any other event a missing list fails the run. To run the checks'
+and names from a private blocklist (the `LEAK_BLOCKLIST` secret). Forks get
+no secrets, so a pull request from a fork and every run in a fork's own
+repository only leave a notice for the blocklist step; in `ittrail/sitebin.io`
+a missing list fails any run but a pull request. To run the checks'
 tests yourself: `bash .github/scripts/leak-check.test.sh`.
