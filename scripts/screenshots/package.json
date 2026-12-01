@@ -1,0 +1,13 @@
+{
+  "name": "sitebin-screenshots",
+  "private": true,
+  "type": "module",
+  "description": "Seeds a throwaway Sitebin instance with invented data and takes the README and docs screenshots.",
+  "scripts": {
+    "shoot": "node shoot.mjs",
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "playwright": "1.63.0"
+  }
+}

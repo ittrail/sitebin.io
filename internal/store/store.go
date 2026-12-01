@@ -1,0 +1,541 @@
+// Package store is Sitebin's database: plain directories and files under the
+// data root. One folder per site (named by view id) with a meta.json, plus
+// symlink index directories for edit-id and custom-domain lookups.
+package store
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/ittrail/sitebin.io/internal/abuse"
+	"github.com/ittrail/sitebin.io/internal/auth"
+	"github.com/ittrail/sitebin.io/internal/ids"
+)
+
+var (
+	ErrNotFound      = errors.New("site not found")
+	ErrDomainTaken   = errors.New("domain already in use")
+	ErrBadDomain     = errors.New("invalid domain name")
+	ErrBadPath       = errors.New("invalid file path")
+	ErrTooLarge      = errors.New("site size limit exceeded")
+	ErrTooManyFiles  = errors.New("file count limit exceeded")
+	ErrTooManyDomain = errors.New("custom domain limit exceeded")
+	// ErrBadArchive is an uploaded zip that cannot be read: not a zip at all,
+	// or an entry whose data is damaged. The uploader's mistake, not ours.
+	ErrBadArchive = errors.New("not a valid zip archive")
+)
+
+// maxDomainsPerSite bounds custom domains per site to prevent one site from
+// forcing unbounded certificate issuance.
+const maxDomainsPerSite = 20
+
+const (
+	ModeWebserver = "webserver"
+	ModeViewer    = "viewer"
+	// ModeContainer runs the project's sitebin-container-compose.yaml instead
+	// of serving its files. An enterprise feature: the core only routes to it,
+	// the extension runs it. See container.go.
+	ModeContainer = "container"
+
+	sitesDirName  = "sites"
+	editIndexName = "edit-index"
+	domainIndex   = "domain-index"
+	addressIndex  = "address-index"
+	rawDirName    = "_raw"
+	gitDirName    = "git"
+
+	// SPAMarker is an empty file in a webserver site's files/ that a Caddy
+	// file-matcher keys on to enable index.html fallback for unknown paths.
+	SPAMarker = ".sitebin-spa"
+
+	// TrustedMarker is an empty file in a site's files/ that a Caddy
+	// file-matcher keys on to SKIP the strict content-security headers.
+	//
+	// It marks trust, not hardening, and that polarity is deliberate: a marker
+	// that was never written, was lost in a restore, or was not updated on a
+	// tier change leaves the site served more strictly than intended, which is
+	// an annoyance. The opposite polarity would leave a phishing site served
+	// with no protection at all.
+	TrustedMarker = ".sitebin-trusted"
+)
+
+// WriteSPAMarker creates the SPA-fallback marker in the site's files/ dir.
+// ReserveDomains adds domains that no site may claim as a custom domain. The
+// instance's own view domain belongs here: without it a site could attach
+// evil.<view domain> and take over an address the wildcard already answers for.
+func (s *Store) ReserveDomains(domains ...string) {
+	for _, d := range domains {
+		d = strings.ToLower(strings.TrimSpace(d))
+		if d != "" && !slices.Contains(s.reserved, d) {
+			s.reserved = append(s.reserved, d)
+		}
+	}
+}
+
+// WriteSPAMarker creates the SPA-fallback marker in the site's files/ dir.
+func (s *Store) WriteSPAMarker(site *Site) error {
+	f, err := os.OpenFile(filepath.Join(site.FilesDir(), SPAMarker), os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	return f.Close()
+}
+
+// RemoveSPAMarker removes the SPA marker from files/ and _raw/ (the latter in
+// case a mode switch swept it there).
+func (s *Store) RemoveSPAMarker(site *Site) {
+	os.Remove(filepath.Join(site.FilesDir(), SPAMarker))
+	os.Remove(filepath.Join(site.FilesDir(), rawDirName, SPAMarker))
+}
+
+// SetTrusted writes or removes the trust marker, so Caddy serves the site
+// without (or with) the strict content-security headers. Removal also clears a
+// copy under _raw/, which a viewer-mode switch can have swept there.
+func (s *Store) SetTrusted(site *Site, trusted bool) error {
+	path := filepath.Join(site.FilesDir(), TrustedMarker)
+	if !trusted {
+		os.Remove(path)
+		os.Remove(filepath.Join(site.FilesDir(), rawDirName, TrustedMarker))
+		return nil
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	return f.Close()
+}
+
+// Trusted reports whether the site currently carries the trust marker.
+func (s *Store) Trusted(site *Site) bool {
+	_, err := os.Stat(filepath.Join(site.FilesDir(), TrustedMarker))
+	return err == nil
+}
+
+// Store provides all site persistence. Methods are safe for concurrent use.
+type Store struct {
+	root       string
+	baseDomain string
+	// reserved are domains no site may claim as a custom domain, because the
+	// instance already serves something there. It starts as the base domain and
+	// grows by ReserveDomains — a separate view domain has to be in it, or a
+	// site could claim <anything>.<view domain> and shadow the view namespace.
+	reserved     []string
+	maxSiteBytes int64
+	maxFiles     int
+	// verifier proves custom-domain ownership; viewDomain is what a site's
+	// view host is built from for the CNAME route. See SetDomainVerifier.
+	verifier   DomainVerifier
+	viewDomain string
+	// operatorZones are domains the instance's operator owns; their
+	// subdomains need no DNS proof, but only an operator's site may hold
+	// one. isOperator answers who that is. See operatorzones.go.
+	operatorZones []string
+	isOperator    func(ownerAccountID string) bool
+	// zones are the account zones' configuration and throttle. See zones.go.
+	zones zoneState
+
+	// reportsN caches the number of files under reports/ (-1 = not yet
+	// counted), so the cap in AddReport costs one listing, not one per report.
+	reportsMu sync.Mutex
+	reportsN  int
+
+	mu    sync.Mutex
+	locks map[string]*sync.Mutex // per view id
+	// statsLocks guard stats.json, per view id, apart from the site lock: a
+	// page view must not wait for an upload that holds the site lock. Lock
+	// order where both are taken (Delete): site lock, then stats lock.
+	statsLocks map[string]*sync.Mutex
+	// replacing holds the view ids with a Replacement in flight, guarded by
+	// mu: one per site at a time. See BeginReplace.
+	replacing map[string]bool
+
+	// gitMu guards the git write registry, apart from mu and from every site
+	// lock (a push never holds one): the push running on each site, by view
+	// id, and the sites a delete is removing, where none may begin. See
+	// gitwrite.go.
+	gitMu      sync.Mutex
+	gitRunning map[string]*gitWrite
+	gitBarred  map[string]error
+
+	// scanner serves the abuse rules every write is scanned with, and
+	// scanHook hears every decision. See guard.go.
+	scanner  *abuse.Loader
+	scanHook func(ScanEvent)
+
+	// lockRetention is how long a lock keeps a site (0: forever), and
+	// purgeHook hears every retention purge. See retention.go.
+	lockRetention time.Duration
+	purgeHook     func(LockPurge)
+
+	// acct is what each owned site holds, for the account storage cap. See
+	// accountusage.go.
+	acct accountIndex
+}
+
+// AbuseRulesFile is the instance's own abuse rules, in the data directory,
+// merged with the built-in ones and reloaded when it changes.
+const AbuseRulesFile = "abuse-rules.json"
+
+// Site is a handle to one site. Meta is a snapshot; Update refreshes it.
+type Site struct {
+	ViewID string
+	EditID string
+	Meta   Meta
+	dir    string
+}
+
+func (s *Site) Dir() string      { return s.dir }
+func (s *Site) FilesDir() string { return filepath.Join(s.dir, "files") }
+
+// GitDir is the site's Git repository: a bare repository beside files/, so
+// it is never served, listed, zipped, mounted or scanned as content, and it
+// goes with the site folder. It exists once the first Git request made it.
+// Its bytes count against the site's cap (SiteUsage).
+func (s *Site) GitDir() string { return filepath.Join(s.dir, gitDirName) }
+
+// ContentDir is where the user's own files live: files/ in webserver mode,
+// files/_raw in viewer mode (files/ then holds the generated wrapper).
+func (s *Site) ContentDir() string {
+	if s.Meta.Mode == ModeViewer {
+		return filepath.Join(s.FilesDir(), rawDirName)
+	}
+	return s.FilesDir()
+}
+
+// New opens (creating if needed) a store rooted at dataDir.
+func New(dataDir, baseDomain string, maxSiteBytes int64, maxFiles int) (*Store, error) {
+	s := &Store{
+		root:         dataDir,
+		baseDomain:   baseDomain,
+		reserved:     []string{baseDomain},
+		maxSiteBytes: maxSiteBytes,
+		maxFiles:     maxFiles,
+		reportsN:     -1,
+		locks:        make(map[string]*sync.Mutex),
+		statsLocks:   make(map[string]*sync.Mutex),
+		replacing:    make(map[string]bool),
+		gitRunning:   make(map[string]*gitWrite),
+		gitBarred:    make(map[string]error),
+		scanner:      abuse.NewLoader(filepath.Join(dataDir, AbuseRulesFile)),
+	}
+	for _, d := range []string{s.sitesDir(), s.editIndexDir(), s.domainIndexDir(), s.pathIndexDir(), s.addressIndexDir()} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			return nil, fmt.Errorf("init data dir: %w", err)
+		}
+	}
+	return s, nil
+}
+
+func (s *Store) Root() string            { return s.root }
+func (s *Store) sitesDir() string        { return filepath.Join(s.root, sitesDirName) }
+func (s *Store) editIndexDir() string    { return filepath.Join(s.root, editIndexName) }
+func (s *Store) domainIndexDir() string  { return filepath.Join(s.root, domainIndex) }
+func (s *Store) addressIndexDir() string { return filepath.Join(s.root, addressIndex) }
+
+func (s *Store) lockSite(viewID string) *sync.Mutex {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	l, ok := s.locks[viewID]
+	if !ok {
+		l = &sync.Mutex{}
+		s.locks[viewID] = l
+	}
+	return l
+}
+
+func (s *Store) lockStats(viewID string) *sync.Mutex {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	l, ok := s.statsLocks[viewID]
+	if !ok {
+		l = &sync.Mutex{}
+		s.statsLocks[viewID] = l
+	}
+	return l
+}
+
+// WithLock runs fn while holding the site's exclusive lock — the same lock
+// used by SaveFile/Update/Delete. Callers that mutate a site's files outside
+// the store's own methods (e.g. the WebDAV handler) use this to serialize
+// with API writes.
+func (s *Store) WithLock(viewID string, fn func() error) error {
+	l := s.lockSite(viewID)
+	l.Lock()
+	defer l.Unlock()
+	return fn()
+}
+
+// Create makes a new empty site and returns it with the plaintext edit
+// password — the only time it is ever available.
+func (s *Store) Create() (*Site, string, error) {
+	var dir, viewID string
+	for try := 0; ; try++ {
+		viewID = ids.NewViewID()
+		dir = filepath.Join(s.sitesDir(), viewID)
+		if err := os.Mkdir(dir, 0o755); err == nil {
+			break
+		} else if !os.IsExist(err) || try >= 3 {
+			return nil, "", fmt.Errorf("create site dir: %w", err)
+		}
+	}
+	if err := os.Mkdir(filepath.Join(dir, "files"), 0o755); err != nil {
+		return nil, "", fmt.Errorf("create files dir: %w", err)
+	}
+
+	editID := ids.NewEditID()
+	pw := ids.NewEditPassword()
+	now := time.Now().UTC()
+	meta := Meta{
+		ID:               viewID,
+		EditID:           editID,
+		EditPasswordHash: auth.HashPassword(pw),
+		Mode:             ModeWebserver,
+		CustomDomains:    []string{},
+		EntryFile:        "index.html",
+		CreatedAt:        now,
+		UpdatedAt:        now,
+	}
+	if err := writeMeta(dir, meta); err != nil {
+		os.RemoveAll(dir)
+		return nil, "", err
+	}
+	link := filepath.Join(s.editIndexDir(), editID)
+	if err := makeLink(link, filepath.Join("..", sitesDirName, viewID), dir); err != nil {
+		os.RemoveAll(dir)
+		return nil, "", fmt.Errorf("index edit id: %w", err)
+	}
+	return &Site{ViewID: viewID, EditID: editID, Meta: meta, dir: dir}, pw, nil
+}
+
+// SetEditPassword generates a fresh edit password for the site, stores its
+// hash, and returns the plaintext once. Used by the enterprise dashboard's
+// "reset edit password" (ownership proves identity, so the old password is not
+// required). The edit URL/id is unchanged.
+func (s *Store) SetEditPassword(site *Site) (string, error) {
+	pw := ids.NewEditPassword()
+	hash := auth.HashPassword(pw)
+	if err := s.Update(site, func(m *Meta) error {
+		m.EditPasswordHash = hash
+		return nil
+	}); err != nil {
+		return "", err
+	}
+	return pw, nil
+}
+
+// ByViewID loads a site by its view id (subdomain label / folder name).
+func (s *Store) ByViewID(viewID string) (*Site, error) {
+	if !ids.ValidID(viewID) {
+		return nil, ErrNotFound
+	}
+	return s.load(filepath.Join(s.sitesDir(), viewID))
+}
+
+// ByEditID resolves the edit-index link and loads the site.
+func (s *Store) ByEditID(editID string) (*Site, error) {
+	if !ids.ValidID(editID) {
+		return nil, ErrNotFound
+	}
+	return s.load(filepath.Join(s.editIndexDir(), editID))
+}
+
+// ByDomain resolves a custom domain — a host, or a host with a path, exactly
+// as attached — and loads the site. A request's path is resolved by
+// ResolveAddress, which walks its prefixes.
+func (s *Store) ByDomain(domain string) (*Site, error) {
+	addr, err := normalizeAddress(domain)
+	if err != nil {
+		return nil, ErrNotFound
+	}
+	return s.load(s.addrLink(addr))
+}
+
+// load reads meta.json under dir (following index links) and returns a Site
+// handle rooted at the real site directory.
+func (s *Store) load(dir string) (*Site, error) {
+	meta, err := readMeta(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	if !ids.ValidID(meta.ID) {
+		return nil, fmt.Errorf("corrupt meta in %s: bad id", dir)
+	}
+	return &Site{
+		ViewID: meta.ID,
+		EditID: meta.EditID,
+		Meta:   meta,
+		dir:    filepath.Join(s.sitesDir(), meta.ID),
+	}, nil
+}
+
+// Update atomically mutates a site's metadata: it re-reads the current
+// meta.json under the site lock, applies mutate, bumps updated_at, and writes
+// it back. site.Meta is refreshed with the result.
+func (s *Store) Update(site *Site, mutate func(*Meta) error) error {
+	return s.update(site, mutate, true)
+}
+
+// UpdateObserved is Update for a write that only records what Sitebin
+// observed — a domain check's answer, a container's state — and leaves
+// updated_at alone. updated_at is the site's last content or settings
+// change, the workspace's "Last change": a daily DNS check or a crashed app
+// is neither. A write that changes what the site serves (attaching or
+// detaching a domain) is a change and goes through Update.
+func (s *Store) UpdateObserved(site *Site, mutate func(*Meta) error) error {
+	return s.update(site, mutate, false)
+}
+
+func (s *Store) update(site *Site, mutate func(*Meta) error, touch bool) error {
+	l := s.lockSite(site.ViewID)
+	l.Lock()
+	defer l.Unlock()
+
+	meta, err := readMeta(site.dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return ErrNotFound
+		}
+		return err
+	}
+	if err := mutate(&meta); err != nil {
+		return err
+	}
+	if touch {
+		meta.UpdatedAt = time.Now().UTC()
+	}
+	if err := writeMeta(site.dir, meta); err != nil {
+		return err
+	}
+	site.Meta = meta
+	return nil
+}
+
+// Delete removes the site folder and all index links pointing at it. A locked
+// site is refused with ErrLocked: the lock is an evidence hold, and this is
+// the one operation that cannot be undone, so it is checked here, under the
+// site lock, whichever surface asked. Only ForceDelete — the operator's
+// explicit takedown — goes past it.
+func (s *Store) Delete(site *Site) error { return s.delete(site, false) }
+
+// ForceDelete is Delete for a locked site too. Only the operator's own
+// takedowns call it: the instance register's two-step delete and
+// `sitebin delete --force`. (The cleanup sweep's retention purge,
+// PurgeLocked, deletes a locked site the same way, on its own condition.)
+func (s *Store) ForceDelete(site *Site) error { return s.delete(site, true) }
+
+func (s *Store) delete(site *Site, force bool) error {
+	return s.deleteChecked(site, func(m *Meta) error {
+		// An unreadable meta.json is not a lock: Delete has always removed a
+		// site whose meta was damaged, and a lock that cannot be read was
+		// never shown anywhere to be relied on.
+		if m != nil && m.Locked != nil && !force {
+			return ErrLocked
+		}
+		return nil
+	})
+}
+
+// DeleteIfOwner is Delete that first checks, under the site lock, that
+// meta.json names owner (never empty) as the site's owner: ErrNotOwner
+// otherwise. A site that vanished is ErrNotFound and a meta.json that cannot
+// be read is that read error: nothing is deleted on either. A locked site is
+// ErrLocked.
+func (s *Store) DeleteIfOwner(site *Site, owner string) error {
+	return s.deleteChecked(site, func(m *Meta) error {
+		if m == nil {
+			// The meta could not be read under the lock: say why. A site
+			// that vanished is ErrNotFound; any other read error is itself.
+			if _, err := readMeta(site.dir); err != nil {
+				if os.IsNotExist(err) {
+					return ErrNotFound
+				}
+				return err
+			}
+			return ErrNotOwner
+		}
+		if owner == "" || m.OwnerAccountID != owner {
+			return ErrNotOwner
+		}
+		if m.Locked != nil {
+			return ErrLocked
+		}
+		return nil
+	})
+}
+
+// deleteChecked removes the site once check, handed the meta.json read
+// under the site lock (nil when it cannot be read), allows it.
+func (s *Store) deleteChecked(site *Site, check func(*Meta) error) error {
+	l := s.lockSite(site.ViewID)
+	l.Lock()
+	defer l.Unlock()
+
+	meta, err := readMeta(site.dir)
+	var m *Meta
+	if err == nil {
+		m = &meta
+	}
+	if err := check(m); err != nil {
+		return err
+	}
+	// A push writes into git/ without the site lock: it is cancelled, and
+	// its git process waited for, before the folder goes — otherwise git,
+	// finishing, recreates sites/<id>/git/objects/xx after the removal. No
+	// push may begin until the folder is gone. See gitwrite.go.
+	unbar := s.barGitWrites(site.ViewID, ErrNotFound)
+	defer unbar()
+	s.stopGitWrite(site.ViewID)
+	// The stats lock too: a view counted mid-delete would write stats.json
+	// into a folder being removed. Taken once the push has ended — a push
+	// records its provenance, under this lock, before it ends.
+	sl := s.lockStats(site.ViewID)
+	sl.Lock()
+	defer sl.Unlock()
+
+	if m != nil {
+		for _, d := range meta.CustomDomains {
+			s.removeLink(d)
+		}
+		s.unlinkAddresses(meta)
+	}
+	os.Remove(filepath.Join(s.editIndexDir(), site.EditID))
+	if err := os.RemoveAll(site.dir); err != nil {
+		return fmt.Errorf("delete site: %w", err)
+	}
+	s.acct.drop(site.ViewID)
+	s.mu.Lock()
+	delete(s.locks, site.ViewID)
+	delete(s.statsLocks, site.ViewID)
+	s.mu.Unlock()
+	return nil
+}
+
+// AllSites iterates every site folder, yielding a Site handle. Used by the
+// cleanup worker; tolerates and reports (skips) unreadable entries.
+func (s *Store) AllSites() ([]*Site, error) {
+	entries, err := os.ReadDir(s.sitesDir())
+	if err != nil {
+		return nil, err
+	}
+	var sites []*Site
+	for _, e := range entries {
+		if !e.IsDir() || !ids.ValidID(e.Name()) {
+			continue
+		}
+		site, err := s.ByViewID(e.Name())
+		if err != nil {
+			continue
+		}
+		sites = append(sites, site)
+	}
+	return sites, nil
+}

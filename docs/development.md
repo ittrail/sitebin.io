@@ -1,0 +1,220 @@
+# Development
+
+How to build, test and release Sitebin. The contribution rules are in
+[CONTRIBUTING.md](../CONTRIBUTING.md).
+
+## Building both editions
+
+Sitebin ships in two editions from one Dockerfile: the community edition (MIT)
+and the enterprise edition (adds the `ee/` tree, Elastic License 2.0).
+
+```bash
+git clone https://github.com/ittrail/sitebin.io && cd sitebin.io
+docker build -t sitebin:latest .                                    # community image
+docker build --build-arg EDITION=enterprise -t sitebin:latest-ee .  # enterprise image
+```
+
+Each build runs `go vet` and `go test` inside the builder for its own edition:
+the community build without build tags, the enterprise build with `-tags ee`.
+A green build is a green suite for that edition only, so build both (or run
+both suites, below) before calling a change done. Multi-arch builds work with
+`docker buildx build --platform linux/amd64,linux/arm64`.
+
+The Dockerfile takes these build arguments:
+
+| Argument | Default | Meaning |
+|---|---|---|
+| `EDITION` | `community` | `community`, or `enterprise` to compile the `ee/` tree in with `-tags ee`. |
+| `VERSION` | `dev` | The version the binary reports. |
+| `LICENSE_ROOTS` | empty | Comma-separated Ed25519 root public keys (base64) this build verifies enterprise licences against. It is baked in at build time on purpose: a key fetched at run time is one an attacker could substitute. Empty means the build trusts nothing and runs in the unlicensed trial state. |
+| `APK_REFRESH` | empty | Change the value to force the final image's package layer to be rebuilt. |
+
+To inspect the generated Caddyfile without a container:
+`go run ./cmd/sitebin caddyfile`.
+
+## Unit suites
+
+```bash
+go vet ./... && go test ./...                      # community
+go vet -tags ee ./... && go test -tags ee ./...    # enterprise: run BOTH, they differ
+gofmt -l .                                         # prints nothing when clean
+```
+
+The `ee` suite covers code the community build cannot even compile, so one
+green suite says nothing about the other.
+
+Layout: `cmd/sitebin` (entrypoint and supervisor), `internal/*` (config, ids,
+auth, store, viewer, caddygen, httpapi, cleanup), `ee/` (the enterprise
+extension), `web/` (embedded UI and vendored viewer libraries, no Node build
+step).
+
+## End-to-end suites
+
+*(Windows host, Docker required.)* `e2e/` holds independent PowerShell scripts,
+plus `e2e/stack/verify.ps1` for the compose container that runs against a live
+SaaS Stack. There is no "run everything" entry point: `e2e.ps1` is the core
+suite and calls none of the others, so a full pass means running them all, each
+as `powershell -File e2e\<script>.ps1`.
+
+Every script takes `-Port`, and every one except `stack/verify.ps1` takes
+`-Image`. Scripts marked "builds it itself" run `docker build` unless you pass
+`-SkipBuild`, which reuses the tag from an earlier run. For the others, build
+the shared tags first:
+
+```bash
+docker build -t sitebin:dev .                                        # community
+docker build --build-arg EDITION=enterprise -t sitebin:dev-ee .      # enterprise
+```
+
+An enterprise script run against the community image fails in ways that look
+like product bugs, because a community binary has no accounts at all.
+
+| Script | Covers | Edition | Default `-Image` | Builds it itself? |
+|---|---|---|---|---|
+| `e2e.ps1` | core HTTP: create, view, edit, quotas, rate limits | community | `sitebin:dev` | no |
+| `spa.ps1` | per-site `index.html` fallback | community | `sitebin:dev` | no |
+| `paths.ps1` | `SITEBIN_VIEW_ACCESS=path` | community | `sitebin:dev` | no |
+| `ftp.ps1` | FTP/FTPS access | community | `sitebin:dev` | no |
+| `mcp.ps1` | the `/mcp` endpoint | community | `sitebin:latest`: pass `-Image sitebin:dev` to use the tag built above | no |
+| `git.ps1` | a Git repository per site | community | `sitebin:dev` | no |
+| `analytics.ps1` | site analytics through Caddy: server-mode counts, the script, send, opt-out, funnels | community | `sitebin:dev` | no |
+| `forms.ps1` | site forms by mail; pulls `axllent/mailpit` as its SMTP server | community | `sitebin:dev` | no |
+| `notfound.ps1` | not-found pages | community | `sitebin:dev` | yes |
+| `caching.ps1` | the `Cache-Control` a visitor receives, per policy, through Caddy | community | `sitebin:e2e-caching` | yes |
+| `accounts.ps1` | accounts mode | enterprise | `sitebin:dev-ee` | no |
+| `frontdoor.ps1` | the front door: drop form, session origins, app root | enterprise | `sitebin:dev-ee` | no |
+| `ownership.ps1` | adopt, transfer and share; runs `axllent/mailpit` as the account mailer's SMTP server | enterprise | `sitebin:dev-ee` | no |
+| `tiers.ps1` | tiers and quotas | enterprise | `sitebin:dev-ee` | no |
+| `mounts.ps1` | custom domains with a path; without `-NoContainers` it also drives the host's Docker Engine and pulls images | enterprise | `sitebin:dev-ee` | no |
+| `containers.ps1` | container sites against the host's Docker Engine: node + MySQL behind Caddy, an address per HTTP port, domains pointed at ports, redirects and off, egress, the plan cap, restarts, symlink confinement (pulls images, needs internet) | enterprise | `sitebin:dev-ee` | no |
+| `snapshots.ps1` | snapshots and restore: an agent beside the instance (dir source), a site's versions, ZIP download, site restore with a snapshot first, the instance restore and switching back (uses the Docker socket) | enterprise | `sitebin:dev-ee` | no |
+| `redirects.ps1` | custom-domain redirects and the generated address through Caddy | enterprise | `sitebin:e2e-redirects` | yes |
+| `license.ps1` | licensing; self-contained: mints a throwaway root and bakes it into its own image | enterprise | `sitebin:e2e-license` | yes |
+| `consent.ps1` | the stack's consent gate: three documents asked once. Needs a running SaaS Stack and `-AdminKey <PLATFORM_ADMIN_KEY>` (see `e2e/stack/README.md`) | enterprise | `sitebin:consent-e2e` | yes |
+| `stack/verify.ps1` | the compose container against a live stack: registration, sign-in, GDPR endpoints, self-service links. It has no `-Image`; it reads `e2e/stack/.env` | enterprise | `sitebin:stack-e2e`, from `docker compose up -d --build` in `e2e/stack/` | not the script; compose does |
+
+```powershell
+powershell -File e2e\e2e.ps1
+powershell -File e2e\spa.ps1
+powershell -File e2e\paths.ps1
+powershell -File e2e\ftp.ps1
+powershell -File e2e\mcp.ps1 -Image sitebin:dev
+powershell -File e2e\git.ps1
+powershell -File e2e\analytics.ps1
+powershell -File e2e\forms.ps1
+powershell -File e2e\notfound.ps1
+powershell -File e2e\caching.ps1
+powershell -File e2e\accounts.ps1
+powershell -File e2e\frontdoor.ps1
+powershell -File e2e\ownership.ps1
+powershell -File e2e\tiers.ps1
+powershell -File e2e\mounts.ps1
+powershell -File e2e\containers.ps1
+powershell -File e2e\snapshots.ps1
+powershell -File e2e\redirects.ps1
+powershell -File e2e\license.ps1
+# these two need a running SaaS Stack:
+powershell -File e2e\consent.ps1 -AdminKey <PLATFORM_ADMIN_KEY>
+powershell -File e2e\stack\verify.ps1
+```
+
+`e2e/stack/` is the compose file for the part that needs a running SaaS Stack;
+see its own [README](../e2e/stack/README.md).
+
+**Keep these scripts pure ASCII.** They are UTF-8 with no BOM, so PowerShell
+5.1 decodes them in the system codepage and an em dash silently breaks string
+parsing for the rest of the file. Write `--`, not an em dash.
+
+## Screenshots
+
+The pictures in the README and the docs come from a script that starts a
+throwaway enterprise instance in Docker, fills it with invented data through
+its HTTP API and photographs it. Nothing in it talks to a live service.
+
+```bash
+cd scripts/screenshots && npm ci && npm run shoot -- [--website <path>] [--blocklist <path>] [--skip-build] [--keep]
+```
+
+It writes the pictures to `docs/assets/screenshots/` (with `--website`, also a
+copy into a website checkout), and it refuses any seed file or page that shows
+a real-looking address, a drive path, or text matching a blocklist you supply.
+`npm test` in the same folder pins the rules of that guard. Prerequisites,
+flags and the list of scenes are in
+[scripts/screenshots/README.md](../scripts/screenshots/README.md). Look at every
+picture before you commit it: the checks cannot read pixels.
+
+## The internal/ext seam
+
+Sitebin is open-core. The MIT core under `internal/` builds and works without
+`ee/`. The enterprise extension under `ee/` (Elastic License 2.0) plugs in
+through one seam, the package `internal/ext`: the core calls a registered
+provider when one is present, and with none (the community build) Sitebin runs
+fully open, with no accounts. `ee/` registers its provider in an `init()`
+guarded by the `ee` build tag, so the community binary never contains that code
+at all: it is excluded at compile time, not merely disabled by a flag.
+
+In practice:
+
+- `internal/` never imports `ee/`, and logic does not move across the line.
+- If a change needs the core to know about an enterprise feature, add a hook
+  to `internal/ext` and let `ee/` implement it. Do not reach into `ee/` from
+  the core.
+- The seam has its own sentinel errors, so the core's store error types do not
+  cross into the extension.
+- Run both suites after any change there; the community suite alone cannot see
+  the `ee` side.
+
+## A different billing processor
+
+`billing.Backend` in `ee/billing` is a three-method interface (`Name`,
+`CheckoutURL`, `PortalURL`) plus two optional ones for the parts that are not
+universal: `TierSource` for a backend that holds the subscription somewhere
+else, and `WebhookReceiver` for one that pushes events at Sitebin. Implementing
+it is how you sell through something Sitebin does not ship, without patching any
+of the existing billing code.
+
+## Releasing
+
+Releases are cut by `.github/workflows/release.yml` and its helper
+`.github/scripts/release.sh`. A push to `main` publishes `latest` and
+`latest-ee` plus `sha-<7>` and `sha-<7>-ee` (the first seven characters of the
+commit). A version tag `vX.Y.Z` publishes `X.Y.Z`, `X.Y` and their `-ee` twins,
+smoke-tests each, and creates a GitHub release whose notes carry both image
+digests. It does not move `latest`. A tag `vX.Y.Z-rc.N` is accepted too and
+creates a prerelease. A weekly scheduled rebuild of `main` moves only `latest`
+and `latest-ee`; the `sha-<7>` tags stay as first published.
+
+1. Bump every pin to the new version, in one change:
+   - [CHANGELOG.md](../CHANGELOG.md): date the version's section, as
+     `## [X.Y.Z] - YYYY-MM-DD` with the real date and the release notes below
+     it. `release.sh check <tag>` refuses a tag without such a section, and
+     the literal placeholder `YYYY-MM-DD` counts as undated.
+   - [README.md](../README.md): the image tag in the quick start's
+     `docker run`, and the "Version X.Y.Z" line under Status.
+   - [deploy/docker-compose.example.yml](../deploy/docker-compose.example.yml):
+     the `image:` line, and the `-ee` image its comments name (the header,
+     the commented `image:` line and the Enterprise block).
+
+   `git grep -n -F '<old version>'` then finds any mention left over.
+2. Merge to `main`.
+3. Try the image the merge produced, `sha-<commit>`, in both editions.
+4. Tag `vX.Y.Z` on that commit and push the tag.
+5. If the tag's run fails after images were pushed (a smoke test, or the
+   release job): when the cause was transient (a registry or network error),
+   re-run the failed job from the run's page in Actions. If code has to
+   change, fix it on `main` and release the next patch, `vX.Y.(Z+1)`, with a
+   CHANGELOG section of its own. Never move a published tag, and never delete
+   it and push it again: the new run would rebuild and overwrite the `X.Y.Z`
+   images that people may already have pulled.
+6. A tag is never rebuilt once it has a release: if a tag already has a GitHub
+   release, the workflow refuses it. A mistake gets a new tag.
+
+## What CI refuses
+
+`.github/workflows/leak-check.yml` runs on every push and pull request. It
+refuses secrets (gitleaks, over the whole history, configured in
+`.gitleaks.toml`), agent guides or design-document paths in the tracked tree,
+and names from a private blocklist (the `LEAK_BLOCKLIST` secret). A pull
+request from a fork gets no secrets, so there the blocklist step only leaves a
+notice; on any other event a missing list fails the run. To run the checks'
+tests yourself: `bash .github/scripts/leak-check.test.sh`.

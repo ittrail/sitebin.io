@@ -1,0 +1,185 @@
+name: build & publish image
+
+# What publishes what:
+#   - a push to main: `latest` and `latest-ee`, plus `sha-<commit>` and
+#     `sha-<commit>-ee`;
+#   - the weekly schedule: moves only `latest` / `latest-ee`;
+#   - a tag vMAJOR.MINOR.PATCH (or -rc.N): the fixed images `X.Y.Z` and `X.Y`
+#     with their `-ee` twins, a smoke test of each, and a GitHub release whose
+#     notes (from CHANGELOG.md) carry both image digests. A tag needs a dated
+#     CHANGELOG section and no release yet; a tag does not move `latest`.
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  # Weekly rebuild of the default branch, so `latest` / `latest-ee` pick up
+  # Alpine's package fixes (Dockerfile: apk upgrade) without a push, and the
+  # test job's govulncheck reports new Go vulnerabilities within a week
+  # (issue #1). Monday 03:23 UTC, off the full hour GitHub delays.
+  schedule:
+    - cron: "23 3 * * 1"
+
+# Actions are pinned to commit SHAs (the tag is kept as a comment for
+# readability): a tag can be moved, a SHA cannot.
+permissions:
+  contents: read
+
+jobs:
+  # Secrets, internal names and internal documents: see leak-check.yml.
+  leak:
+    uses: ./.github/workflows/leak-check.yml
+    secrets: inherit
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: bash .github/scripts/leak-check.test.sh
+      - run: bash .github/scripts/release.test.sh
+      - name: A release tag needs a dated CHANGELOG section
+        if: github.ref_type == 'tag'
+        run: bash .github/scripts/release.sh check "$GITHUB_REF_NAME"
+      - name: A tag that has a release is not built again
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::$GITHUB_REF_NAME has a release already; its images are not built again. Use a new tag."
+            exit 1
+          fi
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+      - run: go vet ./... && go test ./...              # community
+      - run: go vet -tags ee ./... && go test -tags ee ./...  # enterprise
+      # Known-vulnerable code paths in dependencies or the standard library
+      # fail the build; the toolchain in go.mod is what is scanned, so a
+      # stale patch level shows up here first.
+      - uses: golang/govulncheck-action@032d45514ae346b1db93c04b0c90b841c370344f # v1
+        with:
+          go-version-file: go.mod
+          go-package: ./...
+      - uses: golang/govulncheck-action@032d45514ae346b1db93c04b0c90b841c370344f # v1
+        with:
+          go-version-file: go.mod
+          go-package: ./...
+          flags: -tags ee
+
+  image:
+    needs: [test, leak]
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || github.event_name == 'schedule'
+    permissions:
+      contents: read
+      packages: write
+      id-token: write # provenance attestation
+    strategy:
+      matrix:
+        include:
+          - edition: community
+            suffix: ""
+          - edition: enterprise
+            suffix: "-ee"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # The enterprise image verifies licenses against Ed25519 ROOT public
+      # keys baked in at build time (Dockerfile: LICENSE_ROOTS). They are
+      # public keys, so they live in a plain repository VARIABLE, not a
+      # secret: Settings -> Secrets and variables -> Actions -> Variables ->
+      # LICENSE_ROOTS, comma-separated, standard base64. The stack's admin
+      # portal offers the root under Settings -> licence root public key.
+      #
+      # An enterprise image built WITHOUT them trusts nothing: every published
+      # -ee tag would be a 90-day trial that no license can ever unlock, and
+      # nothing about it looks wrong until the trial ends. So the job refuses
+      # to build one. `sitebin version` prints the number of roots a binary
+      # trusts, which is how a runbook checks the artifact.
+      - name: Refuse an enterprise image that would trust no license roots
+        if: matrix.edition == 'enterprise'
+        env:
+          LICENSE_ROOTS: ${{ vars.LICENSE_ROOTS }}
+        run: |
+          if [ -z "${LICENSE_ROOTS//[[:space:]]/}" ]; then
+            echo "::error title=LICENSE_ROOTS is not set::The enterprise image needs the license root public key(s). Set the LICENSE_ROOTS repository variable (Settings -> Secrets and variables -> Actions -> Variables) to the comma-separated base64 Ed25519 root public keys; see https://sitebin.io/docs/enterprise/#own-image. Refusing to publish an -ee image that no license could ever unlock."
+            exit 1
+          fi
+          echo "LICENSE_ROOTS carries $(echo "$LICENSE_ROOTS" | tr ',' '\n' | grep -c .) root(s)"
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
+        id: meta
+        with:
+          # Published as ghcr.io/ittrail/sitebin.io, written out here (not
+          # derived from the repository) because the compose example and the
+          # README reference exactly this path. -ee is appended for the
+          # enterprise edition.
+          images: ghcr.io/ittrail/sitebin.io
+          flavor: |
+            latest=false
+            suffix=${{ matrix.suffix }},onlatest=true
+          # A scheduled rebuild moves only `latest`: `sha-<commit>` stays the
+          # image that commit was first published as, for anyone pinning it.
+          # A tag builds `X.Y.Z` and `X.Y` (and their -ee twins), never `latest`.
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,enable=${{ github.ref_type == 'branch' && github.event_name != 'schedule' }}
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        id: build
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: true
+          sbom: true
+          # APK_REFRESH: a new value per run, so the final stage's
+          # `apk upgrade` layer is never served from the gha cache with last
+          # week's packages (Dockerfile, issue #1).
+          build-args: |
+            VERSION=${{ github.ref_name }}
+            EDITION=${{ matrix.edition }}
+            APK_REFRESH=${{ github.run_id }}
+            LICENSE_ROOTS=${{ matrix.edition == 'enterprise' && vars.LICENSE_ROOTS || '' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      # The pushed image must say which version and edition it is: a tag
+      # build `v1.0.0`, a main build `main`, an enterprise build with at least
+      # one trusted license root.
+      - name: Smoke test the pushed image
+        run: bash .github/scripts/release.sh smoke "ghcr.io/ittrail/sitebin.io@${{ steps.build.outputs.digest }}" "$GITHUB_REF_NAME" "${{ matrix.edition }}"
+
+  release:
+    needs: image
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the release
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Write the release notes with both image digests
+        run: |
+          set -euo pipefail
+          V="${GITHUB_REF_NAME#v}"
+          digest() { docker buildx imagetools inspect "ghcr.io/ittrail/sitebin.io:${V}$1" --format '{{json .Manifest}}' | jq -r .digest; }
+          c="ghcr.io/ittrail/sitebin.io:${V}@$(digest "")"
+          e="ghcr.io/ittrail/sitebin.io:${V}-ee@$(digest "-ee")"
+          bash .github/scripts/release.sh notes "$GITHUB_REF_NAME" "$c" "$e" > "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pre=""
+          case "$GITHUB_REF_NAME" in *-rc.*) pre="--prerelease" ;; esac
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md" $pre

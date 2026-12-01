@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0a0e18">
+<title>Sitebin — drop files, get a website</title>
+<meta name="description" content="Publish files to the web in one drop. No accounts, no builds — one upload becomes a site on its own private URL.">
+<link rel="icon" href="/_sitebin/assets/static/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/_sitebin/assets/static/app.css">
+</head>
+<body>
+
+<header class="topbar">
+  <a class="wordmark" href="/">
+    <svg viewBox="0 0 64 64" aria-hidden="true"><rect x="4" y="4" width="56" height="56" rx="14" fill="#101725" stroke="#2A3550" stroke-width="2"/><rect x="16" y="16" width="32" height="6" rx="3" fill="#F5B84D"/><path d="M32 30v14M25 38l7 7 7-7" stroke="#5B8CFF" stroke-width="4.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    sitebin
+  </a>
+  <span class="tag">self-hosted · no accounts</span>
+  <span class="spacer"></span>
+  <a id="acct" class="btn small hidden" href="/account"></a>
+</header>
+
+<main class="stage">
+  <section class="hero">
+    <h1>Drop files.<br>Get a <em>website</em>.</h1>
+    <p>One upload becomes a site on its own private URL — a real static server for HTML apps,
+       or an instant viewer for PDF, Markdown, DOCX and more. No account, no build, no fuss.</p>
+  </section>
+
+  <section id="create">
+    <sitebin-drop event-only id="drop"></sitebin-drop>
+  </section>
+
+  <section id="done" class="hidden">
+    <div class="ticket">
+      <div class="stamp">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M20 6L9 17l-5-5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        site published
+      </div>
+      <h2>Your claim ticket</h2>
+      <p class="sub">Everything you need to view, share and edit this site.</p>
+
+      <div class="secretrows">
+        <div class="secretrow">
+          <span class="k">View URL</span>
+          <span class="v"><a id="t-view" href="#" target="_blank" rel="noopener"></a></span>
+          <button class="copybtn" data-copy="t-view">Copy</button>
+        </div>
+        <div class="secretrow">
+          <span class="k">Edit URL</span>
+          <span class="v"><a id="t-edit" href="#"></a></span>
+          <button class="copybtn" data-copy="t-edit">Copy</button>
+        </div>
+        <div class="secretrow pass">
+          <span class="k">Edit password</span>
+          <span class="v" id="t-pass"></span>
+          <button class="copybtn" data-copy="t-pass">Copy</button>
+        </div>
+      </div>
+
+      <p class="sub" id="t-life"></p>
+
+      <div class="keepnote hidden" id="t-warn" role="status">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 9v4m0 4h.01M10.3 3.9L1.8 18a2 2 0 001.7 3h17a2 2 0 001.7-3L13.7 3.9a2 2 0 00-3.4 0z" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <span id="t-warn-text"></span>
+      </div>
+
+      <div class="keepnote">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 9v4m0 4h.01M10.3 3.9L1.8 18a2 2 0 001.7 3h17a2 2 0 001.7-3L13.7 3.9a2 2 0 00-3.4 0z" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <span><strong>Save the edit password now.</strong> It is shown only this once — Sitebin keeps just a hash and cannot recover it for you.</span>
+      </div>
+
+      <div class="qrbox">
+        <div class="qr" id="t-qr" aria-label="QR code for the view URL"></div>
+        <span class="qrcap">Scan to open the site on your phone</span>
+      </div>
+
+      <div class="ticketactions">
+        <a class="btn primary" id="t-open" href="#" target="_blank" rel="noopener">Open site</a>
+        <a class="btn" id="t-editlink" href="#">Manage site</a>
+        <button class="btn" id="t-copyall">Copy all</button>
+        <button class="btn" id="t-again">Publish another</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="foot">
+    <span>open-source · filesystem-only · one <code>docker run</code> to self-host</span>
+    <span>for robots: <code id="api-hint">curl -F "files=@index.html" https://…/api/sites</code></span>
+    <span><a href="/report">report abuse</a></span>
+  </section>
+</main>
+
+<div id="toast" role="status"></div>
+<script src="/_sitebin/embed.js" defer></script>
+<script src="/_sitebin/assets/vendor/qrcode.min.js" defer></script>
+<script src="/_sitebin/assets/static/app.js" defer></script>
+</body>
+</html>

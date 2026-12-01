@@ -1,0 +1,63 @@
+# Changelog
+
+All notable changes to Sitebin are listed here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
+[Semantic Versioning](https://semver.org/). A version tag `vX.Y.Z` publishes
+the images `X.Y.Z` and `X.Y` (and `X.Y.Z-ee` / `X.Y-ee` for the Enterprise
+edition) and a GitHub release carrying this section as its notes.
+
+## [Unreleased]
+
+## [1.0.0] - 2026-12-01
+
+The first public release of Sitebin: drop files, get a website, on a server of
+your own. Everything outside `ee/` is the Community edition under the MIT
+licence; `ee/` is the Enterprise edition under the Elastic License 2.0.
+
+### Added
+
+**Publishing and viewing**
+
+- Drop files, a folder or a ZIP from the browser, a script or an AI agent and
+  get a site on a random address. No account is needed: an unguessable address
+  and a per-site edit password, shown once, are the whole access model.
+- Each site is either a web server (static sites and HTML apps, with an optional
+  single-page-app fallback) or a file viewer for PDF, Markdown, DOCX, CSV/TSV,
+  Jupyter notebooks, images, audio, video and source code.
+- An edit page per site with an in-browser editor, ZIP download and staged
+  replace, plus an optional view password, expiry date and view counter, and a
+  QR code to open the site on a phone.
+- Names and tags per site, per-site browser caching rules, not-found pages,
+  mailed HTML forms and cookie-free visit statistics.
+
+**Automation**
+
+- A JSON API, deploys from CI with `scripts/deploy.sh` or the bundled GitHub
+  Action, and an MCP server at `/mcp` for AI agents.
+- WebDAV and FTP access to mount a site as a network drive (FTP is off by
+  default), and one Git repository per site for its source.
+
+**Operation**
+
+- One container image: Caddy for TLS, routing and static serving, and a single
+  Go backend. One volume holds all state; there is no database, each site is a
+  folder with its `meta.json`.
+- `sitebin backup` writes the whole data volume to one archive, and every
+  upload is scanned for abuse before it is visible.
+- Images for `linux/amd64` and `linux/arm64` on `ghcr.io/ittrail/sitebin.io`.
+
+**Enterprise edition** (the `-ee` images; needs a licence key, and runs as
+licensed for 90 days from its first start without one)
+
+- Accounts with sign-in by password, Google, Microsoft or any OpenID Connect
+  provider, and tiers with quotas, lifetimes and features per plan, billed
+  through Stripe, Paddle or the SaaS Stack.
+- Custom domains with automatic TLS through Caddy's on-demand issuance.
+- Container sites: a Node.js or .NET app with a MySQL or PostgreSQL database.
+- The workspace interface, signed-in owners who need no edit password, site
+  ownership (adopt, transfer, share) and account API tokens.
+
+The README's "Editions and licences" section lists every Enterprise feature.
+
+Builds before 1.0.0 were published from `main` as `latest` and `sha-<commit>`
+and stay available.

@@ -1,0 +1,59 @@
+# gitleaks configuration of this repository: the default rules plus exceptions
+# for test fixtures that only look like secrets.
+#
+# Every exception is bound to its rules (targetRules) AND to a path, and where
+# a value pins the placeholder, to that value (condition = "AND"). An exception
+# for all rules that names paths would make gitleaks skip those files
+# altogether when it reads a folder, so a real secret pasted there would pass.
+title = "sitebin"
+
+[extend]
+useDefault = true
+
+# The site-forms test key, the same invented value in the snippet and mail tests.
+[[allowlists]]
+description = "invented forms key in tests"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = [
+  '''(^|/)internal/forms/[^/]+_test\.go$''',
+  '''(^|/)internal/forms/preview/main\.go$''',
+]
+regexTarget = "match"
+regexes = ['''k7f3m2q9xaw4npd6''']
+
+# 0123456789abcdef repeated: obviously invented HMAC/GDPR secrets in tests.
+[[allowlists]]
+description = "0123... placeholder secrets in tests"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = [
+  '''(^|/)ee/eeconfig/eeconfig_test\.go$''',
+  '''(^|/)ee/stackreg_test\.go$''',
+  '''(^|/)internal/forms/captcha_test\.go$''',
+]
+regexTarget = "match"
+regexes = [
+  '''0123456789abcdef0123456789abcdef''',
+  '''gdpr-e2e-secret-0123456789abcdef0123456789''',
+]
+
+# Unsigned-looking JWT fixtures with invented claims and a dummy signature.
+[[allowlists]]
+description = "JWT fixtures in tests"
+# the generic rule also fires on the ID-token constant in hint_test.go
+targetRules = ["jwt", "generic-api-key"]
+condition = "AND"
+paths = [
+  '''(^|/)internal/httpapi/gitauth_test\.go$''',
+  '''(^|/)ee/session/hint_test\.go$''',
+]
+regexTarget = "match"
+regexes = ['''eyJhbGciOiJSUzI1NiJ9\.eyJzdWIiOiJsYXRlIn0\.sig-consent''', '''eyJhbGciOiJSUzI1NiIsImtpZCI6ImsxIn0\.eyJzdWIiOiJ1c2VyLTEi''']
+
+# The FTP e2e script passes a throwaway site id with a wrong or generated
+# password to curl --user against a local test instance.
+[[allowlists]]
+description = "curl --user in the FTP e2e script"
+targetRules = ["curl-auth-user"]
+paths = ['''(^|/)e2e/ftp\.ps1$''']

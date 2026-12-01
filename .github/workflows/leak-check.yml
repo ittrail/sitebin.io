@@ -1,0 +1,40 @@
+name: leak check
+
+# Called by release.yml, so the check runs once per push, pull request, tag and
+# schedule, and images wait for it. It refuses secrets, internal names and
+# internal documents in the repository.
+on:
+  workflow_call:
+    secrets:
+      LEAK_BLOCKLIST:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  gitleaks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      # Scans the full history, with the exceptions in .gitleaks.toml.
+      - name: gitleaks
+        run: |
+          docker run --rm -v "$PWD:/repo:ro" ghcr.io/gitleaks/gitleaks:v8.30.0@sha256:691af3c7c5a48b16f187ce3446d5f194838f91238f27270ed36eef6359a574d9 git /repo --config /repo/.gitleaks.toml --no-banner --no-color --redact --verbose --exit-code 1
+
+  blocklist:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Internal paths
+        run: bash .github/scripts/leak-paths.sh
+      # The list is a secret and is not available to pull requests from forks:
+      # on a pull request the script then says so and passes; on any other
+      # event a missing list fails the job. A green run prints how many files
+      # it checked.
+      - name: Internal names
+        env:
+          LEAK_BLOCKLIST: ${{ secrets.LEAK_BLOCKLIST }}
+        run: bash .github/scripts/leak-blocklist.sh

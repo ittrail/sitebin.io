@@ -1,0 +1,387 @@
+# =============================================================================
+# Sitebin — fully commented example compose (all-in-one image)
+# =============================================================================
+#
+# This file exists to show every setting in one place. It is preconfigured for
+# a LOCAL test:
+#
+#     docker compose -f deploy/docker-compose.example.yml up -d
+#     # browser:  http://sitebin.localtest.me:8080/
+#
+# (localtest.me and all its subdomains resolve to 127.0.0.1.)
+#
+# Clean up:
+#     docker compose -f deploy/docker-compose.example.yml down      # keep data
+#     docker compose -f deploy/docker-compose.example.yml down -v   # drop data too
+#
+# -----------------------------------------------------------------------------
+# QUICK VARIANTS (comment/uncomment the matching lines below):
+#
+#   A) Local, subdomains (default)   -> as preconfigured below
+#   B) Local, path mode              -> SITEBIN_VIEW_ACCESS: "path"
+#   C) Enterprise + accounts         -> an -ee image  +  SITEBIN_ACCOUNT_MODE: "accounts"
+#                                       (note: path/both + accounts is refused on purpose)
+#   D) Enterprise + tiers + payment  -> see the enterprise block below
+#   E) Production with real certs    -> drop SITEBIN_HTTP_ONLY, set a DNS provider,
+#                                       publish 80/443, base domain without a port
+#
+# The enterprise features need the -ee image, the twin of the community image
+# below: ghcr.io/ittrail/sitebin.io:1.0.0-ee, or build it yourself with
+#   docker build --build-arg EDITION=enterprise -t sitebin:latest-ee .
+# A community image silently ignores every SITEBIN_ACCOUNT_MODE / tier /
+# billing / license setting below.
+# =============================================================================
+
+services:
+  sitebin:
+    # The community image (pure MIT), a fixed release; `latest` is the head of
+    # main instead. For the enterprise features (accounts, tiers, OAuth, SMTP,
+    # billing, licensing) use its -ee twin:
+    #   image: ghcr.io/ittrail/sitebin.io:1.0.0-ee
+    # To run an image built from a checkout (docker build -t sitebin:latest .):
+    #   image: sitebin:latest                       # or sitebin:latest-ee
+    image: ghcr.io/ittrail/sitebin.io:1.0.0
+
+    container_name: sitebin
+
+    # Local: host port 8080 -> container port 80.
+    # In PRODUCTION publish the real ports instead:
+    #   - "80:80"
+    #   - "443:443"
+    #   - "443:443/udp"     # HTTP/3
+    ports:
+      - "8080:80"
+      # FTP (only with SITEBIN_FTP_ENABLED=true) -- IMPORTANT, or FTP hangs:
+      # the control port AND the whole passive port range must be mapped 1:1
+      # (range 21000-21010:21000-21010, NOT a single port) for passive mode to
+      # work through Docker. SITEBIN_FTP_PUBLIC_HOST below must also point at
+      # the address the CLIENT reaches (127.0.0.1 locally, your server IP or
+      # domain in production -- NOT the internal container IP). Get it wrong
+      # and login succeeds while LIST/transfer hangs.
+      # - "21:21"
+      # - "21000-21010:21000-21010"
+
+    # All durable data (sites, indexes, meta files AND Caddy's certificates)
+    # lives under /data. Back up the volume and you have backed up everything.
+    volumes:
+      - sitebin-data:/data
+      # For tiers from a file (see SITEBIN_TIERS_FILE), mount a tiers.json:
+      # - ./tiers.json:/cfg/tiers.json:ro
+
+    restart: unless-stopped
+
+    # Request logs carry client IPs. Bound what the container keeps: three
+    # files of 50 MB is a few days on a busy instance, well inside the 14
+    # days a privacy notice typically promises. Journald/Loki shippers need
+    # their own retention set the same way.
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
+
+    environment:
+      # =======================================================================
+      # CORE (community) -- applies to both editions
+      # =======================================================================
+
+      # REQUIRED. The main domain. View subdomains, the edit UI, the API and
+      # WebDAV all live here. Locally WITH the port so generated URLs are
+      # correct; in production WITHOUT a port.
+      SITEBIN_BASE_DOMAIN: "sitebin.localtest.me:8080"
+
+      # TLS off entirely -- plain HTTP. For a local test, or when an external
+      # proxy terminates TLS. REMOVE this line in production.
+      SITEBIN_HTTP_ONLY: "true"
+
+      # How is site content served?
+      #   subdomain (default) -> <id>.base          (needs a wildcard certificate)
+      #   path                -> base/v/<id>/       (no wildcard needed)
+      #   both                -> both ways
+      # Security note: path/both share an origin with the dashboard and API; in
+      # combination with accounts the enterprise edition refuses to start.
+      SITEBIN_VIEW_ACCESS: "subdomain"
+
+      # Serve user sites from a SEPARATE registrable domain, as <id>.<view-domain>.
+      # Strongly recommended once strangers can upload: it stops uploaded content
+      # sharing a browser "site" with the dashboard. Needs its own wildcard DNS
+      # record and DNS-challenge access, and cannot be combined with
+      # SITEBIN_VIEW_ACCESS=path|both.
+      # SITEBIN_VIEW_DOMAIN: "example.net"
+      # Its apex and www then answer with a page saying whose content it is and
+      # how to report a site, plus /.well-known/security.txt (also on the base
+      # domain). Point both at this host too.
+      # SITEBIN_ABUSE_CONTACT:    "abuse@example.com"             # public abuse mailbox
+      # SITEBIN_ABUSE_REPORT_URL: "https://sitebin.example.com/report"  # default <base>/report
+      # SITEBIN_HOME_URL:         "https://example.com"           # your main site
+
+      # Untrusted sites (anonymous drops, tiers without "trusted") may load
+      # scripts, styles and fonts only from these hosts (defaults: the common
+      # CDNs), and images only from themselves unless listed here. "none" empties
+      # a list.
+      # SITEBIN_CSP_SCRIPT_HOSTS: "https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://unpkg.com https://cdn.tailwindcss.com https://code.jquery.com"
+      # SITEBIN_CSP_STYLE_HOSTS:  "https://fonts.googleapis.com https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://unpkg.com"
+      # SITEBIN_CSP_FONT_HOSTS:   "https://fonts.gstatic.com https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://unpkg.com"
+      # SITEBIN_CSP_IMG_HOSTS:    ""
+
+      # --- TLS in production (only relevant once SITEBIN_HTTP_ONLY is gone) ---
+      # Wildcard certificate for *.base via DNS challenge. subdomain/both only.
+      # Built-in single-token providers: cloudflare | hetzner | duckdns.
+      # SITEBIN_DNS_PROVIDER: "cloudflare"
+      # SITEBIN_DNS_TOKEN:    "your-dns-api-token"
+      # Email for the ACME / Let's Encrypt account:
+      # SITEBIN_ACME_EMAIL:   "ops@example.com"
+      # For providers needing several credentials (netcup, porkbun): raw lines
+      # for the tls block instead of provider/token:
+      # SITEBIN_TLS_SNIPPET:  "dns netcup { customer_number 1 api_key ... }"
+
+      # --- Limits & operations ---
+      # SITEBIN_DATA_DIR:              "/data"          # data root
+      # SITEBIN_MAX_SITE_BYTES:        "104857600"      # 100 MiB per site
+      # SITEBIN_MAX_FILES:             "1000"           # files per site
+      # SITEBIN_MAX_EXPIRY_DAYS:       "0"              # 0 = no maximum
+      # SITEBIN_WEBDAV_ENABLED:        "true"           # allow WebDAV instance-wide
+
+      # --- FTP (optional, OFF by default) ---
+      # Per-site login: username = edit UUID, password = edit password.
+      # WARNING: plain FTP sends the password in the clear -- use it only on
+      # trusted networks, or with FTPS (certificate below). FTP must also be
+      # enabled per site (edit page / API). Map the ports above (21 + passive)!
+      # SITEBIN_FTP_ENABLED:        "true"
+      # SITEBIN_FTP_ADDR:           ":21"                # control port
+      # SITEBIN_FTP_PASV_PORT_MIN:  "21000"              # passive data ports (range)
+      # SITEBIN_FTP_PASV_PORT_MAX:  "21010"
+      # SITEBIN_FTP_PUBLIC_HOST: "127.0.0.1"   # PASV: the address the CLIENT reaches!
+      #                                        # 127.0.0.1 locally, your server IP/domain in prod.
+      # Optional FTPS (explicit AUTH TLS) -- then credentials are encrypted:
+      # SITEBIN_FTP_TLS_CERT:       "/certs/ftp.crt"
+      # SITEBIN_FTP_TLS_KEY:        "/certs/ftp.key"
+
+      # --- MCP endpoint for AI agents (/mcp) ---
+      # On by default. It authenticates with per-site edit passwords and, in the
+      # enterprise edition, account API tokens. OAuth is opt-in and Sitebin is
+      # only ever a RESOURCE server: with no issuer set, none of it is mounted.
+      # SITEBIN_MCP_ENABLED:        "true"
+      # Authorization server whose access tokens /mcp accepts. NOT inherited
+      # from SITEBIN_OAUTH_OIDC_ISSUER; empty disables OAuth.
+      # SITEBIN_MCP_OAUTH_ISSUER:   "https://auth.saas-stack.example.com/api/v1/sitebin"
+      # This server's OAuth resource identifier -- the value a token's audience
+      # must contain. Defaults to <base>/mcp. IMMUTABLE once published: changing
+      # it invalidates every token already minted for this instance.
+      # SITEBIN_MCP_OAUTH_RESOURCE: "https://sitebin.example.com/mcp"
+
+      # SITEBIN_TRACK_VIEWS:           "true"           # count page views per site
+      # SITEBIN_READONLY:              "false"          # true = no new sites
+      # Foreign origins allowed to use the <sitebin-drop> embed against this
+      # instance (comma-separated, or "*"). Enterprise feature -- the community
+      # edition ignores the variable with a warning.
+      # SITEBIN_EMBED_ORIGINS:         "https://example.com,https://www.example.com"
+      # SITEBIN_RATE_CREATE_PER_HOUR:  "30"             # sites/hour/IP
+      # SITEBIN_RATE_CREATE_BURST:     "10"
+      # SITEBIN_RATE_AUTH_PER_5MIN:    "10"             # password attempts/5min/(IP,target)
+      # SITEBIN_CLEANUP_INTERVAL:      "10m"            # expiry sweep interval
+      # SITEBIN_PUBLIC_ADDR:           ":8080"          # internal backend listener
+      # SITEBIN_INTERNAL_ADDR:         ":9000"          # authz/tls-check/health (never public)
+
+      # =======================================================================
+      # ENTERPRISE (only effective with an -ee image)
+      # Set the -ee image above (ghcr.io/ittrail/sitebin.io:1.0.0-ee).
+      # =======================================================================
+
+      # Access model for creating sites:
+      #   open (default) -> like community, no accounts
+      #   accounts       -> login required; sites belong to the account
+      #   tiers          -> per-plan quotas, optionally paid
+      # SITEBIN_ACCOUNT_MODE: "tiers"
+
+      # Plan for new/free accounts (REQUIRED in tiers mode):
+      # SITEBIN_DEFAULT_TIER: "free"
+      # Plan for anonymous creation (empty = an account is required):
+      # SITEBIN_ANON_TIER: "drop"
+      # May users switch between (free) plans themselves?
+      # SITEBIN_TIER_SELF_SELECT: "false"
+      # In accounts mode, still allow anonymous creation?
+      # SITEBIN_ALLOW_ANON_CREATE: "false"
+      # Emails allowed to reach the instance register at /account/admin. Gated
+      # twice: the account's plan must ALSO carry "admin": true, so neither the
+      # plan source nor the environment can grant it alone. Unset = no console.
+      # SITEBIN_ADMIN_ACCOUNTS: "ops@example.com"
+      # false = SSO only: no email/password form, signup and reset disabled.
+      # Recommended on a SaaS-Stack instance, where a local account has no
+      # subscription in PayGate and never will.
+      # SITEBIN_LOCAL_AUTH: "true"
+
+      # Plan definitions. Either inline as JSON (YAML single quotes outside,
+      # JSON double quotes inside) ...
+      #
+      # A plan is SELLABLE only if it carries a "price". Which fields it needs
+      # depends on the active backend (see SITEBIN_BILLING below):
+      #   paygate         -> "monthly"/"annual"/"currency" AMOUNTS. The stack
+      #                      creates the product; Sitebin never learns which
+      #                      processor is used.
+      #   stripe / paddle -> "stripe"/"paddle" price IDENTIFIERS of products you
+      #                      created in that provider yourself. Startup REFUSES
+      #                      if a priced plan is missing the id the selected
+      #                      backend needs, rather than failing at a customer's
+      #                      click on Upgrade.
+      # A plan may carry both; the active backend reads what it needs. A plan
+      # with no price at all is a free plan, and cannot be bought.
+      #
+      # The ORDER of this array is the order the plans are shown in (on the
+      # dashboard, and on the stack's hosted pricing page); "featured": true
+      # marks the one a pricing page leads with.
+      #
+      # SITEBIN_TIERS: '[
+      #   {"id":"drop","label":"Drop","max_sites":0,"max_site_bytes":26214400,"max_files":200,"webdav":false,"custom_domains":0,"max_expiry_days":1},
+      #   {"id":"free","label":"Free","max_sites":10,"max_site_bytes":104857600,"max_files":500,"webdav":true,"custom_domains":0,"max_expiry_days":7},
+      #   {"id":"pro","label":"Pro","max_sites":100,"max_site_bytes":1073741824,"max_files":5000,"webdav":true,"custom_domains":5,"max_expiry_days":0,
+      #    "trusted":true,"featured":true,
+      #    "price":{"monthly":"6.00","annual":"60.00","currency":"EUR","stripe":"price_...","paddle":"pri_..."}},
+      #   {"id":"studio","label":"Studio","max_sites":500,"max_site_bytes":5368709120,"max_files":10000,"webdav":true,"custom_domains":25,"max_expiry_days":0,
+      #    "trusted":true,
+      #    "price":{"monthly":"19.00","annual":"190.00","currency":"EUR","stripe":"price_...","paddle":"pri_..."}}
+      # ]'
+      #
+      # ... or, more cleanly, from a mounted file (see volumes above):
+      # SITEBIN_TIERS_FILE: "/cfg/tiers.json"
+
+      # --- OAuth (Google / Microsoft OIDC) -- needs a real HTTPS domain ---
+      # Register the redirect URIs with the provider:
+      #   https://<base>/account/auth/google/callback
+      #   https://<base>/account/auth/microsoft/callback
+      # SITEBIN_OAUTH_GOOGLE_CLIENT_ID:     "..."
+      # SITEBIN_OAUTH_GOOGLE_CLIENT_SECRET: "..."
+      # SITEBIN_OAUTH_MICROSOFT_CLIENT_ID:     "..."
+      # SITEBIN_OAUTH_MICROSOFT_CLIENT_SECRET: "..."
+      # SITEBIN_OAUTH_MICROSOFT_TENANT:        "common"
+      # Generic OIDC -- any issuer (Keycloak, Okta, Authentik, or the IT-Trail
+      # SaaS Stack's Auth Gateway). Redirect URI:
+      #   https://<base>/account/auth/oidc/callback
+      # _ISSUER is what every token's `iss` must say.
+      # SITEBIN_OAUTH_OIDC_ISSUER:        "https://auth.example.com/realms/saas-stack"
+      # SITEBIN_OAUTH_OIDC_CLIENT_ID:     "sitebin-app"
+      # SITEBIN_OAUTH_OIDC_CLIENT_SECRET: "..."
+      # SITEBIN_OAUTH_OIDC_LABEL:         "Example SSO"   # login button text
+      #
+      # _DISCOVERY_URL is where the discovery document is FETCHED, when that is
+      # not the issuer's own URL. Leave it unset for a plain OIDC provider.
+      #
+      # On the IT-Trail SaaS Stack, SET IT TO THE AUTH GATEWAY. The gateway
+      # serves the realm's document with `authorization_endpoint` pointed at
+      # itself, which is where the stack's CONSENT GATE lives -- the page that
+      # asks a user to accept the platform's terms and Sitebin's own. Point
+      # Sitebin straight at the identity provider instead and the gate is
+      # skipped silently: sign-in works and nobody is ever asked anything.
+      # The document's `issuer` must still equal _ISSUER, so this cannot be
+      # used to trust another realm by accident.
+      # SITEBIN_OAUTH_OIDC_DISCOVERY_URL: "https://auth-gw.saas-stack.example.com/api/v1/sitebin"
+
+      # --- Which backend may charge customers ---
+      # Exactly ONE is ever active: stripe | paddle | paygate (case-insensitive).
+      # Unset = inferred when exactly one is configured. Configure two and leave
+      # this unset and Sitebin REFUSES TO START -- which processor charges your
+      # customers is not something to infer from the environment.
+      #
+      # Note: the unselected backends are inert AND their webhook routes are not
+      # mounted, so a provider that is still configured to deliver webhooks here
+      # gets a silent 404. Remove the webhook at the provider too.
+      # SITEBIN_BILLING: "paygate"
+
+      # --- SaaS-Stack PayGate as the subscription source (instead of direct) ---
+      # Plans then come from PayGate (stack tier ids = tiers.json ids); only for
+      # accounts signed in through the generic OIDC provider. Requires
+      # SITEBIN_ACCOUNT_MODE=tiers. See https://sitebin.io/docs/saas-stack/.
+      # SITEBIN_PAYGATE_URL:        "https://paygate.saas-stack.example.com"
+      # SITEBIN_PAYGATE_APP_ID:     "sitebin"
+      # SITEBIN_PAYGATE_API_KEY:    "ssk_live_..."
+      # SITEBIN_PAYGATE_CACHE_TTL:  "5m"
+      # "Manage subscription" goes to the stack's hosted plan page, derived
+      # from the issuer and the app id; there is nothing to configure for it.
+
+      # --- Self-registration against the SaaS Stack ---
+      # With all three set, the instance announces itself on every start -- its
+      # identity, its OIDC callback, its plan catalogue and its MCP block -- so
+      # auth, billing and MCP are configured by deploying rather than by hand.
+      # The call is convergent and never blocks startup.
+      # _ADMIN_KEY is the stack's PLATFORM_ADMIN_KEY: a MASTER credential that
+      # can act on every app in the stack. Keep it in a secret store, never in
+      # an image, and do not set it on an instance you do not own.
+      # SITEBIN_STACK_URL:       "https://platform.saas-stack.example.com"
+      # SITEBIN_STACK_APP_ID:    "sitebin"
+      # SITEBIN_STACK_ADMIN_KEY: "..."
+      #
+      # What a Sitebin ENTERPRISE LICENSE issued by this stack is worth, and how
+      # long a lapsed one stays usable. The stack mints licenses, so it has to be
+      # told; a plan absent from "plans" carries no entitlements, which means
+      # UNLIMITED, not zero. Only the vendor of the licensed product sets this.
+      # Registration MERGES: leaving it out keeps whatever the stack already
+      # holds, so declare it or omit it -- never declare it empty.
+      # SITEBIN_STACK_LICENSING: '{"graceMonths":3,"plans":{"team":{"max_custom_domains":25},"business":{"max_custom_domains":100},"platform":{}}}'
+      #
+      # THIS DEPLOYMENT'S OWN CONSENT DOCUMENTS -- its terms of service and,
+      # if it has one, its data processing agreement -- as an ORDERED LIST.
+      # The stack's consent gate collects the platform's document once per
+      # user and then each of these once per app, inside the sign-in; this
+      # list is the whole of Sitebin's side of it: no page, no endpoint, no
+      # callback. It is only ever shown if SITEBIN_OAUTH_OIDC_DISCOVERY_URL
+      # points at the Auth Gateway. "key" is a document's identity for ever;
+      # "version" is opaque and RAISING IT ASKS EVERY USER AGAIN for that
+      # document. Registration MERGES, so leaving this out keeps what the
+      # stack holds.
+      # SITEBIN_STACK_CONSENTS: '[{"key":"terms","version":"2026-09-08","url":"https://example.com/terms/","title":{"en":"Terms of Service"}},{"key":"dpa","version":"2026-09-08","url":"https://example.com/dpa/","title":{"en":"Data Processing Agreement"}}]'
+      #
+      # The secret the stack signs its GDPR orders with (delete user, export
+      # user data); at least 32 characters, required with SITEBIN_STACK_URL.
+      # SITEBIN_STACK_GDPR_SECRET: "..."
+
+      # --- SMTP (email verification & password reset) ---
+      # SITEBIN_SMTP_HOST: "smtp.example.com"
+      # SITEBIN_SMTP_PORT: "587"                 # 587 = STARTTLS; 465 = implicit TLS
+      # SITEBIN_SMTP_USER: "postmaster@example.com"
+      # SITEBIN_SMTP_PASS: "..."
+      # SITEBIN_SMTP_FROM: "Sitebin <no-reply@example.com>"
+      # SITEBIN_SMTP_TLS:  "false"               # true for port 465
+
+      # --- Direct payment (Stripe or Paddle); prices come from the plans ---
+      # Webhook target: https://<base>/account/billing/stripe/webhook
+      #             or  https://<base>/account/billing/paddle/webhook
+      # SITEBIN_STRIPE_SECRET_KEY:     "sk_live_..."
+      # SITEBIN_STRIPE_WEBHOOK_SECRET: "whsec_..."
+      # SITEBIN_PADDLE_API_KEY:        "..."
+      # SITEBIN_PADDLE_WEBHOOK_SECRET: "..."
+      # SITEBIN_PADDLE_SANDBOX:        "false"
+
+      # --- Enterprise license ---
+      # A license NEVER blocks startup. Absent, malformed, unverifiable and
+      # expired keys are all logged and shown in the account UI; serving and
+      # existing sites are never touched. Without a valid license the instance
+      # behaves as licensed for 90 days from first start, then keeps serving and
+      # updating every existing site but creates no new ones.
+      #
+      # The FIRST license arrives by EMAIL when the subscription is bought: the
+      # renewal endpoint authenticates with the license itself, so an instance
+      # holding none has nothing to present and asks for nothing.
+      #
+      # WARNING: this variable wins over anything collected from the stack, and
+      # it wins BEFORE the key is verified. A key with a typo in it therefore
+      # costs you twice -- the instance falls back to the unlicensed trial arm
+      # AND stops collecting renewals. It is logged at ERROR on every start. If
+      # you are on a stack, unsetting this is usually the fix.
+      # SITEBIN_LICENSE_KEY: "<certPayload>.<certSig>.<licPayload>.<licSig>"
+      #
+      # Where a renewed license is collected from. Default:
+      # <SITEBIN_PAYGATE_URL>/api/v1/licenses/renew. The request carries no API
+      # key -- the license is its own credential.
+      # SITEBIN_LICENSE_URL: "https://paygate.saas-stack.example.com/api/v1/licenses/renew"
+      # How often to collect. Default 24h; shorten it to watch a renewal apply
+      # without a restart. Ignored when SITEBIN_LICENSE_KEY is set.
+      # SITEBIN_LICENSE_REFRESH: "24h"
+      #
+      # NOTE: a license can only verify against the trusted ROOT public keys
+      # baked into the binary at build time (--build-arg LICENSE_ROOTS=...).
+      # An -ee image built without them trusts nothing, says so at startup, and
+      # runs its 90-day trial. See https://sitebin.io/docs/enterprise/#own-image
+      # and https://sitebin.io/docs/enterprise/#license-states.
+
+volumes:
+  sitebin-data:
