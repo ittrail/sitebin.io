@@ -156,8 +156,13 @@ func TestGDPRSignatureVerification(t *testing.T) {
 		return r
 	}())
 
-	// Inside the window, both ways, is fine: clocks drift.
-	for _, skew := range []time.Duration{-gdprMaxSkew + time.Second, 0, gdprMaxSkew - time.Second} {
+	// Inside the window, both ways, is fine: clocks drift. Stay a few
+	// seconds inside the edge: the timestamp is whole seconds (rounded
+	// down) and the handler reads its own clock after the cases above have
+	// run, so one second of margin fails whenever the fraction of `now`
+	// plus the time elapsed since then passes a second (seen on an
+	// emulated arm64 build).
+	for _, skew := range []time.Duration{-gdprMaxSkew + 5*time.Second, 0, gdprMaxSkew - 5*time.Second} {
 		w := serve(mux, stackOrder(gdprExportPath, testGDPRSecret, now.Add(skew), body))
 		if w.Code != 200 {
 			t.Errorf("export with a %v skew = %d, want 200 (%s)", skew, w.Code, w.Body)
