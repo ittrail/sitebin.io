@@ -16,9 +16,10 @@ edition) and a GitHub release carrying this section as its notes.
 
 ### Fixed
 
-- A site's sixth download link always evicts its oldest one. Links opened
-  within one clock tick (Windows' clock moves in steps of up to 15.6 ms) could
-  evict a newer link and keep the oldest open.
+- A site's sixth download link, or its upload token past the per-site cap,
+  always evicts its oldest one. Links or tokens opened within one clock tick
+  (Windows' clock moves in steps of up to 15.6 ms) could evict a newer one and
+  keep the oldest open.
 
 ## [1.0.0] - 2026-12-01
 

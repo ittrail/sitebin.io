@@ -50,6 +50,10 @@ type uploadToken struct {
 	issuedAt time.Time
 	lastSeen time.Time
 	inflight int
+	// seq orders tokens by minting, which issuedAt cannot: tokens minted
+	// within one clock tick share it (Windows' clock moves in steps of up to
+	// 15.6 ms).
+	seq uint64
 }
 
 // live reports whether t may start a request at now.
@@ -68,6 +72,7 @@ type uploadTokens struct {
 	perSite int
 	max     int
 	m       map[string]*uploadToken
+	seq     uint64 // the last token's seq
 }
 
 func newUploadTokens(now func() time.Time) *uploadTokens {
@@ -99,14 +104,14 @@ func (u *uploadTokens) issueAs(viewID, editID, account, role, pwHash string) (st
 	u.pruneLocked(now)
 
 	count, oldestKey := 0, ""
-	var oldest time.Time
+	var oldest uint64
 	for k, t := range u.m {
 		if t.viewID != viewID {
 			continue
 		}
 		count++
-		if oldestKey == "" || t.issuedAt.Before(oldest) {
-			oldestKey, oldest = k, t.issuedAt
+		if oldestKey == "" || t.seq < oldest {
+			oldestKey, oldest = k, t.seq
 		}
 	}
 	if count >= u.perSite {
@@ -119,7 +124,8 @@ func (u *uploadTokens) issueAs(viewID, editID, account, role, pwHash string) (st
 	if role != "" {
 		pwHash = "" // an account's token stands on the account, not a password
 	}
-	u.m[hashUploadToken(secret)] = &uploadToken{viewID: viewID, editID: editID, account: account, role: role, pwHash: pwHash, issuedAt: now, lastSeen: now}
+	u.seq++
+	u.m[hashUploadToken(secret)] = &uploadToken{viewID: viewID, editID: editID, account: account, role: role, pwHash: pwHash, issuedAt: now, lastSeen: now, seq: u.seq}
 	return secret, now.Add(uploadTokenMaxAge), nil
 }
 
