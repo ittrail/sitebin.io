@@ -157,7 +157,7 @@ func (s *Store) ByID(id string) (*Account, error) {
 	if id == "" || !ids.ValidID(id) {
 		return nil, ErrNotFound
 	}
-	b, err := os.ReadFile(filepath.Join(s.accountDir(id), "account.json"))
+	b, err := readFile(filepath.Join(s.accountDir(id), "account.json"))
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, ErrNotFound

@@ -20,6 +20,10 @@ edition) and a GitHub release carrying this section as its notes.
   always evicts its oldest one. Links or tokens opened within one clock tick
   (Windows' clock moves in steps of up to 15.6 ms) could evict a newer one and
   keep the oldest open.
+- On Windows, an account or ownership record read while it is being replaced
+  waits for the replace instead of failing with a sharing violation, and the
+  replace waits longer for readers to let go. Under load, a concurrent update
+  could fail and its change was lost. Linux was never affected.
 
 ## [1.0.0] - 2026-12-01
 

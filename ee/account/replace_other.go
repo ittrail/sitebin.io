@@ -9,3 +9,6 @@ import "os"
 func replaceFile(tmp, dst string) error {
 	return os.Rename(tmp, dst)
 }
+
+// readFile is os.ReadFile: POSIX never refuses to open a file being replaced.
+func readFile(path string) ([]byte, error) { return os.ReadFile(path) }

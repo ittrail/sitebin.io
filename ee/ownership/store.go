@@ -152,8 +152,11 @@ func writeJSON(path string, v any) error {
 	return account.WriteFileAtomic(path, append(b, '\n'))
 }
 
+// readJSON reads a record writeJSON may be replacing at this moment (the
+// listings read without the store's lock): account.ReadFile waits out the
+// instant a Windows rename holds the file.
 func readJSON(path string, v any) error {
-	b, err := os.ReadFile(path)
+	b, err := account.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return ErrNotFound

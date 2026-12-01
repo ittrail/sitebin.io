@@ -32,3 +32,10 @@ func WriteFileAtomic(dst string, b []byte) error {
 	}
 	return nil
 }
+
+// ReadFile reads a file that WriteFileAtomic (or an account's persist) may be
+// replacing at the same moment, without the writer's lock. On Windows such a
+// read can meet the rename holding the file and fail with a sharing
+// violation for that instant; readFile waits it out (replace_windows.go).
+// Elsewhere it is os.ReadFile.
+func ReadFile(path string) ([]byte, error) { return readFile(path) }
