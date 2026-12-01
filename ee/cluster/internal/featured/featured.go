@@ -47,6 +47,24 @@ type Root struct {
 // fixed is the mtime of everything whose time carries meaning.
 var fixed = time.Unix(1700000000, 0)
 
+// caddyKeys are the storage keys Build writes below caddy/, in the shapes
+// Caddy gives them: a certificate with its key and meta, a wildcard's key,
+// the ACME account, a challenge token, an OCSP staple, the cleaning note,
+// and the local CA.
+var caddyKeys = []string{
+	"certificates/acme-v02.api.letsencrypt.org-directory/example.test/example.test.crt",
+	"certificates/acme-v02.api.letsencrypt.org-directory/example.test/example.test.key",
+	"certificates/acme-v02.api.letsencrypt.org-directory/example.test/example.test.json",
+	"certificates/acme-v02.api.letsencrypt.org-directory/wildcard_.example.test/wildcard_.example.test.key",
+	"acme/acme-v02.api.letsencrypt.org-directory/users/ops@sitebin.example/ops.json",
+	"acme/acme-v02.api.letsencrypt.org-directory/users/ops@sitebin.example/ops.key",
+	"acme/acme-v02.api.letsencrypt.org-directory/challenge_tokens/example.test.json",
+	"ocsp/example.test-abc123",
+	"last_clean.json",
+	"pki/authorities/local/root.crt",
+	"pki/authorities/local/root.key",
+}
+
 // zoneVerifier trusts every domain and proves the zones it was told to.
 type zoneVerifier struct {
 	store.TrustingVerifier
@@ -149,6 +167,23 @@ func Build(t testing.TB, dir string, o Options) *Root {
 	put(t, plain.Dir(), "analytics/events/2026-11-09.sum.json", []byte("{}\n"), 0o644)
 	put(t, plain.Dir(), "analytics/imported.json", []byte("[]\n"), 0o644)
 	update(plain, func(m *store.Meta) { m.OwnerAccountID = alice.ID })
+	// A release: the account's storage cap through its own writer, a cache
+	// policy with per-path rules, and files published as one atomic upload.
+	must(t, st.SetQuotaAccountBytes(plain, 1<<30))
+	update(plain, func(m *store.Meta) {
+		m.Cache = store.CacheHour
+		m.CacheRules = []store.CacheRule{{Pattern: "*.dmg", Cache: store.CacheImmutable}, {Pattern: "stable/*.yml", Cache: store.CacheRevalidate}}
+	})
+	release, err := st.BeginMerge(plain)
+	must(t, err)
+	must(t, release.SaveFile("stable/app.dmg", bytes.NewReader(noise(6, 4096))))
+	must(t, release.SaveFile("stable/latest.yml", strings.NewReader("version: 1.2.3\n")))
+	must(t, release.Commit())
+	for _, rel := range []string{"stable/app.dmg", "stable/latest.yml"} {
+		must(t, os.Chtimes(filepath.Join(plain.FilesDir(), filepath.FromSlash(rel)), fixed, fixed))
+	}
+	// The staging folder's parent, tmp/, is node-local: Junk adds it.
+	must(t, os.Remove(filepath.Join(dir, "tmp")))
 
 	viewer := site("viewer")
 	put(t, viewer.FilesDir(), "_raw/doc.pdf", noise(2, 4096), 0o644)
@@ -162,9 +197,23 @@ func Build(t testing.TB, dir string, o Options) *Root {
 	trusted := site("trusted")
 	save(trusted, "index.html", []byte("<!doctype html><form></form>"))
 	must(t, st.SetTrusted(trusted, true))
-	_, err = st.AddForm(trusted, store.Form{Name: "contact", Recipient: "owner@example.test"}, 3)
+	contact, err := st.AddForm(trusted, store.Form{Name: "contact", Recipient: "owner@example.test"}, 3)
 	must(t, err)
 	update(trusted, func(m *store.Meta) { m.OwnerAccountID = alice.ID })
+	// A recipient the owner's account already holds: active at once,
+	// confirmed through the account. And the first form's recipient stopped
+	// it, then its owner asked again: pending, the stop kept.
+	_, err = st.AddFormKnown(trusted, store.Form{Name: "known", Recipient: "alice@example.test"}, 3, &store.FormShortcut{Owner: alice.ID, Via: store.FormViaSignIn})
+	must(t, err)
+	_, _, err = st.StopForm(trusted, contact.Key, "owner@example.test")
+	must(t, err)
+	_, err = st.RequestConfirmationKnown(trusted, contact.Key, &store.FormShortcut{Owner: alice.ID, Via: store.FormViaAccount})
+	must(t, err)
+	for _, f := range trusted.Meta.Forms {
+		if (f.Name == "known" && f.ConfirmedVia != store.FormViaSignIn) || (f.Name == "contact" && (f.Status != store.FormPending || f.StoppedAt == nil)) {
+			t.Fatalf("featured: form %q is %+v", f.Name, f)
+		}
+	}
 
 	private := site("private")
 	save(private, "index.html", []byte("<!doctype html><title>private</title>"))
@@ -288,6 +337,17 @@ func Build(t testing.TB, dir string, o Options) *Root {
 	put(t, dir, "license/trial-start", []byte(fixed.Format(time.RFC3339)), 0o600)
 	put(t, dir, "containers/limits.json", []byte("{\"cpus\":0.5}\n"), 0o644)
 
+	// Caddy's storage, as its file system keeps it: every key a unit of its
+	// own (caddy/<key>), at the fixed time and Caddy's modes: 0600 files in
+	// 0700 folders (caddy/ itself is Sitebin's, 0755), which a follower must
+	// make the same. The contents are noise standing in for
+	// certificates and private keys.
+	must(t, os.MkdirAll(filepath.Join(dir, "caddy"), 0o755))
+	for i, key := range caddyKeys {
+		must(t, os.MkdirAll(filepath.Dir(filepath.Join(dir, "caddy", filepath.FromSlash(key))), 0o700))
+		put(t, dir, units.CaddyName(key), noise(byte(10+i), 600), 0o600)
+	}
+
 	if !o.NoCluster {
 		id := ids.New()
 		ca, err := pki.NewCA(id, fixed)
@@ -323,9 +383,10 @@ func (r *Root) Junk(t testing.TB) {
 		"accounts/" + acct[0] + "/account.json.tmp", "accounts/" + acct[0] + "/tags.json.tmp-1",
 		"ownership/offers/o.json.tmp-1", "license/license.key.tmp", "containers/.limits-1", ".backup-last-1.tmp",
 		"cluster/id-1.tmp", "cluster/ca/ca.key.tmp-1",
+		path.Join(path.Dir(units.CaddyName(caddyKeys[0])), units.CaddyTempPrefix+"0123456789abcdef"),
 		// node-local
 		"cluster/node/node.json", "cluster/node/staging/abc/plan.json", units.JournalDir + "/00000001.seg", units.AppliedFile,
-		"cluster/lock", "cluster/inbox/x.json", "caddy/Caddyfile", "caddy/certificates/x", "caddy-home/x",
+		"cluster/lock", "cluster/inbox/x.json", "caddy/Caddyfile", "caddy/locks/x.lock", "caddy-home/x",
 		"gitstate/empty.gitconfig", "tmp/x", "tmp/replace-" + plain.ViewID + "-1/f",
 		// a stray no rule names
 		"lost+found/x",

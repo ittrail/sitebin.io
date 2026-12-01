@@ -287,6 +287,9 @@ func TestJoinRacesWriterUpdates(t *testing.T) {
 	self := w.node.Self().NodeID
 	var wg sync.WaitGroup
 	wg.Add(1)
+	// A failed join must not leave the writes running into the cleanup:
+	// they would meet a folder being removed and report that instead.
+	defer wg.Wait()
 	go func() {
 		defer wg.Done()
 		for i := 0; i < 20; i++ {

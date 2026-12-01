@@ -28,10 +28,19 @@ func (a *API) authz(w http.ResponseWriter, r *http.Request) {
 	addr, mount, reqPath := host, "", "/"
 	if viewID := r.Header.Get("X-Sitebin-View"); viewID != "" {
 		// /v/<id> path view — Caddy passes the id explicitly. It is the base
-		// domain's, and so the writer's: a follower serves none, open or
-		// protected.
+		// domain's, and so the writer's: a follower looks
+		// nothing up and counts nothing. Once forwarding is live it names
+		// its forward listener, and the writer's own authz decides the
+		// request there; until then (no router, or this node's Caddy may not
+		// run the cluster Caddyfile, which alone proxies on the upstream) it
+		// refuses it.
 		if a.follower() {
-			a.unavailable(w)
+			if !a.forwardingLive() {
+				a.unavailable(w)
+				return
+			}
+			w.Header().Set(upstreamHeader, ForwardBackend)
+			w.WriteHeader(200)
 			return
 		}
 		pathMode = true
@@ -132,9 +141,24 @@ func (a *API) admit(w http.ResponseWriter, r *http.Request, site *store.Site, pa
 			a.msgPage(w, 404, "Not available here", "This app is served on its own address, not under a path.")
 			return
 		}
-		// A follower runs no container and names no upstream.
+		// A follower runs no container. The request passed this gate as it
+		// would the writer's (lock, expiry, address, password); once
+		// forwarding is live, its forward listener hands it to the writer,
+		// whose own authz picks the app, and until then it is refused with
+		// no upstream. The folder still decides the
+		// security headers here, and the mount rides along as for an app.
+		// No view is counted: the writer counts the request it answers.
 		if a.follower() {
-			a.unavailable(w)
+			if !a.forwardingLive() {
+				a.unavailable(w)
+				return
+			}
+			w.Header().Set(upstreamHeader, ForwardBackend)
+			w.Header().Set(siteHeader, site.ViewID)
+			if mount != "" {
+				w.Header().Set(mountHeader, mount)
+			}
+			w.WriteHeader(200)
 			return
 		}
 		// The address names a port — a generated address its own, a custom
@@ -220,7 +244,7 @@ func composeRequested(rawURI, prefix string) bool {
 
 // tlsCheck is Caddy's on-demand TLS ask endpoint: 200 only for domains that
 // exist in the domain index. Mandatory — it prevents certificate-issuance
-// DoS via arbitrary domains pointed at this host. A cluster node out of
+// DoS via arbitrary domains pointed at this host. A cluster follower out of
 // rotation is refused before it (gateInternal).
 func (a *API) tlsCheck(w http.ResponseWriter, r *http.Request) {
 	domain := r.URL.Query().Get("domain")
@@ -242,6 +266,11 @@ func (a *API) tlsCheck(w http.ResponseWriter, r *http.Request) {
 // visible from outside the process: an instance where OAuth is on answers
 // every call that needs an account with a 401, which from outside looks much
 // like a broken endpoint. This is the cheapest place to make that answerable.
+//
+// On a cluster node it adds the node's role and whether it is in rotation,
+// asked of the node in memory. It answers 200 either way: the healthcheck
+// is a liveness probe, and a restart would not bring a node back into
+// rotation. A single instance has no "cluster" key.
 func (a *API) health(w http.ResponseWriter, r *http.Request) {
 	payload := map[string]any{
 		"status":  "ok",
@@ -255,18 +284,28 @@ func (a *API) health(w http.ResponseWriter, r *http.Request) {
 			payload["mcp_resource"] = a.mcpResource()
 		}
 	}
+	if n := a.cluster; n != nil {
+		h := clusterHealth{Role: "writer", InRotation: n.InRotation()}
+		if n.Follower() {
+			h.Role = "follower"
+		}
+		payload["cluster"] = h
+	}
 	writeJSON(w, 200, payload)
+}
+
+// clusterHealth is the "cluster" part of a node's healthcheck answer.
+type clusterHealth struct {
+	Role       string `json:"role"` // "writer" or "follower"
+	InRotation bool   `json:"in_rotation"`
 }
 
 // countView records a page view when tracking is on and the request looks like
 // a browser navigation (Accept: text/html), so asset fetches aren't counted.
-// A cluster follower counts nothing.
+// On a cluster follower the view goes to the writer (addView).
 func (a *API) countView(r *http.Request, site *store.Site) {
-	if a.follower() {
-		return
-	}
 	if a.cfg.TrackViews && strings.Contains(r.Header.Get("Accept"), "text/html") {
-		a.st.RecordView(site)
+		a.addView(site)
 	}
 }
 

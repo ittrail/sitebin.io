@@ -143,6 +143,7 @@ var followerWrites = map[string]func(s *Store, site *Site) error{
 // follower they do nothing.
 var followerSilent = map[string]func(s *Store, site *Site){
 	"RecordView":         func(s *Store, site *Site) { s.RecordView(site) },
+	"RecordViews":        func(s *Store, site *Site) { s.RecordViews(site, 3) },
 	"RecordCSPViolation": func(s *Store, site *Site) { s.RecordCSPViolation(site, 1, []string{"x"}, 1) },
 	"RemoveSPAMarker":    func(s *Store, site *Site) { s.RemoveSPAMarker(site) },
 	"ReconcileZones":     func(s *Store, site *Site) { s.ReconcileZones(context.Background(), time.Now().AddDate(1, 0, 0)) },

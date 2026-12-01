@@ -21,9 +21,13 @@ import (
 // come from walks that began at or past H. A unit the journal already
 // named at or below H is expected, not a difference: it joins the run.
 // A unit either side could not list is unknown: never "on one
-// side only", never queued, and the reconciliation is then not clean. Any
-// error of the writer's digests or this node's walk ends it with nothing
-// queued.
+// side only", never queued, and the reconciliation is then not clean. The
+// one exception is a site's own unit the writer could not list: it is
+// queued all the same, so that its apply meets the writer's WALK_FAILED, a
+// persistent cause, and the unit enters the failing state, in which this node does not serve the site. That apply
+// deletes nothing (a failed manifest changes nothing), and settles the run
+// as unknown. Any error of the writer's digests or this node's walk ends it
+// with nothing queued.
 //
 // Runs: one at the start (from the first accepted answer's head,
 // keeping the cursor), one for every reset (410, boot or epoch change: the
@@ -183,8 +187,16 @@ func (f *Follower) reconcileOnce(ctx context.Context, h journal.Position, gen ui
 	for n := range res.Units {
 		names[n] = true
 	}
-	var differ []units.Unit
+	var differ, unreadable []units.Unit
 	unknown := len(wfailed) > 0 || len(lfailed) > 0
+	for n := range wfailed {
+		// A site's own unit the writer could not list is queued, so
+		// its apply puts it in the failing state; every other unit either
+		// side could not list is left as it is.
+		if u, err := units.Parse(n); err == nil && u.Kind == units.Site {
+			unreadable = append(unreadable, u)
+		}
+	}
 	for n := range names {
 		if wfailed[n] || lfailed[n] {
 			continue
@@ -206,6 +218,7 @@ func (f *Follower) reconcileOnce(ctx context.Context, h journal.Position, gen ui
 		f.logEvery("wfailed:"+n, time.Hour, levelWarn, "repl: the writer could not list a unit; it is left as it is here", "unit", printable(n))
 	}
 	sort.Slice(differ, func(a, b int) bool { return differ[a].Name < differ[b].Name })
+	sort.Slice(unreadable, func(a, b int) bool { return unreadable[a].Name < unreadable[b].Name })
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -229,6 +242,13 @@ func (f *Follower) reconcileOnce(ctx context.Context, h journal.Position, gen ui
 		if !named[u.Name] {
 			run.unexpected++
 		}
+	}
+	// A site the writer could not list joins the run, unknown rather
+	// than a difference: its apply settles it, and the run is unknown
+	// already.
+	for _, u := range unreadable {
+		f.enqueueLocked(u, seq, now)
+		run.units[u.Name] = f.pending[u.Name].ver
 	}
 	// What the journal named up to H counts too: once the run is done,
 	// Applied is at least H. One that keeps failing is unknown at

@@ -4,7 +4,9 @@ package cluster
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -15,6 +17,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ittrail/sitebin.io/ee/cluster/certstore"
+	"github.com/ittrail/sitebin.io/ee/cluster/forward"
 	"github.com/ittrail/sitebin.io/ee/cluster/journal"
 	"github.com/ittrail/sitebin.io/ee/cluster/pki"
 	"github.com/ittrail/sitebin.io/ee/cluster/repl"
@@ -45,20 +49,38 @@ type Options struct {
 	// (default 30 s). A route may extend it through ResponseController.
 	ReadTimeout time.Duration
 	// StaleAfter: a follower with no answer from the writer for longer
-	// leaves the rotation (default DefaultStaleAfter, 1 h).
+	// leaves the rotation (default DefaultStaleAfter, 1 h). Boot sets it
+	// from SITEBIN_CLUSTER_STALE_AFTER when that is set.
 	StaleAfter time.Duration
 	Now        func() time.Time
 	Logger     *slog.Logger // default slog.Default()
 	// OnListen is for tests only: called once the cluster listener is
 	// bound, before it serves.
 	OnListen func(addr net.Addr)
+	// OnHealthListen is for tests only: called once the health listener
+	// (Config.HealthListen) is bound, before it serves.
+	OnHealthListen func(addr net.Addr)
 
 	// For this package's tests only: they adjust the replication options
 	// prepareReplication builds (a writer's stream cap and chunk hook, a
 	// follower's reconciliation period and commit hook).
 	tuneWriter   func(*repl.WriterOptions)
 	tuneFollower func(*repl.FollowerOptions)
+	// caddyDial, for this package's tests only, is the intake's dial to this
+	// node's own Caddy instead of the loopback intake port.
+	caddyDial func(ctx context.Context) (net.Conn, error)
+	// healthReturn, for this package's tests only, runs as the health loop
+	// returns: a test holds the loop there to see that Done waits for it.
+	healthReturn func()
 }
+
+// maxHeaderBytes is the cluster listener's header limit: a forward carries
+// the visitor's headers, which Caddy takes up to 1 MiB.
+const maxHeaderBytes = 1 << 20
+
+// listenerIdleTimeout is how long the cluster listener keeps an idle
+// connection open.
+const listenerIdleTimeout = 2 * time.Minute
 
 // Role is what a node does in its cluster.
 type Role int
@@ -124,6 +146,32 @@ type Node struct {
 	// replStarted: startReplication ran, so the core has (or is about to
 	// have) read .secret; a replaced one then ends the node.
 	replStarted atomic.Bool
+	// secretAtStart is a follower's .secret as startReplication read it,
+	// before replStarted: what the core loads (loadedSecret).
+	secretAtStart atomic.Pointer[[]byte]
+
+	// The serving side, set by prepareServing before Start: the forward
+	// client and the Forwarder over it, and the intake, which answers only
+	// once forwardAttached (AttachForward). peerToken is made at Open, per
+	// process; it is never logged or written to disk.
+	peerToken       string
+	fwdCli          *Client
+	forwarder       *forward.Forwarder
+	intake          *forward.Intake
+	forwardAttached atomic.Bool
+	// hits is the host the writer's hits and salt routes hand to, nil until
+	// AttachHits (hits.go).
+	hits atomic.Pointer[hitsHost]
+	// certs is the writer's side of Caddy's storage, set by prepareServing
+	// on the writer; nil on a follower, which relays (serving.go).
+	certs *certstore.Writer
+	// storage is what StorageHandler hands each request to: the writer's
+	// local protocol or a follower's relay, set at the end of
+	// prepareServing; nil before (serving.go).
+	storage atomic.Pointer[storageSide]
+	// edgeReady: serve() said this node's Caddy listens (EdgeReady). The
+	// health listener answers 503 on both paths until then (health.go).
+	edgeReady atomic.Bool
 
 	// runCtx is Start's context (under mu); spawn runs tasks on it, counted
 	// in bg, and Done waits for them. bgClosed (under mu) refuses new ones
@@ -209,12 +257,17 @@ func Open(dataDir string, cfg Config, o Options) (*Node, error) {
 	if !follower && !haveID {
 		return nil, fmt.Errorf("cluster: %s is missing; restore it from a backup", IDFile)
 	}
+	tok := make([]byte, 32)
+	if _, err := rand.Read(tok); err != nil {
+		return nil, err
+	}
 	store.self = &selfRef{id: id.NodeID, fingerprint: pki.Fingerprint(id.Cert)}
 	n := &Node{dir: dataDir, cfg: cfg, o: o, id: id, ca: ca, store: store, mux: http.NewServeMux(),
-		done: make(chan struct{}), polled: make(chan struct{}), follower: follower, ended: make(chan error, 1)}
+		done: make(chan struct{}), polled: make(chan struct{}), follower: follower, ended: make(chan error, 1),
+		peerToken: hex.EncodeToString(tok)}
 	n.setCur(st)
 	store.onStored = n.setCur
-	n.cli = n.newClient()
+	n.cli = n.newClient(clientOptions{})
 	n.mux.Handle("POST "+PollPath, http.HandlerFunc(n.handlePoll))
 	n.mux.Handle("POST "+LeavePath, http.HandlerFunc(n.handleLeave))
 	return n, nil
@@ -267,8 +320,8 @@ func (n *Node) Serve(ctx context.Context, ln net.Listener) error {
 		// good: net/http reads up to 256 KiB of the body of a request a
 		// handler refused. A route may lift it (ResponseController).
 		ReadTimeout:    n.o.ReadTimeout,
-		IdleTimeout:    2 * time.Minute,
-		MaxHeaderBytes: 64 << 10,
+		IdleTimeout:    listenerIdleTimeout,
+		MaxHeaderBytes: maxHeaderBytes,
 		// HTTP/1.1 only: an empty map switches HTTP/2 off.
 		TLSNextProto: map[string]func(*http.Server, *tls.Conn, http.Handler){},
 		ErrorLog:     slog.NewLogLogger(n.o.Logger.Handler(), slog.LevelWarn),
@@ -383,7 +436,8 @@ func (n *Node) recordSelf() {
 // Start records the writer's own version and address, then listens on
 // cfg.Listen and polls the other members, in the background; it never blocks
 // and is called once. A port that cannot be bound is logged and retried every
-// PollEvery until ctx ends.
+// PollEvery until ctx ends. With cfg.HealthListen set it also runs the health
+// listener (health.go), which ends with ctx and which Done waits for.
 func (n *Node) Start(ctx context.Context) {
 	n.start(ctx, func() (net.Listener, error) { return net.Listen("tcp", n.cfg.Listen) })
 }
@@ -399,6 +453,10 @@ func (n *Node) start(ctx context.Context, bind func() (net.Listener, error)) {
 	wg.Add(2)
 	go func() { defer wg.Done(); n.listenLoop(ctx, bind) }()
 	go func() { defer wg.Done(); n.pollLoop(ctx) }()
+	if n.cfg.HealthListen != "" {
+		wg.Add(1)
+		go func() { defer wg.Done(); n.healthLoop(ctx) }()
+	}
 	go func() {
 		wg.Wait()
 		cancel()

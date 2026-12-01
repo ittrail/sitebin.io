@@ -22,6 +22,9 @@ var (
 	_ ext.ClusterProvider = (*provider)(nil)
 	_ ext.CLIWriteGate    = (*provider)(nil)
 	_ ext.ClusterNode     = (*cluster.Node)(nil)
+	_ ext.ClusterRouter   = (*cluster.Node)(nil)
+	_ ext.ClusterHits     = (*cluster.Node)(nil)
+	_ ext.ClusterStorage  = (*cluster.Node)(nil)
 )
 
 // containerMarkEvery is how often the writer marks every container site's
@@ -158,6 +161,28 @@ func (p *provider) wireClusterWriter(h ext.Host) error {
 		return ids, nil
 	})
 	return nil
+}
+
+// wireClusterServing attaches the node's intake, on either role: the
+// writer's then hands forwards to its own Caddy on the loopback intake port,
+// and a follower's refuses them as NOT_WRITER. On the writer it also hands
+// the hits and salt routes the host's side of followers' statistics
+// (ext.HitsHost); a host without it is logged once, and the routes answer
+// followers NOT_READY, which costs statistics only. Nothing on a single
+// instance.
+func (p *provider) wireClusterServing(h ext.Host) {
+	if p.cluster == nil {
+		return
+	}
+	p.cluster.AttachForward()
+	if !p.clusterWriter() {
+		return
+	}
+	if hh, ok := h.(ext.HitsHost); ok {
+		p.cluster.AttachHits(hh)
+		return
+	}
+	slog.Error("cluster: the host offers no statistics side (ext.HitsHost); the hits and salt routes answer followers NOT_READY, and they retry")
 }
 
 // demote runs when this writer finds itself a follower, before the node

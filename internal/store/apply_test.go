@@ -35,12 +35,13 @@ var (
 	applySteps   = []string{"plan", "strict", "files", "deletions", "final"}
 )
 
-// applyOptions are a follower's: the node-local entries denied, staging
+// applyOptions are a follower's: the node-local entries denied (a copy of
+// ee/cluster/units.NodeLocal(), which internal/ cannot import), staging
 // below cluster/node.
 func applyOptions() ApplierOptions {
 	return ApplierOptions{StagingRel: applyStaging, Deny: []string{
 		"cluster/cluster.json", "cluster/node", "cluster/lock", "cluster/left", "cluster/inbox",
-		"caddy", "caddy-home", "gitstate", "tmp",
+		"caddy/Caddyfile", "caddy/locks", "caddy-home", "gitstate", "tmp",
 	}}
 }
 

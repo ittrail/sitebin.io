@@ -19,8 +19,12 @@ import (
 //  2. A joining node (no cluster.json, JOIN set) joins first; its error
 //     carries the writer's code and message, never the token.
 //  3. A member opens (its cluster id checked against its identity) and
-//     prepares its replication: every route is registered before Start.
-//  4. It starts its listener and poll loop.
+//     prepares its replication and its serving (the forward route): every
+//     route is registered before Start.
+//  4. It starts its listener and poll loop, and the health listener when
+//     SITEBIN_CLUSTER_HEALTH_LISTEN names an address. A set
+//     SITEBIN_CLUSTER_STALE_AFTER replaces Options.StaleAfter; one above
+//     the default is logged once, as a warning.
 //  5. A follower without the instance secret, the CA key or the cluster id
 //     syncs them from the writer first, asking every second; a signal
 //     meanwhile returns nil, nil once the node is done.
@@ -60,6 +64,15 @@ func Boot(ctx context.Context, dataDir string, getenv func(string) string, o Opt
 	if log == nil {
 		log = slog.Default()
 	}
+	// The operator's limit wins over the caller's. One above the default is
+	// allowed, and said once, with what it costs.
+	if cfg.StaleAfter > 0 {
+		o.StaleAfter = cfg.StaleAfter
+		if d := shortDuration(cfg.StaleAfter); cfg.StaleAfter > DefaultStaleAfter {
+			log.Warn("SITEBIN_CLUSTER_STALE_AFTER is " + d + ", above the default of " + shortDuration(DefaultStaleAfter) +
+				": a follower cut off from the writer keeps serving locked, deleted or expired sites for up to " + d)
+		}
+	}
 	if !member {
 		_, err := Join(ctx, dataDir, cfg, o.Version)
 		cfg.JoinToken = "" // the node must not keep the token in memory
@@ -80,6 +93,10 @@ func Boot(ctx context.Context, dataDir string, getenv func(string) string, o Opt
 	if err := n.prepareReplication(); err != nil {
 		n.closeReplication()
 		return nil, fmt.Errorf("cluster replication: %w", err)
+	}
+	if err := n.prepareServing(); err != nil {
+		n.closeReplication()
+		return nil, fmt.Errorf("cluster serving: %w", err)
 	}
 	n.Start(ctx)
 	if n.Follower() && !n.holdsBootstrap() {

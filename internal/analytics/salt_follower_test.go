@@ -60,6 +60,49 @@ func TestSaltsReadOnly(t *testing.T) {
 	}
 }
 
+// Lookup only reads: a missing, short or badly named salt is not found and
+// nothing is made, on a store that is NOT read-only; a 32-byte file is
+// found, and so is a salt For made.
+func TestSaltsLookupNeverMakes(t *testing.T) {
+	dir := t.TempDir()
+	s := NewSalts(dir) // writable: For would make one
+	for _, d := range []string{"2026-11-10", "../x", "2026-1-1", ""} {
+		if b, ok := s.Lookup(d); ok || b != nil {
+			t.Errorf("Lookup(%q) = %v %v on an empty node", d, b, ok)
+		}
+	}
+	if fileExists(filepath.Join(dir, "analytics")) {
+		t.Fatal("Lookup created analytics/")
+	}
+	if err := os.MkdirAll(filepath.Dir(saltPath(dir, "2026-11-11")), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(saltPath(dir, "2026-11-11"), []byte("short"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s.Lookup("2026-11-11"); ok {
+		t.Error("a 5-byte salt file was found")
+	}
+	plantSalt(t, dir, "2026-11-10")
+	if b, ok := s.Lookup("2026-11-10"); !ok || !bytes.Equal(b, bytes.Repeat([]byte{1}, 32)) {
+		t.Errorf("a planted salt: %v %v", b, ok)
+	}
+	made, err := s.For("2026-11-12")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, ok := s.Lookup("2026-11-12"); !ok || !bytes.Equal(b, made) {
+		t.Errorf("the salt For made: %v %v", b, ok)
+	}
+	entries, err := os.ReadDir(filepath.Dir(saltPath(dir, "x")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 3 { // the short file, the planted salt, For's
+		t.Errorf("%d entries in the salts folder, want 3", len(entries))
+	}
+}
+
 func TestSaltExpired(t *testing.T) {
 	cases := []struct {
 		date string

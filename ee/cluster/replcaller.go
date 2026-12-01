@@ -39,9 +39,19 @@ func (c writerCaller) DoWriter(req *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	if resp.Header.Get(ProtocolHeader) != strconv.Itoa(Protocol) {
-		resp.Body.Close()
-		return nil, errOtherProtocol
+	if err := requireProtocol(resp); err != nil {
+		return nil, err
 	}
 	return resp, nil
+}
+
+// requireProtocol is what both callers to the writer, the replicator's and
+// the forward's, require of an answer: this node's cluster protocol. Any
+// other answer is closed and refused (errOtherProtocol).
+func requireProtocol(resp *http.Response) error {
+	if resp.Header.Get(ProtocolHeader) != strconv.Itoa(Protocol) {
+		resp.Body.Close()
+		return errOtherProtocol
+	}
+	return nil
 }

@@ -426,6 +426,51 @@ func (r *frig) sync() {
 	r.requireEqual()
 }
 
+// settleWait bounds settle, as long as mustReconcile gives a run.
+const settleWait = 60 * time.Second
+
+// settle waits, bounded, until f has nothing pending, and returns where it
+// then stands. ReconcileNow returns once every unit its run queued is
+// applied, but a container site's files may still follow: a record of a
+// container site this node already holds settles the run at the site's meta
+// phase and leaves its files pending. featured.Build's own record of it is
+// one, when a loaded host flushes it to the journal only after the run
+// before had read the journal.
+// Without Run nothing else applies them, so settle drives the pending units
+// inline, as ReconcileNow does, beside Run's workers when they run.
+//
+// Called right after ReconcileNow on a follower whose Run is not running,
+// it first requires that a container site's files are all that is left:
+// anything else pending is a run that returned before it applied what it
+// queued.
+func (r *frig) settle(f *Follower, what string) Progress {
+	r.t.Helper()
+	p := f.Progress()
+	if !f.running.Load() {
+		for _, u := range p.Pending {
+			if !u.ContainerFiles {
+				r.t.Fatalf("%s: %s is pending right after ReconcileNow, which leaves at most a container site's files: %+v", what, u.Unit, p)
+			}
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), settleWait)
+	defer cancel()
+	for len(p.Pending) > 0 {
+		if ctx.Err() != nil {
+			r.t.Fatalf("%s: still pending after %v: %+v\nlogs:\n%s", what, settleWait, p, r.flogs.String())
+		}
+		worked := false
+		for _, u := range p.Pending {
+			worked = f.attempt(ctx, u.Unit) || worked
+		}
+		if !worked {
+			time.Sleep(20 * time.Millisecond)
+		}
+		p = f.Progress()
+	}
+	return p
+}
+
 // runSynced starts Run and waits for the first reconciliation.
 func (r *frig) runSynced() (stop func()) {
 	r.t.Helper()
@@ -499,7 +544,7 @@ func TestFollowerCatchesUpFromEmpty(t *testing.T) {
 	}
 	// A second one finds nothing left to apply.
 	r.mustReconcile(r.f)
-	if p := r.f.Progress(); !p.Reconciled || !p.ReconcileClean || len(p.Pending) != 0 {
+	if p := r.settle(r.f, "the second reconciliation"); !p.Reconciled || !p.ReconcileClean || len(p.Pending) != 0 {
 		t.Fatalf("after the second reconciliation: %+v", p)
 	}
 	if strings.Contains(r.flogs.String(), "level=ERROR") {
@@ -631,10 +676,29 @@ func TestReconcileAppliesWhatTheJournalNamed(t *testing.T) {
 	r.j.Mark(store.UnitReports, true) // a record, and no difference
 	head := r.flushHead()
 	r.mustReconcile(r.f)
-	p := r.f.Progress()
+	p := r.settle(r.f, "the record applied")
 	if len(p.Pending) != 0 || p.Applied.Seq < head || !p.ReconcileClean {
 		t.Fatalf("head %d: %+v", head, p)
 	}
+}
+
+// ReconcileNow may return before a container site's files are applied: a
+// record of a container site this node already holds settles the run at the
+// site's meta phase (featured.Build's own record, flushed late under an image
+// build's load, once failed TestBackslashNameReplicates that way). Only those
+// files are left, and they follow: settle, which every test that wants
+// nothing pending after a run waits with, applies them.
+func TestContainerFilesFollowReconcileNow(t *testing.T) {
+	t.Parallel()
+	r := newFrig(t, frigOpts{})
+	r.sync()
+	r.j.Mark(store.SiteUnit(r.site("container").ViewID), true)
+	r.flushHead()
+	r.sync()
+	if p := r.settle(r.f, "the container site's files"); !p.Reconciled || !p.ReconcileClean || len(p.Pending) != 0 {
+		t.Fatalf("progress: %+v", p)
+	}
+	r.requireEqual()
 }
 
 func TestReconcileRepairsMissedChanges(t *testing.T) {
@@ -1081,19 +1145,70 @@ func TestFollowerHandEditIsReplaced(t *testing.T) {
 
 // --- never looser ------------------------------------------------------------------
 
+// A lock set while a site's apply is in flight reaches the follower by the
+// fast lane's tighten, before that apply commits, and the apply's commit
+// then keeps it. The apply is held in flight, its file's stream stopped
+// after the first chunk, until the tightened meta is on the follower's
+// disk: the tighten must land while the apply cannot have committed,
+// however loaded the host is.
+//
+// The test looks at the follower's tree only from its commit hook, between
+// two steps of a commit of the site: a read of meta.json polled from
+// outside could meet a step's rename of it, which Windows refuses (the
+// commit then fails and is tried again later, which is not the race under
+// test).
 func TestTightenBeatsInFlightApply(t *testing.T) {
 	r := newFrig(t, frigOpts{reconcile: 24 * time.Hour})
 	r.runSynced()
 	spa := r.site("spa")
+	unit := store.SiteUnit(spa.ViewID)
 	big := "sites/" + spa.ViewID + "/files/big.bin"
-	started := make(chan struct{})
-	var once sync.Once
+	started, release := make(chan struct{}), make(chan struct{})
+	var once, released sync.Once
+	letGo := func() { released.Do(func() { close(release) }) }
+	defer letGo()
 	r.setChunk(func(unit, path string, sent int64) {
 		if path == big {
 			once.Do(func() { close(started) })
-			time.Sleep(100 * time.Millisecond) // 64 chunks: the stream takes over 6 s
+			<-release
 		}
 	})
+	// What the commits of the site leave on disk, after each step: whether
+	// the lock was there (landed), whether the slow file was (committed),
+	// and every step that found the site unlocked once the lock had landed.
+	var mu sync.Mutex
+	var landed, committed bool
+	var steps int
+	var loose []string
+	r.setBetween(func(u, step string) error {
+		if u != unit {
+			return nil
+		}
+		m, ok := r.fmeta(spa.ViewID)
+		locked := ok && m.Locked != nil
+		file := fexists(r.fabs(big))
+		mu.Lock()
+		defer mu.Unlock()
+		if landed {
+			steps++
+			if !locked {
+				loose = append(loose, fmt.Sprintf("%s (meta read %v)", step, ok))
+			}
+		}
+		landed = landed || locked
+		committed = committed || file
+		if file && !landed {
+			loose = append(loose, step+": the slow file before the lock")
+		}
+		return nil
+	})
+	seen := func(what *bool) func() bool {
+		return func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return *what
+		}
+	}
 	mustDo(t, r.root.Store.SaveFile(spa, "big.bin", bytes.NewReader(randBytes(7, 4<<20))))
 	select {
 	case <-started:
@@ -1103,20 +1218,20 @@ func TestTightenBeatsInFlightApply(t *testing.T) {
 	_, err := r.root.Store.SetLock(spa, &store.SiteLock{At: time.Now().UTC(), By: store.LockByAdmin, Reason: "while in flight"})
 	mustDo(t, err)
 	r.flushHead()
-	lockedAt := time.Now()
-	waitUntil(t, time.Second, "the lock on the follower", func() bool {
-		m, ok := r.fmeta(spa.ViewID)
-		return ok && m.Locked != nil
-	})
-	if fexists(r.fabs(big)) {
-		t.Fatalf("the slow file landed before the check (%v after the lock)", time.Since(lockedAt))
+	waitUntil(t, 20*time.Second, "the tightened meta on the follower's disk while the apply is held in flight", seen(&landed))
+	if seen(&committed)() {
+		t.Fatal("the held apply committed its file before the lock landed")
 	}
-	waitUntil(t, 30*time.Second, "the slow commit", func() bool { return fexists(r.fabs(big)) })
-	if m, ok := r.fmeta(spa.ViewID); !ok || m.Locked == nil {
-		t.Fatal("the slow commit unlocked the site")
-	}
+	letGo()
+	waitUntil(t, 30*time.Second, "the slow commit", seen(&committed))
 	r.setChunk(nil)
 	r.waitApplied("the lock")
+	r.setBetween(nil)
+	mu.Lock()
+	defer mu.Unlock()
+	if steps == 0 || len(loose) > 0 {
+		t.Fatalf("the slow commit loosened the site: %d steps checked after the lock landed; %q", steps, loose)
+	}
 	if m, ok := r.fmeta(spa.ViewID); !ok || m.Locked == nil {
 		t.Fatal("the follower ended unlocked")
 	}
@@ -1383,40 +1498,77 @@ func TestRefusesForeignClusterIDAndCA(t *testing.T) {
 	})
 }
 
+// A container site's meta reaches the follower by the fast lane's meta
+// phase, without waiting for its data files: the data's stream is held
+// after its first chunk, and the domain added meanwhile must land in the
+// follower's meta while the data is still held (and not yet on the
+// follower). The follower's tree is read only from the commit hook, between
+// two steps of a commit of the site, never polled from outside: on Windows
+// a read of meta.json can meet a step's rename of it, which then fails.
 func TestContainerMetaDoesNotWaitForData(t *testing.T) {
 	r := newFrig(t, frigOpts{reconcile: 24 * time.Hour})
 	r.runSynced()
 	c := r.site("container")
+	unit := store.SiteUnit(c.ViewID)
 	data := "sites/" + c.ViewID + "/files/db/ibdata1"
-	started := make(chan struct{})
-	var once sync.Once
+	const d = "app.example.test"
+	newData := randBytes(9, 4<<20)
+	want := sha256.Sum256(newData)
+	started, release := make(chan struct{}), make(chan struct{})
+	var once, released sync.Once
+	letGo := func() { released.Do(func() { close(release) }) }
+	defer letGo()
 	r.setChunk(func(unit, path string, sent int64) {
 		if path == data {
 			once.Do(func() { close(started) })
-			time.Sleep(100 * time.Millisecond) // 64 chunks: the stream takes over 6 s
+			<-release
 		}
 	})
-	newData := randBytes(9, 4<<20)
+	// What the commits of the site leave on disk, after each step: the
+	// domain in the meta, and the new data in place, with the order they
+	// came in.
+	var mu sync.Mutex
+	var metaLanded, dataLanded, dataFirst bool
+	r.setBetween(func(u, step string) error {
+		if u != unit {
+			return nil
+		}
+		m, ok := r.fmeta(c.ViewID)
+		domain := ok && slices.Contains(m.CustomDomains, d)
+		b, err := os.ReadFile(r.fabs(data))
+		done := err == nil && sha256.Sum256(b) == want
+		mu.Lock()
+		defer mu.Unlock()
+		dataFirst = dataFirst || done && !metaLanded && !domain
+		metaLanded = metaLanded || domain
+		dataLanded = dataLanded || done
+		return nil
+	})
+	seen := func(what *bool) func() bool {
+		return func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return *what
+		}
+	}
 	mustDo(t, os.WriteFile(r.wabs(data), newData, 0o600))
-	r.j.Mark(store.SiteUnit(c.ViewID), true)
+	r.j.Mark(unit, true)
 	select {
 	case <-started:
 	case <-time.After(20 * time.Second):
 		t.Fatal("the data never streamed")
 	}
-	const d = "app.example.test"
 	mustDo(t, r.root.Store.AddDomain(c, d))
 	r.flushHead()
-	want := sha256.Sum256(newData)
-	waitUntil(t, 4*time.Second, "the domain in the follower's meta", func() bool {
-		m, ok := r.fmeta(c.ViewID)
-		return ok && slices.Contains(m.CustomDomains, d)
-	})
-	if b, err := os.ReadFile(r.fabs(data)); err == nil && sha256.Sum256(b) == want {
-		t.Fatal("the data finished before the check; the test proves nothing")
+	waitUntil(t, 20*time.Second, "the domain in the follower's meta while the data is held", seen(&metaLanded))
+	if seen(&dataLanded)() || seen(&dataFirst)() {
+		t.Fatal("the data landed before the meta: the meta waited for it")
 	}
+	letGo()
 	r.setChunk(nil)
+	waitUntil(t, 30*time.Second, "the held data's commit", seen(&dataLanded))
 	r.waitApplied("the container data")
+	r.setBetween(nil)
 }
 
 func TestDeltaUsedForLargeFiles(t *testing.T) {
@@ -1736,23 +1888,15 @@ func TestCursorIsNext(t *testing.T) {
 }
 
 // A unit the writer could not list is unknown: never on one side only,
-// never deleted, never repaired, and the reconciliation is not clean.
+// never deleted, never repaired, and the reconciliation is not clean. (A
+// site's own unit is queued all the same: its apply meets the writer's
+// WALK_FAILED, which the hook answers as the writer does.)
 func TestFailedUnitsAreUnknown(t *testing.T) {
 	t.Parallel()
 	r := newFrig(t, frigOpts{})
 	r.sync()
 	plain := r.site("plain")
-	unit := store.SiteUnit(plain.ViewID)
-	r.caller.setHook(func(req *http.Request, real func() (*http.Response, error)) (*http.Response, error) {
-		resp, err := real()
-		if err != nil || req.URL.Path != DigestsPath || resp.StatusCode != 200 {
-			return resp, err
-		}
-		return rewriteJSON(resp, func(a *DigestsAnswer) {
-			a.Units = slices.DeleteFunc(a.Units, func(d UnitDigest) bool { return d.Unit == unit })
-			a.Failed = append(a.Failed, unit)
-		}), nil
-	})
+	r.caller.setHook(unreadableSite(plain.ViewID))
 	// This node's copy differs: a reconciliation that took the unit as
 	// absent on the writer would delete it, one that took it as known would
 	// repair it.
@@ -2097,7 +2241,7 @@ func TestAppliedNeverMovesBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.mustReconcile(f) // applies it
-	before := f.Progress()
+	before := r.settle(f, "the record applied")
 	if len(before.Pending) != 0 {
 		t.Fatalf("pending: %+v", before.Pending)
 	}
@@ -2411,7 +2555,7 @@ func TestBusyAnswersAreAskedAgain(t *testing.T) {
 	if answered != 3 {
 		t.Fatalf("BUSY answered on %d routes, want the journal, a manifest and a file", answered)
 	}
-	if p := r.f.Progress(); !p.ReconcileClean || len(p.Pending) != 0 {
+	if p := r.settle(r.f, "after the busy answers"); !p.ReconcileClean || len(p.Pending) != 0 {
 		t.Fatalf("after the busy answers: %+v", p)
 	}
 	asked := 0

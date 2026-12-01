@@ -3,6 +3,7 @@ package caddygen
 import (
 	"strings"
 	"testing"
+	"unicode"
 
 	"github.com/ittrail/sitebin.io/internal/config"
 	"github.com/ittrail/sitebin.io/internal/store"
@@ -533,6 +534,551 @@ func TestClientCannotNameTheNotFoundPage(t *testing.T) {
 		}
 		if !copied {
 			t.Errorf("%s: authz's X-Sitebin-NotFound is not copied", block)
+		}
+	}
+}
+
+// ---- GenerateWith: cluster mode, SITEBIN_PROXY_FROM and SITEBIN_HTTP3 ----
+
+// Generate is GenerateWith with nothing extra, so a single instance's
+// Caddyfile cannot change through the cluster form.
+func TestGenerateIsGenerateWithNothing(t *testing.T) {
+	for _, row := range goldenRows {
+		cfg := mustLoad(t, row.env)
+		if Generate(cfg) != GenerateWith(cfg, Extra{}) {
+			t.Errorf("%s: Generate(cfg) differs from GenerateWith(cfg, Extra{})", row.name)
+		}
+	}
+}
+
+// caddyBlock is a block of a Caddyfile: its key (a site block's addresses,
+// or a servers block's listener address) and the lines inside it.
+type caddyBlock struct {
+	key   string
+	lines []string
+}
+
+// innerLines are the lines inside the block lines[i] opens, up to the "}"
+// at its own indentation.
+func innerLines(lines []string, i int) []string {
+	ind := lines[i][:len(lines[i])-len(strings.TrimLeft(lines[i], "\t"))]
+	for j := i + 1; j < len(lines); j++ {
+		if lines[j] == ind+"}" {
+			return lines[i+1 : j]
+		}
+	}
+	return lines[i+1:]
+}
+
+// siteBlocks are the site blocks of out, in order. The global options block
+// is not one.
+func siteBlocks(out string) []caddyBlock {
+	lines := strings.Split(out, "\n")
+	var blocks []caddyBlock
+	for i, l := range lines {
+		if l != "" && l[0] != '\t' && strings.HasSuffix(l, " {") {
+			blocks = append(blocks, caddyBlock{strings.TrimSuffix(l, " {"), innerLines(lines, i)})
+		}
+	}
+	return blocks
+}
+
+// serversBlocks are the servers blocks of out's global options, in order.
+func serversBlocks(out string) []caddyBlock {
+	lines := strings.Split(out, "\n")
+	var blocks []caddyBlock
+	for i, l := range lines {
+		if strings.HasPrefix(l, "\tservers ") && strings.HasSuffix(l, " {") {
+			blocks = append(blocks, caddyBlock{strings.TrimSuffix(strings.TrimPrefix(l, "\tservers "), " {"), innerLines(lines, i)})
+		}
+	}
+	return blocks
+}
+
+// isIntakeListener says whether a servers block is keyed to the intake's
+// one listener, on 127.0.0.1.
+func isIntakeListener(addr string) bool { return addr == "127.0.0.1:8480" }
+
+// intakeBind is the first line of every intake site block.
+const intakeBind = "\tbind 127.0.0.1"
+
+// trimmedWithPrefix are the lines that start with prefix once their
+// indentation is trimmed, trimmed.
+func trimmedWithPrefix(lines []string, prefix string) []string {
+	var out []string
+	for _, l := range lines {
+		if tl := strings.TrimSpace(l); strings.HasPrefix(tl, prefix) {
+			out = append(out, tl)
+		}
+	}
+	return out
+}
+
+// hasLine says whether a line is s once its indentation is trimmed.
+func hasLine(lines []string, s string) bool {
+	for _, l := range lines {
+		if strings.TrimSpace(l) == s {
+			return true
+		}
+	}
+	return false
+}
+
+// isHTTPOnly says whether a golden row is HTTP-only.
+func isHTTPOnly(row goldenRow) bool { return row.env["SITEBIN_HTTP_ONLY"] == "true" }
+
+// intakeBlocks are the site blocks of out that bind (the intake's), with
+// the bind line left out, and the others (the public ones) but the http://
+// redirect.
+func intakeBlocks(out string) (intake, public []caddyBlock) {
+	for _, sb := range siteBlocks(out) {
+		switch {
+		case sb.key == "http://":
+		case len(sb.lines) > 0 && sb.lines[0] == intakeBind:
+			intake = append(intake, caddyBlock{sb.key, sb.lines[1:]})
+		default:
+			public = append(public, sb)
+		}
+	}
+	return intake, public
+}
+
+// withoutTLS is a site block's lines without its tls block.
+func withoutTLS(lines []string) []string {
+	var out []string
+	for i := 0; i < len(lines); i++ {
+		if lines[i] == "\ttls {" {
+			i += len(innerLines(lines, i)) + 1
+			continue
+		}
+		out = append(out, lines[i])
+	}
+	return out
+}
+
+// forwardedProto is the line that tells an app behind the intake the
+// visitor's scheme.
+const forwardedProto = "header_up X-Forwarded-Proto https"
+
+// A public port takes a PROXY header from the operator's SITEBIN_PROXY_FROM
+// and from nobody else, and from nobody at all when it is unset. Only the
+// intake's listener takes one from loopback, and from 127.0.0.1 only.
+func TestPublicServersTrustOnlyProxyFrom(t *testing.T) {
+	for _, row := range goldenRows {
+		out := generated(t, row)
+		httpOnly := isHTTPOnly(row)
+		from := strings.FieldsFunc(row.env["SITEBIN_PROXY_FROM"], func(r rune) bool { return r == ',' || unicode.IsSpace(r) })
+		seen := map[string]bool{}
+		for _, s := range serversBlocks(out) {
+			seen[s.key] = true
+			allows := trimmedWithPrefix(s.lines, "allow ")
+			switch {
+			case s.key == ":443" || s.key == ":80":
+				if s.key == ":443" && httpOnly {
+					t.Errorf("%s: an HTTP-only Caddyfile has a servers :443 block", row.name)
+				}
+				if len(from) == 0 {
+					if len(trimmedWithPrefix(s.lines, "proxy_protocol")) > 0 {
+						t.Errorf("%s: servers %s accepts PROXY without SITEBIN_PROXY_FROM:\n%s", row.name, s.key, strings.Join(s.lines, "\n"))
+					}
+					continue
+				}
+				if want := "allow " + strings.Join(from, " "); len(allows) != 1 || allows[0] != want {
+					t.Errorf("%s: servers %s allows %q, want exactly %q", row.name, s.key, allows, want)
+				}
+			case isIntakeListener(s.key):
+				if !row.extra.Cluster {
+					t.Errorf("%s: an intake listener without cluster mode: servers %s", row.name, s.key)
+				}
+				if want := "allow 127.0.0.1/32"; len(allows) != 1 || allows[0] != want {
+					t.Errorf("%s: servers %s allows %q, want exactly %q", row.name, s.key, allows, want)
+				}
+			default:
+				t.Errorf("%s: a servers block for an unknown listener %q", row.name, s.key)
+			}
+		}
+		if len(from) > 0 {
+			public := []string{":443", ":80"}
+			if httpOnly {
+				public = []string{":80"}
+			}
+			for _, p := range public {
+				if !seen[p] {
+					t.Errorf("%s: SITEBIN_PROXY_FROM is set but there is no servers %s block", row.name, p)
+				}
+			}
+		}
+		if row.extra.Cluster && !seen["127.0.0.1:8480"] {
+			t.Errorf("%s: no servers 127.0.0.1:8480 block for the intake", row.name)
+		}
+		// 127.0.0.1/32 is named in the intake's servers block only, and the
+		// IPv6 loopback nowhere.
+		in := ""
+		for _, l := range strings.Split(out, "\n") {
+			if strings.HasPrefix(l, "\tservers ") && strings.HasSuffix(l, " {") {
+				in = strings.TrimSuffix(strings.TrimPrefix(l, "\tservers "), " {")
+				continue
+			}
+			if l == "\t}" {
+				in = ""
+			}
+			if strings.Contains(l, "127.0.0.1/32") && !isIntakeListener(in) {
+				t.Errorf("%s: 127.0.0.1/32 outside the intake's servers block: %q", row.name, l)
+			}
+			if strings.Contains(l, "::1/128") {
+				t.Errorf("%s: names the IPv6 loopback: %q", row.name, l)
+			}
+		}
+	}
+}
+
+// The intake's site blocks listen on 127.0.0.1 only; nothing else binds.
+func TestIntakeBlocksBindLoopback(t *testing.T) {
+	for _, row := range goldenRows {
+		intakes := 0
+		for _, sb := range siteBlocks(generated(t, row)) {
+			addrs := strings.Split(sb.key, ", ")
+			n := 0
+			for _, a := range addrs {
+				if strings.HasSuffix(a, ":8480") {
+					n++
+				}
+			}
+			binds := trimmedWithPrefix(sb.lines, "bind ")
+			switch {
+			case n == 0:
+				if len(binds) > 0 {
+					t.Errorf("%s: %s is no intake block but binds: %q", row.name, sb.key, binds)
+				}
+			case n != len(addrs):
+				t.Errorf("%s: %s mixes intake and public addresses", row.name, sb.key)
+			case len(sb.lines) == 0 || sb.lines[0] != intakeBind || len(binds) != 1:
+				t.Errorf("%s: intake block %s does not start with bind 127.0.0.1:\n%s", row.name, sb.key, strings.Join(sb.lines, "\n"))
+			default:
+				intakes++
+			}
+		}
+		if row.extra.Cluster && intakes == 0 {
+			t.Errorf("%s: cluster mode without intake blocks", row.name)
+		}
+		if !row.extra.Cluster && intakes > 0 {
+			t.Errorf("%s: %d intake blocks without cluster mode", row.name, intakes)
+		}
+	}
+}
+
+// The intake never listens on the IPv6 loopback. The writer's Intake dials
+// 127.0.0.1, so a [::1] listener buys nothing, and on a host without IPv6
+// loopback Caddy could not bind it and would refuse its whole configuration.
+func TestIntakeNeverNamesIPv6Loopback(t *testing.T) {
+	for _, row := range goldenRows {
+		if !row.extra.Cluster {
+			continue
+		}
+		lines := strings.Split(generated(t, row), "\n")
+		binds, servers := trimmedWithPrefix(lines, "bind "), trimmedWithPrefix(lines, "servers ")
+		if len(binds) == 0 || len(servers) == 0 {
+			t.Errorf("%s: %d bind and %d servers lines, want some of each", row.name, len(binds), len(servers))
+		}
+		for _, l := range append(binds, servers...) {
+			if strings.Contains(l, "::1") {
+				t.Errorf("%s: %q names the IPv6 loopback", row.name, l)
+			}
+		}
+	}
+}
+
+// The intake repeats every public site block but the http:// redirect,
+// written by the same writers, on the plain-HTTP intake port: the same lines
+// after the bind, without a tls block and, in HTTPS mode, telling apps the
+// visitor's scheme.
+func TestIntakeRepeatsThePublicSiteBlocks(t *testing.T) {
+	for _, row := range goldenRows {
+		if !row.extra.Cluster {
+			continue
+		}
+		out := generated(t, row)
+		redirects := 0
+		for _, sb := range siteBlocks(out) {
+			if sb.key == "http://" {
+				redirects++
+			}
+		}
+		wantRedirects := 1
+		if isHTTPOnly(row) {
+			wantRedirects = 0
+		}
+		if redirects != wantRedirects {
+			t.Errorf("%s: %d http:// redirect blocks, want %d", row.name, redirects, wantRedirects)
+		}
+		intake, public := intakeBlocks(out)
+		if len(public) == 0 || len(intake) != len(public) {
+			t.Errorf("%s: %d public site blocks, %d intake blocks", row.name, len(public), len(intake))
+			continue
+		}
+		for i := range public {
+			var want []string
+			for _, a := range strings.Split(public[i].key, ", ") {
+				switch a = strings.TrimPrefix(a, "http://"); a {
+				case "https://", ":80":
+					want = append(want, "http://:8480")
+				default:
+					want = append(want, "http://"+a+":8480")
+				}
+			}
+			if intake[i].key != strings.Join(want, ", ") {
+				t.Errorf("%s: intake block %d is %q, want %q", row.name, i, intake[i].key, strings.Join(want, ", "))
+			}
+			var lines []string
+			for _, l := range intake[i].lines {
+				if strings.TrimSpace(l) != forwardedProto {
+					lines = append(lines, l)
+				}
+			}
+			if strings.Join(lines, "\n") != strings.Join(withoutTLS(public[i].lines), "\n") {
+				t.Errorf("%s: intake block %s is not public block %s again", row.name, intake[i].key, public[i].key)
+			}
+		}
+	}
+}
+
+// The intake is plain HTTP on loopback in both modes: an http:// block
+// creates no certificate automation policy, so it can never collide with the
+// public block's for the same name.
+func TestIntakeIsPlainHTTP(t *testing.T) {
+	for _, row := range goldenRows {
+		out := generated(t, row)
+		if strings.Contains(out, ":8443") || strings.Contains(out, "disable_redirects") {
+			t.Errorf("%s: a TLS intake, or the redirects it needed switched off", row.name)
+		}
+		if !row.extra.Cluster {
+			continue
+		}
+		intake, _ := intakeBlocks(out)
+		if len(intake) == 0 {
+			t.Errorf("%s: no intake blocks", row.name)
+		}
+		for _, sb := range intake {
+			for _, a := range strings.Split(sb.key, ", ") {
+				if !strings.HasPrefix(a, "http://") || !strings.HasSuffix(a, ":8480") {
+					t.Errorf("%s: intake address %q is not http://…:8480", row.name, a)
+				}
+			}
+			if tls := trimmedWithPrefix(sb.lines, "tls"); len(tls) > 0 {
+				t.Errorf("%s: intake block %s carries %q", row.name, sb.key, tls)
+			}
+		}
+	}
+}
+
+// An app behind a container site sees the visitor's scheme. The intake is
+// plain HTTP, so in HTTPS mode it says https itself; Caddy would otherwise
+// tell the app "http". A public block and an HTTP-only Caddyfile never say
+// it.
+func TestIntakeTellsAppsHTTPS(t *testing.T) {
+	for _, row := range goldenRows {
+		out := generated(t, row)
+		if !row.extra.Cluster || isHTTPOnly(row) {
+			if strings.Contains(out, "X-Forwarded-Proto https") {
+				t.Errorf("%s: says X-Forwarded-Proto https outside an HTTPS intake", row.name)
+			}
+			continue
+		}
+		intake, public := intakeBlocks(out)
+		for _, sb := range public {
+			if hasLine(sb.lines, forwardedProto) {
+				t.Errorf("%s: public block %s says X-Forwarded-Proto https", row.name, sb.key)
+			}
+		}
+		proxies := 0
+		for _, sb := range intake {
+			for i, l := range sb.lines {
+				tl := strings.TrimSpace(l)
+				if !strings.HasPrefix(tl, "reverse_proxy ") || !strings.Contains(tl, "{http.request.header.X-Sitebin-Upstream}") {
+					continue
+				}
+				proxies++
+				if !strings.HasSuffix(tl, " {") || !hasLine(innerLines(sb.lines, i), forwardedProto) {
+					t.Errorf("%s: %s: %q does not tell the app https", row.name, sb.key, tl)
+				}
+			}
+		}
+		if proxies == 0 {
+			t.Errorf("%s: no intake proxy to an upstream", row.name)
+		}
+	}
+}
+
+// A path view in a cluster is proxied when authz names an upstream: after
+// the gate, before the prefix is stripped, and with a client's copy of the
+// upstream removed first.
+func TestClusterPathViewOrder(t *testing.T) {
+	lines := strings.Split(generated(t, goldenNamed(t, "cluster")), "\n")
+	views := 0
+	for i, l := range lines {
+		if strings.TrimSpace(l) != "handle @view {" {
+			continue
+		}
+		views++
+		body := innerLines(lines, i)
+		at := func(prefix string) int {
+			for j, b := range body {
+				if strings.HasPrefix(strings.TrimSpace(b), prefix) {
+					return j
+				}
+			}
+			return -1
+		}
+		prev := -1
+		for _, step := range []string{"request_header -X-Sitebin-Upstream", "forward_auth", "reverse_proxy @proxied", "uri strip_prefix"} {
+			j := at(step)
+			if j <= prev {
+				t.Errorf("view route %d: %q at line %d, not after line %d:\n%s", views, step, j, prev, strings.Join(body, "\n"))
+			}
+			prev = j
+		}
+		if !hasLine(body, "copy_headers Set-Cookie X-Sitebin-Cache X-Sitebin-NotFound X-Sitebin-Type X-Sitebin-Upstream") {
+			t.Errorf("view route %d: authz's upstream is not copied:\n%s", views, strings.Join(body, "\n"))
+		}
+	}
+	// the public base domain block's and the intake's
+	if views != 2 {
+		t.Fatalf("%d path view routes, want 2", views)
+	}
+}
+
+// A forwarded answer already carries the writer's security headers, so the
+// forward route comes before this node sets any of its own, and each header
+// is sent once.
+func TestClusterForwardRouteBeforeHeaders(t *testing.T) {
+	for _, row := range goldenRows {
+		out := generated(t, row)
+		if !row.extra.Cluster {
+			if strings.Contains(out, "@forward") || strings.Contains(out, "127.0.0.1:8081") {
+				t.Errorf("%s: a forward route without cluster mode", row.name)
+			}
+			continue
+		}
+		lines := strings.Split(out, "\n")
+		routes := 0
+		for i := 0; i+1 < len(lines); i++ {
+			if lines[i] != "\thandle {" || lines[i+1] != "\t\troute {" {
+				continue
+			}
+			routes++
+			body := innerLines(lines, i+1)
+			root, fwd, firstHeader, untrusted := -1, -1, -1, -1
+			for j, l := range body {
+				tl := strings.TrimSpace(l)
+				if strings.HasPrefix(tl, "root * ") && root < 0 {
+					root = j
+				}
+				if tl == "reverse_proxy @forward 127.0.0.1:8081" && fwd < 0 {
+					fwd = j
+				}
+				if strings.HasPrefix(tl, "header ") && firstHeader < 0 {
+					firstHeader = j
+				}
+				if strings.HasPrefix(tl, "header @untrusted") && untrusted < 0 {
+					untrusted = j
+				}
+			}
+			switch {
+			case fwd < 0 || untrusted < 0:
+				t.Errorf("%s: content route %d: forward at %d, header @untrusted at %d", row.name, routes, fwd, untrusted)
+			case fwd > untrusted || (firstHeader >= 0 && firstHeader < fwd):
+				t.Errorf("%s: content route %d sets a header before it forwards:\n%s", row.name, routes, strings.Join(body, "\n"))
+			case root < 0 || fwd != root+2 || strings.TrimSpace(body[root+1]) != "@forward header X-Sitebin-Upstream 127.0.0.1:8081":
+				t.Errorf("%s: content route %d does not forward right after its root:\n%s", row.name, routes, strings.Join(body, "\n"))
+			}
+		}
+		if routes == 0 {
+			t.Errorf("%s: no content routes", row.name)
+		}
+	}
+}
+
+// The writer's intake hands its own Caddy the peer token; an app behind a
+// container site must never see it.
+func TestClusterKeepsThePeerTokenFromApps(t *testing.T) {
+	for _, row := range goldenRows {
+		out := generated(t, row)
+		if !row.extra.Cluster {
+			if strings.Contains(out, "X-Sitebin-Peer") {
+				t.Errorf("%s: X-Sitebin-Peer without cluster mode", row.name)
+			}
+			continue
+		}
+		lines := strings.Split(out, "\n")
+		proxies := 0
+		for i, l := range lines {
+			tl := strings.TrimSpace(l)
+			if !strings.HasPrefix(tl, "reverse_proxy ") || !strings.Contains(tl, "{http.request.header.X-Sitebin-Upstream}") {
+				continue
+			}
+			proxies++
+			if !strings.HasSuffix(tl, " {") {
+				t.Errorf("%s: %q has no block to remove the peer token in", row.name, tl)
+				continue
+			}
+			if !hasLine(innerLines(lines, i), "header_up -X-Sitebin-Peer") {
+				t.Errorf("%s: %q passes the peer token on", row.name, tl)
+			}
+		}
+		if proxies == 0 {
+			t.Errorf("%s: no proxy to an upstream", row.name)
+		}
+	}
+}
+
+// A servers block is written only when it carries something: the operator's
+// PROXY ranges, HTTP/3 turned off, or the intake.
+func TestServersBlockOnlyWhenAsked(t *testing.T) {
+	for _, row := range goldenRows {
+		if row.extra.Cluster || row.env["SITEBIN_PROXY_FROM"] != "" || row.env["SITEBIN_HTTP3"] != "" {
+			continue
+		}
+		if out := generated(t, row); strings.Contains(out, "servers") {
+			t.Errorf("%s: a servers block nobody asked for:\n%s", row.name, out)
+		}
+	}
+	blocks := serversBlocks(generated(t, goldenNamed(t, "http3off")))
+	if len(blocks) != 1 || blocks[0].key != ":443" {
+		t.Fatalf("http3off: servers blocks %v, want only :443", blocks)
+	}
+	if !hasLine(blocks[0].lines, "protocols h1 h2") || len(trimmedWithPrefix(blocks[0].lines, "proxy_protocol")) > 0 {
+		t.Errorf("http3off: servers :443 is\n%s\nwant protocols h1 h2 and no proxy_protocol", strings.Join(blocks[0].lines, "\n"))
+	}
+	// HTTP-only has no TLS port to turn HTTP/3 off on.
+	plain := Generate(mustLoad(t, map[string]string{"SITEBIN_BASE_DOMAIN": "sitebin.example", "SITEBIN_HTTP_ONLY": "true", "SITEBIN_HTTP3": "off"}))
+	if strings.Contains(plain, "servers") {
+		t.Errorf("HTTP-only with HTTP/3 off has a servers block:\n%s", plain)
+	}
+	// "on" is the default, and says nothing.
+	on := Generate(mustLoad(t, map[string]string{"SITEBIN_BASE_DOMAIN": "sitebin.example", "SITEBIN_TLS_SNIPPET": "internal", "SITEBIN_HTTP3": "on"}))
+	if on != Generate(mustLoad(t, map[string]string{"SITEBIN_BASE_DOMAIN": "sitebin.example", "SITEBIN_TLS_SNIPPET": "internal"})) {
+		t.Error("SITEBIN_HTTP3=on changes the Caddyfile")
+	}
+}
+
+// The storage token reaches Caddy through its environment and is never
+// written into the Caddyfile.
+func TestStorageTokenIsAPlaceholder(t *testing.T) {
+	const storage = "\tstorage sitebin {\n\t\troot /data/caddy\n\t\tbackend http://127.0.0.1:9000\n\t\ttoken {env.SITEBIN_STORAGE_TOKEN}\n\t}\n"
+	for _, row := range goldenRows {
+		out := generated(t, row)
+		lines := strings.Split(out, "\n")
+		if !row.extra.Cluster {
+			if !hasLine(lines, "storage file_system /data/caddy") || strings.Contains(out, "storage sitebin") || strings.Contains(out, "SITEBIN_STORAGE_TOKEN") {
+				t.Errorf("%s: a single instance does not keep Caddy's file storage", row.name)
+			}
+			continue
+		}
+		if !strings.Contains(out, storage) || strings.Contains(out, "file_system") {
+			t.Errorf("%s: no sitebin storage block, or file storage beside it", row.name)
+		}
+		if tokens := trimmedWithPrefix(lines, "token"); len(tokens) != 1 || tokens[0] != "token {env.SITEBIN_STORAGE_TOKEN}" {
+			t.Errorf("%s: token lines %q, want only the placeholder", row.name, tokens)
 		}
 	}
 }

@@ -5,6 +5,7 @@ import (
 
 	"github.com/ittrail/sitebin.io/internal/config"
 	"github.com/ittrail/sitebin.io/internal/ext"
+	"github.com/ittrail/sitebin.io/internal/httpapi"
 	"github.com/ittrail/sitebin.io/internal/store"
 )
 
@@ -15,7 +16,28 @@ type extHost struct {
 	secret []byte
 	sites  ext.SiteService
 	st     *store.Store // the store serve() opened; ext.ClusterHost acts on it
+	api    *httpapi.API // the API serve() built; ext.HitsHost hands to it
 }
+
+// newExtHost is the host serve() hands the provider's Init: the API exists
+// before it, so a cluster writer's provider finds the statistics side
+// (ext.HitsHost) at Init, when it attaches it.
+func newExtHost(cfg config.Config, secret []byte, st *store.Store, api *httpapi.API) extHost {
+	return extHost{cfg: cfg, secret: secret, sites: api.SiteService(), st: st, api: api}
+}
+
+// HitsHost implements ext.HitsHost: the writer's side of followers'
+// statistics, which the provider of a cluster writer attaches at Init. A
+// single instance's provider never asks for it.
+var _ ext.HitsHost = extHost{}
+
+// AcceptHits applies a follower's batch as the API decides (API.AcceptHits).
+func (h extHost) AcceptHits(peer string, b []byte) error { return h.api.AcceptHits(peer, b) }
+
+// Salt is the writer's salt of date for a follower: API.WriterSalt, which
+// makes one only for UTC yesterday, today and tomorrow (never Salts.For,
+// which would make one for any date still in its life).
+func (h extHost) Salt(date string) ([]byte, error) { return h.api.WriterSalt(date) }
 
 // ClusterHost implements ext.ClusterHost: the store's follower mode and
 // unit locks, for the provider of a cluster node.

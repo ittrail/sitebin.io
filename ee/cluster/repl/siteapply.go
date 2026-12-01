@@ -606,17 +606,79 @@ func (f *Follower) applyUnit(ctx context.Context, u units.Unit) outcome {
 			return outcome{err: err}
 		}
 	}
+	if u.Kind == units.Secret {
+		// After every round of the secret unit, committed, failed or
+		// with nothing to commit, this node's .secret is compared with the
+		// secret the process loaded. So a commit that failed after it put
+		// the new bytes in place still ends the node, at once or at the
+		// next round (whose diff is then empty); and a refetch of the same
+		// bytes (a touch, a restore) never does.
+		defer f.secretRound(root)
+	}
 	if fs.same && len(expired) == 0 {
 		return outcome{} // nothing differs: no plan, no sync
 	}
 	if err := f.commit(root, u, store.Plan{Unit: u.Name, Entries: fs.entries, Delete: fs.deletes}, fs); err != nil {
 		return outcome{err: err}
 	}
-	// New bytes in .secret, or none: the node ends to start again.
-	if u.Kind == units.Secret && (len(fs.tmp) > 0 || len(fs.deletes) > 0) && f.o.SecretChanged != nil {
+	return outcome{dirty: fs.statDiff, unequal: len(expired) > 0}
+}
+
+// secretRound calls SecretChanged when this node's .secret is not the
+// secret the process loaded (LoadedSecret): other bytes, none, or a copy
+// that cannot be read. Before the process loaded one (the initial sync)
+// it does nothing. Later rounds call it again until the node has ended;
+// after the restart the two are the same, so one change ends a node once.
+func (f *Follower) secretRound(root *os.Root) {
+	if f.o.SecretChanged == nil || f.o.LoadedSecret == nil {
+		return
+	}
+	loaded, ok := f.o.LoadedSecret()
+	if !ok {
+		return
+	}
+	if !readSecret(root).same(secretCopy{b: loaded}) {
 		f.o.SecretChanged()
 	}
-	return outcome{dirty: fs.statDiff, unequal: len(expired) > 0}
+}
+
+// secretFile is the instance secret the secret unit holds.
+const secretFile = ".secret"
+
+// secretCopy is this node's .secret as read at one moment: its bytes, or
+// that there is none, or that it could not be read (unknown).
+type secretCopy struct {
+	b       []byte
+	absent  bool
+	unknown bool
+}
+
+// readSecret reads this node's .secret. Anything but a regular file read
+// whole, or a file that is not there, is unknown.
+func readSecret(root *os.Root) secretCopy {
+	fl, _, err := fsx.OpenRegular(root, secretFile)
+	if errors.Is(err, os.ErrNotExist) {
+		return secretCopy{absent: true}
+	}
+	if err != nil {
+		return secretCopy{unknown: true}
+	}
+	defer fl.Close()
+	b, err := io.ReadAll(io.LimitReader(fl, maxClusterFile+1))
+	if err != nil || len(b) > maxClusterFile {
+		return secretCopy{unknown: true}
+	}
+	return secretCopy{b: b}
+}
+
+// same reports whether two copies are the same secret: the same bytes, or
+// none both times. A read that could not tell is never the same: a node
+// that cannot know whether its secret changed ends to start again.
+func (c secretCopy) same(o secretCopy) bool {
+	if c.unknown || o.unknown {
+		return false
+	}
+	return c.absent == o.absent && bytes.Equal(c.b, o.b)
 }
 
 // maxClusterFile bounds a cluster id, certificate or key read for the check.

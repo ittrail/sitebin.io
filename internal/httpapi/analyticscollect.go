@@ -30,22 +30,21 @@ const analyticsOptOutCookie = "sitebin_analytics_optout"
 const formEventName = "sitebin:form"
 
 // recordPageView queues a page view for a request authz admitted, when it
-// counts: analytics in effect and in server mode, a browser navigating to a
-// page (GET, HTML, no prefetch), a user agent that is a browser and no bot,
-// no opt-out, an address the site counts and a path it does not exclude. A
-// file site's hit carries the check that the path is a page, which the
-// recorder runs off the request path.
+// counts: analytics in effect, a browser navigating to a page (GET, HTML, no
+// prefetch), a user agent that is a browser and no bot, no opt-out, and what
+// analyticsHitCounts asks of a server page view: server mode, an address
+// the site counts and a path it does not exclude. A file site's hit carries
+// the check that the path is a page, which the recorder runs off the request
+// path.
 //
 // addr is the address authz matched and mount its path; a path view counts
-// under the site's generated address. A cluster follower records nothing.
+// under the site's generated address. On a cluster follower the hit goes to
+// the writer (addHit).
 func (a *API) recordPageView(r *http.Request, site *store.Site, addr, mount string, pathMode bool) {
-	if a.follower() {
-		return
-	}
 	s := site.Meta.Analytics
 	// The site's own switch first: most sites have none, and authz stays
 	// as cheap for them as it was.
-	if s == nil || !s.Enabled || s.Mode == "script" || !a.analyticsInEffect(site) {
+	if s == nil || !s.Enabled || !a.analyticsInEffect(site) {
 		return
 	}
 	// authz is forward_auth's GET; the visitor's method comes with it.
@@ -61,13 +60,10 @@ func (a *API) recordPageView(r *http.Request, site *store.Site, addr, mount stri
 	if pathMode {
 		addr, prefix = a.generatedAddress(site), "/v/"+site.ViewID
 	}
-	if !analyticsCounts(s, addr) {
-		return
-	}
 	uri := r.Header.Get("X-Forwarded-Uri")
 	full := requestPath(uri) // decoded and cleaned, as the file server sees it
 	inSite := underMount(full, prefix)
-	if analyticsExcluded(s.Exclude, full, inSite) {
+	if !analyticsHitCounts(s, addr, "p", "srv", full, inSite) {
 		return
 	}
 	rawPath, rawQuery, _ := strings.Cut(uri, "?")
@@ -81,7 +77,7 @@ func (a *API) recordPageView(r *http.Request, site *store.Site, addr, mount stri
 	if site.Meta.Mode != store.ModeContainer {
 		h.PageCheck = servedPage(site, inSite)
 	}
-	a.analytics.Add(h)
+	a.addHit(h)
 }
 
 // recordFormEvent queues the event of a form submission that was sent, in
@@ -116,7 +112,7 @@ func (a *API) recordFormEvent(r *http.Request, site *store.Site, key string) {
 	h.Kind, h.Name, h.Data = "e", formEventName, map[string]any{"form": key}
 	h.RawPath = rawPath
 	h.Referrer = r.Referer()
-	a.analytics.Add(h)
+	a.addHit(h)
 }
 
 // analyticsHit is a hit with what every kind shares: the server's time, the
@@ -147,6 +143,23 @@ func optedOut(r *http.Request) bool {
 		}
 	}
 	return false
+}
+
+// analyticsHitCounts is the one rule, analytics being in effect, for whether
+// a site counts a hit by what it is: of kind "p" (a page view) or "e" (an
+// event), from source "srv" (authz, a form) or "js" (the script), on addr,
+// at a decoded path in each spelling it has (as asked, and within the site
+// below a mount or a path view; none when the hit names no page). A page
+// view counts only in its source's mode — the server's in server mode, the
+// script's in script mode — and an event in either; the address must be one
+// the site counts; no exclude glob may match any spelling of the path. The
+// collection paths ask it (recordPageView, collectBeacon), and the writer
+// asks it again of a line a cluster follower sent (lineCountsNow).
+func analyticsHitCounts(s *store.Analytics, addr, kind, source string, paths ...string) bool {
+	if kind == "p" && (source == "js") != (s.Mode == "script") {
+		return false
+	}
+	return analyticsCounts(s, addr) && !analyticsExcluded(s.Exclude, paths...)
 }
 
 // analyticsCounts reports whether the site counts addr: every address when

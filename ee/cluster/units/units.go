@@ -43,6 +43,7 @@ const (
 	BillingEvents   Kind = "billing-events"
 	License         Kind = "license"
 	ContainerLimits Kind = "container-limits"
+	CaddyKey        Kind = "caddy"
 )
 
 // The names of the units that exist once per cluster.
@@ -74,7 +75,7 @@ var ErrUnclassified = errors.New("units: no rule names this path")
 type Unit struct {
 	Name string
 	Kind Kind
-	Key  string // view id, index rel, account id or "<kind>/<key>"; empty for the once-per-cluster units
+	Key  string // view id, index rel, account id, "<kind>/<key>" or a Caddy storage key; empty for the once-per-cluster units
 }
 
 // Class says what a path is.
@@ -125,6 +126,61 @@ func AccountName(id string) string { return "account/" + id }
 // AccountIndexName is the unit of one account index entry.
 func AccountIndexName(kind, key string) string { return "account-index/" + kind + "/" + key }
 
+// Caddy's storage: Caddy keeps its certificates,
+// keys, ACME accounts and OCSP staples below <data>/caddy, one file per
+// storage key, and every key is a unit of its own, caddy/<key>, so a
+// follower's Caddy serves the writer's certificates from its own copy. The
+// Caddyfile Sitebin writes there and Caddy's locks/ are the node's own.
+const (
+	caddyDir   = "caddy"
+	caddyFile  = "Caddyfile" // the node's generated config, below caddyDir
+	caddyLocks = "locks"     // Caddy's file locks, below caddyDir
+)
+
+// The bounds of a Caddy storage key, in bytes.
+const (
+	caddyKeyMax = 1024 // the whole key
+	caddySegMax = 255  // one of its segments (a file name)
+)
+
+// CaddyTempPrefix starts the writer's certstore's temp name for a key: a
+// sibling in the key's folder, <key's folder>/.sitebin-tmp-<16 lowercase
+// hex>, a whole segment renamed onto the key. Its length is
+// fixed (29 bytes), so a valid key's 255-byte last segment never makes a temp
+// name the file system refuses.
+const CaddyTempPrefix = ".sitebin-tmp-"
+
+// caddyTmpRe is the certstore's temp, a whole segment.
+var caddyTmpRe = regexp.MustCompile(`^` + regexp.QuoteMeta(CaddyTempPrefix) + `[0-9a-f]{16}$`)
+
+// CaddyName is the unit of one Caddy storage key.
+func CaddyName(key string) string { return caddyDir + "/" + key }
+
+// ValidCaddyKey reports whether key can be a Caddy storage key that
+// replicates: 1 to 1024 bytes of "/"-separated segments, each 1 to 255
+// bytes, neither "." nor ".." nor the certstore's temp segment, every byte
+// printable ASCII other than "\" and the space; and neither the Caddyfile
+// nor locks/ (nor anything below either: both are node-local). A key that
+// only ends in ".sitebin-tmp-<hex>" is a key. Caddy's own keys never hold
+// the bytes a Windows file name refuses, so the rule does not refuse them
+// either.
+func ValidCaddyKey(key string) bool {
+	if len(key) < 1 || len(key) > caddyKeyMax {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		if c := key[i]; c <= ' ' || c > '~' || c == '\\' {
+			return false
+		}
+	}
+	for _, s := range strings.Split(key, "/") {
+		if len(s) < 1 || len(s) > caddySegMax || s == "." || s == ".." || caddyTmpRe.MatchString(s) {
+			return false
+		}
+	}
+	return !under(key, caddyFile) && !under(key, caddyLocks)
+}
+
 // Parse reads a unit name. Anything that is not exactly one is ErrBadUnit.
 func Parse(name string) (Unit, error) {
 	bad := fmt.Errorf("%w: %q", ErrBadUnit, name)
@@ -164,6 +220,12 @@ func Parse(name string) (Unit, error) {
 		}
 		return Unit{Name: name, Kind: AccountIndex, Key: kind + "/" + key}, nil
 	}
+	if key, ok := strings.CutPrefix(name, caddyDir+"/"); ok {
+		if !ValidCaddyKey(key) {
+			return Unit{}, bad
+		}
+		return Unit{Name: name, Kind: CaddyKey, Key: key}, nil
+	}
 	return Unit{}, bad
 }
 
@@ -186,6 +248,8 @@ func (u Unit) Roots() []string {
 		return []string{"cluster/ca"}
 	case ClusterID:
 		return []string{"cluster/id"}
+	case CaddyKey:
+		return []string{CaddyName(u.Key)}
 	}
 	roots, _ := store.CoreUnitRoots(u.Name)
 	return roots
@@ -199,10 +263,11 @@ func (u Unit) Contains(rel string) bool {
 }
 
 // Serving reports whether the unit changes what a visitor is served: a stale
-// copy of it is a stale site.
+// copy of it is a stale site. A Caddy key is: a follower without the
+// writer's certificate cannot answer TLS for the name.
 func (u Unit) Serving() bool {
 	switch u.Kind {
-	case Site, Index, Zones, Salts, Secret:
+	case Site, Index, Zones, Salts, Secret, CaddyKey:
 		return true
 	}
 	return false
@@ -213,7 +278,7 @@ func (u Unit) Lane() Lane {
 	switch u.Kind {
 	case Site:
 		return LaneSite
-	case Index, Zones, Salts, Secret, ClusterCA, ClusterID:
+	case Index, Zones, Salts, Secret, ClusterCA, ClusterID, CaddyKey:
 		return LaneFast
 	}
 	return LaneBulk
@@ -222,7 +287,7 @@ func (u Unit) Lane() Lane {
 // nodeLocal are the entries never replicated.
 var nodeLocal = []string{
 	"cluster/cluster.json", "cluster/node", "cluster/lock", "cluster/left", "cluster/inbox",
-	"caddy", "caddy-home", "gitstate", "tmp",
+	caddyDir + "/" + caddyFile, caddyDir + "/" + caddyLocks, "caddy-home", "gitstate", "tmp",
 }
 
 // NodeLocal lists the node-local entries: a path equal to one or below it is
@@ -246,7 +311,9 @@ func isNodeLocal(rel string) bool {
 // (WebDAV and FTP's staged write; ".sbtmp-" plus 8 hex digits). The other
 // writer, files.go's "<name>.sbtmp", runs under the site lock, which a
 // manifest also takes, so a manifest never sees one in flight, and a crash
-// leftover is an ordinary file.
+// leftover is an ordinary file. Below caddy/, only the certstore's own temp
+// counts: a whole segment CaddyTempPrefix + 16 lowercase hex,
+// which ValidCaddyKey refuses in any key, so no key is ever hidden by it.
 var (
 	sbtmpRe     = regexp.MustCompile(`\.sbtmp-[0-9a-f]{8}$`)                                // staged.go: rel + ".sbtmp-" + 8 hex
 	importedTmp = regexp.MustCompile(`^imported\.json\.tmp\d*$`)                            // os.CreateTemp(dir, "imported.json.tmp*")
@@ -304,6 +371,8 @@ func tempAt(segs []string, i int) bool {
 		return i == 1 && limitsTmp.MatchString(base)
 	case "cluster":
 		return i >= 1 && clusterTmp.MatchString(base)
+	case caddyDir: // the certstore's ".sitebin-tmp-<16 hex>", a whole segment no key may hold
+		return i >= 1 && caddyTmpRe.MatchString(base)
 	}
 	// the data folder itself: the backup note's temp
 	return i == 0 && n == 1 && backupTmp.MatchString(base)
@@ -329,7 +398,17 @@ func gitTemp(segs []string, i int) bool {
 }
 
 // Skip reports what a snapshot leaves out: node-local and temporary paths.
-func Skip(rel string, isDir bool) bool { return isNodeLocal(rel) || IsTemp(rel) }
+// A folder below caddy/ is structural whatever its name (the certstore's
+// temp is a file), as Of says.
+func Skip(rel string, isDir bool) bool {
+	if isNodeLocal(rel) {
+		return true
+	}
+	return !(isDir && caddyFolder(rel)) && IsTemp(rel)
+}
+
+// caddyFolder reports whether rel, a folder, lies below caddy/.
+func caddyFolder(rel string) bool { return strings.HasPrefix(rel, caddyDir+"/") }
 
 // SkipAt is a manifest's skip at now: temporary files, and a salt past its
 // life, so a follower that pruned it and a writer
@@ -363,6 +442,11 @@ func Of(rel string, isDir bool) (Unit, Class, error) {
 	}
 	if isNodeLocal(rel) {
 		return Unit{}, NodeLocalClass, nil
+	}
+	// caddy/ and every folder below it hold Caddy's keys; the certstore's
+	// temp is a file, so a folder is never one, whatever its name.
+	if rel == caddyDir || (isDir && caddyFolder(rel)) {
+		return Unit{}, Structural, nil
 	}
 	if IsTemp(rel) {
 		return Unit{}, Temp, nil
@@ -472,6 +556,9 @@ func Of(rel string, isDir bool) (Unit, Class, error) {
 		case rel == "cluster/id":
 			return in(NameClusterID)
 		}
+	case caddyDir:
+		// a file below caddy/: its key's unit, when it is a valid key
+		return in(rel)
 	}
 	return unclassified()
 }

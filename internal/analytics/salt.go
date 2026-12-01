@@ -22,6 +22,10 @@ var saltDateRe = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
 // date: it never makes one.
 var ErrNoSalt = errors.New("analytics: no salt for that date on this node")
 
+// saltSize is the length of every salt For returns: it only ever caches,
+// reads back or makes salts of exactly this many bytes.
+const saltSize = 32
+
 // SaltsDir is where the salts live, slash-separated, below the data dir.
 const SaltsDir = "analytics/salts"
 
@@ -143,7 +147,7 @@ func (s *Salts) For(date string) ([]byte, error) {
 		return b, nil
 	}
 	path := filepath.Join(s.dir, date)
-	if b, err := os.ReadFile(path); err == nil && len(b) == 32 {
+	if b, err := os.ReadFile(path); err == nil && len(b) == saltSize {
 		s.cache[date] = b
 		return b, nil
 	}
@@ -153,7 +157,7 @@ func (s *Salts) For(date string) ([]byte, error) {
 	if err := os.MkdirAll(s.dir, 0o700); err != nil {
 		return nil, err
 	}
-	b := make([]byte, 32)
+	b := make([]byte, saltSize)
 	if _, err := rand.Read(b); err != nil {
 		return nil, err
 	}
@@ -172,7 +176,7 @@ func (s *Salts) For(date string) ([]byte, error) {
 		os.Remove(tmp.Name())
 		// Another process may have won the race where rename onto an
 		// existing file fails: use its salt.
-		if existing, rerr := os.ReadFile(path); rerr == nil && len(existing) == 32 {
+		if existing, rerr := os.ReadFile(path); rerr == nil && len(existing) == saltSize {
 			s.cache[date] = existing
 			return existing, nil
 		}
@@ -181,6 +185,28 @@ func (s *Salts) For(date string) ([]byte, error) {
 	s.cache[date] = b
 	s.changed()
 	return b, nil
+}
+
+// Lookup returns the salt of a date (YYYY-MM-DD) when this node has one,
+// cached or as a 32-byte file, and never makes one, whatever SetReadOnly
+// says: a cluster follower's hits queue reads a replicated salt with it,
+// and must never hash with a salt of its own. It is safe for concurrent
+// use.
+func (s *Salts) Lookup(date string) ([]byte, bool) {
+	if !saltDateRe.MatchString(date) {
+		return nil, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if b, ok := s.cache[date]; ok {
+		return b, true
+	}
+	b, err := os.ReadFile(filepath.Join(s.dir, date))
+	if err != nil || len(b) != saltSize {
+		return nil, false
+	}
+	s.cache[date] = b
+	return b, true
 }
 
 // Prune deletes the salts of every date D once today(UTC) >= D+2, i.e. dates

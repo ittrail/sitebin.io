@@ -1,0 +1,112 @@
+[
+  {
+    "name": "a store and a load return the bytes",
+    "steps": [
+      {"op": "store", "key": "certificates/local/example.test/example.test.crt", "value": "pem one"},
+      {"op": "load", "key": "certificates/local/example.test/example.test.crt", "want": "pem one"}
+    ]
+  },
+  {
+    "name": "a second store overwrites the first",
+    "steps": [
+      {"op": "store", "key": "last_clean.json", "value": "{\"a\":1}"},
+      {"op": "store", "key": "last_clean.json", "value": "{\"bb\":22}"},
+      {"op": "load", "key": "last_clean.json", "want": "{\"bb\":22}"},
+      {"op": "stat", "key": "last_clean.json", "want": {"key": "last_clean.json", "size": 9, "terminal": true}}
+    ]
+  },
+  {
+    "name": "an empty value stores and loads",
+    "steps": [
+      {"op": "store", "key": "ocsp/empty", "value": ""},
+      {"op": "load", "key": "ocsp/empty", "want": ""},
+      {"op": "stat", "key": "ocsp/empty", "want": {"key": "ocsp/empty", "size": 0, "terminal": true}}
+    ]
+  },
+  {
+    "name": "a missing key loads and stats as not_exist, and does not exist",
+    "steps": [
+      {"op": "load", "key": "ocsp/example.test-abc123", "want_err": "not_exist"},
+      {"op": "stat", "key": "ocsp/example.test-abc123", "want_err": "not_exist"},
+      {"op": "exists", "key": "ocsp/example.test-abc123", "want": false},
+      {"op": "store", "key": "ocsp/other.test-def456", "value": "staple"},
+      {"op": "load", "key": "ocsp/example.test-abc123", "want_err": "not_exist"},
+      {"op": "stat", "key": "ocsp/example.test-abc123", "want_err": "not_exist"},
+      {"op": "exists", "key": "ocsp/example.test-abc123", "want": false}
+    ]
+  },
+  {
+    "name": "stat of a file is terminal with its size; stat of a prefix is not terminal (its size is not compared)",
+    "steps": [
+      {"op": "store", "key": "acme/ca.example/users/ops@sitebin.example/ops.json", "value": "account"},
+      {"op": "stat", "key": "acme/ca.example/users/ops@sitebin.example/ops.json", "want": {"key": "acme/ca.example/users/ops@sitebin.example/ops.json", "size": 7, "terminal": true}},
+      {"op": "stat", "key": "acme/ca.example/users", "want": {"key": "acme/ca.example/users", "terminal": false}},
+      {"op": "stat", "key": "acme", "want": {"key": "acme", "terminal": false}}
+    ]
+  },
+  {
+    "name": "exists of a file and of a prefix",
+    "steps": [
+      {"op": "store", "key": "pki/authorities/local/root.crt", "value": "root"},
+      {"op": "exists", "key": "pki/authorities/local/root.crt", "want": true},
+      {"op": "exists", "key": "pki/authorities", "want": true},
+      {"op": "exists", "key": "pki/authorities/remote", "want": false},
+      {"op": "exists", "key": "pki/authorities/local/root.key", "want": false}
+    ]
+  },
+  {
+    "name": "delete of a file removes it and keeps the folder it emptied, as os.RemoveAll does",
+    "steps": [
+      {"op": "store", "key": "certificates/i/a.test/a.test.key", "value": "k"},
+      {"op": "delete", "key": "certificates/i/a.test/a.test.key"},
+      {"op": "exists", "key": "certificates/i/a.test/a.test.key", "want": false},
+      {"op": "load", "key": "certificates/i/a.test/a.test.key", "want_err": "not_exist"},
+      {"op": "exists", "key": "certificates/i/a.test", "want": true}
+    ]
+  },
+  {
+    "name": "delete of a prefix removes its whole tree, the prefix included",
+    "steps": [
+      {"op": "store", "key": "certificates/i/a.test/a.test.crt", "value": "crt"},
+      {"op": "store", "key": "certificates/i/a.test/a.test.key", "value": "key"},
+      {"op": "store", "key": "certificates/i/a.test/deeper/a.test.json", "value": "{}"},
+      {"op": "store", "key": "certificates/i/b.test/b.test.crt", "value": "other"},
+      {"op": "delete", "key": "certificates/i/a.test"},
+      {"op": "exists", "key": "certificates/i/a.test", "want": false},
+      {"op": "exists", "key": "certificates/i/a.test/a.test.crt", "want": false},
+      {"op": "stat", "key": "certificates/i/a.test", "want_err": "not_exist"},
+      {"op": "load", "key": "certificates/i/b.test/b.test.crt", "want": "other"},
+      {"op": "list", "key": "certificates/i", "recursive": false, "want": ["certificates/i/b.test"]},
+      {"op": "delete", "key": "certificates"},
+      {"op": "exists", "key": "certificates", "want": false},
+      {"op": "exists", "key": "certificates/i/b.test/b.test.crt", "want": false}
+    ]
+  },
+  {
+    "name": "delete of a missing key succeeds, twice",
+    "steps": [
+      {"op": "delete", "key": "certificates/none/none.crt"},
+      {"op": "store", "key": "certificates/some/some.crt", "value": "s"},
+      {"op": "delete", "key": "certificates/some/none.crt"},
+      {"op": "delete", "key": "certificates/some/none.crt"},
+      {"op": "exists", "key": "certificates/some/none.crt", "want": false},
+      {"op": "load", "key": "certificates/some/some.crt", "want": "s"}
+    ]
+  },
+  {
+    "name": "list one level and recursive, folders included (compared sorted)",
+    "steps": [
+      {"op": "store", "key": "acme/x/users/a/a.json", "value": "1"},
+      {"op": "store", "key": "acme/x/users/a/a.key", "value": "2"},
+      {"op": "store", "key": "acme/x/users/b/b.json", "value": "3"},
+      {"op": "store", "key": "acme/x/challenge_tokens/t.json", "value": "4"},
+      {"op": "list", "key": "acme/x", "recursive": false, "want": ["acme/x/challenge_tokens", "acme/x/users"]},
+      {"op": "list", "key": "acme/x", "recursive": true, "want": ["acme/x/challenge_tokens", "acme/x/challenge_tokens/t.json", "acme/x/users", "acme/x/users/a", "acme/x/users/a/a.json", "acme/x/users/a/a.key", "acme/x/users/b", "acme/x/users/b/b.json"]},
+      {"op": "list", "key": "acme/x/users/a", "recursive": false, "want": ["acme/x/users/a/a.json", "acme/x/users/a/a.key"]},
+      {"op": "list", "key": "acme/x/users/a", "recursive": true, "want": ["acme/x/users/a/a.json", "acme/x/users/a/a.key"]},
+      {"op": "delete", "key": "acme/x/users/a"},
+      {"op": "list", "key": "acme/x/users", "recursive": true, "want": ["acme/x/users/b", "acme/x/users/b/b.json"]},
+      {"op": "list", "key": "acme/missing", "recursive": false, "want_err": "not_exist"}
+    ]
+  }
+]

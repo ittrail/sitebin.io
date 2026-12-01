@@ -31,12 +31,24 @@ paths = [
   '''(^|/)ee/eeconfig/eeconfig_test\.go$''',
   '''(^|/)ee/stackreg_test\.go$''',
   '''(^|/)internal/forms/captcha_test\.go$''',
+  '''(^|/)caddy/sitebinstorage/storage_test\.go$''',
+  '''(^|/)ee/cluster/certstore/certstore_test\.go$''',
+  '''(^|/)internal/supervisor/supervisor_test\.go$''',
 ]
 regexTarget = "match"
 regexes = [
   '''0123456789abcdef0123456789abcdef''',
   '''gdpr-e2e-secret-0123456789abcdef0123456789''',
 ]
+
+# A lock token's shape check: the hex alphabet it may consist of.
+[[allowlists]]
+description = "hex alphabet in a token-shape check"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''(^|/)ee/cluster/certstore/certstore_test\.go$''']
+regexTarget = "match"
+regexes = ['''v\.Token, "0123456789abcdef"''']
 
 # Unsigned-looking JWT fixtures with invented claims and a dummy signature.
 [[allowlists]]

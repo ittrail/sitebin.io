@@ -16,9 +16,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ittrail/sitebin.io/ee/cluster/internal/edge"
 	"github.com/ittrail/sitebin.io/ee/cluster/pki"
+	"github.com/ittrail/sitebin.io/internal/config"
 	"github.com/ittrail/sitebin.io/internal/httpapi"
 	"github.com/ittrail/sitebin.io/internal/ids"
+	"github.com/ittrail/sitebin.io/internal/store"
 )
 
 // quietLogger keeps the expected refusals out of the test output.
@@ -35,10 +38,23 @@ type testNode struct {
 	// without waiting for it, and the node's log.
 	cancel func()
 	logs   *syncBuf
-	// Set by bootCluster: the core's API over the node's store, with the
-	// node handed to its serving gate, and the API's two handlers.
+	// Set by bootNode too: the health listener's address, and the options
+	// the node booted with.
+	health string
+	opts   Options
+	// Set by bootCluster (setAPI): the core's API over the node's store, with
+	// the node handed to its serving gate, its config, the API's two
+	// handlers, and the Edge in front of them with the apps it reaches.
+	st               *store.Store
 	api              *httpapi.API
+	cfg              config.Config
 	public, internal http.Handler
+	edge             *edge.Edge
+	apps             map[string]http.Handler
+	// The writer's (serveWriter): what its intake port serves, and the host
+	// its hits routes hand to.
+	intake *intakeSwitch
+	hits   *hitsTap
 }
 
 func listenLoopback(t *testing.T) net.Listener {
@@ -51,9 +67,10 @@ func listenLoopback(t *testing.T) net.Listener {
 }
 
 // startNode opens the node in dir, prepares its replication (the writer's
-// journal and routes, or a follower's replicator, not started) and serves it
-// on ln until cleanup. Later tasks extend this helper; nobody
-// writes a second one.
+// journal and routes, or a follower's replicator, not started) and its
+// serving (the forward route, not attached) and serves it on ln until
+// cleanup. Later tasks extend this helper; nobody writes a
+// second one.
 func startNode(t *testing.T, dir string, ln net.Listener, o Options) *testNode {
 	t.Helper()
 	addr := ln.Addr().String()
@@ -66,6 +83,11 @@ func startNode(t *testing.T, dir string, ln net.Listener, o Options) *testNode {
 		t.Fatal(err)
 	}
 	if err := n.prepareReplication(); err != nil {
+		ln.Close()
+		n.closeReplication()
+		t.Fatal(err)
+	}
+	if err := n.prepareServing(); err != nil {
 		ln.Close()
 		n.closeReplication()
 		t.Fatal(err)

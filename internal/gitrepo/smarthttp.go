@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -73,6 +74,16 @@ type flushWriter struct {
 	idle time.Duration
 	end  time.Time
 	fail context.CancelFunc
+
+	// A request stopped before git wrote anything gets nothing of git's
+	// (dropUnanswered): mu orders the stop against git's first write, so
+	// exactly one of them comes first. begun: a write of git's went to the
+	// client; dropping: the request ended before one did, and every later
+	// write is dropped.
+	mu       sync.Mutex
+	stop     context.Context
+	begun    bool
+	dropping bool
 }
 
 // newFlushWriter writes the response of a git process that fail cancels.
@@ -83,7 +94,57 @@ func (r *Runner) newFlushWriter(w http.ResponseWriter, fail context.CancelFunc) 
 	return fw, func() { _ = fw.rc.SetWriteDeadline(time.Time{}) }
 }
 
+// dropUnanswered makes f drop git's output once stop ended while nothing of
+// it was written: a push a lock or delete stopped before git answered is
+// then refused by the caller (nothing was written), whatever git still
+// writes while it is being killed. On Windows taskkill ends git's processes
+// one by one, and a receive-pack that outlives its index-pack reports the
+// failed unpack. Once git's output has begun, it is relayed as before. The
+// returned func releases stop's watch.
+//
+// Known window, accepted: a push whose only output is its final report (no
+// terminal, as in CI) can update its refs and exit, and a stop landing before
+// the report is relayed then drops it. The client hears the refusal although
+// the refs landed. Nothing is lost or loosened: the stop came from a lock or
+// a delete, and the push record reads the refs afterwards.
+func (f *flushWriter) dropUnanswered(stop context.Context) (release func()) {
+	f.mu.Lock()
+	f.stop = stop
+	f.mu.Unlock()
+	unwatch := context.AfterFunc(stop, func() {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if !f.begun {
+			f.dropping = true
+		}
+	})
+	return func() { unwatch() }
+}
+
+// dropped decides, under mu, whether a write of git's reaches the client.
+// The first write after stop ended (seen here, or by the watch) with
+// nothing written drops it and every later one; any earlier write begins
+// the relay for good.
+func (f *flushWriter) dropped() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.stop == nil {
+		return false
+	}
+	if !f.begun && f.stop.Err() != nil {
+		f.dropping = true
+	}
+	if f.dropping {
+		return true
+	}
+	f.begun = true
+	return false
+}
+
 func (f *flushWriter) Write(p []byte) (int, error) {
+	if f.dropped() {
+		return len(p), nil // git may go on writing until it is gone
+	}
 	d := time.Now().Add(f.idle)
 	if d.After(f.end) {
 		d = f.end
@@ -208,6 +269,8 @@ func guardProcess(cmd *exec.Cmd) {
 }
 
 // ServeRPC answers POST <svc>: body is the request, git's answer streams to w.
+// Once ctx ends while git has written nothing, nothing of git's is written
+// any more (dropUnanswered): the caller answers the request.
 //
 // body is read on a goroutine of its own, beside the one copying git's
 // output to w, and that goroutine may still be reading when ServeRPC
@@ -226,6 +289,7 @@ func (r *Runner) ServeRPC(ctx context.Context, dir string, svc Service, body io.
 		return res, err
 	}
 	defer release()
+	stop := ctx // the caller's: a lock, a delete, a client gone
 	ctx, cancel := context.WithTimeout(ctx, r.responseMax)
 	defer cancel()
 
@@ -288,6 +352,10 @@ func (r *Runner) ServeRPC(ctx context.Context, dir string, svc Service, body io.
 	errBuf := &capWriter{max: maxStderr}
 	fw, done := r.newFlushWriter(w, cancel)
 	defer done()
+	// Stopped by the caller before git wrote anything, the request gets
+	// nothing of git's: the caller answers it (a lock or a delete is a 409).
+	// The response's own bounds (ResponseIdle, ResponseMax) are not a stop.
+	defer fw.dropUnanswered(stop)()
 	cmd.Stdout, cmd.Stderr = fw, errBuf
 	// Feed stdin ourselves instead of through cmd.Stdin: exec's own copier
 	// cannot be interrupted while it blocks on the client's request body, so

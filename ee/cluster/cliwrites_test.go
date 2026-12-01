@@ -5,6 +5,7 @@ package cluster
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -34,8 +35,8 @@ func noGate(t *testing.T, dir string) {
 	}
 }
 
-// inboxNotes reads every change note in dir's inbox.
-func inboxNotes(t *testing.T, dir string) []repl.Inbox {
+// inboxNames lists the change notes in dir's inbox, without reading them.
+func inboxNames(t *testing.T, dir string) []os.DirEntry {
 	t.Helper()
 	ents, err := os.ReadDir(filepath.Join(dir, filepath.FromSlash(units.InboxDir)))
 	if os.IsNotExist(err) {
@@ -44,9 +45,20 @@ func inboxNotes(t *testing.T, dir string) []repl.Inbox {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return ents
+}
+
+// inboxNotes reads every change note in dir's inbox. A note a drain removed
+// since the listing is skipped.
+func inboxNotes(t *testing.T, dir string) []repl.Inbox {
+	t.Helper()
+	ents := inboxNames(t, dir)
 	var out []repl.Inbox
 	for _, e := range ents {
 		b, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(units.InboxDir), e.Name()))
+		if errors.Is(err, os.ErrNotExist) {
+			continue // drained since the listing
+		}
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -152,7 +164,9 @@ func TestCLIWritesWriterInbox(t *testing.T) {
 	done := make(chan struct{})
 	go func() { rw.RunInbox(ctx, 10*time.Millisecond); close(done) }()
 	defer func() { cancel(); <-done }()
-	waitUntil(t, "the inbox is drained", func() bool { return len(inboxNotes(t, dir)) == 0 })
+	// Drained is no note listed. The notes are not read here: on Windows a
+	// note the drain is removing cannot be opened ("access denied").
+	waitUntil(t, "the inbox is drained", func() bool { return len(inboxNames(t, dir)) == 0 })
 	waitUntil(t, "the journal holds the site's unit", func() bool {
 		recs, _, err := j.After(journal.Position{Epoch: cs.Epoch}, 100)
 		if err != nil {

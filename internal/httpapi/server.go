@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ittrail/sitebin.io/internal/analytics"
@@ -85,7 +86,19 @@ type API struct {
 	backupRestores  *auth.Limiter     // restores per site: each snapshots the whole instance first
 	backupDownloads *auth.Limiter     // backup downloads per site: each reads the repository
 
-	cluster ext.ClusterNode // nil: a single instance (SetCluster, clustergate.go)
+	cluster    ext.ClusterNode   // nil: a single instance (SetCluster, clustergate.go)
+	router     ext.ClusterRouter // nil: no node, or one that does not forward
+	peerToken  string            // the router's PeerToken, read once; "" matches nothing
+	forwarding atomic.Bool       // EnableForwarding was called: Caddy proxies to ForwardBackend
+	// storageToken is what this process's Caddy sends to reach Caddy's
+	// storage (storageGate): made at SetCluster for a node that offers
+	// ext.ClusterStorage, "" otherwise, which matches nothing. Never logged,
+	// never written to disk.
+	storageToken string
+
+	hits     *hitsQueue          // nil: not a follower with a statistics link (SetCluster, clusterhits.go)
+	hitsMu   sync.Mutex          // guards hitsSeen
+	hitsSeen map[string]hitsMark // peer → the last batch AcceptHits applied of it
 }
 
 // New wires the API. secret signs view-session cookies; webFS provides the
@@ -318,20 +331,26 @@ func (a *API) Public() http.Handler {
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		a.notFoundPage(w, r)
 	})
-	// The serving gate (clustergate.go) sits inside the log, so a refusal is
-	// logged like any answer; without a cluster node it is no handler at all.
-	return a.logMiddleware(a.gatePublic(a.viewApexGuard(mux)))
+	// The serving gate (clustergate.go) sits inside the log, so a refusal or
+	// a forward is logged like any answer; without a cluster node it is no
+	// handler at all. It classifies a request by this mux's own patterns.
+	return a.logMiddleware(a.gatePublic(mux, a.viewApexGuard(mux)))
 }
 
 // Internal returns the handler for Caddy's subrequests plus health checks,
 // and the operator's Umami import (`sitebin analytics import-umami`).
-// It must never be exposed publicly; it binds its own listener.
+// On a cluster node that offers it, Caddy's storage is mounted too, behind
+// the storage token (storageGate). It must never be exposed publicly; it
+// binds its own listener.
 func (a *API) Internal() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /internal/authz", a.authz)
 	mux.HandleFunc("GET /internal/tls-check", a.tlsCheck)
 	mux.HandleFunc("GET /internal/health", a.health)
 	mux.HandleFunc("POST /internal/analytics/import", a.analyticsImport)
+	if s, ok := a.cluster.(ext.ClusterStorage); ok && a.storageToken != "" {
+		mux.Handle(storagePath, a.storageGate(s.StorageHandler()))
+	}
 	return a.gateInternal(mux)
 }
 

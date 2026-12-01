@@ -84,10 +84,11 @@ type RecorderConfig struct {
 
 // Recorder turns hits into stored records. Add only queues; one writer
 // (Run) parses, hashes, looks up and sanitizes, and appends per site and
-// day under the site's stats lock.
+// day under the site's stats lock. AddLine queues a line another node
+// already encoded on the same queue, for the same writer.
 type Recorder struct {
 	c        RecorderConfig
-	ch       chan Hit
+	ch       chan job
 	flushReq chan chan struct{}
 	dropped  atomic.Int64
 
@@ -111,6 +112,13 @@ type Recorder struct {
 	floorDropped  int64
 	loggedFloor   int64
 	lastFloorLog  time.Time
+}
+
+// job is one entry of the writer's queue: a hit this node saw (Add), or a
+// line another node encoded (AddLine, line != nil).
+type job struct {
+	hit  Hit
+	line *Line
 }
 
 type batchKey struct{ viewID, date string }
@@ -166,7 +174,7 @@ func NewRecorder(c RecorderConfig) *Recorder {
 	}
 	return &Recorder{
 		c:        c,
-		ch:       make(chan Hit, recorderBuffer),
+		ch:       make(chan job, recorderBuffer),
 		flushReq: make(chan chan struct{}),
 		batches:  map[batchKey][]batchLine{},
 		days:     map[string]dayCount{},
@@ -176,8 +184,13 @@ func NewRecorder(c RecorderConfig) *Recorder {
 // Add queues a hit without ever blocking. It returns false, and counts the
 // hit as dropped, when the queue is full.
 func (r *Recorder) Add(h Hit) bool {
+	return r.enqueue(job{hit: h})
+}
+
+// enqueue is Add's and AddLine's non-blocking send.
+func (r *Recorder) enqueue(j job) bool {
 	select {
-	case r.ch <- h:
+	case r.ch <- j:
 		return true
 	default:
 		r.dropped.Add(1)
@@ -185,7 +198,8 @@ func (r *Recorder) Add(h Hit) bool {
 	}
 }
 
-// Dropped is the number of hits Add refused because the queue was full.
+// Dropped is the number of hits and lines Add and AddLine refused because
+// the queue was full.
 func (r *Recorder) Dropped() int64 { return r.dropped.Load() }
 
 // Run is the writer loop. It writes every second or every 256 records, and
@@ -210,9 +224,9 @@ func (r *Recorder) Run(ctx context.Context) {
 	r.wmu.Unlock()
 	for {
 		select {
-		case h := <-r.ch:
+		case j := <-r.ch:
 			r.wmu.Lock()
-			r.take(h)
+			r.take(j)
 			r.wmu.Unlock()
 		case <-tick.C:
 			r.wmu.Lock()
@@ -259,7 +273,7 @@ func (r *Recorder) Flush() {
 	r.writeAll()
 }
 
-// drain takes at most limit queued hits, stopping early when the queue is
+// drain takes at most limit queued jobs, stopping early when the queue is
 // empty or a non-zero deadline has passed.
 func (r *Recorder) drain(limit int, deadline time.Time) {
 	for ; limit > 0; limit-- {
@@ -267,92 +281,56 @@ func (r *Recorder) drain(limit int, deadline time.Time) {
 			return
 		}
 		select {
-		case h := <-r.ch:
-			r.take(h)
+		case j := <-r.ch:
+			r.take(j)
 		default:
 			return
 		}
 	}
 }
 
-// take turns a hit into a record line in its (site, day) batch, and writes
-// every batch once 256 records wait.
-func (r *Recorder) take(h Hit) {
-	date, line, ok := r.record(h)
-	if !ok {
-		return
+// take turns a hit, or a line another node encoded, into a record line in
+// its (site, day) batch, and writes every batch once 256 records wait.
+func (r *Recorder) take(j job) {
+	var k batchKey
+	var bl batchLine
+	if j.line != nil {
+		var ok bool
+		if k, bl, ok = r.takeLine(*j.line); !ok {
+			return
+		}
+	} else {
+		date, line, ok := r.record(j.hit)
+		if !ok {
+			return
+		}
+		k, bl = batchKey{j.hit.ViewID, date}, batchLine{line: line, js: j.hit.Source == "js"}
 	}
-	k := batchKey{h.ViewID, date}
-	r.batches[k] = append(r.batches[k], batchLine{line: line, js: h.Source == "js"})
+	r.batches[k] = append(r.batches[k], bl)
 	r.pending++
 	if r.pending >= flushRecords {
 		r.writeAll()
 	}
 }
 
-// record is the whole way from request facts to a stored line: the page
-// check, the site's local date, sanitizing, parsing, the location and the
-// visitor id. The IP and the user agent are used here and go no further.
-//
-// The facts are the visitor's, so a panic anywhere in here (a parser, the
-// caller's page check) drops this one hit instead of the writer and with it
-// the whole server.
+// record is Encode with this node's own salts: a single instance's way
+// from request facts to a stored line, asking for a salt only after the
+// page check. A hit that does not count is dropped quietly; any other
+// failure is logged with the site only, because the hit holds the IP and
+// the UA.
 func (r *Recorder) record(h Hit) (date string, line []byte, ok bool) {
-	defer func() {
-		if p := recover(); p != nil {
-			// Only the site and the panic value: the hit holds the IP and the UA.
-			r.c.Log.Error("analytics: recording a hit panicked, hit dropped", "site", h.ViewID, "panic", fmt.Sprint(p))
-			date, line, ok = "", nil, false
-		}
-	}()
-	if h.Kind != "p" && h.Kind != "e" {
-		return "", nil, false
+	l, err := r.Encode(h, r.c.Salts.For)
+	var pe panicError
+	switch {
+	case err == nil:
+		return l.Date, l.Record, true
+	case errors.Is(err, ErrNotCounted):
+	case errors.As(err, &pe):
+		r.c.Log.Error("analytics: recording a hit panicked, hit dropped", "site", h.ViewID, "panic", fmt.Sprint(pe.v))
+	default:
+		r.c.Log.Warn("analytics: hit dropped", "site", h.ViewID, "err", err)
 	}
-	if h.PageCheck != nil && !h.PageCheck() {
-		return "", nil, false
-	}
-	if h.Time.IsZero() {
-		h.Time = r.c.Now()
-	}
-	date = LocalDate(h.Time, h.TZ)
-	salt, err := r.c.Salts.For(date)
-	if err != nil {
-		r.c.Log.Warn("analytics: no salt, hit dropped", "date", date, "err", err)
-		return "", nil, false
-	}
-	rec := Record{
-		T:  h.Time.UnixMilli(),
-		K:  h.Kind,
-		S:  h.Source,
-		A:  h.Address,
-		P:  CleanPath(h.RawPath),
-		R:  CleanReferrer(h.Referrer, h.Own),
-		Ti: CleanTitle(h.Title),
-		Tg: CleanTag(h.Tag),
-		L:  CleanLanguage(h.Language),
-		Sc: CleanScreen(h.Screen),
-	}
-	rec.Q, rec.Ck = KeepQuery(h.RawQuery, h.ExtraQuery)
-	if h.Kind == "e" {
-		if rec.N, rec.D, ok = CleanEvent(h.Name, h.Data); !ok {
-			return "", nil, false
-		}
-	}
-	rec.B, rec.O, rec.Dv = ParseUA(h.UA, h.CHMobile, h.CHPlatform)
-	if rec.Sc != "" {
-		if dv := DeviceFromScreen(rec.O, rec.Sc); dv != "" {
-			rec.Dv = dv
-		}
-	}
-	rec.C, rec.Rg, rec.Ct = r.c.Geo.Lookup(h.IP)
-	rec.V = VisitorID(salt, h.ViewID, h.IP, h.UA)
-	// rec.Vr stays "": no variants in this version.
-	line, err = encodeLine(rec)
-	if err != nil {
-		r.c.Log.Warn("analytics: record not encodable, hit dropped", "site", h.ViewID, "err", err)
-		return "", nil, false
-	}
-	return date, line, true
+	return "", nil, false
 }
 
 // writeAll writes every batch and empties them. Below the free-space floor

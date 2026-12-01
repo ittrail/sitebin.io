@@ -468,8 +468,25 @@ func TestJournalPollsBoundedPerPeer(t *testing.T) {
 			t.Errorf("a parked poll answered %d", st)
 		}
 	}
-	if rg.w.pollsHeld() != 0 {
-		t.Fatalf("poll slots leaked: %d", rg.w.pollsHeld())
+	waitFreed(t, "poll slots", rg.w.pollsHeld)
+}
+
+// waitFreed waits, bounded, until held reports no slot taken, and fails
+// naming what is still held. A handler frees its slot when it returns,
+// which can be after its client has read the answer to its end: writeBody
+// flushes the whole answer first.
+func waitFreed(t *testing.T, what string, held func() int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		n := held()
+		if n == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s leaked: %d still held 5 s after every answer was read", what, n)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 

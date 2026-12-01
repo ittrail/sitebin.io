@@ -258,6 +258,7 @@ func (p *provider) Init(h ext.Host) error {
 			return err
 		}
 	}
+	p.wireClusterServing(h)
 	// The background loop of site ownership: expiry, pauses, mail and the
 	// marker reconciliation (ownership_loop.go). The writer's alone.
 	if !follower {

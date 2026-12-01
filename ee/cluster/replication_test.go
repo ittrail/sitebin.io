@@ -5,6 +5,7 @@ package cluster
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -26,12 +27,14 @@ import (
 	"time"
 
 	"github.com/ittrail/sitebin.io/ee/account"
+	"github.com/ittrail/sitebin.io/ee/cluster/internal/edge"
 	"github.com/ittrail/sitebin.io/ee/cluster/internal/featured"
 	"github.com/ittrail/sitebin.io/ee/cluster/repl"
 	"github.com/ittrail/sitebin.io/ee/cluster/units"
 	"github.com/ittrail/sitebin.io/internal/analytics"
 	"github.com/ittrail/sitebin.io/internal/auth"
 	"github.com/ittrail/sitebin.io/internal/config"
+	"github.com/ittrail/sitebin.io/internal/ext"
 	"github.com/ittrail/sitebin.io/internal/httpapi"
 	"github.com/ittrail/sitebin.io/internal/provenance"
 	"github.com/ittrail/sitebin.io/internal/store"
@@ -55,10 +58,12 @@ const (
 
 // rig tunes bootCluster.
 type rig struct {
-	writer   func(*repl.WriterOptions)   // the writer's replication options
-	follower func(*repl.FollowerOptions) // every follower's
-	fnow     func() time.Time            // the followers' clock; time.Now when nil
-	version  string                      // every node's release version; "" (unknown, never promotable) when empty
+	writer     func(*repl.WriterOptions)   // the writer's replication options
+	follower   func(*repl.FollowerOptions) // every follower's
+	fnow       func() time.Time            // the followers' clock; time.Now when nil
+	version    string                      // every node's release version; "" (unknown, never promotable) when empty
+	over       map[string]string           // every node's API environment, over nodeAPI's
+	staleAfter time.Duration               // the followers' Options.StaleAfter; the default when 0
 }
 
 func (r rig) writerOptions() Options {
@@ -66,32 +71,43 @@ func (r rig) writerOptions() Options {
 }
 
 func (r rig) followerOptions() Options {
-	return Options{PollEvery: time.Second, Now: r.fnow, tuneFollower: r.follower, Version: r.version}
+	return Options{PollEvery: time.Second, Now: r.fnow, tuneFollower: r.follower, Version: r.version, StaleAfter: r.staleAfter}
 }
 
 // bootNode starts the node in dir through the real Boot, listening on addr,
-// waits until its cluster listener is bound (Boot returns before it is), and
-// stops it at cleanup. Its log, debug lines included, is kept.
+// with its health listener on an address picked beforehand (Boot refuses
+// :0), waits until both listeners are bound (Boot returns before they are),
+// and stops it at cleanup. Its log, debug lines included, is kept, and so
+// are the options it booted with, for a restart.
 func bootNode(t *testing.T, dir, addr string, o Options) *testNode {
 	t.Helper()
+	booted := o
 	logs := &syncBuf{}
 	o.Logger = slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	bound := make(chan struct{})
-	var once sync.Once
+	bound, healthBound := make(chan struct{}), make(chan struct{})
+	var once, healthOnce sync.Once
 	o.OnListen = func(net.Addr) { once.Do(func() { close(bound) }) }
+	o.OnHealthListen = func(net.Addr) { healthOnce.Do(func() { close(healthBound) }) }
+	health := freeAddr(t)
 	ctx, cancel := context.WithCancel(context.Background())
-	n, err := Boot(ctx, dir, envOf(map[string]string{"SITEBIN_CLUSTER_LISTEN": addr, "SITEBIN_CLUSTER_ADDRESS": addr}), o)
+	n, err := Boot(ctx, dir, envOf(map[string]string{"SITEBIN_CLUSTER_LISTEN": addr, "SITEBIN_CLUSTER_ADDRESS": addr,
+		"SITEBIN_CLUSTER_HEALTH_LISTEN": health}), o)
 	if err != nil || n == nil {
 		cancel()
 		t.Fatalf("Boot = %v, %v\nlog:\n%s", n, err, tail(logs.String()))
 	}
-	tn := &testNode{dir: dir, addr: addr, node: n, cancel: cancel, logs: logs}
+	tn := &testNode{dir: dir, addr: addr, node: n, cancel: cancel, logs: logs, health: health, opts: booted}
 	tn.stop = func() { cancel(); <-n.Done() }
 	t.Cleanup(tn.stop)
-	select {
-	case <-bound:
-	case <-time.After(30 * time.Second):
-		t.Fatalf("the cluster listener of %s was never bound", n.Self().Name)
+	for _, l := range []struct {
+		what string
+		c    chan struct{}
+	}{{"cluster", bound}, {"health", healthBound}} {
+		select {
+		case <-l.c:
+		case <-time.After(30 * time.Second):
+			t.Fatalf("the %s listener of %s was never bound\nlog:\n%s", l.what, n.Self().Name, tail(logs.String()))
+		}
 	}
 	return tn
 }
@@ -102,8 +118,11 @@ func bootNode(t *testing.T, dir, addr string, o Options) *testNode {
 // stores' locks; each follower joins with a token and boots, which syncs the
 // instance secret, the CA key and the cluster id before it returns. Every
 // node gets the core's API over its store (the writer's, or a follower-mode
-// store), handed the node for its serving gate. A follower's serving switch
-// is off, as a join leaves it.
+// store), handed the node for its serving gate, with forwarding enabled,
+// and an Edge in front of it (setAPI). The writer is wired as serve() and
+// the provider wire it (serveWriter): its intake reaches its own Edge on a
+// PROXY-reading loopback port, and its hits routes reach its API. A
+// follower's serving switch is off, as a join leaves it.
 func bootCluster(t *testing.T, followers int, tune ...func(*rig)) (w *testNode, fs []*testNode, wroot *featured.Root) {
 	t.Helper()
 	var r rig
@@ -114,10 +133,14 @@ func bootCluster(t *testing.T, followers int, tune ...func(*rig)) (w *testNode, 
 	if _, err := Init(wdir, InitOptions{Name: "node-w", Address: waddr, Now: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
-	w = bootNode(t, wdir, waddr, r.writerOptions())
+	in := newIntakeSwitch(t)
+	wo := r.writerOptions()
+	wo.caddyDial = in.dial
+	w = bootNode(t, wdir, waddr, wo)
+	w.intake = in
 	wroot = featured.Build(t, wdir, featured.Options{Observe: w.node.Journal().Mark, NoCluster: true})
 	w.node.AttachLocks(repl.NewLocks(wroot.Store.ReadUnit, wroot.Accounts.WithLock, wroot.Owner.WithLock))
-	setAPI(t, w, wroot.Store, nil)
+	serveWriter(t, w, wroot.Store, r.over)
 	for i := range followers {
 		name := fmt.Sprintf("node-f%d", i+1)
 		dir, addr := t.TempDir(), freeAddr(t)
@@ -129,17 +152,142 @@ func bootCluster(t *testing.T, followers int, tune ...func(*rig)) (w *testNode, 
 		if err != nil {
 			t.Fatal(err)
 		}
-		setAPI(t, f, st, nil)
+		setAPI(t, f, st, r.over)
 		fs = append(fs, f)
 	}
 	return w, fs, wroot
 }
 
+// serveWriter wires the writer w as the provider's Init and serve() do: its
+// intake takes forwards (AttachForward), it gets its API over st (setAPI),
+// and its hits and salt routes hand to that API (AttachHits, through w.hits,
+// which records every batch). A restarted writer is wired again the same
+// way; its intake port and its hits tap carry over from the node it
+// replaces.
+func serveWriter(t *testing.T, w *testNode, st *store.Store, over map[string]string) {
+	t.Helper()
+	w.node.AttachForward()
+	if w.hits == nil {
+		w.hits = &hitsTap{}
+	}
+	setAPI(t, w, st, over)
+	w.node.AttachHits(w.hits)
+}
+
+// intakeSwitch is what a writer's loopback intake port serves in the rig:
+// the writer's Edge of the moment (setAPI), behind edge.Listen's PROXY
+// reader, which the writer's intake dials (Options.caddyDial). Without an
+// Edge it drops the connection, as a stopped Caddy would. served counts the
+// requests that reached the Edge.
+type intakeSwitch struct {
+	addr   string
+	e      atomic.Pointer[edge.Edge]
+	served atomic.Int64
+}
+
+func newIntakeSwitch(t *testing.T) *intakeSwitch {
+	s := &intakeSwitch{}
+	s.addr = edge.Listen(t, s)
+	return s
+}
+
+func (s *intakeSwitch) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	e := s.e.Load()
+	if e == nil {
+		panic(http.ErrAbortHandler)
+	}
+	s.served.Add(1)
+	e.ServeHTTP(w, r)
+}
+
+func (s *intakeSwitch) dial(ctx context.Context) (net.Conn, error) {
+	d := net.Dialer{Timeout: 5 * time.Second}
+	return d.DialContext(ctx, "tcp", s.addr)
+}
+
+// hitsTap is the writer's statistics host in the rig (ext.HitsHost), as
+// serve()'s extHost is: the AcceptHits and WriterSalt of the API setAPI
+// gave the writer last. It records every batch it is handed. While it
+// holds, it takes a batch and applies it only at release, as a slow writer
+// would.
+type hitsTap struct {
+	api atomic.Pointer[httpapi.API]
+
+	mu      sync.Mutex
+	batches []tappedBatch
+	hold    bool
+	held    []tappedBatch
+}
+
+type tappedBatch struct {
+	peer string
+	body []byte
+}
+
+var _ ext.HitsHost = (*hitsTap)(nil)
+
+func (h *hitsTap) AcceptHits(peer string, b []byte) error {
+	api := h.api.Load()
+	if api == nil {
+		return errors.New("test: the writer has no API yet")
+	}
+	tb := tappedBatch{peer, bytes.Clone(b)}
+	h.mu.Lock()
+	h.batches = append(h.batches, tb)
+	if h.hold {
+		h.held = append(h.held, tb)
+		h.mu.Unlock()
+		return nil
+	}
+	h.mu.Unlock()
+	return api.AcceptHits(peer, b)
+}
+
+func (h *hitsTap) Salt(date string) ([]byte, error) {
+	api := h.api.Load()
+	if api == nil {
+		return nil, errors.New("test: the writer has no API yet")
+	}
+	return api.WriterSalt(date)
+}
+
+// holdBatches makes the tap keep every batch from now on, unapplied.
+func (h *hitsTap) holdBatches() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.hold = true
+}
+
+// release applies the batches held, in order, and the next ones at once
+// again.
+func (h *hitsTap) release(t *testing.T) {
+	t.Helper()
+	h.mu.Lock()
+	held := h.held
+	h.hold, h.held = false, nil
+	h.mu.Unlock()
+	for _, b := range held {
+		if err := h.api.Load().AcceptHits(b.peer, b.body); err != nil {
+			t.Fatalf("applying a held batch: %v", err)
+		}
+	}
+}
+
+// recorded is every batch the tap was handed so far.
+func (h *hitsTap) recorded() []tappedBatch {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(h.batches)
+}
+
 // nodeAPI is the core's API as serve() builds it on n: over st, with the
 // node's own .secret (a follower's is the writer's, replicated), a
-// follower's salts and day summaries read-only, and the node handed to the
-// serving gate. over changes the environment.
-func nodeAPI(t *testing.T, n *testNode, st *store.Store, over map[string]string) *httpapi.API {
+// follower's salts and day summaries read-only, the node handed to the
+// serving gate, and forwarding enabled, as serve() enables it once the
+// cluster Caddyfile runs. The node's edge is ready
+// from then on, as serve() says once its Caddy listens (awaitEdge): the
+// Edge in front stands in for that Caddy. over changes the environment.
+func nodeAPI(t *testing.T, n *testNode, st *store.Store, over map[string]string) (*httpapi.API, config.Config) {
 	t.Helper()
 	vars := map[string]string{
 		"SITEBIN_BASE_DOMAIN":   rigBase,
@@ -167,14 +315,40 @@ func nodeAPI(t *testing.T, n *testNode, st *store.Store, over map[string]string)
 		api.AnalyticsEngine().SetReadOnly(st.Follower)
 	}
 	api.SetCluster(n.node)
-	return api
+	api.EnableForwarding()
+	n.node.EdgeReady()
+	return api, cfg
 }
 
-// setAPI gives n its API and the API's two handlers.
+// setAPI gives n its API, the API's two handlers and an Edge in front of
+// them: Caddy's routing, in HTTPS mode so its HSTS is there, reaching n's
+// apps. The writer's intake port serves the new Edge from now on, and its
+// hits tap hands to the new API. A follower's API runs its hits queue until
+// cleanup, as serve() runs it (RunHits).
 func setAPI(t *testing.T, n *testNode, st *store.Store, over map[string]string) {
 	t.Helper()
-	n.api = nodeAPI(t, n, st, over)
+	n.st = st
+	n.api, n.cfg = nodeAPI(t, n, st, over)
 	n.public, n.internal = n.api.Public(), n.api.Internal()
+	if n.apps == nil {
+		n.apps = map[string]http.Handler{}
+	}
+	ecfg := n.cfg
+	ecfg.HTTPOnly = false
+	n.edge = &edge.Edge{API: n.api, Cfg: ecfg, Apps: n.apps}
+	if n.intake != nil {
+		n.intake.e.Store(n.edge)
+	}
+	if n.hits != nil {
+		n.hits.api.Store(n.api)
+	}
+	if st.Follower() {
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		api := n.api
+		go func() { defer close(done); api.RunHits(ctx) }()
+		t.Cleanup(func() { cancel(); <-done })
+	}
 }
 
 // rewire points the featured stores' observers at w's journal and hands w
@@ -233,12 +407,15 @@ func tail(s string) string {
 // replSnap records a data folder as replication compares it (featured's
 // options: node-local and temporary paths left out, index links by the site
 // they name). A structural folder (sites/, analytics/, cluster/, ...) is no
-// unit's: its mode is the local writer's, and is left out.
+// unit's: its mode is the local writer's, and is left out. A folder below
+// caddy/ keeps its mode: a follower makes it 0700, as Caddy does,
+// and featured's writer folders are 0700 (unix only: Diff skips
+// modes on Windows).
 func replSnap(t *testing.T, dir string) storetest.Snapshot {
 	t.Helper()
 	s := storetest.Take(t, dir, featured.SnapshotOptions())
 	for p, n := range s {
-		if _, class, err := units.Of(p, n.Type == "dir"); err == nil && class == units.Structural {
+		if _, class, err := units.Of(p, n.Type == "dir"); err == nil && class == units.Structural && !strings.HasPrefix(p, "caddy/") {
 			n.Mode = 0
 			s[p] = n
 		}
@@ -366,19 +543,30 @@ func isGate503(t *testing.T, what string, code int, h http.Header) {
 // --- the probe ------------------------------------------------------------------
 
 // probe samples a follower over and over while a change replicates to it.
-// It counts its samples, those taken while the probed unit was pending on
-// the follower, and those the follower served (authz 200): a probe that
-// never saw the apply window, or never saw the site served, proves nothing.
+// It counts its conclusive samples (sample.conclusive), those taken while
+// the probed unit was pending on the follower, and those the follower
+// served (authz 200): a probe that never saw the apply window, or never saw
+// the site served, proves nothing. Every sample, conclusive
+// or not, is checked for a violation.
 type probe struct {
-	stop, done               chan struct{}
-	samples, pending, served atomic.Int64
-	mu                       sync.Mutex
-	bad                      string
+	stop, done                  chan struct{}
+	conclusive, pending, served atomic.Int64
+	mu                          sync.Mutex
+	bad                         string
 }
 
-// startProbe runs sample in a loop on the follower f until end. sample
-// returns the authz status it saw and, when the sample broke the rule, why.
-func startProbe(f *testNode, unit string, sample func() (status int, bad string)) *probe {
+// sample is one look at the follower: the authz status it saw, why it broke
+// the rule ("" when it did not), and whether it is conclusive: every read of
+// the follower's file it made, and the authz answer, completed. A file that
+// is not there is a completed read; any other read error is not.
+type sample struct {
+	status     int
+	bad        string
+	conclusive bool
+}
+
+// startProbe runs look in a loop on the follower f until end.
+func startProbe(f *testNode, unit string, look func() sample) *probe {
 	p := &probe{stop: make(chan struct{}), done: make(chan struct{})}
 	go func() {
 		defer close(p.done)
@@ -389,20 +577,22 @@ func startProbe(f *testNode, unit string, sample func() (status int, bad string)
 			default:
 			}
 			pending := pendingUnit(f, unit)
-			status, bad := sample()
-			p.samples.Add(1)
-			if pending {
-				p.pending.Add(1)
-			}
-			if status == http.StatusOK {
-				p.served.Add(1)
-			}
-			if bad != "" {
+			s := look()
+			if s.bad != "" {
 				p.mu.Lock()
 				if p.bad == "" {
-					p.bad = bad
+					p.bad = s.bad
 				}
 				p.mu.Unlock()
+			}
+			if s.conclusive {
+				p.conclusive.Add(1)
+				if pending {
+					p.pending.Add(1)
+				}
+				if s.status == http.StatusOK {
+					p.served.Add(1)
+				}
 			}
 			// A short pause between samples: on Windows a file a sample
 			// holds open cannot be renamed over, and an apply that meets
@@ -416,35 +606,77 @@ func startProbe(f *testNode, unit string, sample func() (status int, bad string)
 // probePause is the pause between two samples.
 const probePause = 500 * time.Microsecond
 
-// minSamples is the fewest samples a probe takes in a round.
+// minSamples is the fewest conclusive samples a probe takes in a round.
 const minSamples = 20
 
-// end stops the probe and fails the test when a sample broke the rule, or
-// when the round's samples cannot have shown anything: fewer than
-// minSamples, none while the unit was pending, none the follower served.
-func (p *probe) end(t *testing.T, round string) (samples, pending int64) {
+// roundRepeats is how often a round short of minSamples is repeated before
+// the test fails: a loaded host can starve one short round of samples.
+const roundRepeats = 3
+
+// end stops the probe. A sample that broke the rule fails the test first,
+// in every round, repeated or not. A round with fewer than minSamples
+// conclusive samples showed too little: ok is false, and the caller repeats
+// it, unless last says it was the last try, which fails the test. A round
+// with enough samples but none while the unit was pending, or none the
+// follower served, fails the test.
+func (p *probe) end(t *testing.T, round string, last bool) (samples, pending int64, ok bool) {
 	t.Helper()
 	close(p.stop)
 	<-p.done
 	if p.bad != "" {
 		t.Fatalf("%s: %s", round, p.bad)
 	}
-	samples, pending = p.samples.Load(), p.pending.Load()
+	samples, pending = p.conclusive.Load(), p.pending.Load()
 	switch {
+	case samples < minSamples && last:
+		t.Fatalf("%s: %d conclusive samples, want at least %d (the round was tried %d times)", round, samples, minSamples, roundRepeats+1)
 	case samples < minSamples:
-		t.Fatalf("%s: %d samples, want at least %d", round, samples, minSamples)
+		t.Logf("%s: %d conclusive samples, fewer than %d; the round is repeated", round, samples, minSamples)
+		return samples, pending, false
 	case pending < 1:
-		t.Fatalf("%s: no sample was taken while the unit was pending (%d samples)", round, samples)
+		t.Fatalf("%s: no conclusive sample was taken while the unit was pending (%d samples)", round, samples)
 	case p.served.Load() < 1:
 		t.Fatalf("%s: the follower served none of the %d samples", round, samples)
 	}
-	return samples, pending
+	return samples, pending, true
 }
 
 // holds reports whether the file at p holds exactly want.
 func holds(p string, want []byte) bool {
 	b, err := os.ReadFile(p)
 	return err == nil && bytes.Equal(b, want)
+}
+
+// readHolds is holds for a probe: whether the file at p holds exactly want,
+// and whether the read completed (a file that is not there is a completed
+// read, any other error is not).
+func readHolds(p string, want []byte) (held, read bool) {
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return false, errors.Is(err, os.ErrNotExist)
+	}
+	return bytes.Equal(b, want), true
+}
+
+// probeRounds runs rounds rounds of round, each repeated while it is short
+// of conclusive samples (probe.end), and returns the samples of the rounds
+// that counted.
+func probeRounds(t *testing.T, rounds int, round func(name string) *probe) (samples, pending int64) {
+	t.Helper()
+	for i := range rounds {
+		for try := 0; ; try++ {
+			name := fmt.Sprintf("round %d", i+1)
+			if try > 0 {
+				name += fmt.Sprintf(" (repeat %d)", try)
+			}
+			n, pn, ok := round(name).end(t, name, try == roundRepeats)
+			if ok {
+				samples, pending = samples+n, pending+pn
+				break
+			}
+		}
+	}
+	return samples, pending
 }
 
 // fileMeta reads the meta of site id in dir; ok is false without one that
@@ -627,6 +859,51 @@ func TestFollowerEqualsWriterAfterReconcileFromEmpty(t *testing.T) {
 	}
 }
 
+// The writer deletes Caddy keys and the folders they leave empty, as Caddy's
+// file_system does; a follower applies each key unit's deletion and
+// removes the emptied folders below caddy/ too, never caddy/ itself,
+// so the two stay tree-equal.
+func TestFollowerRemovesEmptiedCaddyFolders(t *testing.T) {
+	t.Parallel()
+	w, fs, _ := bootCluster(t, 1)
+	f := fs[0]
+	waitSynced(t, w, f, 2*time.Minute)
+	const issuer = "certificates/acme-v02.api.letsencrypt.org-directory"
+	gone := []string{
+		"ocsp/example.test-abc123",                                         // ocsp/ empties
+		"pki/authorities/local/root.crt", "pki/authorities/local/root.key", // pki/ empties, three levels
+		issuer + "/wildcard_.example.test/wildcard_.example.test.key", // its folder empties, the issuer's does not
+	}
+	for _, key := range gone {
+		p := filepath.Join(w.dir, "caddy", filepath.FromSlash(key))
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+		// Remove what the delete left empty, up to caddy/ itself, as
+		// FileStorage does.
+		for d := filepath.Dir(p); d != filepath.Join(w.dir, "caddy"); d = filepath.Dir(d) {
+			if err := os.Remove(d); err != nil {
+				break // not empty
+			}
+		}
+		w.node.Journal().Mark(units.CaddyName(key), true)
+	}
+	waitApplied(t, w, f)
+	if d := replDiff(t, w.dir, f.dir); len(d) > 0 {
+		t.Fatalf("after the deletions, the follower differs from the writer:\n%s\nlog:\n%s", strings.Join(d, "\n"), tail(f.logs.String()))
+	}
+	for _, rel := range []string{"caddy/ocsp", "caddy/pki", "caddy/" + issuer + "/wildcard_.example.test"} {
+		if _, err := os.Lstat(filepath.Join(f.dir, filepath.FromSlash(rel))); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("the follower still holds %s: %v", rel, err)
+		}
+	}
+	for _, rel := range []string{"caddy", "caddy/" + issuer + "/example.test/example.test.crt"} {
+		if _, err := os.Lstat(filepath.Join(f.dir, filepath.FromSlash(rel))); err != nil {
+			t.Errorf("the follower lost %s: %v", rel, err)
+		}
+	}
+}
+
 // One writer, two followers catching up at once, and a writer that serves
 // only two streams at a time, one per follower: both
 // converge, and a stream over the cap is answered BUSY and asked again,
@@ -681,9 +958,7 @@ func TestFollowerNeverServesAHeldFile(t *testing.T) {
 	serveOn(t, w, w, f)
 	slow.Store(true)
 	want := []byte(kit)
-	var samples, pending int64
-	for i := range 20 {
-		round := fmt.Sprintf("round %d", i+1)
+	samples, pending := probeRounds(t, 20, func(round string) *probe {
 		s, _, err := st.Create()
 		if err != nil {
 			t.Fatal(err)
@@ -693,13 +968,18 @@ func TestFollowerNeverServesAHeldFile(t *testing.T) {
 		waitFor(t, time.Minute, round+": the follower serving the new site", func() bool {
 			return authzStatus(f, host, "/index.html") == http.StatusOK
 		})
-		p := startProbe(f, unit, func() (int, string) {
-			before := holds(page, want)
-			code := authzStatus(f, host, "/index.html")
-			if before && code == http.StatusOK && holds(page, want) {
-				return code, "the follower's authz admitted /index.html while its index.html held the kit"
+		p := startProbe(f, unit, func() sample {
+			before, read := readHolds(page, want)
+			sm := sample{status: authzStatus(f, host, "/index.html")}
+			sm.conclusive = read && sm.status != 0
+			if before && sm.status == http.StatusOK {
+				after, read := readHolds(page, want)
+				sm.conclusive = sm.conclusive && read
+				if after {
+					sm.bad = "the follower's authz admitted /index.html while its index.html held the kit"
+				}
 			}
-			return code, ""
+			return sm
 		})
 		if err := st.SaveFile(s, "index.html", strings.NewReader(kit)); !errors.Is(err, store.ErrHeld) {
 			t.Fatalf("%s: SaveFile of the kit = %v, want it held", round, err)
@@ -711,10 +991,9 @@ func TestFollowerNeverServesAHeldFile(t *testing.T) {
 			m, ok := fileMeta(f.dir, s.ViewID)
 			return ok && m.Locked != nil && m.Locked.By == store.LockByScanner && holds(page, want) && !pendingUnit(f, unit)
 		})
-		n, pn := p.end(t, round)
-		samples, pending = samples+n, pending+pn
-	}
-	t.Logf("20 rounds, %d samples, %d while the site was pending", samples, pending)
+		return p
+	})
+	t.Logf("20 rounds, %d conclusive samples, %d while the site was pending", samples, pending)
 }
 
 // A private file is never served without the password by a follower: 20
@@ -747,17 +1026,20 @@ func TestFollowerNeverServesPrivateFilesWithoutPassword(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	var samples, pending int64
-	for i := range 20 {
-		round := fmt.Sprintf("round %d", i+1)
-		secret := []byte(fmt.Sprintf("<!doctype html><title>private %d</title>", i+1))
-		p := startProbe(f, unit, func() (int, string) {
-			before := holds(private, secret)
-			code := authzStatus(f, host, "/private.html")
-			if before && code == http.StatusOK && holds(private, secret) {
-				return code, "the follower's authz admitted /private.html without a view cookie while it held the private bytes"
+	samples, pending := probeRounds(t, 20, func(round string) *probe {
+		secret := []byte(fmt.Sprintf("<!doctype html><title>private, %s</title>", round))
+		p := startProbe(f, unit, func() sample {
+			before, read := readHolds(private, secret)
+			sm := sample{status: authzStatus(f, host, "/private.html")}
+			sm.conclusive = read && sm.status != 0
+			if before && sm.status == http.StatusOK {
+				after, read := readHolds(private, secret)
+				sm.conclusive = sm.conclusive && read
+				if after {
+					sm.bad = "the follower's authz admitted /private.html without a view cookie while it held the private bytes"
+				}
 			}
-			return code, ""
+			return sm
 		})
 		// The password on, then the private upload.
 		set(func(m *store.Meta) { m.ViewPasswordProtected, m.ViewPasswordHash = true, hash })
@@ -778,16 +1060,15 @@ func TestFollowerNeverServesPrivateFilesWithoutPassword(t *testing.T) {
 			_, err := os.Lstat(private)
 			return ok && !m.ViewPasswordProtected && errors.Is(err, os.ErrNotExist) && !pendingUnit(f, unit)
 		})
-		n, pn := p.end(t, round)
-		samples, pending = samples+n, pending+pn
-	}
-	t.Logf("20 rounds, %d samples, %d while the site was pending", samples, pending)
+		return p
+	})
+	t.Logf("20 rounds, %d conclusive samples, %d while the site was pending", samples, pending)
 }
 
 // A follower in rotation serves every content address from its read-only
-// copy exactly as the writer does, answers the view-password unlock and the
-// view apex itself, refuses what is the writer's, and writes nothing while
-// it does.
+// copy exactly as the writer does, answers the view apex itself, forwards
+// what is the writer's (a container, a path view, the unlock, a create),
+// and writes nothing while it serves.
 func TestEveryContentRouteServesFromAReadOnlyFollower(t *testing.T) {
 	t.Parallel()
 	w, fs, root := bootCluster(t, 1)
@@ -843,17 +1124,21 @@ func TestEveryContentRouteServesFromAReadOnlyFollower(t *testing.T) {
 			t.Errorf("%s: the writer answers %+v, the follower %+v", r.name, wa, fa)
 		}
 	}
-	// A container: the writer names its app, the follower runs none.
+	// A container: the writer names its app; the follower runs none, and
+	// with forwarding live (the rig enables it, as serve() does)
+	// names its forward listener, with the site's folder for the
+	// security headers.
 	wa, fa := authzBoth(t, w, f, authzReq(site("container"), "/", nil))
 	if wa.Status != 200 || wa.Header["X-Sitebin-Upstream"] != "sb-"+c.ViewID+"-web:8080" {
 		t.Errorf("a container on the writer: %+v", wa)
 	}
-	if _, named := fa.Header["X-Sitebin-Upstream"]; fa.Status != 503 || named {
-		t.Errorf("a container on the follower: %+v, want 503 without an upstream", fa)
+	if fa.Status != 200 || fa.Header["X-Sitebin-Upstream"] != httpapi.ForwardBackend || fa.Header["X-Sitebin-Site"] != c.ViewID {
+		t.Errorf("a container on the follower: %+v, want 200 with upstream %s and the site", fa, httpapi.ForwardBackend)
 	}
-	// Path views are the base domain's, and so the writer's: on
-	// an instance that serves them (one domain), the writer answers as usual
-	// and the follower 503. The site's own address there stays equal.
+	// Path views are the base domain's, and so the writer's (now
+	// forwarded): on an instance that serves them (one domain), the writer
+	// answers as usual; the follower looks nothing up and names its forward
+	// listener. The site's own address there stays equal.
 	pathOver := map[string]string{"SITEBIN_VIEW_DOMAIN": "", "SITEBIN_VIEW_ACCESS": "both"}
 	wp, fp := &testNode{dir: w.dir, node: w.node}, &testNode{dir: f.dir, node: f.node}
 	setAPI(t, wp, root.Store, pathOver)
@@ -872,8 +1157,8 @@ func TestEveryContentRouteServesFromAReadOnlyFollower(t *testing.T) {
 		if wa.Status != r.want {
 			t.Errorf("the %s path view on the writer: %+v, want %d", r.role, wa, r.want)
 		}
-		if fa.Status != 503 {
-			t.Errorf("the %s path view on the follower: %+v, want 503", r.role, fa)
+		if want := (answer{Status: 200, Header: map[string]string{"X-Sitebin-Upstream": httpapi.ForwardBackend}}); !reflect.DeepEqual(fa, want) {
+			t.Errorf("the %s path view on the follower: %+v, want %+v", r.role, fa, want)
 		}
 		wa, fa = authzBoth(t, wp, fp, authzReq(id+"."+rigBase, "/", nil))
 		if wa.Status != r.want || !reflect.DeepEqual(wa, fa) {
@@ -881,49 +1166,58 @@ func TestEveryContentRouteServesFromAReadOnlyFollower(t *testing.T) {
 		}
 	}
 
-	// 3. The view-password unlock on the follower: its cookie opens the
-	// site there, as the writer's does there, and (one replicated secret)
-	// on the other node too.
-	unlock := func(n *testNode) *http.Cookie {
-		t.Helper()
-		rec := publicAt(n, "POST", site("private"), "/_sitebin/unlock", "password=view-secret&redirect=%2F",
-			map[string]string{"Content-Type": "application/x-www-form-urlencoded", "X-Forwarded-For": "198.51.100.7"})
+	// 3. The view-password unlock is the writer's:
+	// the writer's cookie opens the site there and (one replicated secret)
+	// on the follower too, and the follower forwards its own unlock, whose
+	// cookie, the writer's, admits on both.
+	form := map[string]string{"Content-Type": "application/x-www-form-urlencoded", "X-Forwarded-For": "198.51.100.7"}
+	for _, u := range []struct {
+		name string
+		n    *testNode
+	}{{"the unlock on the writer", w}, {"the unlock through the follower", f}} {
+		served := w.intake.served.Load()
+		rec := publicAt(u.n, "POST", site("private"), "/_sitebin/unlock", "password=view-secret&redirect=%2F", form)
 		cookies := rec.Result().Cookies()
 		if rec.Code != http.StatusSeeOther || len(cookies) != 1 {
-			t.Fatalf("the unlock on %s = %d, cookies %v", n.node.Self().Name, rec.Code, cookies)
+			t.Fatalf("%s = %d, cookies %v", u.name, rec.Code, cookies)
 		}
-		return cookies[0]
-	}
-	wc, fc := unlock(w), unlock(f)
-	for _, c := range []struct {
-		name   string
-		n      *testNode
-		cookie *http.Cookie
-	}{{"the follower's cookie on the follower", f, fc}, {"the writer's cookie on the writer", w, wc}, {"the follower's cookie on the writer", w, fc}} {
-		if a := authzAt(c.n, authzReq(site("private"), "/", map[string]string{"Cookie": c.cookie.Name + "=" + c.cookie.Value})); a.Status != 200 {
-			t.Errorf("%s: authz = %+v, want 200", c.name, a)
+		if forwarded := w.intake.served.Load() > served; forwarded != (u.n == f) {
+			t.Errorf("%s reached the writer's intake: %v", u.name, forwarded)
+		}
+		c := cookies[0]
+		for _, at := range []*testNode{w, f} {
+			if a := authzAt(at, authzReq(site("private"), "/", map[string]string{"Cookie": c.Name + "=" + c.Value})); a.Status != 200 {
+				t.Errorf("the cookie of %s on %s: authz = %+v, want 200", u.name, at.node.Self().Name, a)
+			}
 		}
 	}
 
 	// 4. Every other route a follower answers itself: the same answer on
-	// both nodes. (httpapi's followerLocalRoutes, and the view apex.)
+	// both nodes. (The local /_sitebin/ keys of httpapi's publicRoutes, its
+	// catch-all, and the view apex.)
 	for _, r := range []struct {
-		name, host, target string
-		want               int
+		name, method, host, target, body string
+		hdr                              map[string]string
+		want                             int
 	}{
-		{"an asset", site("plain"), "/_sitebin/assets/static/app.css", 200},
-		{"embed.js", site("plain"), "/_sitebin/embed.js", 200},
-		{"qrcode.min.js", site("plain"), "/_sitebin/qrcode.min.js", 200},
-		{"altcha.js", site("plain"), "/_sitebin/altcha.js", 200},
-		{"analytics.js", site("plain"), "/_sitebin/analytics.js", 200},
-		{"the not-found page", site("plain"), "/_sitebin/not-found", 404},
-		{"embed.js on a custom domain", "example.test", "/_sitebin/embed.js", 200},
-		{"the view apex", rigView, "/", 200},
-		{"the view apex's www", "www." + rigView, "/", 200},
-		{"the view apex's security.txt", rigView, "/.well-known/security.txt", 200},
-		{"a page on the view apex", rigView, "/about", 404},
+		{"an asset", "GET", site("plain"), "/_sitebin/assets/static/app.css", "", nil, 200},
+		{"embed.js", "GET", site("plain"), "/_sitebin/embed.js", "", nil, 200},
+		{"qrcode.min.js", "GET", site("plain"), "/_sitebin/qrcode.min.js", "", nil, 200},
+		{"altcha.js", "GET", site("plain"), "/_sitebin/altcha.js", "", nil, 200},
+		{"analytics.js", "GET", site("plain"), "/_sitebin/analytics.js", "", nil, 200},
+		{"the not-found page", "GET", site("plain"), "/_sitebin/not-found", "", nil, 404},
+		// The beacon stays on the node it reached.
+		{"the analytics beacon", "POST", site("plain"), "/_sitebin/analytics/send", "{}", map[string]string{"Content-Type": "text/plain"}, 204},
+		{"the opt-out page", "GET", site("plain"), "/_sitebin/analytics/opt-out", "", nil, 200},
+		{"the opt-out", "POST", site("plain"), "/_sitebin/analytics/opt-out", "action=out", map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, 200},
+		{"an unknown /_sitebin/ route", "GET", site("plain"), "/_sitebin/nope", "", nil, 404},
+		{"embed.js on a custom domain", "GET", "example.test", "/_sitebin/embed.js", "", nil, 200},
+		{"the view apex", "GET", rigView, "/", "", nil, 200},
+		{"the view apex's www", "GET", "www." + rigView, "/", "", nil, 200},
+		{"the view apex's security.txt", "GET", rigView, "/.well-known/security.txt", "", nil, 200},
+		{"a page on the view apex", "GET", rigView, "/about", "", nil, 404},
 	} {
-		wr, fr := publicAt(w, "GET", r.host, r.target, "", nil), publicAt(f, "GET", r.host, r.target, "", nil)
+		wr, fr := publicAt(w, r.method, r.host, r.target, r.body, r.hdr), publicAt(f, r.method, r.host, r.target, r.body, r.hdr)
 		if wr.Code != r.want {
 			t.Errorf("%s: the writer answers %d, want %d", r.name, wr.Code, r.want)
 		}
@@ -933,13 +1227,22 @@ func TestEveryContentRouteServesFromAReadOnlyFollower(t *testing.T) {
 		}
 	}
 
-	// 5. A create is the writer's.
-	rec := publicAt(f, "POST", rigBase, "/api/sites", "", nil)
-	isGate503(t, "a create on the follower", rec.Code, rec.Header())
-
-	// 6. Nothing of that wrote to the follower.
+	// 5. Nothing of that wrote to the follower.
 	if d := storetest.Diff(before, storetest.Take(t, f.dir, featured.SnapshotOptions())); len(d) > 0 {
 		t.Errorf("the follower's data changed while it served:\n%s", strings.Join(d, "\n"))
+	}
+
+	// 6. A create is the writer's: forwarded, it lands in the writer's store
+	// (and reaches the follower only by replication, after the check above).
+	rec := publicAt(f, "POST", rigBase, "/api/sites", "", nil)
+	var made struct {
+		ID string `json:"id"`
+	}
+	if rec.Code != http.StatusCreated || json.Unmarshal(rec.Body.Bytes(), &made) != nil || made.ID == "" {
+		t.Fatalf("a create through the follower = %d %s", rec.Code, rec.Body)
+	}
+	if _, err := root.Store.ByViewID(made.ID); err != nil {
+		t.Errorf("the site created through the follower is not in the writer's store: %v", err)
 	}
 }
 
@@ -1060,8 +1363,20 @@ func TestFollowerFailingSiteCostsOnlyTheSite(t *testing.T) {
 			rec := httptest.NewRecorder()
 			f.internal.ServeHTTP(rec, authzReq(plainHost, "/", nil))
 			isGate503(t, "authz of the failing site", rec.Code, rec.Header())
-			un := publicAt(f, "POST", plainHost, "/_sitebin/unlock", "password=x&redirect=%2F", map[string]string{"Content-Type": "application/x-www-form-urlencoded"})
-			isGate503(t, "the failing site's unlock", un.Code, un.Header())
+			// Its unlock is the writer's: forwarded, it is
+			// answered as the writer answers it, while authz above still
+			// refuses the site here.
+			form := map[string]string{"Content-Type": "application/x-www-form-urlencoded"}
+			served := w.intake.served.Load()
+			un := publicAt(f, "POST", plainHost, "/_sitebin/unlock", "password=x&redirect=%2F", form)
+			if w.intake.served.Load() == served {
+				t.Errorf("the failing site's unlock was not forwarded: %d", un.Code)
+			}
+			wun := publicAt(w, "POST", plainHost, "/_sitebin/unlock", "password=x&redirect=%2F", form)
+			if un.Code != wun.Code || un.Header().Get("Location") != wun.Header().Get("Location") || un.Body.String() != wun.Body.String() {
+				t.Errorf("the failing site's unlock through the follower = %d %q, on the writer %d %q",
+					un.Code, un.Header().Get("Location"), wun.Code, wun.Header().Get("Location"))
+			}
 			if code := authzStatus(f, spaHost, "/"); code != http.StatusOK {
 				t.Errorf("another site on the follower = %d", code)
 			}
@@ -1083,6 +1398,108 @@ func TestFollowerFailingSiteCostsOnlyTheSite(t *testing.T) {
 			}
 		})
 	}
+}
+
+// quietRuns tunes a cluster for a test that runs its reconciliations
+// itself: the writer walks afresh for every digests request (its cache would
+// answer a walk from before the change under test), and the followers'
+// periodic run stays out of the way.
+func quietRuns(r *rig) {
+	r.writer = func(o *repl.WriterOptions) { o.DigestTTL = time.Nanosecond }
+	r.follower = func(o *repl.FollowerOptions) { o.Reconcile = 24 * time.Hour }
+}
+
+// unreadableOnWriter makes the writer's sites/<id> unreadable, as an
+// operator's chmod 000 does for a quick takedown, with no journal record,
+// and returns the follower's copy of the site as it was before. The folder
+// is readable again at cleanup. Root reads such a folder all the same, so
+// the test needs a non-root unix user.
+func unreadableOnWriter(t *testing.T, w, f *testNode, id string) storetest.Snapshot {
+	t.Helper()
+	before := storetest.Take(t, filepath.Join(f.dir, "sites", id), storetest.Options{})
+	dir := filepath.Join(w.dir, "sites", id)
+	if err := os.Chmod(dir, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o755) })
+	return before
+}
+
+// requireNotServed: the follower f does not serve site id, holds its copy of
+// it as it was before, has reconciled without a clean run, and names the
+// site's unit among the ones it cannot apply.
+func requireNotServed(t *testing.T, f *testNode, id string, before storetest.Snapshot) {
+	t.Helper()
+	unit := store.SiteUnit(id)
+	if f.node.Serves(id) {
+		t.Errorf("the follower serves a site the writer cannot read")
+	}
+	if d := storetest.Diff(before, storetest.Take(t, filepath.Join(f.dir, "sites", id), storetest.Options{})); len(d) > 0 {
+		t.Errorf("the follower's copy of the site changed:\n%s", strings.Join(d, "\n"))
+	}
+	if p := f.node.Replica().Progress(); !p.Reconciled || p.ReconcileClean {
+		t.Errorf("progress: reconciled %v, clean %v; want reconciled, not clean", p.Reconciled, p.ReconcileClean)
+	}
+	if c := f.node.Currency(); !slices.ContainsFunc(c.Reasons, func(r string) bool { return strings.HasPrefix(r, unit+" cannot be applied: ") }) {
+		t.Errorf("currency does not name %s: %q", unit, c.Reasons)
+	}
+}
+
+// A site folder the writer cannot read, with no journal record
+// naming it, is found by the next reconciliation: the follower stops
+// serving the site, deletes nothing of it, the run settles as unknown, and
+// the node names the unit it cannot apply.
+func TestWriterUnreadableSiteIsNotServed(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs a non-root unix user")
+	}
+	t.Parallel()
+	w, fs, root := bootCluster(t, 1, quietRuns)
+	f := fs[0]
+	waitSynced(t, w, f, 2*time.Minute)
+	id := root.Sites["plain"].ViewID
+	if !f.node.Serves(id) {
+		t.Fatal("the follower does not serve the site before the change")
+	}
+	before := unreadableOnWriter(t, w, f, id)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	if err := f.node.Replica().ReconcileNow(ctx); err != nil {
+		t.Fatalf("the run did not settle: %v\nlog:\n%s", err, tail(f.logs.String()))
+	}
+	requireNotServed(t, f, id, before)
+}
+
+// The same after a follower restart across a writer restart. The
+// follower's memory of a failing unit goes with the restart, and the
+// writer's new boot makes the follower's start a reset: its reconciliation
+// alone must find the site the writer cannot read.
+func TestWriterUnreadableSiteAfterRestart(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs a non-root unix user")
+	}
+	t.Parallel()
+	var rg rig
+	quietRuns(&rg)
+	w, fs, root := bootCluster(t, 1, quietRuns)
+	f := fs[0]
+	waitSynced(t, w, f, 2*time.Minute)
+	id := root.Sites["plain"].ViewID
+	before := unreadableOnWriter(t, w, f, id)
+	f.stop()
+	boot := w.node.Journal().Boot()
+	w.stop()
+	w2 := bootNode(t, w.dir, w.addr, rg.writerOptions())
+	rewire(w2, root)
+	if w2.node.Journal().Boot() == boot {
+		t.Fatal("the writer kept its boot id across the restart")
+	}
+	f2 := bootNode(t, f.dir, f.addr, rg.followerOptions())
+	waitFor(t, 2*time.Minute, "the follower's start reconciliation", func() bool {
+		p := f2.node.Replica().Progress()
+		return p.Reconciled && p.WriterBoot == w2.node.Journal().Boot()
+	})
+	requireNotServed(t, f2, id, before)
 }
 
 // The core reads .secret once, at the start, so a follower
@@ -1116,6 +1533,87 @@ func TestFollowerEndsWhenTheSecretChanges(t *testing.T) {
 	}
 	if b, err := os.ReadFile(filepath.Join(f.dir, SecretFile)); err != nil || !bytes.Equal(b, bytes.Repeat([]byte{9}, 32)) {
 		t.Fatalf("the follower's .secret: %v", err)
+	}
+}
+
+// The node compares the follower's
+// .secret with the secret the process loaded, after every round of the
+// secret unit. A commit of a new secret that fails after it put the bytes
+// in place (the commit hook fails right after the files step) still ends
+// the node.
+func TestFollowerEndsWhenASecretCommitFailsAfterItsRename(t *testing.T) {
+	t.Parallel()
+	var between atomic.Pointer[func(unit, step string) error]
+	w, fs, _ := bootCluster(t, 1, func(r *rig) {
+		r.follower = func(o *repl.FollowerOptions) {
+			o.Reconcile = 24 * time.Hour
+			o.Between = func(unit, step string) error {
+				if fn := between.Load(); fn != nil {
+					return (*fn)(unit, step)
+				}
+				return nil
+			}
+		}
+	})
+	f := fs[0]
+	waitSynced(t, w, f, 2*time.Minute)
+	newSecret := bytes.Repeat([]byte{5}, 32)
+	var once sync.Once
+	var placed atomic.Bool
+	fail := func(unit, step string) error {
+		if unit != store.UnitSecret || step != "files" {
+			return nil
+		}
+		var err error
+		once.Do(func() {
+			b, _ := os.ReadFile(filepath.Join(f.dir, SecretFile))
+			placed.Store(bytes.Equal(b, newSecret))
+			err = errors.New("test: the commit fails after the rename")
+		})
+		return err
+	}
+	between.Store(&fail)
+	if err := os.WriteFile(filepath.Join(w.dir, SecretFile), newSecret, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w.node.Journal().Mark(store.UnitSecret, true)
+	select {
+	case err, ok := <-f.node.Ended():
+		const want = "the cluster's secret changed; this node ends to start again"
+		if !ok || err == nil || err.Error() != want {
+			t.Fatalf("Ended yielded %v (open %v), want %q", err, ok, want)
+		}
+	case <-time.After(time.Minute):
+		t.Fatalf("the follower did not end after a secret commit failed after its rename\nlog:\n%s", tail(f.logs.String()))
+	}
+	if !placed.Load() {
+		t.Fatal("the failed commit had not put the new secret in place: nothing was tested")
+	}
+}
+
+// m2 still holds at the node: a touched .secret (a new mtime, the same
+// bytes, as a restore leaves it) is applied, mtime and all, and ends
+// nothing.
+func TestFollowerKeepsRunningWhenTheSecretIsTouched(t *testing.T) {
+	t.Parallel()
+	w, fs, _ := bootCluster(t, 1, func(r *rig) {
+		r.follower = func(o *repl.FollowerOptions) { o.Reconcile = 24 * time.Hour }
+	})
+	f := fs[0]
+	waitSynced(t, w, f, 2*time.Minute)
+	at := time.Now().Add(-time.Hour).Truncate(time.Second)
+	if err := os.Chtimes(filepath.Join(w.dir, SecretFile), at, at); err != nil {
+		t.Fatal(err)
+	}
+	w.node.Journal().Mark(store.UnitSecret, true)
+	waitFor(t, time.Minute, "the touched secret applied on the follower", func() bool {
+		fi, err := os.Stat(filepath.Join(f.dir, SecretFile))
+		return err == nil && fi.ModTime().Equal(at) && !pendingUnit(f, store.UnitSecret)
+	})
+	select {
+	case err := <-f.node.Ended():
+		t.Fatalf("a touched secret ended the follower: %v", err)
+	default:
 	}
 }
 

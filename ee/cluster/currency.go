@@ -186,8 +186,11 @@ func (n *Node) decide(now time.Time, st *State) Currency {
 		// A container's files are its app's data, never served from the
 		// tree: its meta phase is what serving waits for. A unit that keeps
 		// failing costs its site (not served here) and promotability, never
-		// the rotation.
-		if u.Serving && !u.ContainerFiles && u.Failing == "" && now.Sub(u.Received) >= ServingLag {
+		// the rotation - except the secret, which no site stands for:
+		// a node that cannot get the new one would accept view cookies the
+		// writer no longer signs, so it stays late.
+		lags := u.Failing == "" || u.Unit == store.UnitSecret
+		if u.Serving && !u.ContainerFiles && lags && now.Sub(u.Received) >= ServingLag {
 			late++
 		}
 	}

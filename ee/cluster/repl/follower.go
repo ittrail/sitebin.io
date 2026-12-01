@@ -71,10 +71,14 @@ type FollowerOptions struct {
 	SiteWorkers   int                           // 2
 	BulkWorkers   int                           // 1
 	Between       func(unit, step string) error // tests only: passed to every Commit
-	// SecretChanged, when set, is called after a commit of the secret unit
-	// replaced or removed .secret: the core read it
-	// at its start, so the node ends to start again with the new one.
+	// SecretChanged, when set, is called after a round of the secret unit
+	// that leaves this node's .secret other than LoadedSecret's:
+	// the core read it at its start, so the node ends to start
+	// again with the new one. LoadedSecret is the secret the process loaded;
+	// ok is false before it loaded one (the initial sync). Without either,
+	// nothing is compared.
 	SecretChanged func()
+	LoadedSecret  func() (secret []byte, ok bool)
 }
 
 const (
@@ -106,6 +110,12 @@ const (
 	// without a break is logged at WARN; a writer that keeps refusing
 	// is a writer to look at.
 	defaultBusyWarn = time.Minute
+	// tightenRetry is how soon a tighten that failed for a transient cause
+	// is tried again: fixed, as after a BUSY answer, for up to
+	// defaultTightenRetryFor of failures without a break; the unit's
+	// backoff after that.
+	tightenRetry           = time.Second
+	defaultTightenRetryFor = time.Minute
 )
 
 var (
@@ -189,6 +199,9 @@ type Follower struct {
 	// waiting out of BUSY answers for one request, and how long a unit is
 	// answered BUSY before it is logged at WARN; tests shrink them.
 	streamIdle, streamMax, busyWarn time.Duration
+	// tightenRetryFor bounds the fixed retries of a tighten that keeps
+	// failing for a transient cause (tightenFailedLocked); tests shrink it.
+	tightenRetryFor time.Duration
 	// testBeforeSiteLock runs in a site apply right before it takes the
 	// site's meta mutex. Tests only.
 	testBeforeSiteLock func(id string)
@@ -241,6 +254,7 @@ func NewFollower(o FollowerOptions) (*Follower, error) {
 		pending: map[string]*pend{}, held: map[string]uint64{}, runs: map[*reconRun]bool{},
 		changed: make(chan struct{}), sites: map[string]*siteState{}, logged: map[string]time.Time{},
 		streamIdle: defaultStreamIdle, streamMax: defaultStreamMax, busyWarn: defaultBusyWarn,
+		tightenRetryFor: defaultTightenRetryFor,
 	}
 	for i := range f.lanes {
 		f.lanes[i] = &lane{queued: map[item]bool{}, wake: make(chan struct{}, 1)}
@@ -905,10 +919,16 @@ func (f *Follower) removeLocked(p *pend) {
 // and at every record. While a site's own unit is in that state, this node
 // does not serve the site at all (Serves): its copy may be looser than the
 // writer's. Entering the state is logged at ERROR, once.
-func (f *Follower) failingLocked(p *pend, cause string, err error) {
+//
+// Leaving it (cause "", reported as left) starts the unit afresh, as far as
+// it stays pending: its backoff is reset and it is
+// due now, and its serving lag starts now. While it failed it was outside
+// the lag, so the receipt of a record from before, or during, its streak
+// must not make this node late for it.
+func (f *Follower) failingLocked(p *pend, cause string, err error) (left bool) {
 	was := p.failing
 	if was == cause {
-		return
+		return false
 	}
 	p.failing = cause
 	switch {
@@ -921,10 +941,18 @@ func (f *Follower) failingLocked(p *pend, cause string, err error) {
 			"unit", p.u.Name, "cause", cause, "err", errText(err))
 	case cause == "":
 		f.log.Info("repl: a unit that kept failing applies again", "unit", p.u.Name)
+		p.failures, p.notBefore = 0, time.Time{}
+		if p.timer != nil {
+			p.timer.Stop()
+			p.timer = nil
+		}
+		p.received, p.nextRecv = f.now(), time.Time{}
+		left = true
 	}
 	if p.u.Kind == units.Site && (was == "") != (cause == "") {
 		f.setServedLocked(p.u.Key, cause == "")
 	}
+	return left
 }
 
 // setServedLocked makes the site served or not. The set is copied on write:
@@ -1010,6 +1038,7 @@ func (f *Follower) finish(it item, ver uint64, out outcome) {
 		return
 	}
 	p.busySince = time.Time{}
+	left := false
 	switch {
 	case out.failing != "":
 		// It keeps failing; the runs that wait for it settle as
@@ -1017,9 +1046,27 @@ func (f *Follower) finish(it item, ver uint64, out outcome) {
 		f.failingLocked(p, out.failing, out.err)
 		f.unknownLocked(it.unit)
 	case !it.tighten && out.err == nil:
-		f.failingLocked(p, "", nil) // it applied
+		left = f.failingLocked(p, "", nil) // it applied
 	}
 	if it.tighten {
+		if out.err != nil {
+			// A tighten that failed stays due, so the site's apply waits for
+			// it, and goes back on the fast lane itself: after a transient
+			// failure on a short fixed timer, as after a BUSY answer,
+			// after a persistent one on the unit's backoff. Handed to
+			// the site lane instead, it was lost while an apply of the site
+			// was in flight, so a lock waited for that apply; and a tighten
+			// that kept failing while the apply came out dirty cycled with
+			// no backoff at all.
+			p.tighten = true
+			if out.failing != "" {
+				f.retryLocked(p)
+			} else {
+				f.tightenFailedLocked(it, p)
+			}
+			return
+		}
+		p.tightenFailSince = time.Time{}
 		if out.metaExact {
 			p.metaVer = max(p.metaVer, ver)
 		}
@@ -1037,12 +1084,13 @@ func (f *Follower) finish(it item, ver uint64, out outcome) {
 		return
 	}
 	switch {
-	case out.err != nil || out.dirty && p.ver == ver:
+	case out.err != nil || out.dirty && p.ver == ver && !left:
 		f.retryLocked(p)
 		return
 	case out.dirty:
 		// Not exact, and a record came meanwhile: the newer state may be;
-		// at once, and still pending since the older record.
+		// or it just left the failing state, and is due now (m1). At once,
+		// and still pending.
 		f.pushUnitLocked(p)
 		return
 	case out.filesOnly && p.ver == ver:
@@ -1052,8 +1100,13 @@ func (f *Follower) finish(it item, ver uint64, out outcome) {
 			return
 		}
 		// The files are done; the meta phase was not exact at this version:
-		// the fast lane runs it again.
-		f.retryLocked(p)
+		// the fast lane runs it again, on the unit's backoff, or at once when
+		// it just left the failing state (m1).
+		if left {
+			f.pushUnitLocked(p)
+		} else {
+			f.retryLocked(p)
+		}
 		return
 	case p.ver == ver:
 		f.removeLocked(p)
@@ -1098,7 +1151,31 @@ func (f *Follower) busyLocked(it item, p *pend, out outcome) {
 			f.logEvery("busy:"+it.unit, time.Minute, levelWarn, "repl: the writer has kept answering "+CodeBusy+"; still asking", "unit", it.unit, "for", busyFor.Round(time.Second))
 		}
 	}
-	if soon := now.Add(after); soon.After(p.notBefore) {
+	f.laterLocked(it, p, after)
+}
+
+// tightenFailedLocked puts a tighten that failed for a transient cause (a
+// network error, a 5xx, a timeout) back on the fast lane after tightenRetry,
+// uncounted, as a BUSY answer is: a lock lands ahead of a slow apply as soon
+// as the writer answers again. Once the unit's tightens have failed without
+// a break for tightenRetryFor, it backs off as any failure does: a writer
+// that cannot be reached is not asked every second for every pending site.
+func (f *Follower) tightenFailedLocked(it item, p *pend) {
+	now := time.Now()
+	if p.tightenFailSince.IsZero() {
+		p.tightenFailSince = now
+	}
+	if now.Sub(p.tightenFailSince) >= f.tightenRetryFor {
+		f.retryLocked(p)
+		return
+	}
+	f.laterLocked(it, p, tightenRetry)
+}
+
+// laterLocked puts it back in its lane after after, never sooner than a
+// backoff already set; no failure is counted.
+func (f *Follower) laterLocked(it item, p *pend, after time.Duration) {
+	if soon := time.Now().Add(after); soon.After(p.notBefore) {
 		p.notBefore = soon
 	}
 	time.AfterFunc(after, func() {

@@ -6,10 +6,12 @@ import (
 	"crypto/rand"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -38,6 +40,28 @@ func leftovers(t *testing.T, dir string) []string {
 		found = append(found, m...)
 	}
 	return found
+}
+
+// leftoverBytes is the size of the regular files below the leftover paths
+// (leftovers) of the repository at dir: what a push killed now leaves
+// behind. Each file is asked with Stat: on Windows a folder listing reports
+// a file that is open for writing as empty. A file that vanishes while it
+// is counted is not counted.
+func leftoverBytes(t *testing.T, dir string) int64 {
+	t.Helper()
+	var n int64
+	for _, p := range leftovers(t, dir) {
+		filepath.WalkDir(p, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || !d.Type().IsRegular() {
+				return nil
+			}
+			if fi, err := os.Stat(path); err == nil {
+				n += fi.Size()
+			}
+			return nil
+		})
+	}
+	return n
 }
 
 // What an interrupted push leaves in the object store is removed by the
@@ -77,6 +101,14 @@ func TestCollectGitRemovesLeftovers(t *testing.T) {
 // a lock, the read timeout): git cannot remove its quarantine, and the next
 // collection does. The kill reaches git's whole process tree: its process
 // group on Linux (the image), taskkill /T on Windows.
+//
+// On Windows taskkill ends the tree one process at a time. When it ends
+// index-pack first, receive-pack lives on long enough to see its child die
+// and remove its own quarantine, and the kill leaves nothing: git cleaned up
+// after itself, and there is nothing to collect. Such a round proves
+// nothing about the collection and is pushed again, up to killRounds
+// times. On Linux the group dies at once, so every round must leave
+// something.
 func TestCollectGitRemovesAKilledPushsLeftovers(t *testing.T) {
 	st, r := collectFixture(t)
 	site := gitSite(t, st, r)
@@ -84,34 +116,21 @@ func TestCollectGitRemovesAKilledPushsLeftovers(t *testing.T) {
 	before := gitBytes(t, st, site)
 
 	pack, sha := randomPack(t, 200, 32<<10) // over 100 objects: index-pack, writing as it receives
-	cmd := strings.Repeat("0", 40) + " " + sha + " refs/heads/main\x00report-status\n"
-	cmds := fmt.Sprintf("%04x%s0000", len(cmd)+4, cmd)
-	pr, pw := io.Pipe()
-	t.Cleanup(func() { pw.Close() })
-	go func() { _, _ = pw.Write(append([]byte(cmds), pack[:len(pack)/2]...)) }() // then silence
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan gitrepo.RPCResult, 1)
-	go func() {
-		res, _ := r.ServeRPC(ctx, site.GitDir(), gitrepo.ReceivePack, pr, httptest.NewRecorder(), gitrepo.RPCOptions{MaxInputSize: 100 << 20})
-		done <- res
-	}()
-	deadline := time.Now().Add(20 * time.Second)
-	for len(leftovers(t, site.GitDir())) == 0 {
-		if time.Now().After(deadline) {
-			t.Fatal("the push never started receiving")
+	const killRounds = 5
+	for round := 1; ; round++ {
+		if left := killPush(t, r, site, pack, sha); left {
+			break
 		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	time.Sleep(200 * time.Millisecond) // let index-pack write what it has
-	cancel()
-	var res gitrepo.RPCResult
-	select {
-	case res = <-done:
-	case <-time.After(20 * time.Second):
-		t.Fatal("the cancelled push never returned")
-	}
-	if !res.Started {
-		t.Error("RPCResult.Started is false for a push git ran")
+		if got := gitBytes(t, st, site); got != before {
+			t.Fatalf("round %d: the kill left no leftover path, but GitBytes = %d, %d before", round, got, before)
+		}
+		if runtime.GOOS != "windows" {
+			t.Fatalf("round %d: the killed push left nothing: git's process group was not killed at once", round)
+		}
+		if round == killRounds {
+			t.Skipf("in %d rounds, git removed its own quarantine before taskkill ended it every time: nothing to collect, nothing tested", killRounds)
+		}
+		t.Logf("round %d: git removed its own quarantine before taskkill ended it (Windows); the push is killed again", round)
 	}
 	if got := gitBytes(t, st, site); got <= before {
 		t.Fatalf("the killed push left nothing (%d bytes, %d before): nothing to test", got, before)
@@ -125,6 +144,46 @@ func TestCollectGitRemovesAKilledPushsLeftovers(t *testing.T) {
 	if got := gitBytes(t, st, site); got != before {
 		t.Errorf("GitBytes = %d after the collection, want %d as before the push", got, before)
 	}
+}
+
+// killPush pushes half of pack to the repository of site, waits until
+// index-pack has written bytes below a leftover path (not just made its
+// folder), kills the push, and reports whether anything was left below a
+// leftover path once git is gone.
+func killPush(t *testing.T, r *gitrepo.Runner, site *store.Site, pack []byte, sha string) (left bool) {
+	t.Helper()
+	cmd := strings.Repeat("0", 40) + " " + sha + " refs/heads/main\x00report-status\n"
+	cmds := fmt.Sprintf("%04x%s0000", len(cmd)+4, cmd)
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	go func() { _, _ = pw.Write(append([]byte(cmds), pack[:len(pack)/2]...)) }() // then silence
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan gitrepo.RPCResult, 1)
+	go func() {
+		res, _ := r.ServeRPC(ctx, site.GitDir(), gitrepo.ReceivePack, pr, httptest.NewRecorder(), gitrepo.RPCOptions{MaxInputSize: 100 << 20})
+		done <- res
+	}()
+	deadline := time.Now().Add(20 * time.Second)
+	for leftoverBytes(t, site.GitDir()) == 0 {
+		if time.Now().After(deadline) {
+			cancel()
+			<-done
+			t.Fatalf("the push never wrote below a leftover path (found %v)", leftovers(t, site.GitDir()))
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	cancel()
+	var res gitrepo.RPCResult
+	select {
+	case res = <-done:
+	case <-time.After(20 * time.Second):
+		t.Fatal("the cancelled push never returned")
+	}
+	if !res.Started {
+		t.Error("RPCResult.Started is false for a push git ran")
+	}
+	return leftoverBytes(t, site.GitDir()) > 0
 }
 
 // randomPack is a pack of n random blobs of size bytes each, and the sha

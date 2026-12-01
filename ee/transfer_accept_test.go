@@ -756,6 +756,34 @@ func TestTakeoverConcurrentAccepts(t *testing.T) {
 	}
 }
 
+// parkedInOwnership counts the goroutines waiting for the ownership store's
+// mutex: a goroutine in a method of the store, parked on a mutex.
+func parkedInOwnership() int {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	parked := 0
+	for _, g := range strings.Split(string(buf), "\n\n") {
+		if strings.Contains(g, "ownership.(*Store).") && strings.Contains(g, "SemacquireMutex") {
+			parked++
+		}
+	}
+	return parked
+}
+
+// The accept and the cancel race for the offer's one state change, which
+// the ownership store's mutex orders: exactly one wins. Each round holds the
+// mutex until both requests wait for it, then lets them go together, so the
+// race is at that change in every round, however the host schedules the two
+// requests. Left to themselves, they could run one after the other, and on
+// a loaded Windows host one request's unlocked read of the offer met the
+// other's write (a sharing violation on the rename) and answered 404.
 func TestTakeoverAcceptVersusCancel(t *testing.T) {
 	// The side that loses refuses with 409: the offer it reads is no longer
 	// open, or no longer editable. On Windows the loser may answer 404
@@ -776,6 +804,11 @@ func TestTakeoverAcceptVersusCancel(t *testing.T) {
 		id := tid(10 + round)
 		e.site(id)
 		o := e.offer(id)
+		held, release := make(chan struct{}), make(chan struct{})
+		var releaseOnce sync.Once
+		letGo := func() { releaseOnce.Do(func() { close(release) }) }
+		go e.p.owner.WithLock(func() error { close(held); <-release; return nil })
+		<-held
 		var wg sync.WaitGroup
 		var acceptCode, cancelCode int
 		wg.Add(2)
@@ -784,6 +817,16 @@ func TestTakeoverAcceptVersusCancel(t *testing.T) {
 			defer wg.Done()
 			cancelCode = e.post("/account/transfer/"+o.ID+"/cancel", url.Values{}).Code
 		}()
+		deadline := time.Now().Add(20 * time.Second)
+		for parkedInOwnership() < 2 {
+			if time.Now().After(deadline) {
+				letGo()
+				wg.Wait()
+				t.Fatalf("round %d: the accept and the cancel never both waited for the offer's state change (accept %d, cancel %d)", round, acceptCode, cancelCode)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		letGo()
 		wg.Wait()
 		cur := e.current(o)
 		owner, _ := e.fs.SiteOwner(id)
@@ -1296,7 +1339,7 @@ func TestTakeoverCardReadsEachSiteOnce(t *testing.T) {
 	counts("paused")
 }
 
-// Final review I1 and M8: a date the sender chose survives a transfer, and so
+// A date the sender chose survives a transfer, and so
 // does a view password. The card, the offer mail and the result page tell the
 // recipient; a plan's own lifetime, which the recipient's plan replaces, is
 // not shown as the sender's.

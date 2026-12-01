@@ -4,10 +4,12 @@ package units_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"log/slog"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -220,6 +222,8 @@ func TestParseRoundTrip(t *testing.T) {
 		"billing-events":              units.BillingEvents,
 		"license":                     units.License,
 		"container-limits":            units.ContainerLimits,
+		"caddy/last_clean.json":       units.CaddyKey,
+		units.CaddyName("certificates/acme-v02.api.letsencrypt.org-directory/example.test/example.test.crt"): units.CaddyKey,
 	}
 	for name, kind := range names {
 		u, err := units.Parse(name)
@@ -251,6 +255,10 @@ func TestParseRoundTrip(t *testing.T) {
 	if u, err := units.Parse(units.AccountIndexName("oauth", "k-1")); err != nil || u.Kind != units.AccountIndex || u.Key != "oauth/k-1" {
 		t.Errorf("AccountIndexName: %+v %v", u, err)
 	}
+	if u, err := units.Parse(units.CaddyName("ocsp/example.test-abc123")); err != nil || u.Kind != units.CaddyKey || u.Key != "ocsp/example.test-abc123" ||
+		!slices.Equal(u.Roots(), []string{"caddy/ocsp/example.test-abc123"}) {
+		t.Errorf("CaddyName: %+v %v", u, err)
+	}
 	// one site's units do not contain another's
 	a, _ := units.Parse("site/" + id)
 	b, _ := units.Parse("site/" + ids.NewViewID())
@@ -268,6 +276,9 @@ func TestParseRefuses(t *testing.T) {
 		"site/../x", "site/ABC", "index/edit-index/../edit-index/x", "account-index/nope/k",
 		"account/x/y", "zones/", "", "frob", "account/", "account/..", "account-index/email/", "account-index/email/a/b",
 		"site/" + ids.NewViewID() + "/other", "index/edit-index", "index/nope/x", "ownership/x", "container-limits/x", "Zones",
+		"caddy", "caddy/", "caddy/Caddyfile", "caddy/locks", "caddy/locks/x.lock", "caddy/a b", "caddy/a//b", "caddy/../x",
+		"caddy/" + units.CaddyTempPrefix + "0123456789abcdef", "caddy/a/" + units.CaddyTempPrefix + "0123456789abcdef",
+		"caddy/" + units.CaddyTempPrefix + "0123456789abcdef/b", "Caddy/x", "caddyx/y",
 	} {
 		if _, err := units.Parse(name); !errors.Is(err, units.ErrBadUnit) {
 			t.Errorf("Parse(%q) = %v, want ErrBadUnit", name, err)
@@ -334,6 +345,16 @@ func TestTempOnlySitebinsOwn(t *testing.T) {
 		{site + "git/refs/heads/.tmp-x", false},
 		{site + "git/refs/heads/x.lock", true},
 		{"newthing.tmp", false}, // no writer of ours: unclassified, not hidden as temp
+		// the certstore's temp name of a Caddy key, and only that shape
+		{"caddy/.sitebin-tmp-0123456789abcdef", true},
+		{"caddy/d/.sitebin-tmp-0123456789abcdef", true},
+		{"caddy/.sitebin-tmp-0123456789abcdef/b", true}, // below a temp's name: no key holds it
+		{"caddy/d/.sitebin-tmp-0123456789ABCDEF", false},
+		{"caddy/d/.sitebin-tmp-0123456789abcde", false},
+		{"caddy/d/.sitebin-tmp-0123456789abcdef0", false},
+		{"caddy/x.crt.sitebin-tmp-0123456789abcdef", false}, // a key that ends in the shape is a key
+		{"caddy/a.sitebin-tmp-0123456789abcdef/b", false},
+		{"sites/.sitebin-tmp-0123456789abcdef", false},
 	}
 	for _, c := range cases {
 		if got := units.IsTemp(c.rel); got != c.temp {
@@ -357,7 +378,7 @@ func TestTempOnlySitebinsOwn(t *testing.T) {
 func TestNodeLocalNeverAUnit(t *testing.T) {
 	for _, rel := range []string{
 		"cluster/cluster.json", "cluster/node/node.key", "cluster/node", "cluster/lock", "cluster/left",
-		"cluster/inbox/x.json", "caddy/Caddyfile", "caddy/certificates/x", "caddy-home/x", "gitstate/empty.gitconfig", "tmp/x", "tmp",
+		"cluster/inbox/x.json", "caddy/Caddyfile", "caddy/locks/x", "caddy-home/x", "gitstate/empty.gitconfig", "tmp/x", "tmp",
 		units.JournalDir + "/00000001.seg", units.StagingDir + "/abc/plan.json", units.AppliedFile, units.InboxDir,
 	} {
 		_, class, err := units.Of(rel, false)
@@ -368,15 +389,242 @@ func TestNodeLocalNeverAUnit(t *testing.T) {
 			t.Errorf("Skip(%q) = false", rel)
 		}
 	}
-	for _, rel := range []string{"cluster/ca/ca.crt", "cluster/id", "cluster/clusterx", "caddyx/y", "tmpx"} {
-		if _, class, _ := units.Of(rel, false); class == units.NodeLocalClass {
+	for _, rel := range []string{"cluster/ca/ca.crt", "cluster/id", "cluster/clusterx", "caddyx/y", "tmpx", "caddy", "caddy/certificates/x", "caddy/Caddyfilex", "caddy/locksx"} {
+		if _, class, _ := units.Of(rel, rel == "caddy"); class == units.NodeLocalClass {
 			t.Errorf("%q is node-local", rel)
 		}
+	}
+	// A Caddy key is now its own unit, not the node's.
+	if u, class, err := units.Of("caddy/certificates/x", false); err != nil || class != units.InUnit || u.Name != "caddy/certificates/x" || u.Kind != units.CaddyKey {
+		t.Errorf("Of(caddy/certificates/x) = %+v %d %v, want the unit caddy/certificates/x", u, class, err)
+	}
+	if nl := units.NodeLocal(); slices.Contains(nl, "caddy") || !slices.Contains(nl, "caddy/Caddyfile") || !slices.Contains(nl, "caddy/locks") {
+		t.Errorf("NodeLocal() = %v: caddy/ is no longer node-local as a whole, its Caddyfile and locks/ are", nl)
 	}
 	nl := units.NodeLocal()
 	nl[0] = "mutated"
 	if units.NodeLocal()[0] == "mutated" {
 		t.Error("NodeLocal returns its own slice")
+	}
+}
+
+// Caddy's storage below caddy/: every key is its own
+// unit, on the fast lane and counting for serving; the folders are
+// structural, the certstore's temp name is Temp, and the Caddyfile and
+// locks/ stay the node's own.
+func TestCaddyKeyUnits(t *testing.T) {
+	const (
+		issuer = "certificates/acme-v02.api.letsencrypt.org-directory"
+		cert   = issuer + "/example.test/example.test.crt"
+		tmp    = units.CaddyTempPrefix + "0123456789abcdef"
+	)
+	seg := func(c string, n int) string { return strings.Repeat(c, n) }
+	k1024 := seg("a", 255) + "/" + seg("b", 255) + "/" + seg("c", 255) + "/" + seg("d", 254) + "/e"
+	const bad = units.Class(-1) // unclassified
+	cases := []struct {
+		rel   string
+		dir   bool
+		class units.Class
+	}{
+		{"caddy", true, units.Structural},
+		{"caddy/certificates", true, units.Structural},
+		{"caddy/" + issuer, true, units.Structural},
+		{"caddy/" + issuer + "/example.test", true, units.Structural},
+		{"caddy/pki/authorities/local", true, units.Structural},
+		{"caddy/a b", true, units.Structural}, // any folder; what lies in it is judged by its own name
+		{"caddy/" + cert, false, units.InUnit},
+		{"caddy/" + issuer + "/wildcard_.example.test/wildcard_.example.test.key", false, units.InUnit},
+		{"caddy/acme/acme-v02.api.letsencrypt.org-directory/users/ops@sitebin.example/ops.json", false, units.InUnit},
+		{"caddy/ocsp/example.test-abc123", false, units.InUnit},
+		{"caddy/last_clean.json", false, units.InUnit},
+		{"caddy/pki/authorities/local/root.crt", false, units.InUnit},
+		{"caddy/certificates/x", false, units.InUnit},
+		{"caddy/caddy/Caddyfile", false, units.InUnit}, // only the top Caddyfile is the node's
+		{"caddy/a/locks/x.lock", false, units.InUnit},  // only the top locks/ is the node's
+		{"caddy/" + k1024, false, units.InUnit},
+		{"caddy/Caddyfile", false, units.NodeLocalClass},
+		{"caddy/locks", true, units.NodeLocalClass},
+		{"caddy/locks/issue_cert_example.test.lock", false, units.NodeLocalClass},
+		{"caddy/locks/a/b", false, units.NodeLocalClass},
+		// the certstore's temp: a sibling of the key, a whole segment
+		{"caddy/" + issuer + "/example.test/" + tmp, false, units.Temp},
+		{"caddy/" + tmp, false, units.Temp}, // a top-level key's, such as last_clean.json
+		// not the temp segment: an ordinary key
+		{"caddy/" + cert + ".sitebin-tmp-0123456789abcdef", false, units.InUnit},
+		{"caddy/" + issuer + "/example.test/" + units.CaddyTempPrefix + "0123456789ABCDEF", false, units.InUnit},
+		{"caddy/" + issuer + "/example.test/" + units.CaddyTempPrefix + "0123456789abcde", false, units.InUnit},
+		{"caddy/" + issuer + "/example.test/" + units.CaddyTempPrefix + "0123456789abcdef0", false, units.InUnit},
+		{"caddy/a" + tmp, false, units.InUnit},
+		// a temp is a file: a folder of that name is a folder, but no key lies below it
+		{"caddy/" + tmp, true, units.Structural},
+		{"caddy/" + tmp + "/b", false, units.Temp},
+		{"caddy/a" + tmp + "/b", false, units.InUnit},
+		// names no key has: no rule names them
+		{"caddy/a b.crt", false, bad},
+		{"caddy/café.crt", false, bad},
+		{"caddy/a\x7fb", false, bad},
+		{"caddy/" + k1024 + "x", false, bad},
+		{"caddy/" + seg("a", 256), false, bad},
+		{"caddy/a/./b", false, bad},
+		{"caddy/a/../b", false, bad},
+		{"caddyx/y", false, bad},
+	}
+	for _, c := range cases {
+		u, class, err := units.Of(c.rel, c.dir)
+		if c.class == bad {
+			if !errors.Is(err, units.ErrUnclassified) {
+				t.Errorf("Of(%q, %v) = %+v %d %v, want ErrUnclassified", c.rel, c.dir, u, class, err)
+			}
+			continue
+		}
+		if err != nil || class != c.class {
+			t.Errorf("Of(%q, %v) = %d %v, want class %d", c.rel, c.dir, class, err, c.class)
+			continue
+		}
+		if skip := class == units.Temp || class == units.NodeLocalClass; units.Skip(c.rel, c.dir) != skip {
+			t.Errorf("Skip(%q, %v) = %v, want %v", c.rel, c.dir, !skip, skip)
+		}
+		if class != units.InUnit {
+			continue
+		}
+		key := strings.TrimPrefix(c.rel, "caddy/")
+		if u.Kind != units.CaddyKey || u.Name != units.CaddyName(key) || u.Key != key {
+			t.Errorf("Of(%q) = %+v, want the unit %s", c.rel, u, units.CaddyName(key))
+		}
+		if !slices.Equal(u.Roots(), []string{c.rel}) || !u.Contains(c.rel) || !u.Serving() || u.Lane() != units.LaneFast {
+			t.Errorf("%s: roots %v, serving %v, lane %d", u.Name, u.Roots(), u.Serving(), u.Lane())
+		}
+		if units.IsTemp(c.rel) {
+			t.Errorf("IsTemp(%q) = true for a key", c.rel)
+		}
+	}
+	if got := units.CaddyName("last_clean.json"); got != "caddy/last_clean.json" {
+		t.Errorf("CaddyName = %q", got)
+	}
+}
+
+// The certstore's temp is a sibling of fixed length: a key
+// whose last segment is 255 bytes, the longest a file name may be, is valid,
+// and its temp name is 29 bytes, never the key's name plus a suffix.
+func TestCaddyTempNameHasAFixedLength(t *testing.T) {
+	const hex16 = "0123456789abcdef"
+	for _, key := range []string{
+		strings.Repeat("a", 255),
+		"certificates/acme-v02.api.letsencrypt.org-directory/" + strings.Repeat("d", 251) + "/" + strings.Repeat("d", 251) + ".crt",
+	} {
+		if !units.ValidCaddyKey(key) {
+			t.Errorf("ValidCaddyKey(%d-byte last segment) = false", len(path.Base(key)))
+			continue
+		}
+		tmp := path.Join(path.Dir(units.CaddyName(key)), units.CaddyTempPrefix+hex16)
+		if n := len(path.Base(tmp)); n != 29 {
+			t.Errorf("the temp name of a %d-byte last segment is %d bytes, want 29", len(path.Base(key)), n)
+		}
+		if _, class, err := units.Of(tmp, false); err != nil || class != units.Temp || !units.IsTemp(tmp) {
+			t.Errorf("Of(%s) = %d %v, IsTemp %v: want Temp", tmp, class, err, units.IsTemp(tmp))
+		}
+		if u, class, err := units.Of(units.CaddyName(key), false); err != nil || class != units.InUnit || u.Key != key {
+			t.Errorf("the key itself: %+v %d %v", u, class, err)
+		}
+	}
+}
+
+// keyRow is a row of the key vectors the Caddy storage module reads too.
+type keyRow struct {
+	Key   string `json:"key"`
+	Valid bool   `json:"valid"`
+}
+
+// TestCaddyKeyVectors holds ValidCaddyKey to the vectors the storage module
+// shares, and the taxonomy to it: a valid key is its unit and stages under
+// the node-local deny list; any other is no unit at all.
+func TestCaddyKeyVectors(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("..", "..", "..", "caddy", "sitebinstorage", "testdata", "keys.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	var rows []keyRow
+	if err := dec.Decode(&rows); err != nil {
+		t.Fatalf("keys.json: %v", err)
+	}
+	// The rows the brief names are all there, with the answer it names.
+	want := map[string]bool{}
+	for _, k := range []string{
+		"certificates/acme-v02.api.letsencrypt.org-directory/example.test/example.test.crt",
+		"certificates/acme-v02.api.letsencrypt.org-directory/wildcard_.example.test/wildcard_.example.test.key",
+		"acme/acme-v02.api.letsencrypt.org-directory/users/ops@sitebin.example/ops.json",
+		"acme/acme-v02.api.letsencrypt.org-directory/challenge_tokens/example.test.json",
+		"ocsp/example.test-abc123", "last_clean.json", "pki/authorities/local/root.crt",
+	} {
+		want[k] = true
+	}
+	for _, k := range []string{
+		"Caddyfile", "locks/x.lock", "../x", "a//b", "/a", "a/", "a/./b", "a b",
+		units.CaddyTempPrefix + "0123456789abcdef", "a/" + units.CaddyTempPrefix + "0123456789abcdef",
+	} {
+		want[k] = false
+	}
+	want["x.crt.sitebin-tmp-0123456789abcdef"] = true // a key that only ends in the shape
+	seen := map[string]bool{}
+	for _, r := range rows {
+		if seen[r.Key] {
+			t.Errorf("keys.json lists %q twice", r.Key)
+		}
+		seen[r.Key] = true
+		if v, ok := want[r.Key]; ok && v != r.Valid {
+			t.Errorf("keys.json: %q valid %v, the brief says %v", r.Key, r.Valid, v)
+		}
+	}
+	for k := range want {
+		if !seen[k] {
+			t.Errorf("keys.json lacks %q", k)
+		}
+	}
+
+	dir := t.TempDir()
+	a, err := store.OpenApplier(dir, store.ApplierOptions{StagingRel: units.StagingDir, Deny: units.NodeLocal()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	for _, r := range rows {
+		if got := units.ValidCaddyKey(r.Key); got != r.Valid {
+			t.Errorf("ValidCaddyKey(%q) = %v, want %v", r.Key, got, r.Valid)
+			continue
+		}
+		name := units.CaddyName(r.Key)
+		u, perr := units.Parse(name)
+		ou, class, oerr := units.Of(name, false)
+		if !r.Valid {
+			if perr == nil {
+				t.Errorf("Parse(%q) = %+v, want ErrBadUnit", name, u)
+			}
+			if oerr == nil && class == units.InUnit {
+				t.Errorf("Of(%q) = the unit %s: an invalid key is no unit", name, ou.Name)
+			}
+			continue
+		}
+		if perr != nil || u.Kind != units.CaddyKey || u.Key != r.Key || !slices.Equal(u.Roots(), []string{name}) {
+			t.Errorf("Parse(%q) = %+v %v", name, u, perr)
+			continue
+		}
+		if oerr != nil || class != units.InUnit || ou.Name != name {
+			t.Errorf("Of(%q) = %+v %d %v, want its own unit", name, ou, class, oerr)
+		}
+		// Windows refuses some printable bytes in a file name, which Caddy's
+		// keys never hold; the rule stays, only this host cannot stage them.
+		if runtime.GOOS == "windows" && strings.ContainsAny(r.Key, `:*?"<>|`) {
+			t.Logf("row %q: Windows cannot name such a file, so its staging is not tried on this host", r.Key)
+			continue
+		}
+		st, err := a.Stage(name, u.Roots())
+		if err != nil {
+			t.Errorf("Stage(%s): %v", name, err)
+			continue
+		}
+		st.Discard()
 	}
 }
 
@@ -405,6 +653,8 @@ func TestServingAndLanes(t *testing.T) {
 		{"billing-events", false, units.LaneBulk},
 		{"license", false, units.LaneBulk},
 		{"container-limits", false, units.LaneBulk},
+		{"caddy/last_clean.json", true, units.LaneFast},
+		{units.CaddyName("certificates/acme-v02.api.letsencrypt.org-directory/example.test/example.test.key"), true, units.LaneFast},
 	}
 	for _, c := range table {
 		u, err := units.Parse(c.name)
@@ -459,7 +709,7 @@ func TestWalkCoversBuild(t *testing.T) {
 	}
 	for _, k := range []units.Kind{units.Site, units.SiteStats, units.SiteGit, units.Index, units.Zones, units.Reports, units.Salts, units.Secret,
 		units.AbuseRules, units.BackupMark, units.ClusterCA, units.ClusterID, units.Account, units.AccountIndex, units.Ownership,
-		units.BillingEvents, units.License, units.ContainerLimits} {
+		units.BillingEvents, units.License, units.ContainerLimits, units.CaddyKey} {
 		if !kinds[k] {
 			t.Errorf("Build produced no %s unit", k)
 		}

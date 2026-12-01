@@ -105,22 +105,7 @@ func (a *API) redirectAddress(w http.ResponseWriter, r *http.Request, site *stor
 // only name an address attached on the very host it asks, which is what
 // requesting that path does anyway (Caddy also removes a client's copy).
 func (a *API) servingSiteByAddress(r *http.Request) (*store.Site, string, error) {
-	host := strings.ToLower(hostWithoutPort(r.Host))
-	mount := r.Header.Get(mountHeader)
-	addr := host
-	var site *store.Site
-	var err error
-	if mount == "" {
-		site, err = a.siteByHost(host)
-	} else {
-		if a.isViewHost(host) || !strings.HasPrefix(mount, "/") {
-			return nil, "", store.ErrNotFound
-		}
-		addr = host + mount
-		if site, err = a.st.ByDomain(addr); err == nil && store.PathOf(addr) != mount {
-			err = store.ErrNotFound // not in the one form an address is stored in
-		}
-	}
+	site, addr, mount, err := a.siteByAddress(r)
 	if err != nil {
 		return nil, "", err
 	}
@@ -128,6 +113,30 @@ func (a *API) servingSiteByAddress(r *http.Request) (*store.Site, string, error)
 		return nil, "", store.ErrNotFound
 	}
 	return site, mount, nil
+}
+
+// siteByAddress is servingSiteByAddress before the address's rule: the site
+// attached at the request's address, whatever that address does, with the
+// address and its mount.
+func (a *API) siteByAddress(r *http.Request) (site *store.Site, addr, mount string, err error) {
+	host := strings.ToLower(hostWithoutPort(r.Host))
+	mount = r.Header.Get(mountHeader)
+	addr = host
+	if mount == "" {
+		site, err = a.siteByHost(host)
+	} else {
+		if a.isViewHost(host) || !strings.HasPrefix(mount, "/") {
+			return nil, "", "", store.ErrNotFound
+		}
+		addr = host + mount
+		if site, err = a.st.ByDomain(addr); err == nil && store.PathOf(addr) != mount {
+			err = store.ErrNotFound // not in the one form an address is stored in
+		}
+	}
+	if err != nil {
+		return nil, "", "", err
+	}
+	return site, addr, mount, nil
 }
 
 // servesPathView reports whether the site's generated address serves it, for

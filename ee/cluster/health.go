@@ -1,0 +1,262 @@
+//go:build ee
+
+package cluster
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net"
+	"net/http"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/ittrail/sitebin.io/internal/ext"
+)
+
+// The health listener: the two questions a distributor in
+// front of the cluster asks each node, on plain HTTP, off unless
+// SITEBIN_CLUSTER_HEALTH_LISTEN names an address. It answers a status code
+// and a word, nothing else: the operator may bind it on a public interface,
+// so no answer names a node, an epoch, a timing or a host. Every HTTP
+// answer carries net/http's Date; the ones net/http writes itself (400, 431,
+// 505 for a request it cannot read) are plain text too, without no-store,
+// which no distributor needs for a check.
+//
+//   - /serve: 200 while the node is in rotation (InRotation), else 503.
+//   - /writer: 200 only on the writer of the current epoch, while its
+//     serving switch is on, else 503. Everything that must reach the writer
+//     directly (FTP, its passive range) is sent where it answers 200.
+//
+// Both answer 503 until this node's edge runs (EdgeReady): its Caddy
+// listens. Each answer is decided from the node's memory at request time,
+// in O(1): no file is read.
+
+const (
+	// healthTimeout bounds reading a request's header, the whole request, and
+	// writing the answer.
+	healthTimeout = 5 * time.Second
+	// healthIdleTimeout is how long an idle keep-alive connection stays open.
+	healthIdleTimeout = 60 * time.Second
+	// healthMaxHeaderBytes bounds a request's header: a health check sends
+	// a few hundred bytes.
+	healthMaxHeaderBytes = 8 << 10
+	// healthMaxConns bounds the health listener's open connections: it runs
+	// in the backend's process, beside authz and the store, and a
+	// distributor needs a handful. The next connection waits until one
+	// closes.
+	healthMaxConns = 64
+)
+
+// The answers, word for word.
+const (
+	healthInRotation    = "in rotation\n"
+	healthNotInRotation = "not in rotation\n"
+	healthWriter        = "writer\n"
+	healthNotWriter     = "not the writer\n"
+	healthNotFound      = "not found\n"
+	healthNotAllowed    = "method not allowed\n"
+)
+
+var _ ext.EdgeReady = (*Node)(nil)
+
+// EdgeReady says this node's edge runs (ext.EdgeReady): serve() calls it
+// once its Caddy listens, with forwarding already on. Until then both paths
+// of the health listener answer 503, whatever the node's state, since a
+// distributor would send visitors to ports that still refuse them.
+// It is for the process: the node starts again in a new role,
+// and ready again with it. The serving gate never asks it.
+func (n *Node) EdgeReady() {
+	if !n.edgeReady.Swap(true) {
+		n.o.Logger.Info("cluster: this node's Caddy listens; its health listener answers from this node's state")
+	}
+}
+
+// HealthHandler answers the health listener's two paths: GET or HEAD /serve
+// and /writer. Any other method is 405, whatever the path (OPTIONS * too:
+// healthServer hands it here), any other path 404, and every answer is plain
+// text, never cached.
+func (n *Node) HealthHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			healthAnswer(w, r, http.StatusMethodNotAllowed, healthNotAllowed)
+			return
+		}
+		var ok bool
+		var yes, no string
+		switch r.URL.Path {
+		case "/serve":
+			ok, yes, no = n.edgeReady.Load() && n.InRotation(), healthInRotation, healthNotInRotation
+		case "/writer":
+			ok, yes, no = n.edgeReady.Load() && n.servingWriter(), healthWriter, healthNotWriter
+		default:
+			healthAnswer(w, r, http.StatusNotFound, healthNotFound)
+			return
+		}
+		if ok {
+			healthAnswer(w, r, http.StatusOK, yes)
+		} else {
+			healthAnswer(w, r, http.StatusServiceUnavailable, no)
+		}
+	})
+}
+
+// healthAnswer writes one answer; a HEAD gets its headers only.
+func healthAnswer(w http.ResponseWriter, r *http.Request, code int, body string) {
+	h := w.Header()
+	h.Set("Content-Type", "text/plain; charset=utf-8")
+	h.Set("Cache-Control", "no-store")
+	h.Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(code)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write([]byte(body))
+	}
+}
+
+// servingWriter reports whether this node is the writer of the current epoch
+// with its serving switch on, from the state in memory: a node that opened
+// as a follower never is, whatever its state names (its process starts
+// again in its new role), and a writer the state no longer names stops at
+// once.
+func (n *Node) servingWriter() bool {
+	if n.follower {
+		return false
+	}
+	st := n.cur.Load()
+	if st == nil || st.Writer != n.id.NodeID {
+		return false
+	}
+	self, ok := st.Node(n.id.NodeID)
+	return ok && self.Serving
+}
+
+// healthServer is the health listener's server: plain HTTP, with short
+// timeouts, since no health check is slow. net/http's own answer to
+// OPTIONS * (a 200 without no-store) is off: the handler answers it 405.
+func (n *Node) healthServer() *http.Server {
+	return &http.Server{
+		Handler:                      n.HealthHandler(),
+		DisableGeneralOptionsHandler: true,
+		ReadHeaderTimeout:            healthTimeout,
+		ReadTimeout:                  healthTimeout,
+		WriteTimeout:                 healthTimeout,
+		IdleTimeout:                  healthIdleTimeout,
+		MaxHeaderBytes:               healthMaxHeaderBytes,
+		ErrorLog:                     slog.NewLogLogger(n.o.Logger.Handler(), slog.LevelWarn),
+	}
+}
+
+// healthLoop binds cfg.HealthListen and serves the health listener on it
+// until ctx ends. A port that cannot be bound is logged and tried again
+// every PollEvery: the health listener never takes the node down. The
+// errors logged are the operating system's about this node's own socket;
+// no request reaches them.
+func (n *Node) healthLoop(ctx context.Context) {
+	if n.o.healthReturn != nil {
+		defer n.o.healthReturn()
+	}
+	addr := n.cfg.HealthListen
+	for ctx.Err() == nil {
+		ln, err := net.Listen("tcp", addr)
+		if err == nil {
+			if n.o.OnHealthListen != nil {
+				n.o.OnHealthListen(ln.Addr())
+			}
+			err = n.serveHealth(ctx, ln)
+			if ctx.Err() != nil || err == nil {
+				return
+			}
+			n.o.Logger.Error("cluster health listener stopped; binding again", "address", addr, "error", err)
+		} else {
+			n.o.Logger.Error("cluster health listener cannot bind; trying again", "address", addr, "error", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(n.o.PollEvery):
+		}
+	}
+}
+
+// serveHealth serves the health listener on ln until ctx ends, then closes
+// it and every connection at once: an answer in flight is a probe the
+// distributor repeats, and a slow client must not hold the node's end.
+func (n *Node) serveHealth(ctx context.Context, ln net.Listener) error {
+	srv := n.healthServer()
+	stopped := make(chan struct{})
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		select {
+		case <-ctx.Done():
+			srv.Close()
+		case <-stopped:
+		}
+	}()
+	err := srv.Serve(newLimitListener(ln, healthMaxConns))
+	close(stopped)
+	<-closed
+	srv.Close() // a listener that failed leaves no connection behind either
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
+}
+
+// limitListener accepts a connection only while fewer than its capacity
+// are open: Accept waits for one to close first, and the next connection
+// waits in the kernel's queue meanwhile. Close ends a waiting Accept.
+type limitListener struct {
+	net.Listener
+	slots     chan struct{}
+	done      chan struct{}
+	closeOnce sync.Once
+}
+
+func newLimitListener(ln net.Listener, n int) *limitListener {
+	return &limitListener{Listener: ln, slots: make(chan struct{}, n), done: make(chan struct{})}
+}
+
+func (l *limitListener) Accept() (net.Conn, error) {
+	select {
+	case l.slots <- struct{}{}:
+	case <-l.done:
+		return nil, net.ErrClosed
+	}
+	c, err := l.Listener.Accept()
+	if err != nil {
+		<-l.slots
+		return nil, err
+	}
+	return &limitConn{Conn: c, release: func() { <-l.slots }}, nil
+}
+
+func (l *limitListener) Close() error {
+	l.closeOnce.Do(func() { close(l.done) })
+	return l.Listener.Close()
+}
+
+// limitConn gives its slot back once, when it is closed.
+type limitConn struct {
+	net.Conn
+	once    sync.Once
+	release func()
+}
+
+func (c *limitConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(c.release)
+	return err
+}
+
+// CloseWrite lets net/http half-close the connection after an error answer,
+// as it does on a bare TCP connection, so the client reads the answer
+// before the close.
+func (c *limitConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
+}

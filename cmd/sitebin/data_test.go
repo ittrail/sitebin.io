@@ -2,9 +2,13 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"errors"
+	"log/slog"
 	"maps"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -15,10 +19,13 @@ import (
 	"time"
 
 	"github.com/ittrail/sitebin.io/internal/auth"
+	"github.com/ittrail/sitebin.io/internal/caddygen"
 	"github.com/ittrail/sitebin.io/internal/config"
 	"github.com/ittrail/sitebin.io/internal/ext"
+	"github.com/ittrail/sitebin.io/internal/httpapi"
 	"github.com/ittrail/sitebin.io/internal/store"
 	"github.com/ittrail/sitebin.io/internal/storetest"
+	"github.com/ittrail/sitebin.io/web"
 )
 
 // dataConfig is the configuration config.Load makes for a data dir, with
@@ -244,7 +251,8 @@ func TestPrepareDataWriterHooksStore(t *testing.T) {
 }
 
 // The writer and a single instance run the three loops serve() has always
-// run; a follower runs the salts prune and nothing else.
+// run; a follower runs the salts prune and its hits queue, which must run:
+// a follower queues its views and hits only while RunHits runs.
 func TestLoopsFor(t *testing.T) {
 	for _, c := range []struct {
 		name          string
@@ -253,8 +261,8 @@ func TestLoopsFor(t *testing.T) {
 	}{
 		{"writer or single instance, FTP off", false, false, loops{Sweep: true, Recorder: true}},
 		{"writer or single instance, FTP on", true, false, loops{Sweep: true, FTP: true, Recorder: true}},
-		{"follower, FTP off", false, true, loops{SaltsPrune: true}},
-		{"follower, FTP on", true, true, loops{SaltsPrune: true}},
+		{"follower, FTP off", false, true, loops{SaltsPrune: true, Hits: true}},
+		{"follower, FTP on", true, true, loops{SaltsPrune: true, Hits: true}},
 	} {
 		if got := loopsFor(config.Config{FTPEnabled: c.ftp}, c.follower); got != c.want {
 			t.Errorf("%s: loopsFor = %+v, want %+v", c.name, got, c.want)
@@ -401,5 +409,523 @@ func TestClusterBooterNilWithoutProvider(t *testing.T) {
 		if got, want := loopsFor(cfg, st.Follower()), (loops{Sweep: true, FTP: ftpOn, Recorder: true}); got != want {
 			t.Errorf("FTP %v: loops = %+v, want %+v", ftpOn, got, want)
 		}
+	}
+}
+
+// The listeners serve() opens: the public and internal ones as it has
+// always set them (a default address is loopback's, an operator's own is
+// kept), and the forward listener on a cluster node only, at
+// httpapi.ForwardBackend.
+func TestListenersFor(t *testing.T) {
+	cfg := dataConfig(t, t.TempDir(), nil)
+	if cfg.PublicAddr != ":8080" || cfg.InternalAddr != ":9000" {
+		t.Fatalf("the defaults moved: %q, %q", cfg.PublicAddr, cfg.InternalAddr)
+	}
+	want := listeners{Public: "127.0.0.1:8080", Internal: "127.0.0.1:9000"}
+	if got := listenersFor(cfg, false); got != want {
+		t.Errorf("single instance: %+v, want %+v", got, want)
+	}
+	want.Forward = "127.0.0.1:8081"
+	if got := listenersFor(cfg, true); got != want || got.Forward != httpapi.ForwardBackend {
+		t.Errorf("cluster node: %+v, want %+v", got, want)
+	}
+	own := dataConfig(t, t.TempDir(), map[string]string{
+		"SITEBIN_PUBLIC_ADDR":   "0.0.0.0:18080",
+		"SITEBIN_INTERNAL_ADDR": "127.0.0.2:19000",
+	})
+	if got := listenersFor(own, false); got != (listeners{Public: "0.0.0.0:18080", Internal: "127.0.0.2:19000"}) {
+		t.Errorf("an operator's addresses: %+v", got)
+	}
+}
+
+// oldGoldens are the six configurations whose Caddyfiles existed before
+// cluster mode (internal/caddygen's first six golden rows, restated): a
+// single instance's Caddyfile for them is the golden, byte for byte.
+var oldGoldens = map[string]map[string]string{
+	"https": {
+		"SITEBIN_BASE_DOMAIN":  "sitebin.example",
+		"SITEBIN_DNS_PROVIDER": "cloudflare",
+		"SITEBIN_DNS_TOKEN":    "dns-token",
+		"SITEBIN_ACME_EMAIL":   "ops@sitebin.example",
+	},
+	"httponly": {
+		"SITEBIN_BASE_DOMAIN": "sitebin.example",
+		"SITEBIN_HTTP_ONLY":   "true",
+	},
+	"path": {
+		"SITEBIN_BASE_DOMAIN": "sitebin.example",
+		"SITEBIN_VIEW_ACCESS": "path",
+	},
+	"both": {
+		"SITEBIN_BASE_DOMAIN":  "sitebin.example",
+		"SITEBIN_VIEW_ACCESS":  "both",
+		"SITEBIN_DNS_PROVIDER": "cloudflare",
+		"SITEBIN_DNS_TOKEN":    "dns-token",
+	},
+	"viewdomain": {
+		"SITEBIN_BASE_DOMAIN":  "sitebin.example",
+		"SITEBIN_VIEW_DOMAIN":  "sites.example",
+		"SITEBIN_DNS_PROVIDER": "cloudflare",
+		"SITEBIN_DNS_TOKEN":    "dns-token",
+	},
+	"tlssnippet": {
+		"SITEBIN_BASE_DOMAIN": "sitebin.example",
+		"SITEBIN_TLS_SNIPPET": "internal",
+	},
+}
+
+// loadEnv is config.Load over env alone.
+func loadEnv(t *testing.T, env map[string]string) config.Config {
+	t.Helper()
+	cfg, err := config.Load(func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+// A single instance's Caddyfile is Generate(cfg), the golden of each old
+// configuration, byte for byte.
+func TestCaddyfileForSingleInstanceIsGenerate(t *testing.T) {
+	for name, env := range oldGoldens {
+		cfg := loadEnv(t, env)
+		got := caddyfileFor(cfg, false)
+		if got != caddygen.Generate(cfg) {
+			t.Errorf("%s: caddyfileFor(cfg, false) is not Generate(cfg)", name)
+		}
+		golden, err := os.ReadFile(filepath.Join("..", "..", "internal", "caddygen", "testdata", name+".caddyfile"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != string(golden) {
+			t.Errorf("%s: caddyfileFor(cfg, false) differs from the golden", name)
+		}
+		if strings.Contains(got, "storage sitebin") || strings.Contains(got, ":"+caddygen.IntakePort) {
+			t.Errorf("%s: a single instance's Caddyfile carries cluster blocks", name)
+		}
+	}
+}
+
+// A cluster node's Caddyfile is the cluster one: the sitebin storage
+// module, with the token as a placeholder only, the intake and the forward
+// route.
+func TestCaddyfileForCluster(t *testing.T) {
+	for name, env := range oldGoldens {
+		cfg := loadEnv(t, env)
+		got := caddyfileFor(cfg, true)
+		if got != caddygen.GenerateWith(cfg, caddygen.Extra{Cluster: true}) {
+			t.Errorf("%s: caddyfileFor(cfg, true) is not the cluster Caddyfile", name)
+		}
+		for _, want := range []string{
+			"\tstorage sitebin {\n",
+			"\t\ttoken {env.SITEBIN_STORAGE_TOKEN}\n",
+			"http://:" + caddygen.IntakePort + " {\n\tbind 127.0.0.1\n",
+			"reverse_proxy @forward " + httpapi.ForwardBackend + "\n",
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("%s: the cluster Caddyfile lacks %q", name, want)
+			}
+		}
+		if strings.Contains(got, "storage file_system") {
+			t.Errorf("%s: the cluster Caddyfile keeps file_system storage", name)
+		}
+	}
+}
+
+// fakeForwarding is the API's side of openEdge: a forward handler that says
+// it answered, and EnableForwarding, which runs check when it is called.
+type fakeForwarding struct {
+	check   func()
+	enabled int
+}
+
+func (f *fakeForwarding) ForwardHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Test-Forward", "1")
+		w.WriteHeader(http.StatusNoContent)
+	})
+}
+
+func (f *fakeForwarding) EnableForwarding() {
+	f.enabled++
+	if f.check != nil {
+		f.check()
+	}
+}
+
+// freeLoopbackAddr is a loopback address no listener holds right now.
+func freeLoopbackAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	return ln.Addr().String()
+}
+
+// askForward is a GET to the forward listener at addr, bounded.
+func askForward(addr string) (*http.Response, error) {
+	c := &http.Client{Timeout: 5 * time.Second}
+	resp, err := c.Get("http://" + addr + "/x")
+	if err == nil {
+		resp.Body.Close()
+	}
+	return resp, err
+}
+
+// What a clustered serve() runs before Caddy writes
+// the cluster Caddyfile, never Generate(cfg), opens the forward listener with
+// the API's ForwardHandler, and only then turns forwarding on. A single
+// instance writes Generate(cfg), opens nothing and never turns it on; a
+// node whose Caddyfile or forward listener fails turns nothing on either.
+func TestClusteredServeEnablesForwardingAfterTheCaddyfile(t *testing.T) {
+	t.Run("cluster node", func(t *testing.T) {
+		dir := t.TempDir()
+		cfg := dataConfig(t, dir, nil)
+		addr := freeLoopbackAddr(t)
+		path := filepath.Join(dir, "caddy", "Caddyfile")
+		want := caddygen.GenerateWith(cfg, caddygen.Extra{Cluster: true})
+		if want == caddygen.Generate(cfg) {
+			t.Fatal("the cluster Caddyfile is the single instance's")
+		}
+		fw := &fakeForwarding{}
+		fw.check = func() {
+			if got, err := os.ReadFile(path); err != nil || string(got) != want {
+				t.Errorf("at EnableForwarding the Caddyfile is not the cluster one (%v)", err)
+			}
+			resp, err := askForward(addr)
+			if err != nil {
+				t.Errorf("at EnableForwarding the forward listener does not answer: %v", err)
+				return
+			}
+			if resp.StatusCode != http.StatusNoContent || resp.Header.Get("X-Test-Forward") != "1" {
+				t.Errorf("at EnableForwarding the forward listener answered %d, not the API's ForwardHandler", resp.StatusCode)
+			}
+		}
+		errs := make(chan error, 1)
+		caddyfile, fwd, err := openEdge(cfg, true, addr, fw, errs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fwd == nil {
+			t.Fatal("a cluster node has no forward server")
+		}
+		t.Cleanup(func() { fwd.Close() })
+		if caddyfile != path {
+			t.Errorf("Caddyfile at %s, want %s", caddyfile, path)
+		}
+		if fw.enabled != 1 {
+			t.Errorf("EnableForwarding ran %d times, want once", fw.enabled)
+		}
+		if fwd.Addr != addr || fwd.ReadTimeout != 0 || fwd.ReadHeaderTimeout != 10*time.Second {
+			t.Errorf("the forward server is not newForwardServer at %s: %+v", addr, fwd)
+		}
+		if got, err := os.ReadFile(path); err != nil || string(got) != want {
+			t.Errorf("the Caddyfile left is not the cluster one (%v)", err)
+		}
+		if resp, err := askForward(addr); err != nil || resp.StatusCode != http.StatusNoContent {
+			t.Errorf("the forward listener after openEdge: %v", err)
+		}
+		select {
+		case err := <-errs:
+			t.Errorf("the forward server ended: %v", err)
+		default:
+		}
+	})
+
+	t.Run("single instance", func(t *testing.T) {
+		dir := t.TempDir()
+		cfg := dataConfig(t, dir, nil)
+		fw := &fakeForwarding{}
+		errs := make(chan error, 1)
+		caddyfile, fwd, err := openEdge(cfg, false, listenersFor(cfg, false).Forward, fw, errs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fwd != nil {
+			fwd.Close()
+			t.Fatal("a single instance opened a forward listener")
+		}
+		if fw.enabled != 0 {
+			t.Errorf("a single instance called EnableForwarding %d times", fw.enabled)
+		}
+		if got, err := os.ReadFile(caddyfile); err != nil || string(got) != caddygen.Generate(cfg) {
+			t.Errorf("a single instance's Caddyfile is not Generate(cfg) (%v)", err)
+		}
+		if caddyfile != filepath.Join(dir, "caddy", "Caddyfile") {
+			t.Errorf("Caddyfile at %s", caddyfile)
+		}
+	})
+
+	t.Run("forward listener taken", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		fw := &fakeForwarding{}
+		_, fwd, err := openEdge(dataConfig(t, t.TempDir(), nil), true, ln.Addr().String(), fw, make(chan error, 1))
+		if err == nil || !strings.Contains(err.Error(), "forward listener") {
+			t.Errorf("err = %v, want the forward listener's", err)
+		}
+		if fwd != nil || fw.enabled != 0 {
+			t.Errorf("a forward listener that could not open: server %v, EnableForwarding ran %d times", fwd, fw.enabled)
+		}
+	})
+
+	t.Run("Caddyfile not written", func(t *testing.T) {
+		dir := t.TempDir()
+		// <data>/caddy is a file: the folder cannot be made.
+		if err := os.WriteFile(filepath.Join(dir, "caddy"), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		addr := freeLoopbackAddr(t)
+		fw := &fakeForwarding{}
+		_, fwd, err := openEdge(dataConfig(t, dir, nil), true, addr, fw, make(chan error, 1))
+		if err == nil {
+			t.Error("openEdge wrote no Caddyfile and returned no error")
+		}
+		if fwd != nil || fw.enabled != 0 {
+			t.Errorf("without a Caddyfile: server %v, EnableForwarding ran %d times", fwd, fw.enabled)
+		}
+		// Nothing was opened: the address is still free.
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			t.Fatalf("the forward address is held after a failed openEdge: %v", err)
+		}
+		ln.Close()
+	})
+}
+
+// openEdge refuses a forward address that does not agree with the node, or
+// is not loopback's: the forward listener relays anything to the
+// writer under the node's identity, so it never listens on the network, and
+// a mismatch is a wiring mistake, never a guess. A refusal writes no
+// Caddyfile, opens nothing and never turns forwarding on.
+func TestOpenEdgeRefusesAForwardAddress(t *testing.T) {
+	port := func(t *testing.T) string {
+		_, p, err := net.SplitHostPort(freeLoopbackAddr(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	for _, c := range []struct {
+		name      string
+		clustered bool
+		addr      func(t *testing.T) string
+	}{
+		{"a cluster node without a forward address", true, func(*testing.T) string { return "" }},
+		{"a single instance with a forward address", false, func(t *testing.T) string { return freeLoopbackAddr(t) }},
+		{"every interface", true, func(t *testing.T) string { return ":" + port(t) }},
+		{"every IPv4 interface", true, func(t *testing.T) string { return "0.0.0.0:" + port(t) }},
+		{"every IPv6 interface", true, func(t *testing.T) string { return "[::]:" + port(t) }},
+		{"another address", true, func(*testing.T) string { return "192.0.2.1:8081" }},
+		{"a name", true, func(t *testing.T) string { return "localhost:" + port(t) }},
+		{"no port", true, func(*testing.T) string { return "127.0.0.1" }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			addr := c.addr(t)
+			fw := &fakeForwarding{}
+			_, fwd, err := openEdge(dataConfig(t, dir, nil), c.clustered, addr, fw, make(chan error, 1))
+			if err == nil || !strings.Contains(err.Error(), "forward listener") {
+				t.Errorf("openEdge(%v, %q): err = %v, want the forward listener's refusal", c.clustered, addr, err)
+			}
+			if fwd != nil {
+				fwd.Close()
+				t.Errorf("openEdge(%v, %q) opened a forward server", c.clustered, addr)
+			}
+			if fw.enabled != 0 {
+				t.Errorf("openEdge(%v, %q) turned forwarding on", c.clustered, addr)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "caddy", "Caddyfile")); !os.IsNotExist(err) {
+				t.Errorf("openEdge(%v, %q) wrote a Caddyfile (%v)", c.clustered, addr, err)
+			}
+		})
+	}
+	// Loopback's own: 127.0.0.1 is what listenersFor gives.
+	if err := checkForwardAddr(true, httpapi.ForwardBackend); err != nil {
+		t.Errorf("ForwardBackend refused: %v", err)
+	}
+	if err := checkForwardAddr(true, "[::1]:8081"); err != nil {
+		t.Errorf("IPv6 loopback refused: %v", err)
+	}
+	if err := checkForwardAddr(false, ""); err != nil {
+		t.Errorf("a single instance without one refused: %v", err)
+	}
+}
+
+// edgeNode is a cluster node with the ext.EdgeReady seam: ready receives
+// once per call.
+type edgeNode struct {
+	gateNode
+	ready chan struct{}
+}
+
+func (n *edgeNode) EdgeReady() { n.ready <- struct{}{} }
+
+// noDial fails the test if anything dialled ln.
+func noDial(t *testing.T, ln net.Listener) {
+	t.Helper()
+	ln.(*net.TCPListener).SetDeadline(time.Now().Add(200 * time.Millisecond))
+	if c, err := ln.Accept(); err == nil {
+		c.Close()
+		t.Error("the wait dialled Caddy's intake port")
+	}
+}
+
+// awaitEdge tells a cluster node its edge runs only once a dial to Caddy's
+// intake port succeeded: until then the node's health
+// listener answers 503. A single instance, and a node without the seam,
+// dial nothing and are told nothing. A Caddy that never listens is an
+// ERROR naming the address, and the node is never told; the run's end
+// stops the wait without a word.
+func TestAwaitEdge(t *testing.T) {
+	const every = 20 * time.Millisecond
+	run := func(ctx context.Context, n ext.ClusterNode, addr string, max time.Duration) (done <-chan struct{}, logs *bytes.Buffer) {
+		logs = &bytes.Buffer{}
+		log := slog.New(slog.NewTextHandler(logs, nil))
+		d := make(chan struct{})
+		go func() { defer close(d); awaitEdge(ctx, n, addr, every, max, log) }()
+		return d, logs
+	}
+	ended := func(t *testing.T, done <-chan struct{}, what string) {
+		t.Helper()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("the wait did not end %s", what)
+		}
+	}
+
+	t.Run("a cluster node, once Caddy listens", func(t *testing.T) {
+		addr := freeLoopbackAddr(t)
+		n := &edgeNode{ready: make(chan struct{}, 4)}
+		done, logs := run(context.Background(), n, addr, 30*time.Second)
+		select {
+		case <-n.ready:
+			t.Fatal("the node was told its edge runs before anything listened")
+		case <-done:
+			t.Fatal("the wait ended before anything listened")
+		case <-time.After(10 * every):
+		}
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		select {
+		case <-n.ready:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the node was never told its edge runs")
+		}
+		ended(t, done, "once the edge was ready")
+		if extra := len(n.ready); extra != 0 {
+			t.Errorf("EdgeReady ran %d more times", extra)
+		}
+		if logs.Len() != 0 {
+			t.Errorf("a wait that ended well logged:\n%s", logs)
+		}
+	})
+
+	for _, c := range []struct {
+		name string
+		node ext.ClusterNode
+	}{{"a single instance", nil}, {"a node without the seam", gateNode{}}} {
+		t.Run(c.name, func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+			done, logs := run(context.Background(), c.node, ln.Addr().String(), 30*time.Second)
+			ended(t, done, "at once")
+			noDial(t, ln)
+			if logs.Len() != 0 {
+				t.Errorf("logged:\n%s", logs)
+			}
+		})
+	}
+
+	t.Run("Caddy never listens", func(t *testing.T) {
+		addr := freeLoopbackAddr(t)
+		n := &edgeNode{ready: make(chan struct{}, 4)}
+		start := time.Now()
+		done, logs := run(context.Background(), n, addr, 10*every)
+		ended(t, done, "at its bound")
+		if el := time.Since(start); el < 10*every {
+			t.Errorf("the wait gave up after %v, before its bound", el)
+		}
+		if len(n.ready) != 0 {
+			t.Error("the node was told its edge runs, and nothing listened")
+		}
+		if s := logs.String(); strings.Count(s, "level=ERROR") != 1 || !strings.Contains(s, "address="+addr) ||
+			!strings.Contains(s, "health listener answers 503") {
+			t.Errorf("the wait's end is not one ERROR naming the address and its consequence:\n%s", s)
+		}
+	})
+
+	t.Run("the run ends first", func(t *testing.T) {
+		addr := freeLoopbackAddr(t)
+		n := &edgeNode{ready: make(chan struct{}, 4)}
+		ctx, cancel := context.WithCancel(context.Background())
+		done, logs := run(ctx, n, addr, 30*time.Second)
+		time.Sleep(3 * every)
+		cancel()
+		ended(t, done, "with the run")
+		if len(n.ready) != 0 || logs.Len() != 0 {
+			t.Errorf("a wait the run ended told the node %d times and logged:\n%s", len(n.ready), logs)
+		}
+	})
+}
+
+// Caddy's storage token reaches Caddy only as its environment, and only on
+// a node that has one.
+func TestCaddyEnv(t *testing.T) {
+	if env := caddyEnv(""); env != nil {
+		t.Errorf("caddyEnv(\"\") = %q, want nil", env)
+	}
+	if env := caddyEnv("tok"); !slices.Equal(env, []string{"SITEBIN_STORAGE_TOKEN=tok"}) {
+		t.Errorf("caddyEnv(tok) = %q", env)
+	}
+}
+
+// The community build, and any single instance: no node, no forward
+// listener, the Caddyfile of today, no hits queue, and Caddy's environment
+// as it has always been.
+func TestServeWiringCommunity(t *testing.T) {
+	if edition == "community" {
+		if p, ok := ext.Get(); ok {
+			t.Fatalf("the community build registered a provider: %s", p.Name())
+		}
+	}
+	withProvider(t, nil) // the enterprise test binary registers one
+	cb := clusterBooter()
+	if cb != nil {
+		t.Fatalf("clusterBooter() = %v without a provider", cb)
+	}
+	clustered := cb != nil
+	cfg := dataConfig(t, t.TempDir(), nil)
+	if l := listenersFor(cfg, clustered); l.Forward != "" {
+		t.Errorf("a forward listener at %q", l.Forward)
+	}
+	if caddyfileFor(cfg, clustered) != caddygen.Generate(cfg) {
+		t.Error("the Caddyfile is not Generate(cfg)")
+	}
+	st, secret, err := prepareData(cfg, cb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loopsFor(cfg, st.Follower()).Hits {
+		t.Error("a single instance runs a hits queue")
+	}
+	api, err := httpapi.New(cfg, st, secret, web.Assets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if env := caddyEnv(api.StorageToken()); env != nil {
+		t.Errorf("Caddy's extra environment = %q, want none", env)
 	}
 }

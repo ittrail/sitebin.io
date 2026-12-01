@@ -91,6 +91,30 @@ func TestChangesNamed(t *testing.T) {
 	}
 	sameSet(t, "SaveFile", r.take(), want(SiteUnit(id)))
 
+	// An atomic upload: staging below tmp/ is node-local and marks nothing;
+	// the commit marks the site.
+	rep, err := s.BeginMerge(site)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rep.SaveFile("release/latest.yml", strings.NewReader("version: 1")); err != nil {
+		t.Fatal(err)
+	}
+	sameSet(t, "BeginMerge staging", r.take(), want())
+	if err := rep.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	sameSet(t, "BeginMerge commit", r.take(), want(SiteUnit(id)))
+
+	if err := s.SetQuotaAccountBytes(site, 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	sameSet(t, "SetQuotaAccountBytes", r.take(), want(SiteUnit(id)))
+	if _, err := s.AddFormKnown(site, Form{Name: "n", Recipient: "r@example.org"}, 5, &FormShortcut{Owner: "acct", Via: FormViaSignIn}); err != nil {
+		t.Fatal(err)
+	}
+	sameSet(t, "AddFormKnown", r.take(), want(SiteUnit(id)))
+
 	s.RecordView(site)
 	sameSet(t, "RecordView", r.take(), want(SiteStatsUnit(id)+"!slow"))
 
@@ -226,11 +250,12 @@ func TestReadsMarkNothing(t *testing.T) {
 		"AccountBoundAddresses": func() { s.AccountBoundAddresses(&site.Meta, "acct") },
 		"AccountUsage":          func() { s.AccountUsage(site) },
 		"AllSites":              func() { s.AllSites() },
+		"ByteCap":               func() { s.ByteCap(site) },
+		"MeasureAccounts":       func() { s.MeasureAccounts() },
 		"BasePathWarning":       func() { s.BasePathWarning(site, "client.example.org") },
 		"ByAddress":             func() { s.ByAddress(site.ViewID) },
 		"ByDomain":              func() { s.ByDomain("client.example.org") },
 		"ByEditID":              func() { s.ByEditID(site.EditID) },
-		"ByteCap":               func() { s.ByteCap(site) },
 		"ByViewID":              func() { s.ByViewID(site.ViewID) },
 		"CheckUnlocked":         func() { s.CheckUnlocked(site) },
 		"CountDomains":          func() { s.CountDomains() },
@@ -251,7 +276,6 @@ func TestReadsMarkNothing(t *testing.T) {
 		"LockPurgeDue":          func() { s.LockPurgeDue(site.Meta, time.Now()) },
 		"LockRetention":         func() { s.LockRetention() },
 		"LockRetentionEnds":     func() { s.LockRetentionEnds(&SiteLock{At: time.Now()}) },
-		"MeasureAccounts":       func() { s.MeasureAccounts() },
 		"OpenContentRoot": func() {
 			if root, err := s.OpenContentRoot(site); err == nil {
 				root.Close()

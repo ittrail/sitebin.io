@@ -149,6 +149,16 @@ func TestResolveAddressNotFoundSaysWhy(t *testing.T) {
 	if !errors.Is(err, ErrNotFound) || !strings.Contains(err.Error(), "nothing is attached at x.at") {
 		t.Errorf("unknown host = %v, want ErrNotFound saying nothing is attached", err)
 	}
+	// The site's meta.json stops naming the host behind its link (a crash
+	// between the link and the meta of a detach): the site is there, only
+	// the link is stale, and the reason must not say the site is gone.
+	if err := s.Update(sites[0], func(m *Meta) error { m.CustomDomains = nil; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = s.ResolveAddress("m.at", "/")
+	if !errors.Is(err, ErrNotFound) || !strings.Contains(err.Error(), "the index link of m.at leads to a site that does not name it") {
+		t.Errorf("stale host link = %v, want ErrNotFound saying the link's site does not name the host", err)
+	}
 	// The site's folder disappears behind its host link (a crash mid-delete).
 	if err := os.RemoveAll(filepath.Join(s.Root(), "sites", sites[0].ViewID)); err != nil {
 		t.Fatal(err)

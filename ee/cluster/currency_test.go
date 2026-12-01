@@ -182,6 +182,8 @@ func TestFollowerCurrencyRules(t *testing.T) {
 				u.Serving, u.ContainerFiles = true, true
 			case "stats":
 				u.Stats = true
+			case "failing":
+				u.Serving, u.Failing = true, "WALK_FAILED"
 			}
 			return u
 		}
@@ -229,6 +231,15 @@ func TestFollowerCurrencyRules(t *testing.T) {
 			reasons: []string{"2 changes not applied for more than 5 s", "3 changes not applied"}},
 		{name: "container files count as applied for serving", mut: pending(pend(site, 10*time.Minute, "container")),
 			sc: true, pr: true, ir: true},
+		// m3: a secret this node cannot get stays late, failing or not: with
+		// the old secret it would accept view cookies the writer no longer
+		// signs.
+		{name: "a failing secret stays late", mut: pending(pend(store.UnitSecret, 6*time.Second, "failing")),
+			reasons: []string{"1 changes not applied for more than 5 s", "secret cannot be applied: WALK_FAILED"}},
+		// Unchanged: a failing site costs the site and promotability,
+		// never the rotation.
+		{name: "a failing site stays in rotation", mut: pending(pend(site, 6*time.Second, "failing")),
+			sc: true, ir: true, reasons: []string{site + " cannot be applied: WALK_FAILED"}},
 		{name: "container data late", mut: pending(pend(site, 15*time.Minute, "container")),
 			sc: true, ir: true, reasons: []string{"container data more than 15 minutes behind"}},
 		{name: "young statistics", mut: pending(pend(stats, 4*time.Minute, "stats")),
@@ -495,12 +506,16 @@ func TestStaleAfterEndsRotation(t *testing.T) {
 // is the node's.
 type replRig struct {
 	clk          *fakeClock
+	wdata        string // the writer's data folder
 	j            *journal.Journal
 	f            *repl.Follower
 	node         *Node
 	failSite     atomic.Bool // the site's own routes fail: a marked site stays pending
 	journal503   atomic.Bool // the journal answers 503 STALLED
 	journalCalls atomic.Int64
+	// hook, when set, answers a request to the writer in place of real, or
+	// wraps real's answer.
+	hook atomic.Pointer[func(req *http.Request, real func() (*http.Response, error)) (*http.Response, error)]
 }
 
 type callerFunc func(*http.Request) (*http.Response, error)
@@ -514,6 +529,7 @@ func newReplRig(t *testing.T, skew time.Duration) *replRig {
 	r.node = openFollower(t, w, "f", true, Options{Version: "1.2.3", Now: r.clk.Now})
 
 	wdata, fdata := t.TempDir(), t.TempDir()
+	r.wdata = wdata
 	for _, d := range []string{wdata, fdata} {
 		if err := os.MkdirAll(filepath.Join(d, "sites"), 0o700); err != nil {
 			t.Fatal(err)
@@ -557,7 +573,11 @@ func newReplRig(t *testing.T, skew time.Duration) *replRig {
 		}
 		req.URL.Scheme, req.URL.Host = base.Scheme, base.Host
 		req.Host = base.Host
-		return http.DefaultClient.Do(req)
+		real := func() (*http.Response, error) { return http.DefaultClient.Do(req) }
+		if h := r.hook.Load(); h != nil {
+			return (*h)(req, real)
+		}
+		return real()
 	})
 	f, err := repl.NewFollower(repl.FollowerOptions{DataDir: fdata, Epoch: func() uint64 { return 1 },
 		Caller: caller, Now: r.clk.Now, Logger: quietLogger()})
@@ -607,6 +627,113 @@ func TestCurrencyIgnoresWriterClock(t *testing.T) {
 				t.Errorf("six seconds later: %+v", c)
 			}
 		})
+	}
+}
+
+// peerFailure is a writer's error answer.
+func peerFailure(status int, code string) *http.Response {
+	body := fmt.Sprintf(`{"error":%q,"message":"test"}`, code)
+	return &http.Response{
+		StatusCode: status, Status: http.StatusText(status), Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1,
+		Header: http.Header{"Content-Type": {"application/json"}},
+		Body:   io.NopCloser(strings.NewReader(body)), ContentLength: int64(len(body)),
+	}
+}
+
+// m1: a unit that leaves the failing state starts its serving lag then: the
+// time it failed was outside the lag. A site the writer could not read
+// for half a minute, then applied but not exactly (it stays pending), leaves
+// the node in rotation 4 s later on the same clock, as a change received
+// 4 s ago would.
+func TestLeavingFailingKeepsRotation(t *testing.T) {
+	r := newReplRig(t, 0)
+	id := ids.New()
+	unit := store.SiteUnit(id)
+	files := filepath.Join(r.wdata, "sites", id, "files")
+	if err := os.MkdirAll(files, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(files, "index.html"), []byte("<h1>leaving</h1>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	meta, err := store.EncodeMeta(store.Meta{ID: id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(r.wdata, "sites", id, "meta.json"), meta, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pendingSite := func() (repl.PendingUnit, bool) {
+		for _, u := range r.f.Progress().Pending {
+			if u.Unit == unit {
+				return u, true
+			}
+		}
+		return repl.PendingUnit{}, false
+	}
+	set := func(h func(req *http.Request, real func() (*http.Response, error)) (*http.Response, error)) {
+		r.hook.Store(&h)
+	}
+	r.j.Mark(unit, true)
+	if err := r.j.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	head, err := r.j.Head()
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "the site on the follower", func() bool {
+		p := r.f.Progress()
+		return p.Applied.Seq >= head.Seq && len(p.Pending) == 0
+	})
+
+	// The writer cannot read the site.
+	set(func(req *http.Request, real func() (*http.Response, error)) (*http.Response, error) {
+		q := req.URL.Query()
+		if req.URL.Path == repl.ManifestPath && q.Get("unit") == unit || req.URL.Path == repl.SitePath && q.Get("id") == id {
+			return peerFailure(http.StatusInternalServerError, repl.CodeWalkFailed), nil
+		}
+		return real()
+	})
+	r.j.Mark(unit, true)
+	waitUntil(t, "the site failing", func() bool {
+		u, ok := pendingSite()
+		return ok && u.Failing != ""
+	})
+	r.clk.Advance(30 * time.Second)
+	if c := r.node.Currency(); !c.InRotation {
+		t.Fatalf("a failing site took the node out of rotation: %+v", c)
+	}
+
+	// It reads again, but the writer's answer of its state keeps moving: the
+	// site applies, not exactly, and stays pending.
+	set(func(req *http.Request, real func() (*http.Response, error)) (*http.Response, error) {
+		resp, err := real()
+		if err != nil || req.URL.Path != repl.SitePath || req.URL.Query().Get("id") != id || resp.StatusCode != http.StatusOK {
+			return resp, err
+		}
+		defer resp.Body.Close()
+		var a repl.SiteAnswer
+		if err := json.NewDecoder(resp.Body).Decode(&a); err != nil {
+			return nil, err
+		}
+		a.Mtime++
+		b, err := json.Marshal(a)
+		if err != nil {
+			return nil, err
+		}
+		resp.Body, resp.ContentLength = io.NopCloser(strings.NewReader(string(b))), int64(len(b))
+		resp.Header.Del("Content-Length")
+		return resp, nil
+	})
+	r.j.Mark(unit, true) // a new record: tried at once
+	waitUntil(t, "the site applied, not exactly", func() bool {
+		u, ok := pendingSite()
+		return ok && u.Failing == "" && r.f.Serves(id)
+	})
+	r.clk.Advance(4 * time.Second)
+	if c := r.node.Currency(); !c.ServingCurrent || !c.InRotation {
+		t.Fatalf("4 s after the site left the failing state: %+v", c)
 	}
 }
 

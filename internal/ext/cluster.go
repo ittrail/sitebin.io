@@ -1,6 +1,11 @@
 package ext
 
-import "time"
+import (
+	"context"
+	"errors"
+	"net/http"
+	"time"
+)
 
 // The cluster seams. Every one is OPTIONAL and asserted: the community build
 // registers no provider, a single instance's provider started no node, and
@@ -58,6 +63,82 @@ type ClusterNode interface {
 	// core asks it of a follower only.
 	Serves(viewID string) bool
 }
+
+// ClusterRouter is OPTIONAL on ClusterNode, asserted by API.SetCluster.
+// Without it a follower refuses everything that is the writer's.
+type ClusterRouter interface {
+	// Forward sends r to the writer of the current epoch and relays its answer
+	// to w. An error wrapping ErrWriterUnreachable, and with it the failure's
+	// cause (which names nothing the visitor chose): nothing final was
+	// written, w is the caller's. A failure after the answer began aborts the
+	// response (http.ErrAbortHandler).
+	Forward(w http.ResponseWriter, r *http.Request, f Forwarded) error
+	// PeerToken: what this node's intake sends its own Caddy as PeerTokenHeader.
+	PeerToken() string
+}
+
+// EdgeReady is OPTIONAL on ClusterNode, asserted by serve() once this
+// node's edge runs: its Caddy listens, with forwarding already on. Until
+// then the node's health listener answers 503 on every path, so that a
+// distributor sends no visitor to ports that still refuse connections. It
+// changes nothing the serving gate asks (InRotation). A single instance has
+// no node, and nothing calls it.
+type EdgeReady interface {
+	EdgeReady()
+}
+
+// Forwarded is what a follower knows of a request it forwards, beyond the
+// request itself.
+type Forwarded struct {
+	ClientIP string // auth.ClientIP on this node
+	Host     string // the Host the visitor sent
+	URI      string // the request target the visitor sent (a mount Caddy stripped put back)
+}
+
+// ErrWriterUnreachable is what Forward's error wraps when the writer
+// answered nothing: the caller still owns the ResponseWriter. The cause it
+// wraps too may be the visitor's side, such as a body that could not be
+// read; the core tells that from the body itself.
+var ErrWriterUnreachable = errors.New("ext: the cluster's writer did not answer")
+
+// ClusterHits is OPTIONAL on ClusterNode: a follower's statistics link to the writer.
+//
+// A follower counts its views and encodes its analytics hits itself, with
+// the writer's salt of the day, and sends them in batches of bytes: a batch
+// never carries an IP address or a user agent. API.SetCluster asserts it on
+// a follower; a follower without it drops its statistics.
+type ClusterHits interface {
+	HitsSalt(ctx context.Context, date string) ([]byte, error) // the writer's salt of date, made there when missing
+	SendHits(ctx context.Context, batch []byte) error          // nil: the writer holds the batch (now or before)
+}
+
+// HitsHost is OPTIONAL on Host: the writer's side of followers' statistics.
+type HitsHost interface {
+	AcceptHits(peer string, batch []byte) error // ErrBadBatch for a batch to drop; applied once per (peer, boot, seq) while the writer runs
+	Salt(date string) ([]byte, error)           // an error wrapping analytics' ErrNoSalt (named in a comment only) for a date the writer will not make
+}
+
+// ErrBadBatch is AcceptHits's answer for a batch the writer will never
+// apply: the sender drops it and goes on with the next one, rather than
+// retrying it forever.
+var ErrBadBatch = errors.New("ext: not a statistics batch")
+
+// ClusterStorage is OPTIONAL on ClusterNode: Caddy's storage on a cluster
+// node, which every node's Caddy reaches through the sitebin storage module.
+// Internal mounts StorageHandler at
+// /internal/storage/, behind the storage token only this process's Caddy
+// holds (API.StorageToken). On the writer it stores,
+// deletes and locks on <data>/caddy and journals each key; on a follower it
+// hands every request to the writer.
+type ClusterStorage interface {
+	StorageHandler() http.Handler
+}
+
+// PeerTokenHeader carries the writer's peer token from its intake through its
+// own Caddy to its backend: a request bearing it was forwarded by a follower,
+// and a writer out of rotation still answers it. Caddy removes it before an
+// app sees the request.
+const PeerTokenHeader = "X-Sitebin-Peer"
 
 // CLIWriteGate is OPTIONAL on the Provider. A writing CLI command asks it
 // before it opens the store, and it reads the role from the cluster files

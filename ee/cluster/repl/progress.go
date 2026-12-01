@@ -25,8 +25,9 @@ type PendingUnit struct {
 	Stats          bool // a site/<id>/stats unit
 	ContainerFiles bool // a container site whose meta phase is done and whose files are not
 	// Failing is why the unit keeps failing for a cause retrying cannot fix
-	// ("" when it does not): it costs promotability, not the serving lag,
-	// and for a site's own unit this node serves the site no more.
+	// ("" when it does not): it costs promotability, not the serving lag
+	// (the secret excepted, m3), and for a site's own unit this node serves
+	// the site no more.
 	Failing string
 }
 
@@ -72,6 +73,10 @@ type pend struct {
 	// busySince is when the writer began answering the unit's fast work
 	// BUSY without a break; zero when it does not.
 	busySince time.Time
+	// tightenFailSince is when the unit's tightens began failing for a
+	// transient cause without a break (tightenFailedLocked); zero when they
+	// do not.
+	tightenFailSince time.Time
 	// failing is the cause the unit keeps failing for, retrying cannot fix
 	// it; "" when it does not (failingLocked).
 	failing string

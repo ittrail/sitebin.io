@@ -1,6 +1,7 @@
 package config
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -723,5 +724,125 @@ func TestConfigAnalyticsLimits(t *testing.T) {
 	}
 	if _, err := load("SITEBIN_ANALYTICS_TIMEZONE", "Local"); err == nil {
 		t.Error("zone Local must be refused")
+	}
+}
+
+// SITEBIN_PROXY_FROM names the operator's proxies whose PROXY header the
+// public ports believe: bare addresses become one-address prefixes, every
+// prefix is masked, and a range that trusts everyone is refused.
+func TestProxyFrom(t *testing.T) {
+	load := func(v string) (Config, error) {
+		m := map[string]string{"SITEBIN_BASE_DOMAIN": "sitebin.example", "SITEBIN_HTTP_ONLY": "true"}
+		if v != "" {
+			m["SITEBIN_PROXY_FROM"] = v
+		}
+		return Load(env(m))
+	}
+	for in, want := range map[string]string{
+		"10.0.0.1":                    "10.0.0.1/32",
+		"10.0.0.0/8 , 2001:db8::/32":  "10.0.0.0/8 2001:db8::/32",
+		"2001:db8::1\t192.168.1.7/24": "2001:db8::1/128 192.168.1.0/24",
+		" 10.0.0.0/8,,":               "10.0.0.0/8",
+	} {
+		cfg, err := load(in)
+		if err != nil {
+			t.Errorf("%q: %v", in, err)
+			continue
+		}
+		var got []string
+		for _, p := range cfg.ProxyFrom {
+			got = append(got, p.String())
+		}
+		if strings.Join(got, " ") != want {
+			t.Errorf("%q: ProxyFrom %q, want %q", in, got, want)
+		}
+	}
+	for _, bad := range []string{"0.0.0.0/0", "::/0", "10.0.0.0/0", "x", "10.0.0.0/33", "fe80::1%eth0"} {
+		_, err := load("10.0.0.0/8, " + bad)
+		if err == nil || !strings.Contains(err.Error(), "SITEBIN_PROXY_FROM") || !strings.Contains(err.Error(), strconv.Quote(bad)) {
+			t.Errorf("%q: err %v, want one naming SITEBIN_PROXY_FROM and the entry", bad, err)
+		}
+	}
+	// An IPv4 peer is matched in its IPv4 form, so a range written as IPv6
+	// would never match the proxy it names: every visitor would silently
+	// become the proxy.
+	for _, mapped := range []string{"::ffff:10.0.0.1", "::ffff:10.0.0.0/104", "::ffff:0.0.0.0/96"} {
+		_, err := load(mapped)
+		if err == nil || !strings.Contains(err.Error(), "SITEBIN_PROXY_FROM") || !strings.Contains(err.Error(), strconv.Quote(mapped)) || !strings.Contains(err.Error(), "IPv4") {
+			t.Errorf("%q: err %v, want one naming SITEBIN_PROXY_FROM and the entry, asking for IPv4", mapped, err)
+		}
+	}
+	cfg, err := load("")
+	if err != nil || cfg.ProxyFrom != nil {
+		t.Errorf("unset: ProxyFrom %v, err %v, want nil", cfg.ProxyFrom, err)
+	}
+}
+
+// SITEBIN_PROXY_FROM with HTTP/3 on is said at startup:
+// Caddy takes no PROXY header for QUIC, so an h3 visitor arrives with the
+// distributor's address unless UDP keeps the visitor's source. Without
+// SITEBIN_PROXY_FROM, with HTTP/3 off, and in HTTP-only mode (no TLS port,
+// so no HTTP/3) there is nothing to say: a single instance as it was logs
+// nothing new.
+func TestProxyHTTP3Warning(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		env  map[string]string
+		says bool
+	}{
+		{"a single instance as it was", nil, false},
+		{"HTTP/3 off", map[string]string{"SITEBIN_HTTP3": "off"}, false},
+		{"proxies, HTTP/3 on by default", map[string]string{"SITEBIN_PROXY_FROM": "10.0.0.0/8"}, true},
+		{"proxies, HTTP/3 on", map[string]string{"SITEBIN_PROXY_FROM": "10.0.0.0/8", "SITEBIN_HTTP3": "on"}, true},
+		{"proxies, HTTP/3 off", map[string]string{"SITEBIN_PROXY_FROM": "10.0.0.0/8", "SITEBIN_HTTP3": "off"}, false},
+		{"proxies, HTTP only", map[string]string{"SITEBIN_PROXY_FROM": "10.0.0.0/8", "SITEBIN_HTTP_ONLY": "true"}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			m := map[string]string{"SITEBIN_BASE_DOMAIN": "sitebin.example", "SITEBIN_TLS_SNIPPET": "dns netcup { customer_number 1 }"}
+			for k, v := range c.env {
+				m[k] = v
+			}
+			cfg, err := Load(env(m))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := cfg.ProxyHTTP3Warning()
+			if !c.says {
+				if got != "" {
+					t.Errorf("warns %q", got)
+				}
+				return
+			}
+			for _, want := range []string{"SITEBIN_PROXY_FROM", "HTTP/3", "distributor's address", "UDP", "source address", "SITEBIN_HTTP3=off"} {
+				if !strings.Contains(got, want) {
+					t.Errorf("the warning %q does not say %q", got, want)
+				}
+			}
+			if strings.Contains(got, "\n") {
+				t.Errorf("the warning is more than one line: %q", got)
+			}
+		})
+	}
+}
+
+// SITEBIN_HTTP3 is on unless an operator turns it off.
+func TestHTTP3(t *testing.T) {
+	load := func(v string) (Config, error) {
+		m := map[string]string{"SITEBIN_BASE_DOMAIN": "sitebin.example", "SITEBIN_HTTP_ONLY": "true"}
+		if v != "" {
+			m["SITEBIN_HTTP3"] = v
+		}
+		return Load(env(m))
+	}
+	for in, want := range map[string]bool{"": true, "on": true, "off": false} {
+		cfg, err := load(in)
+		if err != nil || cfg.HTTP3 != want {
+			t.Errorf("%q: HTTP3 %v, err %v, want %v", in, cfg.HTTP3, err, want)
+		}
+	}
+	for _, bad := range []string{"no", "true", "0"} {
+		if _, err := load(bad); err == nil || !strings.Contains(err.Error(), "SITEBIN_HTTP3") {
+			t.Errorf("%q: err %v, want one naming SITEBIN_HTTP3", bad, err)
+		}
 	}
 }

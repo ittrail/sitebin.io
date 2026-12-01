@@ -85,14 +85,20 @@ func (s *Store) writeStats(site *Site, st Stats) {
 	}
 }
 
-// RecordView increments the site's view counter and updates last_seen.
+// RecordView increments the site's view counter and updates last_seen:
+// RecordViews(site, 1).
+func (s *Store) RecordView(site *Site) { s.RecordViews(site, 1) }
+
+// RecordViews adds n views to the site's counter and updates last_seen, in
+// one write of stats.json: a cluster writer stores a follower's batched
+// views this way. n <= 0 writes nothing; a follower does nothing.
 //
 // It takes the site's stats lock, not the site lock: the site lock can be held
 // for minutes by a streaming upload (a WebDAV PUT, a live SaveFile), and authz
 // counts a view on every page navigation. With a lock of its own the counter
 // neither makes a visitor wait for an upload nor drops the view.
-func (s *Store) RecordView(site *Site) {
-	if s.writable() != nil {
+func (s *Store) RecordViews(site *Site, n int) {
+	if n <= 0 || s.writable() != nil {
 		return
 	}
 	l := s.lockStats(site.ViewID)
@@ -103,7 +109,7 @@ func (s *Store) RecordView(site *Site) {
 	if b, err := os.ReadFile(statsPath(site.dir)); err == nil {
 		json.Unmarshal(b, &st)
 	}
-	st.Views++
+	st.Views += int64(n)
 	now := time.Now().UTC()
 	st.LastSeen = &now
 	s.writeStats(site, st)

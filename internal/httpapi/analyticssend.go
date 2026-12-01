@@ -48,8 +48,13 @@ func (a *API) analyticsTarget(r *http.Request) (site *store.Site, addr, mount st
 
 // analyticsScript is GET /_sitebin/analytics.js: the tracker where the site
 // collects on this address, else a stub whose umami.track and
-// umami.identify do nothing, so a page calling them never throws.
+// umami.identify do nothing, so a page calling them never throws. Both are
+// cached for an hour, so for a site a cluster follower does not serve it
+// answers neither, only the gate's uncached 503 (refuseUnserved).
 func (a *API) analyticsScript(w http.ResponseWriter, r *http.Request) {
+	if a.refuseUnserved(w, r) {
+		return
+	}
 	name := "static/analytics-stub.js"
 	if _, _, _, ok := a.analyticsTarget(r); ok {
 		name = "static/analytics.js"
@@ -78,8 +83,14 @@ type sendBody struct {
 
 // analyticsSend is POST /_sitebin/analytics/send. It answers 204 with no
 // body whatever became of the beacon, so a sender learns nothing: not
-// whether the site exists, collects, or kept the record.
+// whether the site exists, collects, or kept the record. The one exception
+// is a cluster follower's site it does not serve, which authz already
+// answers 503 at every address: the beacon gets the same, and nothing is
+// recorded (refuseUnserved).
 func (a *API) analyticsSend(w http.ResponseWriter, r *http.Request) {
+	if a.refuseUnserved(w, r) {
+		return
+	}
 	a.collectBeacon(w, r)
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -115,14 +126,14 @@ func (a *API) collectBeacon(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	s := site.Meta.Analytics
-	full := requestPath(rawPath)
-	if analyticsExcluded(s.Exclude, full, underMount(full, mount)) {
-		return
-	}
 	// In server mode authz counts the page views itself; the script's would
-	// count every one twice.
-	if p.Name == "" && s.Mode != "script" {
+	// count every one twice (analyticsHitCounts' mode rule).
+	kind := "p"
+	if p.Name != "" {
+		kind = "e"
+	}
+	full := requestPath(rawPath)
+	if !analyticsHitCounts(site.Meta.Analytics, addr, kind, "js", full, underMount(full, mount)) {
 		return
 	}
 	if !a.analyticsLimiter.Allow(site.ViewID + "|" + clientNet(clientIP(r))) {
@@ -138,7 +149,7 @@ func (a *API) collectBeacon(w http.ResponseWriter, r *http.Request) {
 	if p.Name != "" {
 		h.Kind, h.Name, h.Data = "e", p.Name, p.Data
 	}
-	a.analytics.Add(h)
+	a.addHit(h) // on a cluster follower, to the writer
 }
 
 // beaconPage is the page a beacon names, as its raw path and query, when it
@@ -194,6 +205,9 @@ func clientNet(ip string) string {
 // site collects (the page never says which).
 func (a *API) analyticsOptOutPage(w http.ResponseWriter, r *http.Request) {
 	noFraming(w)
+	if a.refuseUnserved(w, r) {
+		return
+	}
 	_, mount, err := a.servingSiteByAddress(r)
 	if err != nil {
 		a.msgPage(w, 404, "Site not found", "There is no site at this address.")
@@ -219,6 +233,9 @@ func (a *API) analyticsOptOutPage(w http.ResponseWriter, r *http.Request) {
 // answers 204. Only the site's own pages may post here.
 func (a *API) analyticsOptOut(w http.ResponseWriter, r *http.Request) {
 	noFraming(w)
+	if a.refuseUnserved(w, r) {
+		return
+	}
 	_, mount, err := a.servingSiteByAddress(r)
 	if err != nil {
 		a.msgPage(w, 404, "Site not found", "There is no site at this address.")

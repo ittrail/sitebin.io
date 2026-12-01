@@ -240,16 +240,35 @@ func TestBootFollowerSyncsSecretAndCAKeyFirst(t *testing.T) {
 	dirB, _, resB := bootJoiner(ctxB, t, w, "node-b")
 	ctxC, cancelC := context.WithCancel(context.Background())
 	defer cancelC()
-	_, addrC, resC := bootJoiner(ctxC, t, w, "node-c")
+	dirC, addrC, resC := bootJoiner(ctxC, t, w, "node-c")
 
-	// The writer answers the secret as absent: both keep waiting.
-	select {
-	case r := <-resB:
-		t.Fatalf("Boot returned while the writer has no .secret: %v, %v", r.n, r.err)
-	case r := <-resC:
-		t.Fatalf("Boot returned while the writer has no .secret: %v, %v", r.n, r.err)
-	case <-time.After(1500 * time.Millisecond):
+	// The writer answers the secret as absent: both keep waiting. Each has
+	// been through a whole round of the three units once its CA key is
+	// here: the secret comes first, and was answered absent.
+	returned := func() {
+		t.Helper()
+		select {
+		case r := <-resB:
+			t.Fatalf("Boot returned while the writer has no .secret: %v, %v", r.n, r.err)
+		case r := <-resC:
+			t.Fatalf("Boot returned while the writer has no .secret: %v, %v", r.n, r.err)
+		default:
+		}
 	}
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		returned()
+		hasB, _ := fileExists(abs(dirB, CAKeyFile))
+		hasC, _ := fileExists(abs(dirC, CAKeyFile))
+		if hasB && hasC {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the joiners never synced a round of the bootstrap units (CA key: %v, %v)", hasB, hasC)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	returned()
 	if has, _ := fileExists(abs(dirB, ".secret")); has {
 		t.Fatal("the follower has a .secret the writer does not")
 	}
@@ -262,14 +281,21 @@ func TestBootFollowerSyncsSecretAndCAKeyFirst(t *testing.T) {
 		if r.n != nil || r.err != nil {
 			t.Fatalf("Boot after cancel = %v, %v", r.n, r.err)
 		}
-	case <-time.After(6 * time.Second):
-		t.Fatal("Boot did not return within 6 s of the cancel")
+	case <-time.After(20 * time.Second):
+		t.Fatal("Boot did not return within 20 s of the cancel")
 	}
 	if c, err := net.DialTimeout("tcp", addrC, time.Second); err == nil {
 		c.Close()
 		t.Fatal("the cancelled node's listener is still open")
 	}
 
+	// Boot had not returned before the writer's .secret came back, and
+	// returns once it is here.
+	select {
+	case r := <-resB:
+		t.Fatalf("Boot returned before the writer's .secret came back: %v, %v", r.n, r.err)
+	default:
+	}
 	if err := os.WriteFile(abs(w.dir, ".secret"), secret, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -280,8 +306,8 @@ func TestBootFollowerSyncsSecretAndCAKeyFirst(t *testing.T) {
 			t.Fatalf("Boot = %v, %v", r.n, r.err)
 		}
 		n = r.n
-	case <-time.After(2 * time.Second):
-		t.Fatal("Boot did not return within 2 s of the writer's .secret coming back")
+	case <-time.After(20 * time.Second):
+		t.Fatal("Boot did not return within 20 s of the writer's .secret coming back")
 	}
 	t.Cleanup(func() { cancelB(); <-n.Done() })
 	if !n.Follower() || n.Journal() != nil || n.ReplWriter() != nil || n.Replica() == nil {

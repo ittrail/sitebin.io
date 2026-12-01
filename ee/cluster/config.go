@@ -9,15 +9,54 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
+
+	"github.com/ittrail/sitebin.io/internal/caddygen"
 )
 
 // DefaultListen is where the cluster listener binds unless told otherwise.
 const DefaultListen = ":7443"
 
+// The bounds of SITEBIN_CLUSTER_STALE_AFTER. The smallest: the limit is for
+// a writer that is gone, not for a gap between two of its answers. The
+// largest: a follower cut off from the writer learns of no
+// lock, deletion or expiry, and keeps serving its copy for this long at
+// most, so a site locked for abuse never runs on for longer.
+const (
+	MinStaleAfter = time.Minute
+	MaxStaleAfter = 24 * time.Hour
+)
+
+// ownPorts are the ports this node's own listeners take, beside the cluster
+// listener's: Caddy's, the public backend's, the forward listener's
+// (httpapi.ForwardBackend), the internal listener's and the intake's. Boot
+// starts the health listener before any of them, so a health address on
+// one of them would win it and the node could not start.
+func ownPorts() map[int]string {
+	ports := map[int]string{
+		80:   "Caddy's HTTP listener",
+		443:  "Caddy's HTTPS listener",
+		8080: "the public backend",
+		8081: "the forward listener",
+		9000: "the internal listener",
+	}
+	if p, err := strconv.Atoi(caddygen.IntakePort); err == nil {
+		ports[p] = "the intake"
+	}
+	return ports
+}
+
 // Config is the cluster environment. Join and JoinToken are empty on a node
 // that is not joining.
 type Config struct {
 	Listen, Address, Name, Join, JoinToken string
+	// HealthListen is where the plain-HTTP health listener a distributor
+	// asks binds (SITEBIN_CLUSTER_HEALTH_LISTEN); "" is off, the default.
+	HealthListen string
+	// StaleAfter is SITEBIN_CLUSTER_STALE_AFTER: with no answer from the
+	// writer for longer, a follower leaves the rotation. 0 is
+	// DefaultStaleAfter; Boot hands a set value to Options.StaleAfter.
+	StaleAfter time.Duration
 }
 
 // DefaultName is the lowercased host name with every character outside
@@ -64,6 +103,9 @@ func LoadMemberConfig(getenv func(string) string) (Config, error) {
 			return Config{}, fmt.Errorf("SITEBIN_CLUSTER_ADDRESS: %w", err)
 		}
 	}
+	if err := loadServing(getenv, &c); err != nil {
+		return Config{}, err
+	}
 	return c, nil
 }
 
@@ -98,6 +140,9 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	if err := ValidName(c.Name); err != nil {
 		return Config{}, fmt.Errorf("SITEBIN_CLUSTER_NAME: %w", err)
 	}
+	if err := loadServing(getenv, &c); err != nil {
+		return Config{}, err
+	}
 	tok := strings.TrimSpace(getenv("SITEBIN_CLUSTER_JOIN_TOKEN"))
 	file := strings.TrimSpace(getenv("SITEBIN_CLUSTER_JOIN_TOKEN_FILE"))
 	switch {
@@ -114,6 +159,52 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	return c, nil
 }
 
+// loadServing reads what a node needs to serve behind a distributor, the
+// same for a joining node and a member: the health listener, on a port of
+// its own, and the staleness limit. c.Listen is already valid.
+func loadServing(getenv func(string) string, c *Config) error {
+	c.HealthListen = strings.TrimSpace(getenv("SITEBIN_CLUSTER_HEALTH_LISTEN"))
+	if c.HealthListen != "" {
+		if err := validListen(c.HealthListen); err != nil {
+			return fmt.Errorf("SITEBIN_CLUSTER_HEALTH_LISTEN: %w", err)
+		}
+		port := listenPort(c.HealthListen)
+		owner, taken := ownPorts()[port]
+		if port == listenPort(c.Listen) {
+			owner, taken = "the cluster listener (SITEBIN_CLUSTER_LISTEN)", true
+		}
+		if taken {
+			return fmt.Errorf("SITEBIN_CLUSTER_HEALTH_LISTEN: port %d is taken by %s on this node; give the health listener a port of its own", port, owner)
+		}
+	}
+	if s := strings.TrimSpace(getenv("SITEBIN_CLUSTER_STALE_AFTER")); s != "" {
+		d, err := time.ParseDuration(s)
+		if err != nil {
+			return errors.New("SITEBIN_CLUSTER_STALE_AFTER: not a duration (such as 30m or 2h)")
+		}
+		if d < MinStaleAfter {
+			return fmt.Errorf("SITEBIN_CLUSTER_STALE_AFTER: %s is shorter than the smallest, %s", s, shortDuration(MinStaleAfter))
+		}
+		if d > MaxStaleAfter {
+			return fmt.Errorf("SITEBIN_CLUSTER_STALE_AFTER: %s is longer than the largest, %s: a follower cut off from the writer would serve locked, deleted or expired sites for that long", s, shortDuration(MaxStaleAfter))
+		}
+		c.StaleAfter = d
+	}
+	return nil
+}
+
+// shortDuration writes d without its trailing zero units: 24h, 1m, 1h30m.
+func shortDuration(d time.Duration) string {
+	s := d.String()
+	if strings.HasSuffix(s, "m0s") {
+		s = strings.TrimSuffix(s, "0s")
+	}
+	if strings.HasSuffix(s, "h0m") {
+		s = strings.TrimSuffix(s, "0m")
+	}
+	return s
+}
+
 func validListen(s string) error {
 	_, port, err := net.SplitHostPort(s)
 	if err != nil {
@@ -123,4 +214,11 @@ func validListen(s string) error {
 		return errors.New("the port is not from 1 to 65535")
 	}
 	return nil
+}
+
+// listenPort is the port of an address validListen accepted.
+func listenPort(s string) int {
+	_, port, _ := net.SplitHostPort(s)
+	n, _ := strconv.Atoi(port)
+	return n
 }

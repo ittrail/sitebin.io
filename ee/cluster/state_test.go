@@ -230,6 +230,69 @@ func TestStateStoreConcurrentUpdates(t *testing.T) {
 	}
 }
 
+// The state is read without the node lock (every peer request, every join,
+// the poll), while the server or a CLI process writes it. A read that meets
+// a write sees the state before or after it, never an error: on Windows a
+// read that meets the rename onto cluster.json fails for a moment ("access
+// denied", a sharing violation), and the reader rides that out. Nor does
+// the file ever look missing meanwhile (the node takes a missing state for
+// a leave, gone).
+func TestStateReadWhileWritten(t *testing.T) {
+	dir := t.TempDir()
+	st := goodState()
+	st.Revision = 1
+	seed(t, dir, st)
+	w := newStore(dir)
+	path := filepath.Join(dir, filepath.FromSlash(StateFile))
+	done := make(chan struct{})
+	errs := make(chan error, 4)
+	var wg sync.WaitGroup
+	for range 4 {
+		r := newStore(dir)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-done:
+					errs <- nil
+					return
+				default:
+				}
+				if _, err := r.Current(); err != nil {
+					errs <- err
+					return
+				}
+				if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+					errs <- err
+					return
+				}
+				// Readers as the node has them: one a request, not a
+				// spin. A reader that hardly lets go keeps a Windows
+				// rename from finding the file closed within
+				// replaceFile's second; on a loaded host each read holds
+				// the file longer, so the readers leave it room.
+				time.Sleep(5 * time.Millisecond)
+			}
+		}()
+	}
+	for i := range 300 {
+		if _, err := w.Update(idW, func(s *State) error { s.Nodes[0].Serving = i%2 == 1; return nil }); err != nil {
+			close(done)
+			wg.Wait()
+			t.Fatalf("write %d: %v", i, err)
+		}
+	}
+	close(done)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("a read beside the writes failed: %v", err)
+		}
+	}
+}
+
 func TestStateStoreSeesOutsideWrite(t *testing.T) {
 	dir := t.TempDir()
 	st := goodState()

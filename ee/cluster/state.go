@@ -265,7 +265,7 @@ func encodeState(st State) ([]byte, error) {
 
 func (s *StateStore) read() (State, error) {
 	s.reads.Add(1)
-	b, err := os.ReadFile(s.path())
+	b, err := readFile(s.path()) // unlocked: rides out a writer's rename on Windows
 	if errors.Is(err, os.ErrNotExist) {
 		return State{}, ErrNoCluster
 	}

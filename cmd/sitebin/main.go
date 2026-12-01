@@ -31,6 +31,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -355,8 +356,12 @@ func clusterNode(p ext.Provider) ext.ClusterNode {
 
 // serve runs the backend, the cleanup sweep and a supervised Caddy child:
 // the one shape Sitebin ships in. A cluster follower runs the same backend
-// and Caddy over a read-only store, with the salts prune as its one job
-// (prepareData, loopsFor).
+// and Caddy over a read-only store, with the salts prune and its hits queue
+// as its jobs (prepareData, loopsFor). Every cluster node also listens on
+// the forward listener and runs the cluster Caddyfile, whose storage module
+// reaches the backend with the storage token Caddy alone is handed
+// (listenersFor, openEdge, caddyEnv), and its health listener says it takes
+// visitors only once that Caddy listens (awaitEdge).
 func serve() error {
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stdout, nil)))
 	cfg := mustConfig()
@@ -372,21 +377,17 @@ func serve() error {
 	// A cluster node, when Boot started one; nil on a single instance. A
 	// follower's store opens in follower mode here, before anything else.
 	cb := clusterBooter()
+	clustered := cb != nil
 	st, secret, err := prepareData(cfg, cb)
 	if err != nil {
 		return err
 	}
 
-	// Caddy is a child on the same host and reaches the backend over
-	// 127.0.0.1, so the backend listeners are bound to loopback unless the
-	// operator chose other addresses: the internal one answers Caddy's
-	// authz subrequests and must not be reachable from the docker network.
-	if cfg.PublicAddr == ":8080" {
-		cfg.PublicAddr = "127.0.0.1:8080"
-	}
-	if cfg.InternalAddr == ":9000" {
-		cfg.InternalAddr = "127.0.0.1:9000"
-	}
+	// Where the backend listens (listenersFor): on loopback unless the
+	// operator chose other addresses, and on a cluster node the forward
+	// listener besides. Everything built from cfg below sees the same two.
+	lis := listenersFor(cfg, clustered)
+	cfg.PublicAddr, cfg.InternalAddr = lis.Public, lis.Internal
 
 	// Session origins and the front door ride on cross-origin embedding, an
 	// enterprise feature: the community build warns once and ignores them,
@@ -411,14 +412,17 @@ func serve() error {
 
 	// Initialize the premium extension when this is an enterprise build with a
 	// provider registered; the community build has none and stays fully open.
+	// The host carries the API, which a cluster writer's provider takes
+	// followers' statistics through (ext.HitsHost) from Init on.
+	var node ext.ClusterNode // nil: a single instance
 	if p, ok := ext.Get(); ok {
-		if err := p.Init(extHost{cfg: cfg, secret: secret, sites: api.SiteService(), st: st}); err != nil {
+		if err := p.Init(newExtHost(cfg, secret, st, api)); err != nil {
 			return fmt.Errorf("init %s extension: %w", p.Name(), err)
 		}
 		// The serving gate asks the node, when Boot started one, before the
 		// listeners' handlers are built below.
-		if n := clusterNode(p); n != nil {
-			api.SetCluster(n)
+		if node = clusterNode(p); node != nil {
+			api.SetCluster(node)
 		}
 		if err := cfg.CheckFrontDoor(p.EmbedOriginsAllowed(), p.AccountsEnabled()); err != nil {
 			return err
@@ -473,16 +477,20 @@ func serve() error {
 	if cfg.DomainVerification == config.DomainVerifyOff {
 		slog.Warn("SITEBIN_DOMAIN_VERIFICATION=off: custom domains are attached without proof of ownership; only safe when every account holder is trusted")
 	}
+	if msg := cfg.ProxyHTTP3Warning(); msg != "" {
+		slog.Warn(msg)
+	}
 	if p, ok := ext.Get(); len(cfg.EmbedOrigins) > 0 && (!ok || !p.EmbedOriginsAllowed()) {
 		slog.Warn("SITEBIN_EMBED_ORIGINS is set, but cross-origin embedding is an enterprise feature; ignoring it in this edition")
 	}
 
 	// The background jobs: the writer and a single instance run the sweep,
-	// the analytics writer and FTP; a follower only the salts prune.
+	// the analytics writer and FTP; a follower the salts prune and its hits
+	// queue.
 	run := loopsFor(cfg, st.Follower())
 	public := newPublicServer(cfg.PublicAddr, api.Public())
 	internal := newInternalServer(cfg.InternalAddr, api.Internal())
-	errs := make(chan error, 4)
+	errs := make(chan error, 4) // one per listener: public, internal, FTP, forward
 	go func() { errs <- fmt.Errorf("public listener: %w", public.ListenAndServe()) }()
 	go func() { errs <- fmt.Errorf("internal listener: %w", internal.ListenAndServe()) }()
 	if run.Sweep {
@@ -513,6 +521,20 @@ func serve() error {
 		go func() {
 			defer close(analyticsDone)
 			api.AnalyticsRecorder().Run(analyticsCtx)
+		}()
+	}
+	// A follower's hits queue: its view counts and analytics lines go to the
+	// writer, and only while it runs does the follower queue them. It too
+	// stops after the listeners, so a hit admitted while they shut down is
+	// still sent, and its last send takes at most 2 seconds.
+	hitsCtx, stopHits := context.WithCancel(context.Background())
+	defer stopHits()
+	var hitsDone chan struct{} // nil: no queue to wait for
+	if run.Hits {
+		hitsDone = make(chan struct{})
+		go func() {
+			defer close(hitsDone)
+			api.RunHits(hitsCtx)
 		}()
 	}
 	// What authz answered "Site not found" to, and what it could not look
@@ -557,19 +579,25 @@ func serve() error {
 		"internal", cfg.InternalAddr, "data", cfg.DataDir,
 		"version", version, "edition", edition)
 
-	caddyDir := filepath.Join(cfg.DataDir, "caddy")
-	if err := os.MkdirAll(caddyDir, 0o755); err != nil {
+	// The Caddyfile, and on a cluster node the forward listener, then
+	// forwarding turned on (openEdge). Caddy's storage token goes into its
+	// environment alone; on a single instance there is none and Caddy's
+	// environment is this process's, as it always was.
+	caddyfile, forward, err := openEdge(cfg, clustered, lis.Forward, api, errs)
+	if err != nil {
 		return err
 	}
-	caddyfile := filepath.Join(caddyDir, "Caddyfile")
-	if err := os.WriteFile(caddyfile, []byte(caddygen.Generate(cfg)), 0o644); err != nil {
-		return err
+	if forward != nil {
+		slog.Info("cluster: forward listener up", "addr", lis.Forward)
 	}
-	caddyDone, err := supervisor.StartCaddy(ctx, caddyfile)
+	caddyDone, err := supervisor.StartCaddy(ctx, caddyfile, caddyEnv(api.StorageToken())...)
 	if err != nil {
 		return fmt.Errorf("start caddy: %w", err)
 	}
 	slog.Info("caddy started", "caddyfile", caddyfile, "https", !cfg.HTTPOnly)
+	// A cluster node's health listener says it takes visitors only once this
+	// Caddy listens; a single instance waits for nothing.
+	go awaitEdge(ctx, node, intakeProbe, edgePollEvery, edgeWaitMax, slog.Default())
 
 	// The node's end (it left, was removed, or its role changed) ends the
 	// run; without a node the channel is nil and never ready.
@@ -597,6 +625,9 @@ func serve() error {
 	defer cancel()
 	public.Shutdown(shutdownCtx)
 	internal.Shutdown(shutdownCtx)
+	if forward != nil {
+		forward.Shutdown(shutdownCtx)
+	}
 	if ftpSrv != nil {
 		ftpSrv.Stop()
 	}
@@ -607,6 +638,13 @@ func serve() error {
 	if analyticsDone != nil {
 		select { // the analytics writer's last records
 		case <-analyticsDone:
+		case <-time.After(3 * time.Second):
+		}
+	}
+	stopHits()
+	if hitsDone != nil {
+		select { // the hits queue's last batch to the writer
+		case <-hitsDone:
 		case <-time.After(3 * time.Second):
 		}
 	}
@@ -649,6 +687,143 @@ func newInternalServer(addr string, h http.Handler) *http.Server {
 		ReadTimeout:       30 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 	}
+}
+
+// newForwardServer is a cluster node's forward listener: Caddy hands it what
+// a follower's authz named the writer's (a path view, a container site),
+// and it carries the writer's answer back however long it runs — an upload,
+// a download, a WebSocket. Headers are bounded and idle keep-alives reaped,
+// but there is no whole-request deadline, as on a single instance's Caddy.
+func newForwardServer(addr string, h http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           h,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+	}
+}
+
+// forwarding is what openEdge needs of the API (*httpapi.API).
+type forwarding interface {
+	ForwardHandler() http.Handler
+	EnableForwarding()
+}
+
+// openEdge is the step of serve() right before Caddy starts. It writes this
+// node's Caddyfile, <data>/caddy/Caddyfile (caddyfileFor), and returns its
+// path. On a cluster node it then opens the forward listener at forwardAddr
+// (listenersFor's Forward) and serves the API's ForwardHandler on it,
+// reporting the server's end on errs, and only then — the cluster Caddyfile
+// written, the forward listener listening — turns forwarding on:
+// until then a follower's authz answers 503 NOT_READY for a path
+// view and a container site, since the single-instance Caddyfile would serve
+// the site's files after an authz that names the forward listener. A single
+// instance opens nothing and never turns it on; its forward server is nil.
+// A forward address checkForwardAddr refuses is an error before anything
+// is written or opened.
+func openEdge(cfg config.Config, clustered bool, forwardAddr string, fw forwarding, errs chan<- error) (string, *http.Server, error) {
+	if err := checkForwardAddr(clustered, forwardAddr); err != nil {
+		return "", nil, err
+	}
+	caddyDir := filepath.Join(cfg.DataDir, "caddy")
+	if err := os.MkdirAll(caddyDir, 0o755); err != nil {
+		return "", nil, err
+	}
+	caddyfile := filepath.Join(caddyDir, "Caddyfile")
+	if err := os.WriteFile(caddyfile, []byte(caddyfileFor(cfg, clustered)), 0o644); err != nil {
+		return "", nil, err
+	}
+	if !clustered {
+		return caddyfile, nil, nil
+	}
+	ln, err := net.Listen("tcp", forwardAddr)
+	if err != nil {
+		return "", nil, fmt.Errorf("forward listener: %w", err)
+	}
+	forward := newForwardServer(forwardAddr, fw.ForwardHandler())
+	go func() { errs <- fmt.Errorf("forward listener: %w", forward.Serve(ln)) }()
+	fw.EnableForwarding()
+	return caddyfile, forward, nil
+}
+
+// How serve() waits for this node's Caddy before the node's health listener
+// may say it takes visitors (awaitEdge): a dial of the intake port every
+// edgePollEvery, for at most edgeWaitMax.
+const (
+	edgePollEvery = 200 * time.Millisecond
+	edgeWaitMax   = 60 * time.Second
+)
+
+// intakeProbe is where awaitEdge dials this node's Caddy: the cluster
+// intake port, bound to 127.0.0.1, which on a cluster
+// node only Caddy listens on.
+const intakeProbe = "127.0.0.1:" + caddygen.IntakePort
+
+// awaitEdge tells a cluster node that its edge runs (ext.EdgeReady) once a
+// TCP dial of addr succeeds: until then the node's health listener answers
+// 503 on both paths. Caddy provisions its whole
+// configuration before its HTTP app binds any server, and then binds every
+// server in one pass, the intake's among them (a bind that fails ends
+// Caddy, and with it the run), so the intake port answering means the
+// configuration loaded and the public ports are bound or about to be. The
+// probe sends nothing and closes at once. A wait that runs out after max is
+// one ERROR, and the node keeps answering 503: nothing else stops. A single
+// instance has no node, and a node without the seam has nothing to be told:
+// both return at once and dial nothing. Forwarding is not this wait's:
+// openEdge turned it on before Caddy started.
+func awaitEdge(ctx context.Context, node ext.ClusterNode, addr string, every, max time.Duration, log *slog.Logger) {
+	er, ok := node.(ext.EdgeReady)
+	if !ok {
+		return
+	}
+	d := net.Dialer{Timeout: every}
+	deadline := time.Now().Add(max)
+	for {
+		c, err := d.DialContext(ctx, "tcp", addr)
+		if err == nil {
+			c.Close()
+			er.EdgeReady()
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if !time.Now().Before(deadline) {
+			log.Error("cluster: Caddy does not listen on the intake port; this node's health listener answers 503 until it starts again",
+				"address", addr, "waited", max, "error", err)
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(every):
+		}
+	}
+}
+
+// checkForwardAddr refuses a forward address that does not agree with the
+// node — a cluster node without one, a single instance with one — or whose
+// host is not a loopback IP. The forward listener relays whatever reaches it
+// to the writer under this node's identity, past this node's authz, so it
+// must never listen beyond the host; and Caddy only ever proxies to
+// ForwardBackend, so any other address is a wiring mistake to stop on.
+func checkForwardAddr(clustered bool, addr string) error {
+	switch {
+	case clustered && addr == "":
+		return errors.New("forward listener: a cluster node needs one, and no address was given")
+	case !clustered && addr != "":
+		return fmt.Errorf("forward listener: a single instance has none, but %q was given", addr)
+	case !clustered:
+		return nil
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("forward listener: %q: %w", addr, err)
+	}
+	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("forward listener: %q is not a loopback address", addr)
+	}
+	return nil
 }
 
 // internalURL is the base URL of the internal listener at addr, as a

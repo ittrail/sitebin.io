@@ -31,8 +31,9 @@ func NodeURL(nodeID, path string) string { return "https://" + pki.ServerName(no
 // Client calls other members over mutual TLS. It has no overall timeout:
 // callers set deadlines on the request context.
 type Client struct {
-	n    *Node
-	http *http.Client
+	n      *Node
+	http   *http.Client
+	dialer *net.Dialer // every connection's, to the address the state lists
 }
 
 func nodeIDFromHost(host string) (string, bool) {
@@ -40,9 +41,34 @@ func nodeIDFromHost(host string) (string, bool) {
 	return id, ok && id != ""
 }
 
-func (n *Node) newClient() *Client {
-	dialer := &net.Dialer{Timeout: 5 * time.Second}
+// dialTimeout bounds a dial and a TLS handshake to another member, and the
+// intake's dial to this node's own Caddy.
+const dialTimeout = 5 * time.Second
+
+// clientOptions tune a Client's transport and dialer. The zero value is the
+// node's own client for the cluster protocol.
+type clientOptions struct {
+	// maxIdlePerHost is how many idle connections to one member are kept;
+	// 0 is net/http's default.
+	maxIdlePerHost int
+	// disableCompression sends a request's own Accept-Encoding, or none,
+	// and relays the answer as it came: the transport never asks for gzip
+	// itself and never decodes it.
+	disableCompression bool
+	// idleTimeout closes a connection idle that long; 0 keeps it until the
+	// peer closes it.
+	idleTimeout time.Duration
+	// keepAlive is the TCP keep-alive of every connection; the zero value is
+	// Go's default.
+	keepAlive net.KeepAliveConfig
+}
+
+func (n *Node) newClient(co clientOptions) *Client {
+	dialer := &net.Dialer{Timeout: dialTimeout, KeepAliveConfig: co.keepAlive}
 	tr := &http.Transport{
+		MaxIdleConnsPerHost: co.maxIdlePerHost,
+		DisableCompression:  co.disableCompression,
+		IdleConnTimeout:     co.idleTimeout,
 		TLSClientConfig: &tls.Config{
 			MinVersion:   tls.VersionTLS13,
 			Certificates: []tls.Certificate{n.id.TLSCertificate(n.ca.Cert)},
@@ -52,7 +78,7 @@ func (n *Node) newClient() *Client {
 				return n.checkListed(cs.ServerName, cs.PeerCertificates)
 			},
 		},
-		TLSHandshakeTimeout: 5 * time.Second,
+		TLSHandshakeTimeout: dialTimeout,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			host, _, err := net.SplitHostPort(addr)
 			if err != nil {
@@ -73,7 +99,7 @@ func (n *Node) newClient() *Client {
 			return dialer.DialContext(ctx, network, e.Address)
 		},
 	}
-	return &Client{n: n, http: &http.Client{
+	return &Client{n: n, dialer: dialer, http: &http.Client{
 		Transport:     tr,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}

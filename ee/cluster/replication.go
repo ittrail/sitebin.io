@@ -5,6 +5,7 @@ package cluster
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"time"
 
@@ -64,6 +65,7 @@ func (n *Node) prepareReplication() error {
 		Now:           n.o.Now,
 		Logger:        n.o.Logger,
 		SecretChanged: n.secretChanged,
+		LoadedSecret:  n.loadedSecret,
 	}
 	if n.o.tuneFollower != nil {
 		n.o.tuneFollower(&fo)
@@ -163,9 +165,38 @@ func (n *Node) secretChanged() {
 	n.end(errSecretChanged)
 }
 
+// loadedSecret is the instance secret this process loaded, for the secret
+// check: ok is
+// false before replication started (the initial sync), and when .secret
+// could not be read then.
+func (n *Node) loadedSecret() ([]byte, bool) {
+	if !n.replStarted.Load() {
+		return nil, false
+	}
+	s := n.secretAtStart.Load()
+	if s == nil {
+		return nil, false
+	}
+	return *s, true
+}
+
 // startReplication runs, in the background until the node ends, the
 // writer's drain of the CLI's change notes or a follower's replicator.
+//
+// A follower first reads .secret: the secret the core loads right after
+// Boot returns (loadedSecret). On a follower only the replicator writes
+// .secret, and it starts after this read; should it replace the file before
+// the core reads it, the copy on disk differs from this one and the node
+// ends once (a restart it did not need), so a change is never missed, and
+// after the restart the two agree.
 func (n *Node) startReplication() {
+	if n.replica != nil {
+		if b, err := os.ReadFile(abs(n.dir, SecretFile)); err == nil {
+			n.secretAtStart.Store(&b)
+		} else {
+			n.o.Logger.Warn("cluster: the instance secret cannot be read; a change of it will not end this node", "error", err)
+		}
+	}
 	n.replStarted.Store(true)
 	switch {
 	case n.replWriter != nil:

@@ -5,12 +5,14 @@ import (
 	"fmt"
 	"net"
 	"net/mail"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
 	_ "time/tzdata" // LoadLocation works without system zoneinfo
+	"unicode"
 )
 
 // Config holds all runtime configuration. The full reference is
@@ -36,6 +38,14 @@ type Config struct {
 	TLSSnippet  string // raw lines injected into the wildcard tls block (advanced providers)
 	ACMEEmail   string
 	HTTPOnly    bool // disable TLS entirely (local/testing or behind an external proxy)
+	// ProxyFrom are the operator's proxies in front of the public ports
+	// (SITEBIN_PROXY_FROM), masked: Caddy takes a PROXY protocol header from
+	// these addresses, and from nobody else. Nil: the public ports take no
+	// PROXY header at all.
+	ProxyFrom []netip.Prefix
+	// HTTP3 serves HTTP/3 on the TLS port (SITEBIN_HTTP3: "on" or "off").
+	// The zero value is off; Load defaults it to on.
+	HTTP3 bool
 
 	MaxSiteBytes  int64
 	MaxFiles      int
@@ -312,6 +322,17 @@ func Load(getenv func(string) string) (Config, error) {
 	if cfg.HTTPOnly, err = boolVar(getenv, "SITEBIN_HTTP_ONLY", false); err != nil {
 		return cfg, err
 	}
+	if cfg.ProxyFrom, err = proxyFrom(getenv); err != nil {
+		return cfg, err
+	}
+	switch v := strings.ToLower(strings.TrimSpace(getenv("SITEBIN_HTTP3"))); v {
+	case "", "on":
+		cfg.HTTP3 = true
+	case "off":
+		cfg.HTTP3 = false
+	default:
+		return cfg, fmt.Errorf("SITEBIN_HTTP3 %q is invalid (want on|off)", v)
+	}
 	if cfg.WebDAVAllowed, err = boolVar(getenv, "SITEBIN_WEBDAV_ENABLED", true); err != nil {
 		return cfg, err
 	}
@@ -571,6 +592,55 @@ func boolVar(getenv func(string) string, name string, def bool) (bool, error) {
 		return false, nil
 	}
 	return def, fmt.Errorf("%s: cannot parse %q as bool", name, v)
+}
+
+// ProxyHTTP3Warning is what startup logs when SITEBIN_PROXY_FROM is set
+// while HTTP/3 is served: Caddy takes no PROXY header for
+// QUIC, so an HTTP/3 visitor arrives with the distributor's address unless
+// UDP reaches the node with the visitor's own source address. "" when there
+// is nothing to say: no SITEBIN_PROXY_FROM, HTTP/3 off, or HTTP-only mode,
+// which has no TLS port and so no HTTP/3.
+func (c Config) ProxyHTTP3Warning() string {
+	if len(c.ProxyFrom) == 0 || !c.HTTP3 || c.HTTPOnly {
+		return ""
+	}
+	return "SITEBIN_PROXY_FROM is set while HTTP/3 is on: Caddy takes no PROXY header for QUIC, so HTTP/3 visitors arrive with the distributor's address unless UDP reaches this node with the visitor's source address kept; otherwise set SITEBIN_HTTP3=off"
+}
+
+// proxyFrom reads SITEBIN_PROXY_FROM: addresses and prefixes, split on
+// commas and white space. A bare address is a prefix of its own length, and
+// every prefix is masked. A prefix of length 0 trusts every address on the
+// internet to name the visitor's, so it is refused; so is anything that does
+// not parse, a zoned address included. So is an IPv4 address written as
+// IPv6 (::ffff:10.0.0.1): Caddy matches an IPv4 peer in its IPv4 form, so
+// the range would never match the proxy it names, and every visitor would
+// silently be the proxy. Unset, it is nil.
+func proxyFrom(getenv func(string) string) ([]netip.Prefix, error) {
+	var out []netip.Prefix
+	for _, e := range strings.FieldsFunc(getenv("SITEBIN_PROXY_FROM"), func(r rune) bool { return r == ',' || unicode.IsSpace(r) }) {
+		var p netip.Prefix
+		if strings.Contains(e, "/") {
+			var err error
+			if p, err = netip.ParsePrefix(e); err != nil {
+				return nil, fmt.Errorf("SITEBIN_PROXY_FROM: %q is not an address or a prefix", e)
+			}
+		} else {
+			a, err := netip.ParseAddr(e)
+			if err != nil || a.Zone() != "" {
+				return nil, fmt.Errorf("SITEBIN_PROXY_FROM: %q is not an address or a prefix", e)
+			}
+			p = netip.PrefixFrom(a, a.BitLen())
+		}
+		if p.Addr().Is4In6() {
+			return nil, fmt.Errorf("SITEBIN_PROXY_FROM: %q is IPv4 written as IPv6; write it as IPv4", e)
+		}
+		p = p.Masked()
+		if p.Bits() == 0 {
+			return nil, fmt.Errorf("SITEBIN_PROXY_FROM: %q trusts every address; name the proxies' own", e)
+		}
+		out = append(out, p)
+	}
+	return out, nil
 }
 
 // formsSMTP reads SITEBIN_FORMS_SMTP_*. It returns nil and no error when the

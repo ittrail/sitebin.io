@@ -936,10 +936,16 @@ func (st *Staged) writeTemp(name string, b []byte) (string, error) {
 	return rel, nil
 }
 
+// caddyDirName is Caddy's storage below the data dir. A follower holds the
+// writer's keys there (one unit each) and makes its folders as Caddy's
+// file_system does: 0700, and gone once a deletion leaves them empty.
+const caddyDirName = "caddy"
+
 // ensureParents makes every parent of rel a real directory: a missing one is
-// created (0700 under cluster/, else 0755), and one that exists must be a
-// directory and no link. touched hears the folders that changed; known
-// caches the parents found real (either may be nil). The caller holds treeMu.
+// created (0700 under cluster/ and below caddy/, else 0755), and one that
+// exists must be a directory and no link. touched hears the folders that
+// changed; known caches the parents found real (either may be nil). The
+// caller holds treeMu.
 func (a *Applier) ensureParents(rel string, touched, known map[string]bool) error {
 	for i := 0; i < len(rel); i++ {
 		if rel[i] != '/' {
@@ -953,7 +959,7 @@ func (a *Applier) ensureParents(rel string, touched, known map[string]bool) erro
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
 			mode := fs.FileMode(0o755)
-			if under(p, "cluster") {
+			if under(p, "cluster") || strings.HasPrefix(p, caddyDirName+"/") {
 				mode = 0o700
 			}
 			if err := a.root.Mkdir(p, mode); err != nil {
@@ -1414,46 +1420,81 @@ func (st *Staged) createTrust(e Entry) error {
 }
 
 // removeEmptyFolders removes the unit's site folder, or its path-index host
-// folder, once the unit left it empty.
+// folder, once the unit left it empty; and for a Caddy key (a root below
+// caddy/), every folder of the key's path the unit left empty, deepest
+// first, up to but never including caddy/ itself, as Caddy's file_system
+// does. It never goes through
+// a link: a folder is looked at only while every folder above it is real.
 func (st *Staged) removeEmptyFolders() error {
 	a := st.a
 	var folders []string
+	var chains [][]string // per Caddy key: its folders below caddy/, deepest first
 	for _, r := range st.roots {
 		s := strings.Split(r, "/")
-		if len(s) >= 3 && (s[0] == sitesDirName || s[0] == pathIndex) {
+		switch {
+		case len(s) >= 3 && (s[0] == sitesDirName || s[0] == pathIndex):
 			if f := s[0] + "/" + s[1]; !slices.Contains(folders, f) {
 				folders = append(folders, f)
 			}
+		case len(s) >= 3 && s[0] == caddyDirName:
+			var chain []string
+			for d := path.Dir(r); d != caddyDirName; d = path.Dir(d) {
+				chain = append(chain, d)
+			}
+			chains = append(chains, chain)
 		}
 	}
 	a.treeMu.Lock()
 	defer a.treeMu.Unlock()
 	for _, f := range folders {
-		fi, err := a.root.Lstat(f)
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		if !realDir(fi) {
-			continue
-		}
-		empty, err := a.dirEmpty(f)
-		if err != nil {
-			return err
-		}
-		if !empty {
-			continue
-		}
-		if err := a.root.Remove(f); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return err
-		}
-		if err := syncDir(a.root, path.Dir(f)); err != nil {
+		if _, err := a.removeIfEmpty(f); err != nil {
 			return err
 		}
 	}
+	for _, chain := range chains {
+		for _, f := range chain {
+			in, err := a.parentsReal(f, nil)
+			if err != nil {
+				return err
+			}
+			if !in {
+				continue // a folder above is missing or no real folder: judge that one
+			}
+			gone, err := a.removeIfEmpty(f)
+			if err != nil {
+				return err
+			}
+			if !gone {
+				break // it holds something, so every folder above does
+			}
+		}
+	}
 	return nil
+}
+
+// removeIfEmpty removes the folder f when it is a real, empty directory,
+// durably. gone reports whether f is not there any more (removed now or
+// before); a link, a file or a folder that holds something stays. The
+// caller holds treeMu.
+func (a *Applier) removeIfEmpty(f string) (gone bool, err error) {
+	fi, err := a.root.Lstat(f)
+	if errors.Is(err, fs.ErrNotExist) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !realDir(fi) {
+		return false, nil
+	}
+	empty, err := a.dirEmpty(f)
+	if err != nil || !empty {
+		return false, err
+	}
+	if err := a.root.Remove(f); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return false, err
+	}
+	return true, syncDir(a.root, path.Dir(f))
 }
 
 // Resume finishes every staged plan, each from its start (every step is

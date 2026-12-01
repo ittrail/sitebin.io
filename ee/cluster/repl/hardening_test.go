@@ -45,7 +45,7 @@ func TestBackslashNameReplicates(t *testing.T) {
 	if err != nil || string(b) != "back" {
 		t.Fatalf("the follower's copy: %q, %v", b, err)
 	}
-	if p := r.f.Progress(); !p.Reconciled || !p.ReconcileClean || len(p.Pending) != 0 {
+	if p := r.settle(r.f, "after the run"); !p.Reconciled || !p.ReconcileClean || len(p.Pending) != 0 {
 		t.Fatalf("progress: %+v", p)
 	}
 }
@@ -117,7 +117,7 @@ func TestNameNotUTF8Replicates(t *testing.T) {
 	}
 	// A second run finds nothing: the digests agree.
 	r.mustReconcile(r.f)
-	if p := r.f.Progress(); !p.Reconciled || !p.ReconcileClean || len(p.Pending) != 0 || r.f.lastQueued() != 0 {
+	if p := r.settle(r.f, "the second run"); !p.Reconciled || !p.ReconcileClean || len(p.Pending) != 0 || r.f.lastQueued() != 0 {
 		t.Fatalf("progress: %+v (queued %d)", p, r.f.lastQueued())
 	}
 	if strings.Contains(r.flogs.String(), "level=WARN") || strings.Contains(r.flogs.String(), "level=ERROR") {
@@ -530,7 +530,7 @@ func TestPersistentFailureCostsTheSite(t *testing.T) {
 				return r.f.Serves(plain.ViewID) && !slices.ContainsFunc(r.f.Progress().Pending, func(p PendingUnit) bool { return p.Unit == unit })
 			})
 			r.mustReconcile(r.f)
-			if p := r.f.Progress(); !p.Reconciled || !p.ReconcileClean || len(p.Pending) != 0 {
+			if p := r.settle(r.f, "after the cause went"); !p.Reconciled || !p.ReconcileClean || len(p.Pending) != 0 {
 				t.Fatalf("after the cause went: %+v", p)
 			}
 			r.requireEqual()
@@ -632,29 +632,30 @@ func TestTransientFailureIsNotPersistent(t *testing.T) {
 	r.waitApplied("after the transient failure")
 }
 
-// The follower tells its node when a commit replaced or removed the
-// instance secret, and only then: an unchanged secret, or another unit,
-// says nothing.
+// The follower tells its node when a round of the secret unit leaves
+// its .secret other than the secret the process loaded, and only then:
+// nothing before the process loaded one (the initial sync), and nothing
+// for an unchanged secret or another unit.
 func TestSecretChangeIsReported(t *testing.T) {
 	t.Parallel()
 	r := newFrig(t, frigOpts{})
-	var changed atomic.Int32
-	r.f.o.SecretChanged = func() { changed.Add(1) }
-	r.sync() // the first copy of .secret
-	if n := changed.Load(); n != 1 {
-		t.Fatalf("the first copy of the secret was reported %d times", n)
+	w := watchSecret(r.f)
+	r.sync() // the first copy of .secret, before the core read one
+	if n := w.changed.Load(); n != 0 {
+		t.Fatalf("the initial sync's copy of the secret was reported %d times", n)
 	}
+	w.load(t, r.fabs(".secret"))
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	mustDo(t, r.f.SyncUnits(ctx, store.UnitSecret))
 	r.mustReconcile(r.f)
-	if n := changed.Load(); n != 1 {
+	if n := w.changed.Load(); n != 0 {
 		t.Fatalf("an unchanged secret was reported: %d", n)
 	}
 	mustDo(t, os.WriteFile(r.wabs(".secret"), bytes.Repeat([]byte{7}, 32), 0o600))
 	mustDo(t, r.f.SyncUnits(ctx, store.UnitSecret))
-	if n := changed.Load(); n != 2 {
-		t.Fatalf("a rotated secret was reported %d times in all, want 2", n)
+	if n := w.changed.Load(); n != 1 {
+		t.Fatalf("a rotated secret was reported %d times, want 1", n)
 	}
 	r.requireEqual()
 }

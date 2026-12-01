@@ -1,15 +1,10 @@
 package httpapi
 
 import (
-	"go/ast"
-	"go/parser"
-	"go/token"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -122,17 +117,22 @@ func clusterEnv(t *testing.T) (e *env, open, prot *store.Site) {
 }
 
 // With no node set — the community build, and every single instance — both
-// gates hand back the very handler they wrap, and every route answers as it
-// always did.
+// gates hand back the very handler they wrap, every route answers as it
+// always did, a client's X-Sitebin-Peer is just a header, and the forward
+// listener (which serve() never starts there) refuses.
 func TestGateSingleInstanceUnchanged(t *testing.T) {
 	e, open, prot := clusterEnv(t)
 	mux := http.NewServeMux()
-	if h := e.api.gatePublic(mux); h != http.Handler(mux) {
+	next := http.NewServeMux()
+	if h := e.api.gatePublic(mux, next); h != http.Handler(next) {
 		t.Fatalf("gatePublic without a node wrapped the handler: %T", h)
 	}
 	if h := e.api.gateInternal(mux); h != http.Handler(mux) {
 		t.Fatalf("gateInternal without a node wrapped the handler: %T", h)
 	}
+	rec := httptest.NewRecorder()
+	e.api.ForwardHandler().ServeHTTP(rec, httptest.NewRequest("GET", "/", nil))
+	isUnavailable(t, "the forward listener", rec)
 
 	openHost := open.ViewID + "." + e.cfg.ViewDomain
 	protHost := prot.ViewID + "." + e.cfg.ViewDomain
@@ -143,7 +143,9 @@ func TestGateSingleInstanceUnchanged(t *testing.T) {
 		want     int
 	}{
 		{"the landing page", false, routeReq("GET", "sitebin.example", "/", "", nil), 200},
+		{"the landing page with a peer token", false, routeReq("GET", "sitebin.example", "/", "", map[string]string{ext.PeerTokenHeader: "tok-123"}), 200},
 		{"a create", false, routeReq("POST", "sitebin.example", "/api/sites", "", nil), 201},
+		{"a create with an empty peer token", false, routeReq("POST", "sitebin.example", "/api/sites", "", map[string]string{ext.PeerTokenHeader: ""}), 201},
 		{"embed.js on a site", false, routeReq("GET", openHost, "/_sitebin/embed.js", "", nil), 200},
 		{"a CSP report", false, routeReq("POST", openHost, "/_sitebin/csp-report", "{}", map[string]string{"Content-Type": "application/csp-report"}), 204},
 		{"the view apex", false, routeReq("GET", "sites.example", "/", "", nil), 200},
@@ -166,7 +168,8 @@ func TestGateSingleInstanceUnchanged(t *testing.T) {
 
 // A node out of rotation — the writer or a follower — answers no public
 // request: not the base domain, not a site's own routes, not Caddy's authz.
-// Only the healthcheck passes, and tls-check refuses issuance.
+// Only the healthcheck passes. A follower's tls-check refuses issuance; the
+// writer's still answers from its indexes, the cluster's truth.
 func TestGateNotInRotation(t *testing.T) {
 	// No "=" in a subtest's name: it ends up in t.TempDir(), and the
 	// store's junction fallback on Windows (cmd's mklink) splits on it.
@@ -194,8 +197,12 @@ func TestGateNotInRotation(t *testing.T) {
 			if w := e.internal(t, httptest.NewRequest("GET", "/internal/health", nil)); w.Code != 200 {
 				t.Errorf("health = %d, want 200", w.Code)
 			}
-			if w := e.internal(t, httptest.NewRequest("GET", "/internal/tls-check?domain=m.at", nil)); w.Code != 403 {
-				t.Errorf("tls-check = %d, want 403", w.Code)
+			wantTLS := 403
+			if !follower {
+				wantTLS = 200
+			}
+			if w := e.internal(t, httptest.NewRequest("GET", "/internal/tls-check?domain=m.at", nil)); w.Code != wantTLS {
+				t.Errorf("tls-check = %d, want %d", w.Code, wantTLS)
 			}
 
 			// The node's answer is asked per request: back in rotation, the
@@ -214,360 +221,8 @@ func TestGateNotInRotation(t *testing.T) {
 	}
 }
 
-// A follower in rotation answers a site's own static routes, its not-found
-// page, the view-password unlock and the view apex,
-// exactly as a single instance does; everything else is the
-// writer's and refused.
-func TestFollowerServesOnlyLocalRoutes(t *testing.T) {
-	e, open, prot := clusterEnv(t)
-	openHost := open.ViewID + "." + e.cfg.ViewDomain
-	protHost := prot.ViewID + "." + e.cfg.ViewDomain
-	mount := mounted("/demos/k1")
-
-	type route struct {
-		name string
-		req  func() *http.Request
-	}
-	get := func(host, target string) func() *http.Request {
-		return func() *http.Request { return routeReq("GET", host, target, "", nil) }
-	}
-	local := []route{
-		{"embed.js", get(openHost, "/_sitebin/embed.js")},
-		{"HEAD embed.js", func() *http.Request { return routeReq("HEAD", openHost, "/_sitebin/embed.js", "", nil) }},
-		{"qrcode.min.js", get(openHost, "/_sitebin/qrcode.min.js")},
-		{"altcha.js", get(openHost, "/_sitebin/altcha.js")},
-		{"analytics.js", get(openHost, "/_sitebin/analytics.js")},
-		{"not-found", get(openHost, "/_sitebin/not-found")},
-		{"an asset", get(openHost, "/_sitebin/assets/static/app.css")},
-		{"embed.js on a custom domain", get("m.at", "/_sitebin/embed.js")},
-		{"the unlock", func() *http.Request {
-			return routeReq("POST", protHost, "/_sitebin/unlock", "password=sesame&redirect=%2F", nil)
-		}},
-		{"a wrong unlock", func() *http.Request {
-			return routeReq("POST", protHost, "/_sitebin/unlock", "password=nope&redirect=%2F", nil)
-		}},
-		// Caddy hands <mount>/_sitebin/* to the backend with the mount
-		// stripped and named in X-Sitebin-Mount (authz below), so the
-		// backend sees the path a root route has.
-		{"the unlock under a path", func() *http.Request {
-			return routeReq("POST", "m.at", "/_sitebin/unlock", "password=sesame&redirect=%2Fdemos%2Fk1%2F", mount)
-		}},
-		// The view apex and its www, any path and any method:
-		// viewApexGuard answers them all from configuration, the info page,
-		// security.txt or its 404, and none reaches the mux — not even a
-		// /_sitebin/ route.
-		{"the view apex", get("sites.example", "/")},
-		{"the view apex's www", get("www.sites.example", "/")},
-		{"the view apex's security.txt", get("sites.example", securityTxtPath)},
-		{"HEAD of the view apex", func() *http.Request { return routeReq("HEAD", "sites.example", "/", "", nil) }},
-		{"a view apex page", get("sites.example", "/about")},
-		{"a POST to the view apex", func() *http.Request { return routeReq("POST", "sites.example", "/", "", nil) }},
-		{"the API on the view apex's www", get("www.sites.example", "/api/sites/"+open.EditID)},
-		{"a create on the view apex", func() *http.Request { return routeReq("POST", "sites.example", "/api/sites", "", nil) }},
-		{"a create on the view apex with a port", func() *http.Request {
-			return routeReq("POST", "sites.example:443", "/api/sites", "", nil)
-		}},
-		{"a form submission on the view apex", func() *http.Request {
-			return routeReq("POST", "SITES.example", "/_sitebin/forms/k1", "name=a", nil)
-		}},
-	}
-	notLocal := []route{
-		{"a CSP report", func() *http.Request {
-			return routeReq("POST", openHost, "/_sitebin/csp-report", "{}", map[string]string{"Content-Type": "application/csp-report"})
-		}},
-		{"the analytics beacon", func() *http.Request {
-			return routeReq("POST", openHost, "/_sitebin/analytics/send", "{}", map[string]string{"Content-Type": "text/plain"})
-		}},
-		{"the opt-out page", get(openHost, "/_sitebin/analytics/opt-out")},
-		{"the opt-out", func() *http.Request {
-			return routeReq("POST", openHost, "/_sitebin/analytics/opt-out", "action=out", nil)
-		}},
-		{"a form submission", func() *http.Request {
-			return routeReq("POST", openHost, "/_sitebin/forms/k1", "name=a", nil)
-		}},
-		{"a form submission under a path", func() *http.Request {
-			return routeReq("POST", "m.at", "/_sitebin/forms/k1", "name=a", mount)
-		}},
-		{"a form's challenge", get(openHost, "/_sitebin/forms/k1/challenge")},
-		{"a form's thanks", get(openHost, "/_sitebin/forms/k1/thanks")},
-		{"a local route by another method", func() *http.Request {
-			return routeReq("POST", openHost, "/_sitebin/embed.js", "", nil)
-		}},
-		{"an unknown /_sitebin/ route", get(openHost, "/_sitebin/nothing")},
-		{"a site host's root", get(openHost, "/")},
-		{"the API on a site host", get(openHost, "/api/sites/"+open.EditID)},
-		// With a trailing dot the apex is not the guard's (it answers only
-		// the exact host), so the request would reach the app's mux: on a
-		// single instance this create answers 201.
-		{"a create on the view apex with a trailing dot", func() *http.Request {
-			return routeReq("POST", "sites.example.", "/api/sites", "", nil)
-		}},
-		{"the view apex's www with a trailing dot", get("www.sites.example.", "/")},
-		{"the landing page", get("sitebin.example", "/")},
-		{"the landing page with a port", get("SITEBIN.example:443", "/")},
-		{"the landing page with a trailing dot", get("sitebin.example.", "/")},
-		{"a create", func() *http.Request { return routeReq("POST", "sitebin.example", "/api/sites", "", nil) }},
-		{"the edit page", get("sitebin.example", "/e/"+open.EditID)},
-		{"the API", get("sitebin.example", "/api/sites/"+open.EditID)},
-		{"WebDAV", func() *http.Request { return routeReq("PROPFIND", "sitebin.example", "/dav/"+open.EditID+"/", "", nil) }},
-		{"the account status", get("sitebin.example", "/account/status")},
-		{"a recipient's confirmation", get("sitebin.example", "/forms/confirm?t=x")},
-		{"the base domain's security.txt", get("sitebin.example", securityTxtPath)},
-		{"embed.js on the base domain", get("sitebin.example", "/_sitebin/embed.js")},
-		{"a path view's unlock", func() *http.Request {
-			return routeReq("POST", "sitebin.example", "/_sitebin/unlock", "password=sesame&redirect=%2F&site="+prot.ViewID, nil)
-		}},
-	}
-
-	// What a single instance answers, before the node is set.
-	type answer struct {
-		code    int
-		ctype   string
-		body    string
-		cookies []string
-	}
-	answerOf := func(w *httptest.ResponseRecorder) answer {
-		a := answer{code: w.Code, ctype: w.Header().Get("Content-Type"), body: w.Body.String()}
-		for _, c := range w.Result().Cookies() {
-			a.cookies = append(a.cookies, c.Name+" "+c.Path)
-		}
-		return a
-	}
-	single := make([]answer, len(local))
-	for i, r := range local {
-		single[i] = answerOf(e.public(t, r.req()))
-		if single[i].code == 503 {
-			t.Fatalf("%s on a single instance = 503", r.name)
-		}
-	}
-
-	e.api.SetCluster(newFakeNode(true, true))
-	// The store's follower mode stays off, so a write any route made would
-	// land and show in the snapshot: a follower's local routes write nothing.
-	before := storetest.Take(t, e.st.Root(), storetest.Options{})
-	for i, r := range local {
-		got := answerOf(e.public(t, r.req()))
-		if got.code != single[i].code || got.ctype != single[i].ctype || got.body != single[i].body || !slices.Equal(got.cookies, single[i].cookies) {
-			t.Errorf("%s on a follower = %d %q %v, a single instance answers %d %q %v", r.name, got.code, got.ctype, got.cookies, single[i].code, single[i].ctype, single[i].cookies)
-		}
-	}
-	for _, r := range notLocal {
-		isUnavailable(t, r.name, e.public(t, r.req()))
-	}
-	if diff := storetest.Diff(before, storetest.Take(t, e.st.Root(), storetest.Options{})); len(diff) != 0 {
-		t.Errorf("a follower's routes changed the data dir:\n%s", strings.Join(diff, "\n"))
-	}
-
-	// Caddy's own questions: authz serves content (and sends a mounted
-	// /_sitebin/ route to the backend as above), but no path view, which is
-	// the base domain's; the operator's import is the writer's.
-	if w := e.internal(t, authzReq(openHost, "/", "")); w.Code != 200 {
-		t.Errorf("authz on a follower = %d", w.Code)
-	}
-	pv := authzReq("sitebin.example", "/v/"+open.ViewID+"/", "")
-	pv.Header.Set("X-Sitebin-View", open.ViewID)
-	isUnavailable(t, "authz of a path view", e.internal(t, pv))
-	if w := e.internal(t, authzReq("m.at", "/demos/k1/_sitebin/unlock", "")); w.Code != 200 || hdr(w, upstreamHeader) != publicBackend || hdr(w, stripHeader) != "/demos/k1" || hdr(w, mountHeader) != "/demos/k1" {
-		t.Errorf("authz of a mounted unlock = %d upstream=%q strip=%q mount=%q", w.Code, hdr(w, upstreamHeader), hdr(w, stripHeader), hdr(w, mountHeader))
-	}
-	imp := httptest.NewRequest("POST", "/internal/analytics/import", strings.NewReader(""))
-	imp.RemoteAddr = "127.0.0.1:5000"
-	isUnavailable(t, "the analytics import", e.internal(t, imp))
-}
-
-// On a follower the unlock checks the replicated hash, signs with the
-// replicated secret and counts attempts in this node's limiters — and writes
-// nothing at all.
-func TestFollowerUnlocksLocally(t *testing.T) {
-	run := func(t *testing.T, follower bool) []int {
-		e := newEnv(t, map[string]string{"SITEBIN_RATE_AUTH_PER_5MIN": "2"})
-		c := e.createSite(t, map[string]string{"view_password": "sesame"}, map[string]string{"index.html": "secret"})
-		host := c.ID + "." + e.cfg.ViewDomain
-		var before storetest.Snapshot
-		if follower {
-			// The store's own follower mode stays off: a write any of these
-			// requests made would land and show in the snapshot, so the
-			// proof is the handlers', not the store's backstop.
-			e.api.SetCluster(newFakeNode(true, true))
-			before = storetest.Take(t, e.st.Root(), storetest.Options{})
-		}
-		var codes []int
-		w := unlockAt(t, e, host, "sesame", "198.51.100.1", nil)
-		codes = append(codes, w.Code)
-		cookies := w.Result().Cookies()
-		if len(cookies) != 1 || cookies[0].Name != viewCookieName {
-			t.Fatalf("unlock cookies = %+v", cookies)
-		}
-		// authz admits the cookie; a page view is not counted on a follower.
-		req := authzReq(host, "/", cookies[0].Name+"="+cookies[0].Value)
-		req.Header.Set("Accept", "text/html")
-		codes = append(codes, e.internal(t, req).Code)
-		for range 3 {
-			codes = append(codes, unlockAt(t, e, host, "nope", "198.51.100.2", nil).Code)
-		}
-		if follower {
-			if diff := storetest.Diff(before, storetest.Take(t, e.st.Root(), storetest.Options{})); len(diff) != 0 {
-				t.Errorf("the follower's unlock changed the data dir:\n%s", strings.Join(diff, "\n"))
-			}
-		}
-		return codes
-	}
-	single, follower := run(t, false), run(t, true)
-	if want := []int{303, 200, 401, 401, 429}; !slices.Equal(single, want) {
-		t.Fatalf("single instance = %v, want %v", single, want)
-	}
-	if !slices.Equal(follower, single) {
-		t.Fatalf("follower = %v, single instance = %v", follower, single)
-	}
-}
-
-// Every /_sitebin/ route server.go registers is classified for a follower:
-// answered locally (followerLocalRoutes) or not (this test's notLocal).
-func TestFollowerRouteTableComplete(t *testing.T) {
-	notLocal := []string{
-		"POST /_sitebin/csp-report",
-		"POST /_sitebin/forms/{key}",
-		"GET /_sitebin/forms/{key}/challenge",
-		"GET /_sitebin/forms/{key}/thanks",
-		"POST /_sitebin/analytics/send",
-		"GET /_sitebin/analytics/opt-out",
-		"POST /_sitebin/analytics/opt-out",
-	}
-	// Patterns server.go computes, each named by its source text: none is
-	// under /_sitebin/.
-	computed := map[string]string{
-		`"GET "+securityTxtPath`: "security.txt: the base domain and the view apex",
-		`pattern`:                "the provider's routes, on the base domain",
-	}
-
-	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, "server.go", nil, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	src, err := os.ReadFile("server.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var registered []string
-	ast.Inspect(f, func(n ast.Node) bool {
-		call, ok := n.(*ast.CallExpr)
-		if !ok || len(call.Args) == 0 {
-			return true
-		}
-		sel, ok := call.Fun.(*ast.SelectorExpr)
-		if !ok || (sel.Sel.Name != "HandleFunc" && sel.Sel.Name != "Handle") {
-			return true
-		}
-		if x, ok := sel.X.(*ast.Ident); !ok || x.Name != "mux" {
-			return true
-		}
-		arg := call.Args[0]
-		lit, ok := arg.(*ast.BasicLit)
-		if !ok || lit.Kind != token.STRING {
-			text := string(src[fset.Position(arg.Pos()).Offset:fset.Position(arg.End()).Offset])
-			if _, known := computed[text]; !known {
-				t.Errorf("classify %s for a follower: local or not", text)
-			}
-			return true
-		}
-		pattern, err := strconv.Unquote(lit.Value)
-		if err != nil {
-			t.Fatal(err)
-		}
-		registered = append(registered, pattern)
-		return true
-	})
-	if len(registered) < 50 {
-		t.Fatalf("found only %d routes in server.go; the parse is broken", len(registered))
-	}
-	under := 0
-	for _, p := range registered {
-		fields := strings.Fields(p)
-		if !strings.HasPrefix(fields[len(fields)-1], "/_sitebin/") {
-			continue
-		}
-		under++
-		if !slices.Contains(followerLocalRoutes, p) && !slices.Contains(notLocal, p) {
-			t.Errorf("classify %s for a follower: local or not", p)
-		}
-	}
-	if under == 0 {
-		t.Fatal("no /_sitebin/ route found in server.go")
-	}
-	// Neither list names a route that is gone.
-	for _, p := range append(slices.Clone(followerLocalRoutes), notLocal...) {
-		if !slices.Contains(registered, p) {
-			t.Errorf("%s is classified but server.go registers no such route", p)
-		}
-	}
-}
-
-// A follower runs no container: authz refuses a container site rather than
-// name an upstream, while the writer goes on routing it.
-func TestFollowerAuthzContainerNoUpstream(t *testing.T) {
-	withContainers(t, &fakeRuntime{})
-	e := newEnv(t, nil)
-	c := e.createSite(t, map[string]string{"mode": "container"}, nil)
-	running(t, e, c.ID, ext.ContainerService{Name: "app", Host: "sb-" + c.ID + "-app", Ports: []int{3000}})
-	if err := e.api.SiteService().SyncContainerEndpoints(c.ID, []string{"app:3000"}); err != nil {
-		t.Fatal(err)
-	}
-	host := c.ID + "." + e.cfg.ViewDomain
-	want := "sb-" + c.ID + "-app:3000"
-	if w := e.internal(t, authzReq(host, "/", "")); w.Code != 200 || hdr(w, upstreamHeader) != want {
-		t.Fatalf("single instance: authz = %d upstream %q", w.Code, hdr(w, upstreamHeader))
-	}
-
-	node := newFakeNode(true, true)
-	e.api.SetCluster(node)
-	w := e.internal(t, authzReq(host, "/", ""))
-	isUnavailable(t, "a container site on a follower", w)
-	if v, ok := w.Header()[upstreamHeader]; ok {
-		t.Errorf("a follower named an upstream: %q", v)
-	}
-
-	node.follower.Store(false)
-	if w := e.internal(t, authzReq(host, "/", "")); w.Code != 200 || hdr(w, upstreamHeader) != want {
-		t.Fatalf("the writer: authz = %d upstream %q", w.Code, hdr(w, upstreamHeader))
-	}
-}
-
-// A follower counts nothing: no view count in stats.json, no page view
-// for the analytics recorder.
-func TestFollowerCountsNothing(t *testing.T) {
-	e, site := collectSite(t)
-	collecting(t, e, site, store.Analytics{})
-	ctrl := e.ownedSite(t, "", map[string]string{"index.html": "<h1>control</h1>"})
-	collecting(t, e, ctrl, store.Analytics{})
-
-	// On a single instance the navigation counts both ways.
-	since := time.Now()
-	if w := e.internal(t, navReq(viewHost(ctrl), "/")); w.Code != 200 {
-		t.Fatalf("control authz = %d", w.Code)
-	}
-	if recs := analyticsRecords(t, e, ctrl, since); len(recs) != 1 {
-		t.Fatalf("control records = %+v, want 1", recs)
-	}
-	if _, err := os.Stat(filepath.Join(ctrl.Dir(), "stats.json")); err != nil {
-		t.Fatalf("control stats.json: %v", err)
-	}
-
-	e.api.SetCluster(newFakeNode(true, true))
-	before := storetest.Take(t, e.st.Root(), storetest.Options{})
-	if w := e.internal(t, navReq(viewHost(site), "/about.html")); w.Code != 200 {
-		t.Fatalf("authz on a follower = %d", w.Code)
-	}
-	if recs := analyticsRecords(t, e, site, since); len(recs) != 0 { // flushes the recorder
-		t.Errorf("a follower recorded %+v", recs)
-	}
-	if _, err := os.Stat(filepath.Join(site.Dir(), "stats.json")); !os.IsNotExist(err) {
-		t.Errorf("stats.json on a follower: %v", err)
-	}
-	if diff := storetest.Diff(before, storetest.Take(t, e.st.Root(), storetest.Options{})); len(diff) != 0 {
-		t.Errorf("a follower's authz changed the data dir:\n%s", strings.Join(diff, "\n"))
-	}
-}
+// A follower's view counts and analytics hits are clusterhits_test.go's: TestFollowerQueuesPageViews with a statistics
+// link, TestFollowerWithoutHitsLinkDrops without one.
 
 // The writer switched off refuses an FTP login with the instance's "FTP is
 // off" answer, before any password work: its attempts never reach the
@@ -589,57 +244,326 @@ func TestWriterSwitchedOffRefusesFTPLogin(t *testing.T) {
 	}
 }
 
-// A path view is the base domain's, and so the writer's: a follower
-// refuses it in authz, open or protected, where the
-// writer and a single instance serve it.
-func TestFollowerRefusesPathViews(t *testing.T) {
+// A path view is the base domain's, and so the writer's: once forwarding is live, a follower's authz looks nothing up and
+// counts nothing, it names its forward listener for every id, open,
+// protected or unknown, and the writer's own authz decides there. Until then
+// — no router, or EnableForwarding not called, so this node's Caddy may not
+// run the cluster Caddyfile — it refuses them. The
+// writer still serves a path view itself.
+func TestFollowerAuthzForwardsPathViews(t *testing.T) {
 	e := newEnv(t, map[string]string{"SITEBIN_VIEW_ACCESS": "both"})
 	open := e.createSite(t, nil, map[string]string{"index.html": "open"})
 	prot := e.createSite(t, map[string]string{"view_password": "sesame"}, map[string]string{"index.html": "secret"})
 	pathView := func(id string) *http.Request {
 		req := authzReq("sitebin.example", "/v/"+id+"/", "")
 		req.Header.Set("X-Sitebin-View", id)
+		req.Header.Set("Accept", "text/html")
 		return req
-	}
-	if w := e.internal(t, pathView(open.ID)); w.Code != 200 {
-		t.Fatalf("an open path view on a single instance = %d", w.Code)
 	}
 	if w := e.internal(t, pathView(prot.ID)); w.Code != 401 {
 		t.Fatalf("a protected path view on a single instance = %d", w.Code)
 	}
+	ids := []struct{ name, id string }{
+		{"an open path view", open.ID},
+		{"a protected path view", prot.ID},
+		{"an unknown path view", "abcdefghijklmnopqrstuvwxyz"},
+	}
+	refused := func(what string) {
+		t.Helper()
+		for _, c := range ids {
+			w := e.internal(t, pathView(c.id))
+			isUnavailable(t, c.name+" "+what, w)
+			if v, ok := w.Header()[upstreamHeader]; ok {
+				t.Errorf("%s %s named an upstream: %q", c.name, what, v)
+			}
+		}
+	}
 
-	node := newFakeNode(true, true)
+	// Not live: a router, but EnableForwarding not called.
+	node := newFakeRouterNode(true, true)
 	e.api.SetCluster(node)
-	isUnavailable(t, "an open path view on a follower", e.internal(t, pathView(open.ID)))
-	isUnavailable(t, "a protected path view on a follower", e.internal(t, pathView(prot.ID)))
-	// The same site at its own address is content, and served.
-	if w := e.internal(t, authzReq(open.ID+"."+e.cfg.ViewDomain, "/", "")); w.Code != 200 {
-		t.Errorf("the site's own address on a follower = %d", w.Code)
+	refused("on a follower before forwarding is live")
+	// Not live: forwarding enabled, but a node without a router.
+	e.api.EnableForwarding()
+	e.api.SetCluster(newFakeNode(true, true))
+	refused("on a follower without a router")
+
+	e.api.SetCluster(node)
+	before := storetest.Take(t, e.st.Root(), storetest.Options{})
+	for _, c := range ids {
+		w := e.internal(t, pathView(c.id))
+		if w.Code != 200 || hdr(w, upstreamHeader) != "127.0.0.1:8081" {
+			t.Errorf("%s on a follower = %d upstream %q, want 200 to the forward listener", c.name, w.Code, hdr(w, upstreamHeader))
+		}
+		for _, h := range []string{siteHeader, stripHeader, mountHeader, cacheHeader, notFoundHeader} {
+			if v, ok := w.Header()[h]; ok {
+				t.Errorf("%s on a follower names %s %q", c.name, h, v)
+			}
+		}
+	}
+	if n := node.servesAsked.Load(); n != 0 {
+		t.Errorf("a path view asked Serves %d times", n)
+	}
+	if calls := node.take(); len(calls) != 0 {
+		t.Errorf("authz called the router: %+v", calls)
+	}
+	if diff := storetest.Diff(before, storetest.Take(t, e.st.Root(), storetest.Options{})); len(diff) != 0 {
+		t.Errorf("a follower's path views changed the data dir:\n%s", strings.Join(diff, "\n"))
+	}
+	// The same site at its own address is content, and served here.
+	if w := e.internal(t, authzReq(open.ID+"."+e.cfg.ViewDomain, "/", "")); w.Code != 200 || hdr(w, upstreamHeader) != "" {
+		t.Errorf("the site's own address on a follower = %d upstream %q", w.Code, hdr(w, upstreamHeader))
 	}
 
 	node.follower.Store(false)
-	if w := e.internal(t, pathView(open.ID)); w.Code != 200 {
-		t.Errorf("an open path view on the writer = %d", w.Code)
+	if w := e.internal(t, pathView(open.ID)); w.Code != 200 || hdr(w, upstreamHeader) != "" {
+		t.Errorf("an open path view on the writer = %d upstream %q", w.Code, hdr(w, upstreamHeader))
 	}
 }
 
+// A follower runs no container: authz decides the request as the writer's
+// would — lock, expiry, address, password — and then, once forwarding is
+// live, names its forward listener instead of the app, with the site's
+// folder (its trust marker picks the security headers) and, under a path,
+// the mount. Before that it answers 503 NOT_READY with no upstream.
+// It counts no view. The writer goes on routing to the app.
+func TestFollowerAuthzForwardsContainer(t *testing.T) {
+	withContainers(t, &fakeRuntime{})
+	e := newEnv(t, nil)
+	c := e.createSite(t, map[string]string{"mode": "container"}, nil)
+	running(t, e, c.ID, ext.ContainerService{Name: "app", Host: "sb-" + c.ID + "-app", Ports: []int{3000}})
+	if err := e.api.SiteService().SyncContainerEndpoints(c.ID, []string{"app:3000"}); err != nil {
+		t.Fatal(err)
+	}
+	site, err := e.st.ByViewID(c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.AddDomain(site, "example.test/app"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.SetDomainTarget(site, "example.test/app", "app:3000"); err != nil {
+		t.Fatal(err)
+	}
+	host := c.ID + "." + e.cfg.ViewDomain
+	app := "sb-" + c.ID + "-app:3000"
+	nav := func(host, uri string) *http.Request {
+		req := authzReq(host, uri, "")
+		req.Header.Set("Accept", "text/html")
+		return req
+	}
+	stats := filepath.Join(site.Dir(), "stats.json")
+	noUpstream := func(what string, w *httptest.ResponseRecorder) {
+		t.Helper()
+		if v, ok := w.Header()[upstreamHeader]; ok {
+			t.Errorf("%s named an upstream: %q", what, v)
+		}
+	}
+
+	// Not live: a router, but EnableForwarding not called; then forwarding
+	// enabled on a node without a router.
+	node := newFakeRouterNode(true, true)
+	e.api.SetCluster(node)
+	for _, uri := range []struct{ host, uri string }{{host, "/"}, {"example.test", "/app/login"}} {
+		w := e.internal(t, nav(uri.host, uri.uri))
+		isUnavailable(t, "a container before forwarding is live", w)
+		noUpstream("a container before forwarding is live", w)
+	}
+	e.api.EnableForwarding()
+	e.api.SetCluster(newFakeNode(true, true))
+	w := e.internal(t, nav(host, "/"))
+	isUnavailable(t, "a container on a follower without a router", w)
+	noUpstream("a container on a follower without a router", w)
+
+	e.api.SetCluster(node)
+	w = e.internal(t, nav(host, "/"))
+	if w.Code != 200 || hdr(w, upstreamHeader) != "127.0.0.1:8081" || hdr(w, siteHeader) != c.ID || hdr(w, mountHeader) != "" {
+		t.Errorf("a container on a follower = %d upstream %q site %q mount %q", w.Code, hdr(w, upstreamHeader), hdr(w, siteHeader), hdr(w, mountHeader))
+	}
+	w = e.internal(t, nav("example.test", "/app/login"))
+	if w.Code != 200 || hdr(w, upstreamHeader) != ForwardBackend || hdr(w, siteHeader) != c.ID || hdr(w, mountHeader) != "/app" || hdr(w, stripHeader) != "" {
+		t.Errorf("a container under a path on a follower = %d upstream %q site %q mount %q strip %q", w.Code, hdr(w, upstreamHeader), hdr(w, siteHeader), hdr(w, mountHeader), hdr(w, stripHeader))
+	}
+	if _, err := os.Stat(stats); !os.IsNotExist(err) {
+		t.Errorf("stats.json after a follower's authz: %v", err)
+	}
+	if calls := node.take(); len(calls) != 0 {
+		t.Errorf("authz called the router: %+v", calls)
+	}
+
+	// The writer names the app, and counts the view (the control for the
+	// stats.json check above).
+	node.follower.Store(false)
+	if w := e.internal(t, nav(host, "/")); w.Code != 200 || hdr(w, upstreamHeader) != app {
+		t.Fatalf("the writer: authz = %d upstream %q", w.Code, hdr(w, upstreamHeader))
+	}
+	if _, err := os.Stat(stats); err != nil {
+		t.Errorf("the writer counted no view: %v", err)
+	}
+
+	// The gate runs first on a follower: an address rule answers its
+	// redirect, an expiry 410, a password asks for it, a lock answers 410;
+	// none names an upstream.
+	node.follower.Store(true)
+	if err := e.st.SetAddressRule(site, "", store.ViewRedirect, "example.test/app", 302); err != nil {
+		t.Fatal(err)
+	}
+	w = e.internal(t, nav(host, "/x"))
+	if w.Code != 302 || w.Header().Get("Location") == "" {
+		t.Errorf("a container's redirected address on a follower = %d Location %q", w.Code, w.Header().Get("Location"))
+	}
+	noUpstream("a container's redirected address on a follower", w)
+	if err := e.st.SetAddressRule(site, "", "", "", 0); err != nil {
+		t.Fatal(err)
+	}
+	past := time.Now().Add(-time.Hour)
+	if err := e.st.Update(site, func(m *store.Meta) error { m.ExpiresAt = &past; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	w = e.internal(t, nav(host, "/"))
+	if w.Code != 410 {
+		t.Errorf("an expired container on a follower = %d", w.Code)
+	}
+	noUpstream("an expired container on a follower", w)
+	if err := e.st.Update(site, func(m *store.Meta) error {
+		m.ExpiresAt = nil
+		m.ViewPasswordProtected, m.ViewPasswordHash = true, auth.HashPassword("sesame")
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if w := e.internal(t, nav(host, "/")); w.Code != 401 || hdr(w, upstreamHeader) != "" {
+		t.Errorf("a protected container on a follower = %d upstream %q", w.Code, hdr(w, upstreamHeader))
+	}
+	if _, err := e.st.SetLock(site, &store.SiteLock{By: store.LockByAdmin}); err != nil {
+		t.Fatal(err)
+	}
+	w = e.internal(t, nav(host, "/"))
+	if w.Code != 410 {
+		t.Errorf("a locked container on a follower = %d", w.Code)
+	}
+	if v, ok := w.Header()[upstreamHeader]; ok {
+		t.Errorf("a locked container on a follower named an upstream: %q", v)
+	}
+}
+
+// The unlock is forwarded: its attempt limit counts
+// across the cluster, at the writer. The follower's own limiters count
+// nothing, and the follower writes nothing.
+func TestFollowerForwardsUnlock(t *testing.T) {
+	e := newEnv(t, map[string]string{"SITEBIN_RATE_AUTH_PER_5MIN": "2"})
+	c := e.createSite(t, map[string]string{"view_password": "sesame"}, map[string]string{"index.html": "secret"})
+	host := c.ID + "." + e.cfg.ViewDomain
+
+	// The control: two attempts spend this address's budget here.
+	for _, want := range []int{401, 401, 429} {
+		if w := unlockAt(t, e, host, "nope", "198.51.100.1", nil); w.Code != want {
+			t.Fatalf("the control on a single instance = %d, want %d", w.Code, want)
+		}
+	}
+
+	node := newFakeRouterNode(true, true)
+	e.api.SetCluster(node)
+	before := storetest.Take(t, e.st.Root(), storetest.Options{})
+	for range 3 {
+		isForwarded(t, "a wrong unlock on a follower", unlockAt(t, e, host, "nope", "198.51.100.2", nil), node, forwardCall{
+			method: "POST",
+			fw:     ext.Forwarded{ClientIP: "198.51.100.2", Host: host, URI: "/_sitebin/unlock"},
+			body:   "password=nope&redirect=%2F",
+		})
+	}
+	if diff := storetest.Diff(before, storetest.Take(t, e.st.Root(), storetest.Options{})); len(diff) != 0 {
+		t.Errorf("the follower's unlock changed the data dir:\n%s", strings.Join(diff, "\n"))
+	}
+
+	// Had the follower counted those, this address would be throttled now.
+	e.api.SetCluster(nil)
+	if w := unlockAt(t, e, host, "sesame", "198.51.100.2", nil); w.Code != 303 {
+		t.Errorf("the right password after the forwarded attempts = %d, want 303", w.Code)
+	}
+}
+
+// A writer switched off answers what its own intake hands it: a request
+// carrying the peer token, compared in constant time, passes the gate and
+// authz; anything else is refused as before. tls-check answers on the writer
+// whatever its switch. A writer without a router has
+// no token, and the header changes nothing there, nor on a single instance.
+func TestSwitchedOffWriterAnswersForwarded(t *testing.T) {
+	e, open, _ := clusterEnv(t)
+	host := open.ViewID + "." + e.cfg.ViewDomain
+	tok := func(s string) *string { return &s }
+	check := func(t *testing.T, name string, v *string, want int) {
+		t.Helper()
+		pub := routeReq("GET", "sitebin.example", "/", "", nil)
+		az := authzReq(host, "/", "")
+		if v != nil {
+			pub.Header.Set(ext.PeerTokenHeader, *v)
+			az.Header.Set(ext.PeerTokenHeader, *v)
+		}
+		for what, w := range map[string]*httptest.ResponseRecorder{"GET /": e.public(t, pub), "authz": e.internal(t, az)} {
+			if want == 503 {
+				isUnavailable(t, name+": "+what, w)
+			} else if w.Code != want {
+				t.Errorf("%s: %s = %d, want %d", name, what, w.Code, want)
+			}
+		}
+	}
+
+	node := newFakeRouterNode(false, false)
+	e.api.SetCluster(node)
+	check(t, "the writer's token", tok("tok-123"), 200)
+	check(t, "another token", tok("tok-124"), 503)
+	check(t, "a longer token", tok("tok-1234"), 503)
+	check(t, "an empty token", tok(""), 503)
+	check(t, "no token", nil, 503)
+	if w := e.internal(t, httptest.NewRequest("GET", "/internal/tls-check?domain=m.at", nil)); w.Code != 200 {
+		t.Errorf("tls-check on a writer switched off = %d, want 200", w.Code)
+	}
+	if calls := node.take(); len(calls) != 0 {
+		t.Errorf("the writer called its router: %+v", calls)
+	}
+
+	e.api.SetCluster(newFakeRouterNode(true, false))
+	if w := e.internal(t, httptest.NewRequest("GET", "/internal/tls-check?domain=m.at", nil)); w.Code != 403 {
+		t.Errorf("tls-check on a follower out of rotation = %d, want 403", w.Code)
+	}
+
+	e.api.SetCluster(newFakeNode(false, false))
+	check(t, "a writer without a router, a token", tok("tok-123"), 503)
+	check(t, "a writer without a router, an empty token", tok(""), 503)
+
+	e.api.SetCluster(nil)
+	check(t, "a single instance, a token", tok("tok-123"), 200)
+	check(t, "a single instance, another token", tok("tok-124"), 200)
+	check(t, "a single instance, none", nil, 200)
+}
+
 // A follower whose copy of a site keeps failing to apply serves
-// that site at no address, and refuses its unlock, with the gate's 503;
-// every other site serves on. The writer, which serves its own data, never
-// asks; nor does a single instance, which has no node.
+// that site at no address, with the gate's 503; every other site serves on.
+// Its unlock is the writer's, forwarded whatever the follower's copy holds.
+// The writer, which serves its own data, never asks; nor does a single
+// instance, which has no node.
 func TestFollowerRefusesASiteItCannotApply(t *testing.T) {
 	e, open, prot := clusterEnv(t)
 	openHost := open.ViewID + "." + e.cfg.ViewDomain
 	protHost := prot.ViewID + "." + e.cfg.ViewDomain
-	node := newFakeNode(true, true)
+	node := newFakeRouterNode(true, true)
 	e.api.SetCluster(node)
 	node.refuse(prot.ViewID, true)
+	unlock := func(host string, hdr map[string]string, body, uri string) {
+		t.Helper()
+		isForwarded(t, "the site's unlock on "+host, e.public(t, routeReq("POST", host, "/_sitebin/unlock", body, hdr)), node, forwardCall{
+			method: "POST",
+			fw:     ext.Forwarded{ClientIP: "192.0.2.1", Host: host, URI: uri},
+			body:   body,
+		})
+	}
 
 	isUnavailable(t, "authz of the site's own address", e.internal(t, authzReq(protHost, "/", "")))
 	isUnavailable(t, "authz of the site's custom domain", e.internal(t, authzReq("m.at", "/demos/k1/", "")))
 	isUnavailable(t, "authz of a mounted route of the site", e.internal(t, authzReq("m.at", "/demos/k1/_sitebin/unlock", "")))
-	isUnavailable(t, "the site's unlock", e.public(t, routeReq("POST", protHost, "/_sitebin/unlock", "password=sesame&redirect=%2F", nil)))
-	isUnavailable(t, "the site's unlock under its path", e.public(t, routeReq("POST", "m.at", "/_sitebin/unlock", "password=sesame&redirect=%2Fdemos%2Fk1%2F", mounted("/demos/k1"))))
+	unlock(protHost, nil, "password=sesame&redirect=%2F", "/_sitebin/unlock")
+	unlock("m.at", map[string]string{stripHeader: "/demos/k1", mountHeader: "/demos/k1"}, "password=sesame&redirect=%2Fdemos%2Fk1%2F", "/demos/k1/_sitebin/unlock")
 	for _, req := range []*http.Request{authzReq(openHost, "/", ""), authzReq("m.at", "/", "")} {
 		if w := e.internal(t, req); w.Code != 200 {
 			t.Errorf("another site on the follower = %d", w.Code)
@@ -651,9 +575,7 @@ func TestFollowerRefusesASiteItCannotApply(t *testing.T) {
 	if w := e.internal(t, authzReq(protHost, "/", "")); w.Code != 401 {
 		t.Errorf("the site applied again = %d, want its gate's 401", w.Code)
 	}
-	if w := e.public(t, routeReq("POST", protHost, "/_sitebin/unlock", "password=sesame&redirect=%2F", nil)); w.Code != 303 {
-		t.Errorf("its unlock = %d", w.Code)
-	}
+	unlock(protHost, nil, "password=sesame&redirect=%2F", "/_sitebin/unlock")
 
 	// The writer never asks.
 	writer := newFakeNode(false, true)
@@ -670,12 +592,185 @@ func TestFollowerRefusesASiteItCannotApply(t *testing.T) {
 	}
 }
 
-// followerLocal takes the view apex and its www whole, any method and any
-// path, exactly where viewApexGuard does: its own test, viewApexHost, on the
-// raw Host. A host the guard does not take for the apex — with a trailing
-// dot, www.<base> on a single-domain install — would reach the app's mux,
-// so it is local only for one of the local /_sitebin/ routes.
+// The local routes that answer for a site — the
+// tracker, the beacon and the opt-out — answer as authz does for a site this
+// follower does not serve: the gate's 503, never cached, at every address
+// of the site, whatever this node's copy says about its analytics or its
+// addresses. Nothing is recorded and no cookie is set. Every other site
+// answers as before; the writer never asks, nor does a single instance.
+func TestFollowerAnalyticsHonourServes(t *testing.T) {
+	since := time.Now()
+	e, site := scriptEnv(t)
+	collecting(t, e, site, store.Analytics{Mode: "script"})
+	other := e.ownedSite(t, "", map[string]string{"index.html": "other"})
+	quiet := e.ownedSite(t, "", map[string]string{"index.html": "quiet"}) // collects nothing
+	form := map[string]string{"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"}
+	at := func(r *http.Request, mount string) *http.Request {
+		if mount != "" {
+			r.Header.Set(mountHeader, mount)
+		}
+		return r
+	}
+	routes := func(host, mount string) map[string]*http.Request {
+		script := httptest.NewRequest("GET", "/_sitebin/analytics.js", nil)
+		script.Host = host
+		page := httptest.NewRequest("GET", "/_sitebin/analytics/opt-out", nil)
+		page.Host = host
+		out := routeReq("POST", host, "/_sitebin/analytics/opt-out", "action=out", form)
+		return map[string]*http.Request{
+			"the tracker":      at(script, mount),
+			"the beacon":       at(sendReq(host, beacon("http://"+host+mount+"/about.html", nil)), mount),
+			"the opt-out page": at(page, mount),
+			"the opt-out":      at(out, mount),
+		}
+	}
+
+	// A redirecting address: the copy says it serves nothing, but the site
+	// it names is not this node's to answer for.
+	if err := e.st.SetDomainRedirect(site, "www.example.org", "example.org", 301); err != nil {
+		t.Fatal(err)
+	}
+	node := newFakeRouterNode(true, true)
+	e.api.SetCluster(node)
+	node.refuse(site.ViewID, true)
+	node.refuse(quiet.ViewID, true)
+	before := storetest.Take(t, e.st.Root(), storetest.Options{})
+	for _, addr := range []struct{ name, host, mount string }{
+		{"its own address", viewHost(site), ""},
+		{"its custom domain", "example.org", ""},
+		{"its custom domain with a path", "example.org", "/blog"},
+		{"its redirecting domain", "www.example.org", ""},
+		// A site whose copy says it collects nothing gets no stub either.
+		{"a site that collects nothing", viewHost(quiet), ""},
+	} {
+		for what, r := range routes(addr.host, addr.mount) {
+			w := e.public(t, r)
+			isUnavailable(t, what+" on "+addr.name, w)
+			if c := optOutCookieOf(w); c != nil {
+				t.Errorf("%s on %s set the opt-out cookie", what, addr.name)
+			}
+		}
+	}
+	if recs := analyticsRecords(t, e, site, since); len(recs) != 0 { // flushes the recorder
+		t.Errorf("a follower recorded %+v for a site it does not serve", recs)
+	}
+	if diff := storetest.Diff(before, storetest.Take(t, e.st.Root(), storetest.Options{})); len(diff) != 0 {
+		t.Errorf("the refused routes changed the data dir:\n%s", strings.Join(diff, "\n"))
+	}
+	if calls := node.take(); len(calls) != 0 {
+		t.Errorf("the refused routes went to the router: %+v", calls)
+	}
+
+	// Another site on the same follower answers as on a single instance.
+	if body := getScript(t, e, viewHost(other)); !isStub(body) {
+		t.Errorf("another site's tracker on the follower: not the stub:\n%s", body)
+	}
+	if w := e.public(t, routes(viewHost(other), "")["the opt-out page"]); w.Code != 200 {
+		t.Errorf("another site's opt-out page on the follower = %d", w.Code)
+	}
+
+	// The writer never asks: it serves the tracker and records the beacon
+	// (the control for the record check above).
+	writer := newFakeNode(false, true)
+	writer.refuse(site.ViewID, true)
+	e.api.SetCluster(writer)
+	if body := getScript(t, e, viewHost(site)); !isFull(body) {
+		t.Errorf("the writer's tracker: not the script:\n%s", body)
+	}
+	e.sent(t, routes(viewHost(site), "")["the beacon"])
+	if w := e.public(t, routes(viewHost(site), "")["the opt-out"]); w.Code != 200 || optOutCookieOf(w) == nil {
+		t.Errorf("the writer's opt-out = %d cookie %v", w.Code, optOutCookieOf(w))
+	}
+	if recs := analyticsRecords(t, e, site, since); len(recs) != 1 {
+		t.Errorf("the writer recorded %+v, want the one beacon", recs)
+	}
+	if n := writer.servesAsked.Load(); n != 0 {
+		t.Errorf("the writer was asked Serves %d times", n)
+	}
+	e.api.SetCluster(nil)
+	if body := getScript(t, e, viewHost(site)); !isFull(body) {
+		t.Errorf("a single instance's tracker: not the script:\n%s", body)
+	}
+}
+
+// Main's rule (a site that cannot be read answers 503, never 404) meets
+// a follower's failing site. authz answers an unreadable site as a
+// single instance does (503, Retry-After 10), and the routes a follower
+// answers for a site from its own copy refuse it with the gate's 503, as for
+// a site it does not serve: nothing cached, recorded or forwarded, at every
+// address. The writer and a single instance keep main's answers there.
+func TestFollowerNeverAnswersAnUnreadableSiteNotFound(t *testing.T) {
+	e, site := scriptEnv(t)
+	collecting(t, e, site, store.Analytics{Mode: "script"})
+	node := newFakeRouterNode(true, true)
+	e.api.SetCluster(node)
+	breakSiteMeta(t, e, site.ViewID)
+	form := map[string]string{"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"}
+	routes := func(host, mount string) map[string]*http.Request {
+		script := httptest.NewRequest("GET", "/_sitebin/analytics.js", nil)
+		script.Host = host
+		page := httptest.NewRequest("GET", "/_sitebin/analytics/opt-out", nil)
+		page.Host = host
+		rs := map[string]*http.Request{
+			"the tracker":      script,
+			"the beacon":       sendReq(host, beacon("http://"+host+mount+"/about.html", nil)),
+			"the opt-out page": page,
+			"the opt-out":      routeReq("POST", host, "/_sitebin/analytics/opt-out", "action=out", form),
+		}
+		if mount != "" {
+			for _, r := range rs {
+				r.Header.Set(mountHeader, mount)
+			}
+		}
+		return rs
+	}
+	before := storetest.Take(t, e.st.Root(), storetest.Options{})
+	for _, addr := range []struct{ name, host, mount string }{
+		{"its own address", viewHost(site), ""},
+		{"its custom domain", "example.org", ""},
+		{"its custom domain with a path", "example.org", "/blog"},
+	} {
+		uri := addr.mount + "/"
+		w := e.internal(t, authzReq(addr.host, uri, ""))
+		if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") != "10" || strings.Contains(w.Body.String(), "Site not found") {
+			t.Errorf("authz on %s = %d Retry-After %q, want main's 503:\n%s", addr.name, w.Code, w.Header().Get("Retry-After"), w.Body)
+		}
+		for what, r := range routes(addr.host, addr.mount) {
+			w := e.public(t, r)
+			isUnavailable(t, what+" on "+addr.name, w)
+			if c := optOutCookieOf(w); c != nil {
+				t.Errorf("%s on %s set the opt-out cookie", what, addr.name)
+			}
+		}
+	}
+	if diff := storetest.Diff(before, storetest.Take(t, e.st.Root(), storetest.Options{})); len(diff) != 0 {
+		t.Errorf("the refused routes changed the data dir:\n%s", strings.Join(diff, "\n"))
+	}
+	if calls := node.take(); len(calls) != 0 {
+		t.Errorf("the refused routes went to the router: %+v", calls)
+	}
+	// A host nothing is attached at is still not found on the follower.
+	if w := e.public(t, routes("nothing.example", "")["the opt-out page"]); w.Code != http.StatusNotFound {
+		t.Errorf("the opt-out page of an unknown host on the follower = %d, want 404", w.Code)
+	}
+
+	// The writer and a single instance never ask: the opt-out page answers
+	// an unreadable site as main does (servingSiteByAddress's own 404).
+	for _, n := range []ext.ClusterNode{newFakeNode(false, true), nil} {
+		e.api.SetCluster(n)
+		if w := e.public(t, routes(viewHost(site), "")["the opt-out page"]); w.Code != http.StatusNotFound {
+			t.Errorf("the opt-out page of an unreadable site, node %v = %d, want main's 404", n, w.Code)
+		}
+	}
+}
+
+// routeOf takes the view apex and its www whole, any method and any path,
+// exactly where viewApexGuard does: its own test, viewApexHost, on the raw
+// Host. A host the guard does not take for the apex — with a
+// trailing dot, www.<base> on a single-domain install — would reach the
+// app's mux, so it is local only where the table says so.
 func TestFollowerLocalViewApex(t *testing.T) {
+	mux := tableMux()
 	sub, path := config.ViewSubdomain, config.ViewPath
 	for _, c := range []struct {
 		base, view, access, method, host, target string
@@ -700,8 +795,10 @@ func TestFollowerLocalViewApex(t *testing.T) {
 		{"sitebin.example", "sites.example", sub, "GET", "www.www.sites.example", "/", false},
 		{"sitebin.example", "sites.example", sub, "GET", "[::1]:8080", "/", false},
 		{"sitebin.example", "sites.example", sub, "POST", "[::1]", "/api/sites", false},
+		// The catch-all 404 page is local on a content host.
+		{"sitebin.example", "sites.example", sub, "GET", "x.sites.example", "/x", true},
 		// The base domain, with a port, upper case or a trailing dot:
-		// refused, even for a local route.
+		// forwarded, even for a local route.
 		{"sitebin.example", "sites.example", sub, "GET", "sitebin.example", "/", false},
 		{"sitebin.example", "sites.example", sub, "GET", "SITEBIN.example.:443", "/_sitebin/embed.js", false},
 		// A single-domain install has no apex: www.<base> is none.
@@ -716,13 +813,13 @@ func TestFollowerLocalViewApex(t *testing.T) {
 		a := &API{cfg: config.Config{BaseDomain: c.base, ViewDomain: c.view, ViewAccess: c.access}}
 		r := httptest.NewRequest(c.method, c.target, nil)
 		r.Host = c.host
-		got := a.followerLocal(r)
+		got := a.routeOf(mux, r) == routeLocal
 		if got != c.want {
 			t.Errorf("base %s view %s (%s): %s %s%s local = %v, want %v", c.base, c.view, c.access, c.method, c.host, c.target, got, c.want)
 		}
-		// Off the /_sitebin/ routes, the gate's answer is the guard's.
-		if !strings.HasPrefix(c.target, "/_sitebin/") && got != a.viewApexHost(c.host) {
-			t.Errorf("base %s view %s (%s): %s %s%s local = %v, but viewApexHost says %v", c.base, c.view, c.access, c.method, c.host, c.target, got, !got)
+		// Wherever the guard answers, the gate leaves it to the guard.
+		if a.viewApexHost(c.host) && !got {
+			t.Errorf("base %s view %s (%s): %s %s%s is the guard's, but not local", c.base, c.view, c.access, c.method, c.host, c.target)
 		}
 	}
 }

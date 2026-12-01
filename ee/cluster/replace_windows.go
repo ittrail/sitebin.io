@@ -38,8 +38,24 @@ func transientRenameError(err error) bool {
 	return errors.Is(err, syscall.ERROR_ACCESS_DENIED) || errors.Is(err, errorSharingViolation)
 }
 
-// retryTransient runs fn (a removal), retrying for up to a second while it
-// fails with access denied or a sharing violation, as replaceFile does.
+// readFile reads path, retrying for up to a second while the read fails
+// with access denied or a sharing violation: the state is read without the
+// node lock, and a read that meets a writer's rename onto the file fails
+// so for a moment (the other half of replaceFile's window). Any other
+// error, or one that outlasts the window, is returned.
+func readFile(path string) ([]byte, error) {
+	var b []byte
+	err := retryTransient(func() error {
+		var err error
+		b, err = os.ReadFile(path)
+		return err
+	})
+	return b, err
+}
+
+// retryTransient runs fn (a removal or a read), retrying for up to a second
+// while it fails with access denied or a sharing violation, as replaceFile
+// does.
 func retryTransient(fn func() error) error {
 	deadline := time.Now().Add(time.Second)
 	for wait := time.Millisecond; ; wait *= 2 {

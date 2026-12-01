@@ -1,0 +1,270 @@
+{
+	admin off
+	storage file_system /data/caddy
+	on_demand_tls {
+		ask http://127.0.0.1:9000/internal/tls-check
+	}
+	servers :443 {
+		listener_wrappers {
+			proxy_protocol {
+				timeout 5s
+				allow 10.0.0.0/8 2001:db8::/32
+			}
+			tls
+		}
+	}
+	servers :80 {
+		listener_wrappers {
+			proxy_protocol {
+				timeout 5s
+				allow 10.0.0.0/8 2001:db8::/32
+			}
+			tls
+		}
+	}
+}
+
+sitebin.example {
+	encode zstd gzip
+	header Strict-Transport-Security "max-age=31536000; includeSubDomains"
+	reverse_proxy 127.0.0.1:8080
+}
+
+*.sitebin.example {
+	tls {
+		issuer internal
+	}
+	header Strict-Transport-Security "max-age=31536000; includeSubDomains"
+	encode zstd gzip
+	@backend path /_sitebin/*
+	handle @backend {
+		request_header -X-Sitebin-Mount
+		reverse_proxy 127.0.0.1:8080
+	}
+	handle {
+		route {
+			request_header -X-Sitebin-Upstream
+			request_header -X-Sitebin-Cache
+			request_header -X-Sitebin-Site
+			request_header -X-Sitebin-Strip
+			request_header -X-Sitebin-Mount
+			request_header -X-Sitebin-NotFound
+			request_header -X-Sitebin-Type
+			request_header -X-Forwarded-Prefix
+			request_header -X-Sitebin-View
+			forward_auth 127.0.0.1:9000 {
+				uri /internal/authz
+				header_up X-Forwarded-Host {host}
+				copy_headers Set-Cookie X-Sitebin-Upstream X-Sitebin-Cache X-Sitebin-Site X-Sitebin-Strip X-Sitebin-Mount X-Sitebin-NotFound X-Sitebin-Type
+			}
+			root * /data/sites/{labels.2}/files
+			@untrusted not file /.sitebin-trusted
+			header @untrusted {
+				X-Content-Type-Options nosniff
+				Referrer-Policy no-referrer
+				Permissions-Policy "geolocation=(), camera=(), microphone=(), payment=(), usb=(), midi=()"
+				Content-Security-Policy "object-src 'none'; base-uri 'self'; form-action 'none'; connect-src 'self'; frame-ancestors 'none'; frame-src 'none'; img-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://unpkg.com https://cdn.tailwindcss.com https://code.jquery.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://unpkg.com; font-src 'self' data: https://fonts.gstatic.com https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://unpkg.com; media-src 'self' data: blob:; worker-src 'self' blob:; manifest-src 'self'; report-uri /_sitebin/csp-report; report-to csp"
+				Reporting-Endpoints "csp=\"/_sitebin/csp-report\""
+			}
+			@trusted {
+				file /.sitebin-trusted
+				not header X-Sitebin-Upstream *
+			}
+			header @trusted {
+				X-Content-Type-Options nosniff
+				Referrer-Policy strict-origin-when-cross-origin
+				Permissions-Policy "geolocation=(), camera=(), microphone=(), payment=(), usb=(), midi=()"
+				Content-Security-Policy "object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
+			}
+			@trustedapp {
+				file /.sitebin-trusted
+				header X-Sitebin-Upstream *
+			}
+			header @trustedapp {
+				X-Content-Type-Options nosniff
+				Referrer-Policy strict-origin-when-cross-origin
+				Permissions-Policy "geolocation=(), camera=(), microphone=(), payment=(), usb=(), midi=()"
+				Content-Security-Policy "object-src 'none'; base-uri 'self'"
+			}
+			@cachepolicy header X-Sitebin-Cache *
+			header @cachepolicy {
+				Cache-Control {http.request.header.X-Sitebin-Cache}
+				match {
+					status 2xx 304
+				}
+			}
+			@filetype header X-Sitebin-Type *
+			header @filetype {
+				Content-Type {http.request.header.X-Sitebin-Type}
+				match {
+					status 2xx
+				}
+			}
+			@proxied header X-Sitebin-Upstream *
+			reverse_proxy @proxied {http.request.header.X-Sitebin-Upstream}
+			@spa file /.sitebin-spa
+			handle @spa {
+				try_files {path} /index.html
+				file_server {
+					hide .sitebin-spa .sitebin-trusted
+				}
+			}
+			handle {
+				file_server {
+					hide .sitebin-spa .sitebin-trusted
+				}
+			}
+		}
+	}
+	handle_errors 404 {
+		@notfoundpage {
+			header X-Sitebin-NotFound /*
+			file {http.request.header.X-Sitebin-NotFound}
+		}
+		handle @notfoundpage {
+			request_header -If-None-Match
+			request_header -If-Modified-Since
+			request_header -If-Match
+			request_header -If-Unmodified-Since
+			request_header -Range
+			request_header -If-Range
+			header Cache-Control no-store
+			rewrite * {http.request.header.X-Sitebin-NotFound}
+			file_server {
+				status 404
+				hide .sitebin-spa .sitebin-trusted
+			}
+		}
+		handle {
+			rewrite * /_sitebin/not-found
+			reverse_proxy 127.0.0.1:8080
+		}
+	}
+}
+
+https:// {
+	tls {
+		on_demand
+	}
+	header Strict-Transport-Security "max-age=31536000"
+	encode zstd gzip
+	@backend path /_sitebin/*
+	handle @backend {
+		request_header -X-Sitebin-Mount
+		reverse_proxy 127.0.0.1:8080
+	}
+	handle {
+		route {
+			request_header -X-Sitebin-Upstream
+			request_header -X-Sitebin-Cache
+			request_header -X-Sitebin-Site
+			request_header -X-Sitebin-Strip
+			request_header -X-Sitebin-Mount
+			request_header -X-Sitebin-NotFound
+			request_header -X-Sitebin-Type
+			request_header -X-Forwarded-Prefix
+			request_header -X-Sitebin-View
+			forward_auth 127.0.0.1:9000 {
+				uri /internal/authz
+				header_up X-Forwarded-Host {host}
+				copy_headers Set-Cookie X-Sitebin-Upstream X-Sitebin-Cache X-Sitebin-Site X-Sitebin-Strip X-Sitebin-Mount X-Sitebin-NotFound X-Sitebin-Type
+			}
+			root * /data/sites/{http.request.header.X-Sitebin-Site}/files
+			@strip header X-Sitebin-Strip *
+			uri @strip strip_prefix {http.request.header.X-Sitebin-Strip}
+			@sitebinroute header X-Sitebin-Upstream 127.0.0.1:8080
+			reverse_proxy @sitebinroute 127.0.0.1:8080
+			@untrusted not file /.sitebin-trusted
+			header @untrusted {
+				X-Content-Type-Options nosniff
+				Referrer-Policy no-referrer
+				Permissions-Policy "geolocation=(), camera=(), microphone=(), payment=(), usb=(), midi=()"
+				Content-Security-Policy "object-src 'none'; base-uri 'self'; form-action 'none'; connect-src 'self'; frame-ancestors 'none'; frame-src 'none'; img-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://unpkg.com https://cdn.tailwindcss.com https://code.jquery.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://unpkg.com; font-src 'self' data: https://fonts.gstatic.com https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://unpkg.com; media-src 'self' data: blob:; worker-src 'self' blob:; manifest-src 'self'; report-uri /_sitebin/csp-report; report-to csp"
+				Reporting-Endpoints "csp=\"/_sitebin/csp-report\""
+			}
+			@trusted {
+				file /.sitebin-trusted
+				not header X-Sitebin-Upstream *
+			}
+			header @trusted {
+				X-Content-Type-Options nosniff
+				Referrer-Policy strict-origin-when-cross-origin
+				Permissions-Policy "geolocation=(), camera=(), microphone=(), payment=(), usb=(), midi=()"
+				Content-Security-Policy "object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
+			}
+			@trustedapp {
+				file /.sitebin-trusted
+				header X-Sitebin-Upstream *
+			}
+			header @trustedapp {
+				X-Content-Type-Options nosniff
+				Referrer-Policy strict-origin-when-cross-origin
+				Permissions-Policy "geolocation=(), camera=(), microphone=(), payment=(), usb=(), midi=()"
+				Content-Security-Policy "object-src 'none'; base-uri 'self'"
+			}
+			@cachepolicy header X-Sitebin-Cache *
+			header @cachepolicy {
+				Cache-Control {http.request.header.X-Sitebin-Cache}
+				match {
+					status 2xx 304
+				}
+			}
+			@filetype header X-Sitebin-Type *
+			header @filetype {
+				Content-Type {http.request.header.X-Sitebin-Type}
+				match {
+					status 2xx
+				}
+			}
+			@proxiedmount {
+				header X-Sitebin-Upstream *
+				header X-Sitebin-Mount *
+			}
+			reverse_proxy @proxiedmount {http.request.header.X-Sitebin-Upstream} {
+				header_up X-Forwarded-Prefix {http.request.header.X-Sitebin-Mount}
+			}
+			@proxied header X-Sitebin-Upstream *
+			reverse_proxy @proxied {http.request.header.X-Sitebin-Upstream}
+			@spa file /.sitebin-spa
+			handle @spa {
+				try_files {path} /index.html
+				file_server {
+					hide .sitebin-spa .sitebin-trusted
+				}
+			}
+			handle {
+				file_server {
+					hide .sitebin-spa .sitebin-trusted
+				}
+			}
+		}
+	}
+	handle_errors 404 {
+		@notfoundpage {
+			header X-Sitebin-NotFound /*
+			file {http.request.header.X-Sitebin-NotFound}
+		}
+		handle @notfoundpage {
+			request_header -If-None-Match
+			request_header -If-Modified-Since
+			request_header -If-Match
+			request_header -If-Unmodified-Since
+			request_header -Range
+			request_header -If-Range
+			header Cache-Control no-store
+			rewrite * {http.request.header.X-Sitebin-NotFound}
+			file_server {
+				status 404
+				hide .sitebin-spa .sitebin-trusted
+			}
+		}
+		handle {
+			rewrite * /_sitebin/not-found
+			reverse_proxy 127.0.0.1:8080
+		}
+	}
+}
+
+http:// {
+	redir https://{host}{uri} permanent
+}

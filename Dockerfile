@@ -1,3 +1,9 @@
+# EDITION=community (default, MIT) or enterprise (adds the ee/ premium tree,
+# and Caddy's sitebin storage module, which cluster mode's Caddyfile names).
+# Declared before the first FROM so it can pick the caddy stage below; the
+# build stage declares it again for its own use.
+ARG EDITION=community
+
 # ---- backend: test + build (static binary) ----
 # Base images are pinned by digest (multi-arch manifest list) so a build is
 # reproducible and a moved tag cannot change what ships. Bump the tag AND the
@@ -20,15 +26,20 @@ ARG VERSION=dev
 # to start. The release pipeline passes the stack's root; e2e/license.ps1 passes
 # a throwaway one it minted itself.
 ARG LICENSE_ROOTS=""
-# -timeout 20m, not go test's default 10m: the release builds arm64 under
+# -timeout 30m, not go test's default 10m: the release builds arm64 under
 # QEMU, where internal/httpapi alone takes 5-6 minutes, and a build whose
 # Caddy stage is not cached compiles Caddy beside it. That pushed the package
-# past 10 minutes on 2026-11-28 (enterprise, arm64) with no test hanging.
+# past 10 minutes on 2026-11-28 (enterprise, arm64) with no test hanging. The
+# enterprise edition's cluster replication tests take minutes even natively,
+# hence 30 rather than 20.
+# Any EDITION but the two fails the whole build: "FROM caddy-${EDITION}" below
+# would otherwise read another value as an image to pull and ship its caddy.
 RUN set -eux; \
+    case "$EDITION" in community|enterprise) ;; *) echo "EDITION must be community or enterprise" >&2; exit 1;; esac; \
     if [ "$EDITION" = "enterprise" ]; then TAGS="-tags ee"; else TAGS=""; fi; \
     LDFLAGS="-s -w -X main.version=${VERSION}"; \
     if [ -n "$LICENSE_ROOTS" ]; then LDFLAGS="$LDFLAGS -X github.com/ittrail/sitebin.io/ee/licensing.trustedRootsB64=${LICENSE_ROOTS}"; fi; \
-    go vet $TAGS ./... && go test $TAGS -timeout 20m ./...; \
+    go vet $TAGS ./... && go test $TAGS -timeout 30m ./...; \
     CGO_ENABLED=0 go build $TAGS -trimpath -ldflags "$LDFLAGS" -o /out/sitebin ./cmd/sitebin
 
 # ---- caddy with DNS modules for the wildcard certificate ----
@@ -50,7 +61,7 @@ RUN set -eux; \
 # is never pulled back the way a --replace would pull it. Each names a package
 # Caddy already imports, because xcaddy blank-imports what --with names. Drop a
 # line once the Caddy in the builder requires that version itself.
-FROM caddy:2-builder@sha256:cda07fe9d82728c7ac44d844306d435e98131423dc7b114f05a8a8ecfff94707 AS caddybuild
+FROM caddy:2-builder@sha256:cda07fe9d82728c7ac44d844306d435e98131423dc7b114f05a8a8ecfff94707 AS caddy-community
 RUN xcaddy build \
     --replace github.com/quic-go/quic-go=github.com/quic-go/quic-go@v0.64.1 \
     --with golang.org/x/net/html@v0.63.0 \
@@ -65,6 +76,37 @@ RUN xcaddy build \
     --with github.com/caddy-dns/duckdns \
     --with github.com/caddy-dns/netcup \
     --with github.com/caddy-dns/porkbun
+
+# ---- caddy for the enterprise image: the same build, plus the sitebin storage
+# module (caddy/sitebinstorage, its own MIT Go module), which cluster mode's
+# Caddyfile names. Its vet and tests run here, against the Caddy it builds into,
+# and adapt the cluster goldens (SITEBIN_GOLDENS). -short skips the tests that
+# hold leases of a few hundred ms against the clock: this stage runs beside the
+# whole build stage, and under QEMU for arm64; local verification runs them.
+# The builder digest, the replace and the raised modules are the community
+# stage's, for the same reasons: keep the two stages' lines equal.
+FROM caddy:2-builder@sha256:cda07fe9d82728c7ac44d844306d435e98131423dc7b114f05a8a8ecfff94707 AS caddy-enterprise
+COPY caddy/sitebinstorage /src/sitebinstorage
+COPY internal/caddygen/testdata/cluster-*.caddyfile /src/goldens/
+RUN go -C /src/sitebinstorage vet ./... && SITEBIN_GOLDENS=/src/goldens go -C /src/sitebinstorage test -short ./...
+RUN xcaddy build \
+    --replace github.com/quic-go/quic-go=github.com/quic-go/quic-go@v0.64.1 \
+    --with golang.org/x/net/html@v0.63.0 \
+    --with golang.org/x/crypto/ocsp@v0.59.0 \
+    --with github.com/klauspost/compress/zstd@v1.20.5 \
+    --with go.opentelemetry.io/otel@v1.47.0 \
+    --with go.opentelemetry.io/otel/trace@v1.47.0 \
+    --with go.opentelemetry.io/otel/sdk/trace@v1.47.0 \
+    --with go.opentelemetry.io/otel/sdk/log@v1.47.0 \
+    --with github.com/caddy-dns/cloudflare \
+    --with github.com/caddy-dns/hetzner/v2 \
+    --with github.com/caddy-dns/duckdns \
+    --with github.com/caddy-dns/netcup \
+    --with github.com/caddy-dns/porkbun \
+    --with github.com/ittrail/sitebin.io/caddy/sitebinstorage=/src/sitebinstorage
+
+# ---- the caddy the image ships: the edition's ----
+FROM caddy-${EDITION} AS caddybuild
 
 # ---- final: all-in-one, non-root ----
 # The digest pins the base, but Alpine ships security fixes as package updates

@@ -5,8 +5,10 @@ import (
 	"path/filepath"
 
 	"github.com/ittrail/sitebin.io/internal/auth"
+	"github.com/ittrail/sitebin.io/internal/caddygen"
 	"github.com/ittrail/sitebin.io/internal/config"
 	"github.com/ittrail/sitebin.io/internal/ext"
+	"github.com/ittrail/sitebin.io/internal/httpapi"
 	"github.com/ittrail/sitebin.io/internal/store"
 )
 
@@ -79,16 +81,70 @@ type loops struct {
 	FTP        bool // the FTP listener
 	Recorder   bool // the analytics writer; its housekeeping prunes the salts
 	SaltsPrune bool // analytics.RunPrune alone
+	Hits       bool // API.RunHits: a follower's statistics queue to the writer
 }
 
 // loopsFor is what this process runs. The writer and a single instance run
 // what serve() has always run. A follower changes nothing but what the
 // writer's replication brings, with one exception:
 // it deletes salts past their two days itself, even while it is cut off from
-// the writer, so a salt never outlives its promise on any node.
+// the writer, so a salt never outlives its promise on any node. And it runs
+// its hits queue, which sends the writer its view counts and analytics
+// lines: a follower queues them only while RunHits runs, so without
+// it every follower's statistics would be dropped.
 func loopsFor(cfg config.Config, follower bool) loops {
 	if follower {
-		return loops{SaltsPrune: true}
+		return loops{SaltsPrune: true, Hits: true}
 	}
 	return loops{Sweep: true, FTP: cfg.FTPEnabled, Recorder: true}
+}
+
+// listeners are the addresses serve() listens on.
+type listeners struct {
+	Public   string // the backend's public listener, which Caddy proxies
+	Internal string // Caddy's subrequests (authz, tls-check, storage) and the healthcheck
+	Forward  string // a cluster node's forward listener (httpapi.ForwardBackend); "" without a node
+}
+
+// listenersFor is where serve() listens. Caddy is a child on the same host
+// and reaches the backend over 127.0.0.1, so the backend listeners are bound
+// to loopback unless the operator chose other addresses: the internal one
+// answers Caddy's authz subrequests and must not be reachable from the
+// docker network. A cluster node adds the forward listener, which its
+// Caddyfile names for what the writer answers; a single instance has none.
+func listenersFor(cfg config.Config, clustered bool) listeners {
+	l := listeners{Public: cfg.PublicAddr, Internal: cfg.InternalAddr}
+	if l.Public == ":8080" {
+		l.Public = "127.0.0.1:8080"
+	}
+	if l.Internal == ":9000" {
+		l.Internal = "127.0.0.1:9000"
+	}
+	if clustered {
+		l.Forward = httpapi.ForwardBackend
+	}
+	return l
+}
+
+// caddyfileFor is the Caddyfile this process's Caddy runs: a cluster node's
+// (the sitebin storage module, the intake, the forward route) when it is
+// one, else exactly a single instance's, Generate(cfg). It says whether the
+// node is in a cluster, never its role, so one file serves every role.
+func caddyfileFor(cfg config.Config, clustered bool) string {
+	return caddygen.GenerateWith(cfg, caddygen.Extra{Cluster: clustered})
+}
+
+// storageTokenEnv is the variable the cluster Caddyfile's storage block
+// reads the storage token from ({env.SITEBIN_STORAGE_TOKEN}).
+const storageTokenEnv = "SITEBIN_STORAGE_TOKEN"
+
+// caddyEnv is what Caddy's environment gets beyond this process's: the
+// storage token (API.StorageToken) on a cluster node, nothing without one,
+// so a single instance's Caddy starts as it always has. The token goes
+// there and nowhere else: never a log line, never a file.
+func caddyEnv(token string) []string {
+	if token == "" {
+		return nil
+	}
+	return []string{storageTokenEnv + "=" + token}
 }
