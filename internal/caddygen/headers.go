@@ -25,6 +25,17 @@ const trustedMarkerName = ".sitebin-trusted"
 // attacker's host.
 const baselineCSP = `object-src 'none'; base-uri 'self'`
 
+// trustedFileCSP is the policy of a trusted FILE site: the baseline, and no
+// framing by another origin, so a page cannot be laid invisibly over another
+// site's buttons (clickjacking). The site's own pages may still frame each
+// other. Nothing in Sitebin frames a site, and on the hosted instance no site
+// was embedded anywhere else when this was added (2026-12-03).
+//
+// A trusted CONTAINER keeps the bare baseline: an app ships its own policy,
+// may be meant to be embedded, and the browser enforces both headers, so
+// anything stricter here would override what the app declares.
+const trustedFileCSP = baselineCSP + `; frame-ancestors 'self'`
+
 // untrustedCSP is the whole policy for untrusted content — the baseline with
 // the exfiltration blocks folded in, not a second header layered on top.
 //
@@ -63,13 +74,16 @@ func untrustedCSP(cfg config.Config) string {
 
 const permissionsPolicy = `geolocation=(), camera=(), microphone=(), payment=(), usb=(), midi=()`
 
-// writeSecurityHeaders emits one header block per trust state. The two matchers
-// are exact complements, so every response takes exactly one of them and no
-// ordering between them can matter.
+// writeSecurityHeaders emits one header block per trust state. The matchers
+// partition every response -- untrusted, or trusted and a file site, or (with
+// proxies) trusted and a container -- so every response takes exactly one of
+// them and no ordering between them can matter.
 //
 // It must come after `root`, because the trust matcher is a file test resolved
-// against the site root.
-func writeSecurityHeaders(b *strings.Builder, ind, untrusted string) {
+// against the site root, and, with proxies, after forward_auth, because a
+// container is told apart by the upstream authz names (upstreamHeader). The
+// route removes a client's copy of that header before the gate.
+func writeSecurityHeaders(b *strings.Builder, ind, untrusted string, proxies bool) {
 	// Keyed on the ABSENCE of the trust marker. That polarity is the point: a
 	// marker that was never written, or was lost in a restore, leaves a site
 	// served too strictly — never unprotected.
@@ -79,10 +93,21 @@ func writeSecurityHeaders(b *strings.Builder, ind, untrusted string) {
 	fmt.Fprintf(b, "%s\tReporting-Endpoints %q\n", ind, `csp="`+cspReportPath+`"`)
 	fmt.Fprintf(b, "%s}\n", ind)
 
-	fmt.Fprintf(b, "%s@trusted file /%s\n", ind, trustedMarkerName)
+	if !proxies {
+		fmt.Fprintf(b, "%s@trusted file /%s\n", ind, trustedMarkerName)
+	} else {
+		fmt.Fprintf(b, "%s@trusted {\n%s\tfile /%s\n%s\tnot header %s *\n%s}\n", ind, ind, trustedMarkerName, ind, upstreamHeader, ind)
+	}
 	fmt.Fprintf(b, "%sheader @trusted {\n", ind)
-	writeCommonHeaders(b, ind+"\t", "strict-origin-when-cross-origin", baselineCSP)
+	writeCommonHeaders(b, ind+"\t", "strict-origin-when-cross-origin", trustedFileCSP)
 	fmt.Fprintf(b, "%s}\n", ind)
+
+	if proxies {
+		fmt.Fprintf(b, "%s@trustedapp {\n%s\tfile /%s\n%s\theader %s *\n%s}\n", ind, ind, trustedMarkerName, ind, upstreamHeader, ind)
+		fmt.Fprintf(b, "%sheader @trustedapp {\n", ind)
+		writeCommonHeaders(b, ind+"\t", "strict-origin-when-cross-origin", baselineCSP)
+		fmt.Fprintf(b, "%s}\n", ind)
+	}
 }
 
 func writeCommonHeaders(b *strings.Builder, ind, referrer, csp string) {

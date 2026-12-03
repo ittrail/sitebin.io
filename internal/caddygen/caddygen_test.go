@@ -245,10 +245,17 @@ func TestTrustedMarkerNameMatchesStore(t *testing.T) {
 // and sites came out half-hardened.
 func TestTrustMatchersAreComplements(t *testing.T) {
 	out := Generate(config.Config{BaseDomain: "sitebin.example", DataDir: "/data", HTTPOnly: true, ViewAccess: "both"})
+	// Each untrusted matcher has its trusted complement: a plain `@trusted`
+	// where only files are served (the path view), or, where containers are
+	// served too, a `@trusted` file site and a `@trustedapp` container that
+	// split the trusted half by the upstream.
 	neg := strings.Count(out, "@untrusted not file /"+store.TrustedMarker)
-	pos := strings.Count(out, "@trusted file /"+store.TrustedMarker)
-	if neg == 0 || neg != pos {
-		t.Fatalf("matchers are not paired complements: %d untrusted vs %d trusted\n%s", neg, pos, out)
+	// "\t@" counts matcher definitions only, never a `header @trusted {` block.
+	plain := strings.Count(out, "\t@trusted file /"+store.TrustedMarker+"\n")
+	split := strings.Count(out, "\t@trusted {\n")
+	apps := strings.Count(out, "\t@trustedapp {\n")
+	if neg == 0 || neg != plain+split || split != apps {
+		t.Fatalf("matchers are not paired complements: %d untrusted vs %d plain + %d split trusted (%d app)\n%s", neg, plain, split, apps, out)
 	}
 	if strings.Contains(out, "+Content-Security-Policy") {
 		t.Error("no appended CSP: each branch must carry one complete policy")

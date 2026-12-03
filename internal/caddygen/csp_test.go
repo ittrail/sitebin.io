@@ -33,7 +33,8 @@ func headerBlocks(out, matcher string) []string {
 
 // Every content origin — the view wildcard, the custom-domain catch-all and
 // the path views — carries exactly this policy on its untrusted branch, and
-// the trusted branch keeps the baseline. Each branch is ONE complete header
+// the trusted file branch keeps the baseline plus frame-ancestors 'self'
+// (TestTrustedFileSitesRefuseForeignFraming). Each branch is ONE complete header
 // (the Caddy trap of the 2026-08-27 design).
 func TestUntrustedPolicyIsExact(t *testing.T) {
 	cfg := mustLoad(t, map[string]string{
@@ -60,7 +61,7 @@ func TestUntrustedPolicyIsExact(t *testing.T) {
 		}
 	}
 	for _, b := range trusted {
-		if !strings.Contains(b, `Content-Security-Policy "object-src 'none'; base-uri 'self'"`) || strings.Contains(b, "script-src") || strings.Contains(b, "img-src") {
+		if !strings.Contains(b, `Content-Security-Policy "object-src 'none'; base-uri 'self'; frame-ancestors 'self'"`) || strings.Contains(b, "script-src") || strings.Contains(b, "img-src") {
 			t.Errorf("the trusted policy changed:\n%s", b)
 		}
 	}
@@ -88,5 +89,46 @@ func TestUntrustedPolicyFollowsTheConfiguredHosts(t *testing.T) {
 	}
 	if strings.Contains(out, "unpkg.com") {
 		t.Error("a default host survived an override")
+	}
+}
+
+// A trusted FILE site may not be framed by another origin (clickjacking); its
+// own pages may still frame each other. A trusted CONTAINER keeps the
+// baseline: an app ships its own policy and may be meant to be embedded. The
+// view wildcard and the custom-domain catch-all serve both kinds and tell
+// them apart by the upstream authz named (removed from the client's request
+// before the gate); the path view serves files only.
+func TestTrustedFileSitesRefuseForeignFraming(t *testing.T) {
+	cfg := mustLoad(t, map[string]string{
+		"SITEBIN_BASE_DOMAIN": "sitebin.example",
+		"SITEBIN_HTTP_ONLY":   "true",
+		"SITEBIN_VIEW_ACCESS": "both",
+	})
+	out := Generate(cfg)
+	files, apps := headerBlocks(out, "trusted"), headerBlocks(out, "trustedapp")
+	if len(files) != 3 || len(apps) != 2 {
+		t.Fatalf("want 3 trusted file blocks and 2 trusted app blocks, got %d and %d:\n%s", len(files), len(apps), out)
+	}
+	for _, b := range files {
+		if !strings.Contains(b, `Content-Security-Policy "object-src 'none'; base-uri 'self'; frame-ancestors 'self'"`) {
+			t.Errorf("a trusted file site may be framed by any origin:\n%s", b)
+		}
+	}
+	for _, b := range apps {
+		if !strings.Contains(b, `Content-Security-Policy "object-src 'none'; base-uri 'self'"`) || strings.Contains(b, "frame-ancestors") {
+			t.Errorf("a trusted container's baseline changed:\n%s", b)
+		}
+	}
+	marker := "file /" + trustedMarkerName
+	for _, want := range []string{
+		"@trusted {\n\t\t\t\t" + marker + "\n\t\t\t\tnot header " + upstreamHeader + " *\n",
+		"@trustedapp {\n\t\t\t\t" + marker + "\n\t\t\t\theader " + upstreamHeader + " *\n",
+	} {
+		if got := strings.Count(out, want); got != 2 {
+			t.Errorf("want the matcher %q on both content origins, found it %d times", want, got)
+		}
+	}
+	if !strings.Contains(out, "@trusted "+marker+"\n") {
+		t.Error("the path view lost its trusted matcher")
 	}
 }

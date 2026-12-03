@@ -190,7 +190,7 @@ func writePathViewRoutes(b *strings.Builder, backend func(string) string, dataDi
 	fmt.Fprintf(b, "\t\t\tforward_auth %s {\n\t\t\t\turi /internal/authz\n\t\t\t\theader_up X-Sitebin-View {re.view.1}\n\t\t\t\tcopy_headers Set-Cookie %s %s %s\n\t\t\t}\n", backend("9000"), cacheHeader, notFoundHeader, typeHeader)
 	b.WriteString("\t\t\turi strip_prefix /v/{re.view.1}\n")
 	fmt.Fprintf(b, "\t\t\troot * %s/sites/{re.view.1}/files\n", dataDir)
-	writeSecurityHeaders(b, "\t\t\t", untrusted)
+	writeSecurityHeaders(b, "\t\t\t", untrusted, false)
 	writeCacheHeader(b, "\t\t\t")
 	writeTypeHeader(b, "\t\t\t")
 	writeFileServing(b, "\t\t\t")
@@ -251,7 +251,7 @@ func writeContentRoutes(b *strings.Builder, backend func(string) string, root, u
 		fmt.Fprintf(b, "\t\t\t@sitebinroute header %s %s\n", upstreamHeader, backend("8080"))
 		fmt.Fprintf(b, "\t\t\treverse_proxy @sitebinroute %s\n", backend("8080"))
 	}
-	writeSecurityHeaders(b, "\t\t\t", untrusted)
+	writeSecurityHeaders(b, "\t\t\t", untrusted, true)
 	writeCacheHeader(b, "\t\t\t")
 	writeTypeHeader(b, "\t\t\t")
 	// A container site: authz admitted it WITH an upstream, so it is proxied
