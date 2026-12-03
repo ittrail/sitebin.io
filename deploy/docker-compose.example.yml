@@ -26,7 +26,7 @@
 #                                       publish 80/443, base domain without a port
 #
 # The enterprise features need the -ee image, the twin of the community image
-# below: ghcr.io/ittrail/sitebin.io:1.0.1-ee, or build it yourself with
+# below: ghcr.io/ittrail/sitebin.io:1.0.2-ee, or build it yourself with
 #   docker build --build-arg EDITION=enterprise -t sitebin:latest-ee .
 # A community image silently ignores every SITEBIN_ACCOUNT_MODE / tier /
 # billing / license setting below.
@@ -37,10 +37,10 @@ services:
     # The community image (pure MIT), a fixed release; `latest` is the head of
     # main instead. For the enterprise features (accounts, tiers, OAuth, SMTP,
     # billing, licensing) use its -ee twin:
-    #   image: ghcr.io/ittrail/sitebin.io:1.0.1-ee
+    #   image: ghcr.io/ittrail/sitebin.io:1.0.2-ee
     # To run an image built from a checkout (docker build -t sitebin:latest .):
     #   image: sitebin:latest                       # or sitebin:latest-ee
-    image: ghcr.io/ittrail/sitebin.io:1.0.1
+    image: ghcr.io/ittrail/sitebin.io:1.0.2
 
     container_name: sitebin
 
@@ -185,7 +185,7 @@ services:
 
       # =======================================================================
       # ENTERPRISE (only effective with an -ee image)
-      # Set the -ee image above (ghcr.io/ittrail/sitebin.io:1.0.1-ee).
+      # Set the -ee image above (ghcr.io/ittrail/sitebin.io:1.0.2-ee).
       # =======================================================================
 
       # Access model for creating sites:

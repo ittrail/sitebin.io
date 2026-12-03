@@ -8,8 +8,17 @@ edition) and a GitHub release carrying this section as its notes.
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-03
+
 ### Security
 
+- A trusted file site may no longer be framed by another origin. Its policy
+  gains `frame-ancestors 'self'`, so no other page can lay it invisibly over
+  its own buttons (clickjacking); the site's own pages may still frame each
+  other. Untrusted sites keep `frame-ancestors 'none'`, and container sites
+  keep the baseline, since an app sends its own policy and may be meant to be
+  embedded. A file site that is embedded on another domain on purpose now
+  needs a container, or a reverse proxy of your own in front of it.
 - Direct Stripe billing (`SITEBIN_BILLING=stripe`) grants a plan only once its
   checkout is paid. A checkout with a delayed payment method (a SEPA debit, a
   bank transfer) completes before the money arrives and could fail afterwards,
