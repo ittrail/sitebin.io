@@ -345,6 +345,13 @@ services:
       # --- Direct payment (Stripe or Paddle); prices come from the plans ---
       # Webhook target: https://<base>/account/billing/stripe/webhook
       #             or  https://<base>/account/billing/paddle/webhook
+      # Stripe events: checkout.session.completed,
+      #   checkout.session.async_payment_succeeded,
+      #   checkout.session.async_payment_failed,
+      #   customer.subscription.updated, customer.subscription.deleted
+      #   (a plan is granted only once its checkout is paid).
+      # Paddle events: subscription.created, .activated, .updated, .paused,
+      #   .resumed, .canceled.
       # SITEBIN_STRIPE_SECRET_KEY:     "sk_live_..."
       # SITEBIN_STRIPE_WEBHOOK_SECRET: "whsec_..."
       # SITEBIN_PADDLE_API_KEY:        "..."

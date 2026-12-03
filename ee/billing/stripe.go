@@ -127,11 +127,18 @@ func parseStripeEvent(body []byte) (Update, error) {
 	}
 	u := Update{Provider: "stripe", EventID: ev.ID}
 	switch ev.Type {
-	case "checkout.session.completed":
+	case "checkout.session.completed", "checkout.session.async_payment_succeeded", "checkout.session.async_payment_failed":
+		// A completed checkout is not a payment. With a delayed method (a
+		// SEPA debit, a bank transfer) Stripe completes the session while the
+		// money is still on its way, and the payment can still fail. Only a
+		// paid session, or one that needs no payment (a trial), grants the
+		// plan; otherwise the customer is recorded and the plan waits for
+		// checkout.session.async_payment_succeeded.
 		var o struct {
 			ClientReferenceID string `json:"client_reference_id"`
 			Customer          string `json:"customer"`
 			Subscription      string `json:"subscription"`
+			PaymentStatus     string `json:"payment_status"`
 			Metadata          struct {
 				Account string `json:"account"`
 				Tier    string `json:"tier"`
@@ -141,8 +148,13 @@ func parseStripeEvent(body []byte) (Update, error) {
 		u.AccountID = firstNonEmpty(o.Metadata.Account, o.ClientReferenceID)
 		u.Customer = o.Customer
 		u.Subscription = o.Subscription
-		u.TierID = o.Metadata.Tier
-		u.Status = "active"
+		paid := o.PaymentStatus == "paid" || o.PaymentStatus == "no_payment_required"
+		if paid && ev.Type != "checkout.session.async_payment_failed" {
+			u.TierID = o.Metadata.Tier
+			u.Status = "active"
+		} else {
+			u.Status = "incomplete"
+		}
 	case "customer.subscription.updated":
 		var o struct {
 			Customer string `json:"customer"`
@@ -156,10 +168,14 @@ func parseStripeEvent(body []byte) (Update, error) {
 		u.AccountID = o.Metadata.Account
 		u.Customer = o.Customer
 		u.Status = o.Status
-		if o.Status == "active" {
+		switch o.Status {
+		case "active", "trialing":
 			u.TierID = o.Metadata.Tier
-		}
-		if o.Status == "canceled" || o.Status == "unpaid" {
+		case "canceled", "unpaid", "incomplete_expired", "paused":
+			// Nothing is being paid: a first payment that never arrived
+			// (incomplete_expired) or a paused subscription keeps no plan.
+			// past_due and incomplete are Stripe's retries, which end in
+			// canceled or unpaid.
 			u.Canceled = true
 		}
 	case "customer.subscription.deleted":

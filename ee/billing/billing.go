@@ -109,7 +109,7 @@ type Update struct {
 	Customer     string
 	Subscription string
 	TierID       string // tier to activate; "" when only status changed / canceled
-	Status       string // active | canceled | past_due
+	Status       string // the provider's status: active | incomplete | past_due | canceled …
 	Canceled     bool   // true → revert account to the default tier
 }
 

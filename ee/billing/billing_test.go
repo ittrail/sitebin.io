@@ -27,7 +27,7 @@ func sign(secret, payload string) string {
 func TestStripeWebhookVerifiesAndParses(t *testing.T) {
 	s := NewStripe(eeconfig.StripeConfig{WebhookSecret: "whsec_test"})
 	now := time.Unix(1_700_000_000, 0)
-	body := `{"type":"checkout.session.completed","data":{"object":{"client_reference_id":"acct-1","customer":"cus_1","subscription":"sub_1","metadata":{"account":"acct-1","tier":"pro"}}}}`
+	body := `{"type":"checkout.session.completed","data":{"object":{"client_reference_id":"acct-1","customer":"cus_1","subscription":"sub_1","payment_status":"paid","metadata":{"account":"acct-1","tier":"pro"}}}}`
 	ts := fmt.Sprintf("%d", now.Unix())
 	sig := "t=" + ts + ",v1=" + sign("whsec_test", ts+"."+body)
 
@@ -220,5 +220,120 @@ func TestWebhookTimestampWindowAndEventID(t *testing.T) {
 	}
 	if _, err := p.VerifyWebhook(psign(now.Add(10*time.Minute)), []byte(pbody), now); err == nil {
 		t.Error("paddle: a timestamp ten minutes in the future was accepted")
+	}
+}
+
+// stripeParse signs body and runs it through VerifyWebhook.
+func stripeParse(t *testing.T, body string) Update {
+	t.Helper()
+	s := NewStripe(eeconfig.StripeConfig{WebhookSecret: "whsec_test"})
+	now := time.Unix(1_700_000_000, 0)
+	ts := fmt.Sprintf("%d", now.Unix())
+	u, err := s.VerifyWebhook("t="+ts+",v1="+sign("whsec_test", ts+"."+body), []byte(body), now)
+	if err != nil {
+		t.Fatalf("verify %s: %v", body, err)
+	}
+	return u
+}
+
+// A completed checkout is not a payment: with a delayed method (SEPA debit,
+// bank transfer) Stripe completes the session while the money is still on its
+// way, and the payment may fail. Only a paid session, or one that needs no
+// payment (a trial), grants the plan; the rest records the customer and waits
+// for checkout.session.async_payment_succeeded.
+func TestStripeCheckoutGrantsOnlyWhenPaid(t *testing.T) {
+	for _, c := range []struct {
+		status string
+		grant  bool
+	}{
+		{"paid", true},
+		{"no_payment_required", true},
+		{"unpaid", false},
+		{"", false},
+	} {
+		body := `{"type":"checkout.session.completed","data":{"object":{"client_reference_id":"acct-1","customer":"cus_1","subscription":"sub_1","payment_status":"` + c.status + `","metadata":{"account":"acct-1","tier":"pro"}}}}`
+		u := stripeParse(t, body)
+		if u.AccountID != "acct-1" || u.Customer != "cus_1" || u.Subscription != "sub_1" || u.Canceled {
+			t.Errorf("payment_status %q: update %+v", c.status, u)
+		}
+		if c.grant && (u.TierID != "pro" || u.Status != "active") {
+			t.Errorf("payment_status %q must grant pro: %+v", c.status, u)
+		}
+		if !c.grant && (u.TierID != "" || u.Status != "incomplete") {
+			t.Errorf("payment_status %q must grant nothing yet: %+v", c.status, u)
+		}
+	}
+}
+
+func TestStripeAsyncPaymentEvents(t *testing.T) {
+	ok := stripeParse(t, `{"type":"checkout.session.async_payment_succeeded","data":{"object":{"client_reference_id":"acct-1","customer":"cus_1","subscription":"sub_1","payment_status":"paid","metadata":{"account":"acct-1","tier":"pro"}}}}`)
+	if ok.AccountID != "acct-1" || ok.TierID != "pro" || ok.Status != "active" || ok.Canceled {
+		t.Errorf("async payment succeeded must grant pro: %+v", ok)
+	}
+	failed := stripeParse(t, `{"type":"checkout.session.async_payment_failed","data":{"object":{"client_reference_id":"acct-1","customer":"cus_1","subscription":"sub_1","payment_status":"unpaid","metadata":{"account":"acct-1","tier":"pro"}}}}`)
+	if failed.TierID != "" || failed.Status != "incomplete" || failed.Canceled {
+		t.Errorf("async payment failed must grant nothing: %+v", failed)
+	}
+}
+
+// A subscription that stopped being paid for must not keep its plan: a first
+// payment that never arrived ends as incomplete_expired, a paused one bills
+// nothing. past_due and incomplete are Stripe's retries, which end in
+// canceled or unpaid.
+func TestStripeSubscriptionStatuses(t *testing.T) {
+	for _, c := range []struct {
+		status    string
+		tier      string
+		downgrade bool
+	}{
+		{"active", "pro", false},
+		{"trialing", "pro", false},
+		{"past_due", "", false},
+		{"incomplete", "", false},
+		{"canceled", "", true},
+		{"unpaid", "", true},
+		{"incomplete_expired", "", true},
+		{"paused", "", true},
+	} {
+		u := stripeParse(t, `{"type":"customer.subscription.updated","data":{"object":{"customer":"cus_1","status":"`+c.status+`","metadata":{"account":"acct-1","tier":"pro"}}}}`)
+		if u.TierID != c.tier || u.Canceled != c.downgrade || u.Status != c.status {
+			t.Errorf("subscription status %q: update %+v", c.status, u)
+		}
+	}
+}
+
+// Paddle creates a subscription only once its first transaction is paid, so
+// active and trialing may grant the plan; a paused subscription bills nothing
+// and must not keep it, and resuming it grants it again.
+func TestPaddleSubscriptionStatuses(t *testing.T) {
+	p := NewPaddle(eeconfig.PaddleConfig{WebhookSecret: "pdl_secret"})
+	now := time.Unix(1_700_000_000, 0)
+	parse := func(event, status string) Update {
+		t.Helper()
+		body := `{"event_type":"` + event + `","data":{"id":"sub_1","customer_id":"ctm_1","status":"` + status + `","custom_data":{"account":"acct-2","tier":"pro"}}}`
+		ts := fmt.Sprintf("%d", now.Unix())
+		u, err := p.VerifyWebhook("ts="+ts+";h1="+sign("pdl_secret", ts+":"+body), []byte(body), now)
+		if err != nil {
+			t.Fatalf("%s/%s: %v", event, status, err)
+		}
+		return u
+	}
+	for _, c := range []struct {
+		event, status string
+		tier          string
+		downgrade     bool
+	}{
+		{"subscription.updated", "active", "pro", false},
+		{"subscription.updated", "trialing", "pro", false},
+		{"subscription.updated", "past_due", "", false},
+		{"subscription.updated", "paused", "", true},
+		{"subscription.paused", "paused", "", true},
+		{"subscription.resumed", "active", "pro", false},
+		{"subscription.updated", "canceled", "", true},
+	} {
+		u := parse(c.event, c.status)
+		if u.TierID != c.tier || u.Canceled != c.downgrade {
+			t.Errorf("%s %q: update %+v", c.event, c.status, u)
+		}
 	}
 }

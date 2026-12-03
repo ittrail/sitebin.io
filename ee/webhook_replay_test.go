@@ -37,7 +37,7 @@ func TestWebhookEventIsAppliedOnceOnly(t *testing.T) {
 	mux := serveMux(p)
 	acc, _ := p.local.Signup("replay@example.com", "password123", "free")
 
-	upgrade := `{"id":"evt_up","type":"checkout.session.completed","data":{"object":{"client_reference_id":"` + acc.ID + `","customer":"cus_r","subscription":"sub_r","metadata":{"account":"` + acc.ID + `","tier":"pro"}}}}`
+	upgrade := `{"id":"evt_up","type":"checkout.session.completed","data":{"object":{"client_reference_id":"` + acc.ID + `","customer":"cus_r","subscription":"sub_r","payment_status":"paid","metadata":{"account":"` + acc.ID + `","tier":"pro"}}}}`
 	sig := stripeSigned("whsec_test", upgrade, time.Now())
 	if w := postWebhook(mux, upgrade, sig); w.Code != 200 {
 		t.Fatalf("first delivery = %d %s", w.Code, w.Body)

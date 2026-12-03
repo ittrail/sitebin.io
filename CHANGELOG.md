@@ -8,6 +8,17 @@ edition) and a GitHub release carrying this section as its notes.
 
 ## [Unreleased]
 
+### Security
+
+- Direct Stripe billing (`SITEBIN_BILLING=stripe`) grants a plan only once its
+  checkout is paid. A checkout with a delayed payment method (a SEPA debit, a
+  bank transfer) completes before the money arrives and could fail afterwards,
+  yet it granted the plan at once and kept it. The plan now waits for
+  `checkout.session.async_payment_succeeded`; enable that event and
+  `checkout.session.async_payment_failed` on the webhook. A subscription whose
+  first payment never arrived (`incomplete_expired`) or that is paused loses
+  its plan, and so does a paused Paddle subscription.
+
 ## [1.0.1] - 2026-12-01
 
 ### Changed

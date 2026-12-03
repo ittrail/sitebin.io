@@ -125,12 +125,17 @@ func parsePaddleEvent(body []byte) (Update, error) {
 		Status:       ev.Data.Status,
 	}
 	switch ev.EventType {
-	case "subscription.activated", "subscription.created", "subscription.updated":
-		if ev.Data.Status == "active" || ev.Data.Status == "trialing" {
+	case "subscription.activated", "subscription.created", "subscription.updated",
+		"subscription.paused", "subscription.resumed":
+		// Paddle creates a subscription only once its first transaction is
+		// paid, so active and trialing grant the plan. A paused subscription
+		// bills nothing and keeps no plan; resuming it grants it again.
+		// past_due is Paddle's dunning, which ends in canceled.
+		switch ev.Data.Status {
+		case "active", "trialing":
 			u.TierID = ev.Data.CustomData.Tier
-		}
-		if ev.Data.Status == "canceled" || ev.Data.Status == "past_due" {
-			u.Canceled = ev.Data.Status == "canceled"
+		case "canceled", "paused":
+			u.Canceled = true
 		}
 	case "subscription.canceled":
 		u.Canceled = true
