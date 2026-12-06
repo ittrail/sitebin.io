@@ -827,51 +827,87 @@ func TestProxyHTTP3Warning(t *testing.T) {
 	}
 }
 
+// acmeRoot is the committed stand-in root's absolute path, written with
+// forward slashes as SITEBIN_ACME_CA_ROOT wants it, and its folder. ok is
+// false when the checkout's own path holds what the variable refuses (white
+// space, a brace): a row that needs the real file is skipped then, rather
+// than refused for that.
+func acmeRoot(t *testing.T) (root, dir string, ok bool) {
+	t.Helper()
+	abs, err := filepath.Abs(filepath.Join("testdata", "acme-root.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(abs); err != nil {
+		t.Fatal(err)
+	}
+	root = filepath.ToSlash(abs)
+	dir = root[:strings.LastIndex(root, "/")]
+	return root, dir, !strings.ContainsAny(root, " \t{}\\")
+}
+
 // SITEBIN_ACME_CA points Caddy at a private ACME CA, and
 // SITEBIN_ACME_CA_ROOT at the root that CA's own endpoint is trusted by. The
-// CA is an https:// URL, the root a file this process can read, and a root
-// without the CA means nothing. HTTP-only mode gets no certificates, so it
-// refuses both. Each refusal names its variable.
+// CA is an https:// URL with a host name and no user name or password, the
+// root an absolute path to a file this process can read, and a root without
+// the CA means nothing. Each is one token of the Caddyfile, so neither holds
+// white space, a brace or a backslash. HTTP-only mode gets no certificates,
+// so it refuses both. Each refusal names its variable and says why, and none
+// repeats a user name or password.
 func TestLoadACMECA(t *testing.T) {
-	dir := t.TempDir()
-	write := func(name string) string {
-		p := filepath.Join(dir, name)
-		if err := os.WriteFile(p, []byte("-----BEGIN CERTIFICATE-----\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		return p
-	}
-	root, spaced := write("root.pem"), write("root ca.pem")
+	root, dir, usable := acmeRoot(t)
 	const ca = "https://ca.example.test/acme/directory"
+	const (
+		caVar   = "SITEBIN_ACME_CA"
+		rootVar = "SITEBIN_ACME_CA_ROOT"
+	)
 	for _, c := range []struct {
 		name     string
 		env      map[string]string
+		fixture  bool   // needs the committed root at its absolute path
 		ca, root string // what Load sets
 		refused  string // the variable the error names, or "" for none
+		reason   string // what the error says
 	}{
 		{name: "unset"},
-		{name: "a valid URL", env: map[string]string{"SITEBIN_ACME_CA": ca}, ca: ca},
-		{name: "a valid URL and its root", env: map[string]string{"SITEBIN_ACME_CA": " " + ca + " ", "SITEBIN_ACME_CA_ROOT": root}, ca: ca, root: root},
-		{name: "http", env: map[string]string{"SITEBIN_ACME_CA": "http://ca.example.test/acme/directory"}, refused: "SITEBIN_ACME_CA"},
-		{name: "no scheme", env: map[string]string{"SITEBIN_ACME_CA": "ca.example.test/acme/directory"}, refused: "SITEBIN_ACME_CA"},
-		{name: "no host", env: map[string]string{"SITEBIN_ACME_CA": "https:///acme/directory"}, refused: "SITEBIN_ACME_CA"},
-		{name: "white space in the URL", env: map[string]string{"SITEBIN_ACME_CA": "https://ca.example.test/acme directory"}, refused: "SITEBIN_ACME_CA"},
-		{name: "a root without the CA", env: map[string]string{"SITEBIN_ACME_CA_ROOT": root}, refused: "SITEBIN_ACME_CA_ROOT"},
-		{name: "an unreadable root", env: map[string]string{"SITEBIN_ACME_CA": ca, "SITEBIN_ACME_CA_ROOT": filepath.Join(dir, "missing.pem")}, refused: "SITEBIN_ACME_CA_ROOT"},
-		{name: "a folder as the root", env: map[string]string{"SITEBIN_ACME_CA": ca, "SITEBIN_ACME_CA_ROOT": dir}, refused: "SITEBIN_ACME_CA_ROOT"},
-		{name: "white space in the root's path", env: map[string]string{"SITEBIN_ACME_CA": ca, "SITEBIN_ACME_CA_ROOT": spaced}, refused: "SITEBIN_ACME_CA_ROOT"},
-		{name: "HTTP-only with the CA", env: map[string]string{"SITEBIN_HTTP_ONLY": "true", "SITEBIN_ACME_CA": ca, "SITEBIN_ACME_CA_ROOT": root}, refused: "SITEBIN_ACME_CA"},
-		{name: "HTTP-only with the root", env: map[string]string{"SITEBIN_HTTP_ONLY": "true", "SITEBIN_ACME_CA_ROOT": root}, refused: "SITEBIN_ACME_CA_ROOT"},
+		{name: "a valid URL", env: map[string]string{caVar: ca}, ca: ca},
+		{name: "a valid URL and its root", env: map[string]string{caVar: " " + ca + " ", rootVar: root}, fixture: true, ca: ca, root: root},
+		{name: "http", env: map[string]string{caVar: "http://ca.example.test/acme/directory"}, refused: caVar, reason: "https:// URL"},
+		{name: "no scheme", env: map[string]string{caVar: "ca.example.test/acme/directory"}, refused: caVar, reason: "https:// URL"},
+		{name: "no host", env: map[string]string{caVar: "https:///acme/directory"}, refused: caVar, reason: "https:// URL"},
+		{name: "a port without a host name", env: map[string]string{caVar: "https://:443/acme/directory"}, refused: caVar, reason: "https:// URL"},
+		{name: "a user name and password in the URL", env: map[string]string{caVar: "https://acme-user:pa55word@ca.example.test/acme/directory"}, refused: caVar, reason: "user name or password"},
+		{name: "a user name in the URL", env: map[string]string{caVar: "https://acme-user@ca.example.test/acme/directory"}, refused: caVar, reason: "user name or password"},
+		{name: "white space in the URL", env: map[string]string{caVar: "https://ca.example.test/acme directory"}, refused: caVar, reason: "must not contain"},
+		{name: "an opening brace in the URL", env: map[string]string{caVar: "https://ca.example.test/{$SITEBIN_STORAGE_TOKEN"}, refused: caVar, reason: "must not contain"},
+		{name: "a closing brace in the URL", env: map[string]string{caVar: "https://ca.example.test/acme}/directory"}, refused: caVar, reason: "must not contain"},
+		{name: "a backslash in the URL", env: map[string]string{caVar: `https://ca.example.test/acme/directory\`}, refused: caVar, reason: "must not contain"},
+		{name: "a root without the CA", env: map[string]string{rootVar: root}, refused: rootVar, reason: "needs that CA"},
+		{name: "an unreadable root", env: map[string]string{caVar: ca, rootVar: dir + "/acme-missing.pem"}, fixture: true, refused: rootVar, reason: "acme-missing.pem"},
+		{name: "a folder as the root", env: map[string]string{caVar: ca, rootVar: dir}, fixture: true, refused: rootVar, reason: "is not a file"},
+		{name: "a relative root", env: map[string]string{caVar: ca, rootVar: "testdata/acme-root.pem"}, refused: rootVar, reason: "must be absolute"},
+		{name: "white space in the root's path", env: map[string]string{caVar: ca, rootVar: "/srv/acme root.pem"}, refused: rootVar, reason: "must not contain"},
+		{name: "an opening brace in the root's path", env: map[string]string{caVar: ca, rootVar: "/srv/{$HOME/root.pem"}, refused: rootVar, reason: "must not contain"},
+		{name: "a closing brace in the root's path", env: map[string]string{caVar: ca, rootVar: "/srv/acme}/root.pem"}, refused: rootVar, reason: "must not contain"},
+		{name: "a backslash in the root's path", env: map[string]string{caVar: ca, rootVar: `/srv/acme\root.pem`}, refused: rootVar, reason: "must not contain"},
+		{name: "HTTP-only with the CA", env: map[string]string{"SITEBIN_HTTP_ONLY": "true", caVar: ca, rootVar: root}, refused: caVar, reason: "HTTP-only"},
+		{name: "HTTP-only with the root", env: map[string]string{"SITEBIN_HTTP_ONLY": "true", rootVar: root}, refused: rootVar, reason: "HTTP-only"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
+			if c.fixture && !usable {
+				t.Skipf("the checkout's path %q holds what %s refuses", root, rootVar)
+			}
 			m := map[string]string{"SITEBIN_BASE_DOMAIN": "sitebin.example", "SITEBIN_VIEW_ACCESS": "path"}
 			for k, v := range c.env {
 				m[k] = v
 			}
 			cfg, err := Load(env(m))
 			if c.refused != "" {
-				if err == nil || !strings.HasPrefix(err.Error(), c.refused+": ") {
-					t.Fatalf("err %v, want one that starts with %s", err, c.refused)
+				if err == nil || !strings.HasPrefix(err.Error(), c.refused+": ") || !strings.Contains(err.Error(), c.reason) {
+					t.Fatalf("err %v, want one that starts with %s and says %q", err, c.refused, c.reason)
+				}
+				if strings.Contains(err.Error(), "acme-user") || strings.Contains(err.Error(), "pa55word") {
+					t.Errorf("the error repeats the URL's user name or password: %v", err)
 				}
 				return
 			}

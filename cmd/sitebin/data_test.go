@@ -910,6 +910,49 @@ func TestAwaitEdge(t *testing.T) {
 	})
 }
 
+// Past its bound the wait dials at the slow pace, not the fast one: a Caddy
+// that binds the moment the ERROR is out is found only at the next slow
+// dial, a slow period later. Only a lower bound is asserted: a wait is never
+// shorter than its sleep.
+func TestAwaitEdgeKeepsTheSlowPace(t *testing.T) {
+	const every, max, slow = 10 * time.Millisecond, 100 * time.Millisecond, 2 * time.Second
+	addr := freeLoopbackAddr(t)
+	n := &edgeNode{ready: make(chan struct{}, 4)}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	logs := &lockedBuffer{}
+	log := slog.New(slog.NewTextHandler(logs, nil))
+	done := make(chan struct{})
+	go func() { defer close(done); awaitEdge(ctx, n, addr, every, max, slow, log) }()
+
+	start := time.Now()
+	for !strings.Contains(logs.String(), "level=ERROR") {
+		if time.Since(start) > 30*time.Second {
+			t.Fatalf("no ERROR within 30 s:\n%s", logs)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	logged := time.Now()
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	select {
+	case <-n.ready:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the node was never told its edge runs")
+	}
+	if el := time.Since(logged); el < slow/2 {
+		t.Errorf("the port was found %v after the ERROR, sooner than %v: the wait kept the fast pace", el, slow/2)
+	}
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the wait did not end once the edge was ready")
+	}
+}
+
 // A Caddy that binds the intake port only after the wait's bound is still
 // found: the bound is one ERROR, the wait then dials at the slow pace, and
 // when the port answers it says so at INFO and tells the node its edge runs.

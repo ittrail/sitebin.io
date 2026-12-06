@@ -53,6 +53,72 @@ var adaptedRows = []struct {
 	{name: "cluster-proxyfrom-http3off", proxyFrom: []string{"10.0.0.0/8"}, http3Off: true, want443: 1, want80: 1},
 }
 
+// A private ACME CA (SITEBIN_ACME_CA, SITEBIN_ACME_CA_ROOT) reaches every
+// certificate a single instance gets, by Caddy's own Caddyfile adapter: each
+// automation policy, the named host's and the on-demand one, has the CA as
+// its only issuer, so nothing falls back to ZeroSSL or another public CA,
+// and the root becomes that issuer's trusted root. The Caddyfile is this
+// module's own testdata: the module never imports the main one.
+func TestAdaptedPrivateACMECA(t *testing.T) {
+	const (
+		wantCA   = "https://ca.example.test/acme/directory"
+		wantRoot = "/etc/sitebin/acme-root.pem"
+	)
+	path := filepath.Join("testdata", "acme-ca.caddyfile")
+	body, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter := caddyfile.Adapter{ServerType: httpcaddyfile.ServerType{}}
+	out, _, err := adapter.Adapt(body, map[string]any{"filename": path})
+	if err != nil {
+		t.Fatalf("Caddy refuses %s: %v", path, err)
+	}
+	if strings.Contains(strings.ToLower(string(out)), "zerossl") {
+		t.Error("the adapted configuration names ZeroSSL")
+	}
+	var cfg struct {
+		Apps struct {
+			TLS struct {
+				Automation struct {
+					Policies []struct {
+						Subjects []string          `json:"subjects"`
+						OnDemand bool              `json:"on_demand"`
+						Issuers  []json.RawMessage `json:"issuers"`
+					} `json:"policies"`
+				} `json:"automation"`
+			} `json:"tls"`
+		} `json:"apps"`
+	}
+	if err := json.Unmarshal(out, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	named, onDemand := false, false
+	for i, p := range cfg.Apps.TLS.Automation.Policies {
+		named = named || slices.Contains(p.Subjects, "sitebin.example")
+		onDemand = onDemand || p.OnDemand
+		if len(p.Issuers) != 1 {
+			t.Errorf("policy %d (%v) has %d issuers, want the private CA alone", i, p.Subjects, len(p.Issuers))
+		}
+		for _, raw := range p.Issuers {
+			var iss struct {
+				Module       string   `json:"module"`
+				CA           string   `json:"ca"`
+				TrustedRoots []string `json:"trusted_roots_pem_files"`
+			}
+			if err := json.Unmarshal(raw, &iss); err != nil {
+				t.Fatal(err)
+			}
+			if iss.Module != "acme" || iss.CA != wantCA || !slices.Equal(iss.TrustedRoots, []string{wantRoot}) {
+				t.Errorf("policy %d (%v) has the issuer %s, want acme at %s trusting %s", i, p.Subjects, raw, wantCA, wantRoot)
+			}
+		}
+	}
+	if !named || !onDemand {
+		t.Errorf("no policy for the named host (%v) or none on demand (%v): %+v", named, onDemand, cfg.Apps.TLS.Automation.Policies)
+	}
+}
+
 // adaptedServer is what the test reads of one server in the adapted JSON.
 type adaptedServer struct {
 	Listen           []string          `json:"listen"`

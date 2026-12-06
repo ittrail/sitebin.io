@@ -163,17 +163,22 @@ func TestGoldens(t *testing.T) {
 
 // A private ACME CA's root goes into the global options right after the CA,
 // and changes nothing else: the acme-ca golden with that one line added. The
-// root must be a readable file, so its path is a temporary one and the
-// golden itself is the configuration without it.
+// root must be an absolute path to a readable file, testdata/acme-root.pem
+// here, which differs between checkouts, so the golden itself is the
+// configuration without it.
 func TestACMECARootFollowsTheCA(t *testing.T) {
 	row := goldenNamed(t, "acme-ca")
 	want, err := os.ReadFile(filepath.Join("testdata", row.name+".caddyfile"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	root := filepath.Join(t.TempDir(), "root.pem")
-	if err := os.WriteFile(root, []byte("-----BEGIN CERTIFICATE-----\n"), 0o600); err != nil {
+	abs, err := filepath.Abs(filepath.Join("testdata", "acme-root.pem"))
+	if err != nil {
 		t.Fatal(err)
+	}
+	root := filepath.ToSlash(abs) // the variable refuses a backslash
+	if strings.ContainsAny(root, " \t{}\\") {
+		t.Skipf("the checkout's path %q holds what SITEBIN_ACME_CA_ROOT refuses", root)
 	}
 	env := map[string]string{"SITEBIN_ACME_CA_ROOT": root}
 	for k, v := range row.env {

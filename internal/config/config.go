@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -40,9 +41,9 @@ type Config struct {
 	ACMEEmail   string
 	// ACMECA is the directory URL of a private ACME CA (SITEBIN_ACME_CA,
 	// https:// only) that Caddy gets its certificates from instead of the
-	// public CAs. ACMECARoot (SITEBIN_ACME_CA_ROOT) is a PEM file with the
-	// root that CA's own endpoint is trusted by, when the system's roots do
-	// not cover it. Both empty: the public CAs, as always.
+	// public CAs. ACMECARoot (SITEBIN_ACME_CA_ROOT) is the absolute path of a
+	// PEM file with the root that CA's own endpoint is trusted by, when the
+	// system's roots do not cover it. Both empty: the public CAs, as always.
 	ACMECA     string
 	ACMECARoot string
 	HTTPOnly   bool // disable TLS entirely (local/testing or behind an external proxy)
@@ -656,11 +657,15 @@ func proxyFrom(getenv func(string) string) ([]netip.Prefix, error) {
 
 // acmeCA reads SITEBIN_ACME_CA, the directory URL of a private ACME CA, and
 // SITEBIN_ACME_CA_ROOT, the PEM file with the root its endpoint is trusted
-// by. The CA must be an https:// URL, and the root a file this process can
-// read; a root without the CA would trust an endpoint nobody asks. An
-// HTTP-only instance gets no certificates, so it refuses both rather than
-// ignore them. Each value becomes one token of the Caddyfile, so neither
-// may hold white space. Unset, both are "".
+// by. The CA must be an https:// URL with a host name; a user name or
+// password in it would land in the Caddyfile and Caddy's logs, and ACME
+// signs in with its account key anyway. The root must be an absolute path to
+// a file this process can read; a root without the CA would trust an
+// endpoint nobody asks. An HTTP-only instance gets no certificates, so it
+// refuses both rather than ignore them. Each value becomes one token of the
+// Caddyfile, so neither may hold what would end the token or change it
+// there: white space, a brace (Caddy expands {$NAME} and {env.NAME}) or a
+// backslash (an escape). No error repeats the URL. Unset, both are "".
 func acmeCA(getenv func(string) string, httpOnly bool) (ca, root string, err error) {
 	ca = strings.TrimSpace(getenv("SITEBIN_ACME_CA"))
 	root = strings.TrimSpace(getenv("SITEBIN_ACME_CA_ROOT"))
@@ -668,9 +673,15 @@ func acmeCA(getenv func(string) string, httpOnly bool) (ca, root string, err err
 		if httpOnly {
 			return "", "", fmt.Errorf("SITEBIN_ACME_CA: an HTTP-only instance gets no certificates (SITEBIN_HTTP_ONLY)")
 		}
+		if strings.ContainsFunc(ca, notInCaddyToken) {
+			return "", "", fmt.Errorf(`SITEBIN_ACME_CA: the URL must not contain white space, "{", "}" or "\"`)
+		}
 		u, perr := url.Parse(ca)
-		if perr != nil || u.Scheme != "https" || u.Host == "" || strings.ContainsFunc(ca, unicode.IsSpace) {
+		if perr != nil || u.Scheme != "https" || u.Hostname() == "" {
 			return "", "", fmt.Errorf("SITEBIN_ACME_CA: want the https:// URL of the CA's ACME directory")
+		}
+		if u.User != nil {
+			return "", "", fmt.Errorf("SITEBIN_ACME_CA: the URL must not carry a user name or password; ACME signs in with its account key")
 		}
 	}
 	if root == "" {
@@ -681,13 +692,22 @@ func acmeCA(getenv func(string) string, httpOnly bool) (ca, root string, err err
 		return "", "", fmt.Errorf("SITEBIN_ACME_CA_ROOT: an HTTP-only instance gets no certificates (SITEBIN_HTTP_ONLY)")
 	case ca == "":
 		return "", "", fmt.Errorf("SITEBIN_ACME_CA_ROOT: the root of a private ACME CA needs that CA in SITEBIN_ACME_CA")
-	case strings.ContainsFunc(root, unicode.IsSpace):
-		return "", "", fmt.Errorf("SITEBIN_ACME_CA_ROOT: the path must not contain white space")
+	case strings.ContainsFunc(root, notInCaddyToken):
+		return "", "", fmt.Errorf(`SITEBIN_ACME_CA_ROOT: the path must not contain white space, "{", "}" or "\" (write "/" between folders)`)
+	case !filepath.IsAbs(root):
+		return "", "", fmt.Errorf("SITEBIN_ACME_CA_ROOT: the path must be absolute")
 	}
 	if err := readableFile(root); err != nil {
 		return "", "", fmt.Errorf("SITEBIN_ACME_CA_ROOT: %w", err)
 	}
 	return ca, root, nil
+}
+
+// notInCaddyToken reports whether r would end or change an unquoted token
+// of the Caddyfile: white space ends it, a brace opens a placeholder Caddy
+// expands, and a backslash escapes what follows.
+func notInCaddyToken(r rune) bool {
+	return unicode.IsSpace(r) || r == '{' || r == '}' || r == '\\'
 }
 
 // readableFile says why path is not a file this process can read, or nil.

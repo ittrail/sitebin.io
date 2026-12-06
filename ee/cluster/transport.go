@@ -49,6 +49,11 @@ const dialTimeout = 5 * time.Second
 // member has not acknowledged before it gives up (TCP_USER_TIMEOUT, Linux
 // only; dialControl): a call to a member whose host vanished fails within
 // it, not after the kernel's retransmissions, which take about 15 minutes.
+// It also cuts a connection whose data stays unsent that long because the
+// member stopped reading (a zero window): a live member that leaves a
+// forwarded body unread for 30 s loses that forward. Every stall the
+// cluster itself makes stays well below that (holdMax, drainMax); a longer
+// one must raise this first.
 const tcpUserTimeout = 30 * time.Second
 
 // clientOptions tune a Client's transport and dialer. The zero value is the
