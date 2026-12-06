@@ -176,7 +176,10 @@ func bootSwitch(t *testing.T, so switchOpts) *switchSetup {
 // That is the process W's ready step waits for: T's first run, a follower
 // whose state names it the writer, never answers ready. The first node is
 // stopped, and its end stays for requireEnded. A first run that ends any
-// other way starts nothing; the test's end stops the second run.
+// other way starts nothing; the test's end stops the second run. The
+// second run logs into T's log, and it has no Caddy behind its intake: its
+// dial refuses (noCaddy), so a write passed on to it is answered 502
+// CADDY_UNREACHABLE and never reaches a local Caddy's intake port.
 func (s *switchSetup) targetBack(t *testing.T, forward bool) {
 	t.Helper()
 	first := s.tn
@@ -198,8 +201,10 @@ func (s *switchSetup) targetBack(t *testing.T, forward bool) {
 		first.stop()
 		bctx, bcancel := context.WithCancel(ctx)
 		watchdog := time.AfterFunc(bootMax, bcancel)
-		spec := bootSpec{dir: first.dir, listen: first.listen, address: first.addr, health: health, logs: &syncBuf{}}
-		n, err := bootIn(bctx, bcancel, spec, first.opts, watchdog)
+		spec := bootSpec{dir: first.dir, listen: first.listen, address: first.addr, health: health, logs: first.logs}
+		o := first.opts
+		o.caddyDial = noCaddy
+		n, err := bootIn(bctx, bcancel, spec, o, watchdog)
 		if err != nil {
 			if ctx.Err() == nil {
 				t.Errorf("T did not start again: %v", err)
@@ -217,6 +222,12 @@ func (s *switchSetup) targetBack(t *testing.T, forward bool) {
 		n.node.EdgeReady()
 		<-ctx.Done()
 	}()
+}
+
+// noCaddy is the intake dial of a node that runs without a Caddy: it
+// refuses at once.
+func noCaddy(context.Context) (net.Conn, error) {
+	return nil, errors.New("this node runs without a Caddy")
 }
 
 // roleChanged reports whether n's run ended in a role change.
@@ -1652,7 +1663,7 @@ func pollAnswer(t *testing.T, from, to *testNode) PollResponse {
 // again as the writer.
 func TestHeldWriteWaitsForTheTargetToStartAsTheWriter(t *testing.T) {
 	t.Parallel()
-	c := bootRoles(t, 1)
+	c := bootRoles(t, 1, holdLong)
 	e := c.epoch
 	w, old := c.node("node-w"), c.node("node-f1")
 	tid := old.node.Self().NodeID

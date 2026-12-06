@@ -486,10 +486,13 @@ func (r *frig) settle(f *Follower, what string) Progress {
 	return p
 }
 
-// runSynced starts Run and waits for the first reconciliation.
+// runSynced starts Run and waits for the first reconciliation, each wait
+// bounded at loadedWait: the package's tests run in parallel, and on a
+// loaded host a first reconciliation took longer than 30 s. Each wait
+// returns once its event happened, so a passing run is no slower.
 func (r *frig) runSynced() (stop func()) {
 	r.t.Helper()
-	return r.runSyncedWithin(30 * time.Second)
+	return r.runSyncedWithin(loadedWait)
 }
 
 // runSyncedWithin is runSynced with each wait bounded at d.
@@ -501,9 +504,10 @@ func (r *frig) runSyncedWithin(d time.Duration) (stop func()) {
 	return stop
 }
 
-// loadedWait bounds each wait for an event in the two tests a loaded host
-// tripped at about 55 s: each waits for its event, and only a
-// stall of minutes fails it.
+// loadedWait bounds each wait for an event that a loaded host delayed
+// past its first bound: the first reconciliation (runSynced), and the two
+// tests a loaded host tripped at about 55 s. Each waits for its event, and
+// only a stall of minutes fails it.
 const loadedWait = 3 * time.Minute
 
 // waitApplied waits until the follower applied everything up to the

@@ -53,11 +53,30 @@ type roles struct {
 	epoch uint64 // the writer's epoch at the start
 }
 
+// roleSlots caps how many role rigs run at once at three. Each runs two or
+// three nodes with their supervisors, replication, mail rounds and a
+// switchover, and every role test of the package booted at once loaded the
+// host so far that waits bounded for one rig's events ran out. Three keep
+// the role tests running beside the package's other tests and leave each
+// rig's bounds what they say.
+var roleSlots = make(chan struct{}, 3)
+
+// roleSlotMax bounds the wait for a role rig's slot: every role test ahead
+// of this one ends within it.
+const roleSlotMax = 15 * time.Minute
+
 // bootRoles boots W (node-w) and followers more nodes (node-f1 is T),
 // waits until every follower holds what W holds and W holds a fresh,
-// promotable report of each, and switches every follower's serving on.
+// promotable report of each, and switches every follower's serving on. It
+// first takes one of roleSlots, which it gives back once the rig is down.
 func bootRoles(t *testing.T, followers int, tune ...func(*rig)) *roles {
 	t.Helper()
+	select {
+	case roleSlots <- struct{}{}:
+	case <-time.After(roleSlotMax):
+		t.Fatalf("no role rig slot came free within %s", roleSlotMax)
+	}
+	t.Cleanup(func() { <-roleSlots })
 	c := bootMembers(t, followers, append([]func(*rig){roleRig}, tune...)...)
 	w := c.node("node-w")
 	site, pw := newSite(t, c.root.Store, "<p>roles</p>")
@@ -255,21 +274,21 @@ func (c *roles) requireWrites(t *testing.T, n *testNode, names []string) {
 	}
 }
 
-// rotationWatch samples a node's InRotation every 50 ms, and records each
-// sample that was false.
-type rotationWatch struct {
+// sampleWatch runs a check every 50 ms, and records each answer that was
+// not "" with the time of its sample.
+type sampleWatch struct {
 	quit  chan struct{}
 	ended chan struct{}
 	once  sync.Once
 
 	mu      sync.Mutex
 	samples int
-	out     []time.Time
+	out     []string
 }
 
-func (c *roles) watchRotation(t *testing.T, name string) *rotationWatch {
+func watchSamples(t *testing.T, check func() string) *sampleWatch {
 	t.Helper()
-	r := &rotationWatch{quit: make(chan struct{}), ended: make(chan struct{})}
+	r := &sampleWatch{quit: make(chan struct{}), ended: make(chan struct{})}
 	go func() {
 		defer close(r.ended)
 		tick := time.NewTicker(50 * time.Millisecond)
@@ -280,12 +299,11 @@ func (c *roles) watchRotation(t *testing.T, name string) *rotationWatch {
 				return
 			case <-tick.C:
 			}
-			n := c.node(name)
-			in := n != nil && n.node.InRotation()
+			why := check()
 			r.mu.Lock()
 			r.samples++
-			if !in {
-				r.out = append(r.out, time.Now())
+			if why != "" {
+				r.out = append(r.out, time.Now().Format("15:04:05.000")+" "+why)
 			}
 			r.mu.Unlock()
 		}
@@ -297,13 +315,47 @@ func (c *roles) watchRotation(t *testing.T, name string) *rotationWatch {
 	return r
 }
 
-// stop ends the watch and answers its samples and those that were false.
-func (r *rotationWatch) stop() (samples int, out []time.Time) {
+// stop ends the watch and answers its samples and those that answered.
+func (r *sampleWatch) stop() (samples int, out []string) {
 	r.once.Do(func() { close(r.quit) })
 	<-r.ended
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.samples, slices.Clone(r.out)
+}
+
+// watchRotation samples whether name is in rotation.
+func (c *roles) watchRotation(t *testing.T, name string) *sampleWatch {
+	t.Helper()
+	return watchSamples(t, func() string {
+		if n := c.node(name); n != nil && n.node.InRotation() {
+			return ""
+		}
+		return name + " out of rotation"
+	})
+}
+
+// watchWriters samples which running nodes take writes (Writer), and
+// records each sample in which more than one did.
+func (c *roles) watchWriters(t *testing.T) *sampleWatch {
+	t.Helper()
+	return watchSamples(t, func() string {
+		var writers []string
+		for _, name := range c.names {
+			if n := c.node(name); n != nil && n.node.Writer() {
+				writers = append(writers, name)
+			}
+		}
+		if len(writers) > 1 {
+			return "writers " + strings.Join(writers, " and ")
+		}
+		return ""
+	})
+}
+
+// firstOf answers at most the first five of out, for a failure message.
+func firstOf(out []string) []string {
+	return out[:min(len(out), 5)]
 }
 
 // journalHead makes every mark of w's journal durable and answers its head.
@@ -465,7 +517,7 @@ func TestPlannedSwitchoverLosesNothing(t *testing.T) {
 	waitSynced(t, tn, f, 2*time.Minute)
 	waitSynced(t, tn, w, 2*time.Minute)
 	if samples, out := watch.stop(); len(out) > 0 || samples < minSamples {
-		t.Errorf("F left the rotation in %d of %d samples, first at %v", len(out), samples, out)
+		t.Errorf("F left the rotation in %d of %d samples: %v", len(out), samples, firstOf(out))
 	}
 	wid := w.node.Self().NodeID
 	if got := c.kitOf("node-w").mail.kind(wid + ":setaside:"); len(got) != 0 {
@@ -518,9 +570,10 @@ func TestTwoNodeSwitchoverNeedsNoThirdNode(t *testing.T) {
 // A node crashed while it holds at a step of a switchover, the cluster
 // settles within 60 s: exactly one writer, every member at its epoch, every
 // write acknowledged before the crash on that writer, and the container
-// projects run on that writer alone. Before T's commit W stays the writer;
-// once T committed, T is. W, when it lives, ends aborted before T's commit
-// and done after.
+// projects run on that writer alone. At no sample every 50 ms from the
+// crash until it settled did more than one node take writes. Before T's
+// commit W stays the writer; once T committed, T is. W, when it lives,
+// ends aborted before T's commit and done after.
 func TestSwitchoverKillPoints(t *testing.T) {
 	t.Parallel()
 	rows := []struct {
@@ -565,6 +618,7 @@ func TestSwitchoverKillPoints(t *testing.T) {
 				}
 			}
 			before := c.bootCount(row.crash)
+			writers := c.watchWriters(t)
 			c.crash(t, row.crash)
 			acked := loop.stop(t)
 			writeHold(t, holder.dir, "")
@@ -573,6 +627,9 @@ func TestSwitchoverKillPoints(t *testing.T) {
 				writer, epoch = "node-f1", e+1
 			}
 			c.settle(t, time.Minute, func() string { return c.settled(writer, epoch) })
+			if samples, out := writers.stop(); len(out) > 0 || samples == 0 {
+				t.Errorf("more than one node took writes in %d of %d samples: %v", len(out), samples, firstOf(out))
+			}
 			if n := c.bootCount(row.crash); n <= before {
 				t.Errorf("%s did not boot again after its crash", row.crash)
 			}
