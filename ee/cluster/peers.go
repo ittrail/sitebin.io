@@ -174,6 +174,9 @@ func (p PeerStatus) clone() PeerStatus {
 	p.Fingerprint = maps.Clone(p.Fingerprint)
 	p.Unreachable = slices.Clone(p.Unreachable)
 	p.SetAside = slices.Clone(p.SetAside)
+	for i := range p.SetAside {
+		p.SetAside[i].Why = slices.Clone(p.SetAside[i].Why)
+	}
 	if p.UID != nil {
 		u := *p.UID
 		p.UID = &u

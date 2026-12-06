@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -116,7 +117,13 @@ func consoleOn(t *testing.T, dir, addr string, over map[string]string, host ext.
 // operator up.
 func bootConsole(t *testing.T, dir, addr string, over map[string]string, sites *fakeSites) *clusterConsole {
 	t.Helper()
-	p, mux := consoleOn(t, dir, addr, over, writerHost(dir, sites))
+	return bootConsoleOn(t, dir, addr, over, writerHost(dir, sites))
+}
+
+// bootConsoleOn is bootConsole with the provider on host.
+func bootConsoleOn(t *testing.T, dir, addr string, over map[string]string, host ext.Host) *clusterConsole {
+	t.Helper()
+	p, mux := consoleOn(t, dir, addr, over, host)
 	cookie, _ := adminUser(t, p, mux, "boss@example.com", "admin")
 	acc, err := p.accounts.ByEmail("boss@example.com")
 	if err != nil {
@@ -129,6 +136,15 @@ func bootConsole(t *testing.T, dir, addr string, over map[string]string, sites *
 // console.
 func setupClusterConsole(t *testing.T, over map[string]string) *clusterConsole {
 	t.Helper()
+	return setupClusterConsoleOn(t, over, func(dir string) ext.Host {
+		return writerHost(dir, &fakeSites{infos: map[string]ext.SiteInfo{}})
+	})
+}
+
+// setupClusterConsoleOn is setupClusterConsole with the provider on the
+// host that host makes for node-a's data folder.
+func setupClusterConsoleOn(t *testing.T, over map[string]string, host func(dir string) ext.Host) *clusterConsole {
+	t.Helper()
 	consoleEnv(t)
 	dir, addr := t.TempDir(), freeClusterAddr(t)
 	if _, err := cluster.Init(dir, cluster.InitOptions{Name: "node-a", Address: addr, Version: clusterTestVersion, Now: time.Now()}); err != nil {
@@ -136,7 +152,22 @@ func setupClusterConsole(t *testing.T, over map[string]string) *clusterConsole {
 	}
 	writeTestSecret(t, dir)
 	openCoreStore(t, dir)
-	return bootConsole(t, dir, addr, over, &fakeSites{infos: map[string]ext.SiteInfo{}})
+	return bootConsoleOn(t, dir, addr, over, host(dir))
+}
+
+// blindHost is the writer's fake host whose data folder, while blind is
+// set, is a path no system can look up: every check of it fails, as on a
+// folder this node cannot read.
+type blindHost struct {
+	*hitsClusterHost
+	blind atomic.Bool
+}
+
+func (h *blindHost) DataDir() string {
+	if h.blind.Load() {
+		return h.hitsClusterHost.DataDir() + "\x00"
+	}
+	return h.hitsClusterHost.DataDir()
 }
 
 // openCoreStore opens the core's store on a writer's folder, as every start
@@ -712,12 +743,14 @@ func TestAdminClusterRemove(t *testing.T) {
 		t.Fatalf("%d members after refusals", n)
 	}
 
-	// node-b alone serves visitors: removing it leaves nobody.
+	// node-b alone serves visitors: removing it leaves nobody, this console
+	// included. The warning says so, and how the writer serves again.
 	answerOf(t, c.post("serve", url.Values{"node": {"node-b"}, "on": {"1"}}), http.StatusOK)
 	c.waitReport(t, b, "in rotation", func(r cluster.PeerStatus) bool { return freshReport(r) && r.Currency.InRotation })
 	answerOf(t, c.post("serve", url.Values{"node": {"node-a"}, "on": {"0"}}), http.StatusOK)
 	a = answerOf(t, c.post("remove", url.Values{"node": {"node-b"}, "confirm": {"node-b"}}), http.StatusConflict)
-	if a.Error != "With node-b removed, no node of this cluster serves visitors." || !a.Force {
+	if a.Error != "With node-b removed, no node of this cluster serves visitors, and this console cannot be reached either. "+
+		"To serve visitors again, run sitebin cluster serve on node-a on the writer." || !a.Force {
 		t.Errorf("the warning = %+v", a)
 	}
 	if n := len(c.state(t).Nodes); n != 2 {
@@ -830,6 +863,35 @@ func TestAdminClusterViewWarns(t *testing.T) {
 	}
 	if v, _ := c.get(t); len(v.Warnings) != 0 {
 		t.Errorf("warnings once the record is gone = %q", v.Warnings)
+	}
+}
+
+// When this node cannot check for a switchover's record, the view says so
+// rather than take it for "no record", and a change is refused with the
+// reason.
+func TestAdminClusterWarnsWhenTheRecordCannotBeChecked(t *testing.T) {
+	var host *blindHost
+	c := setupClusterConsoleOn(t, nil, func(dir string) ext.Host {
+		host = &blindHost{hitsClusterHost: writerHost(dir, &fakeSites{infos: map[string]ext.SiteInfo{}}).(*hitsClusterHost)}
+		return host
+	})
+	before := c.state(t)
+	host.blind.Store(true)
+	const cannot = "cannot check for a running switchover: "
+	warn := "Whether a switchover's record is left on this node cannot be checked: " + cannot
+	if v, _ := c.get(t); !slices.ContainsFunc(v.Warnings, func(w string) bool { return strings.HasPrefix(w, warn) }) {
+		t.Errorf("warnings = %q, want one starting %q", v.Warnings, warn)
+	}
+	a := answerOf(t, c.post("serve", url.Values{"node": {"node-a"}, "on": {"0"}, "force": {"1"}}), http.StatusInternalServerError)
+	if !strings.HasPrefix(a.Error, "The cluster state could not be changed: "+cannot) || a.Force {
+		t.Errorf("serve = %+v", a)
+	}
+	host.blind.Store(false)
+	if v, _ := c.get(t); len(v.Warnings) != 0 {
+		t.Errorf("warnings once the folder reads again = %q", v.Warnings)
+	}
+	if after := c.state(t); after.Revision != before.Revision {
+		t.Errorf("the state changed: revision %d → %d", before.Revision, after.Revision)
 	}
 }
 

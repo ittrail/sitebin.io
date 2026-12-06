@@ -134,6 +134,12 @@ func TestPollCarriesTheReport(t *testing.T) {
 			t.Errorf("a caller changed the node's reports: %+v", again)
 		}
 	}
+	if len(r.SetAside) == 1 && len(r.SetAside[0].Why) > 0 {
+		r.SetAside[0].Why[0] = "changed"
+		if again := reportOf(t, w.node.Reports(), fid); len(again.SetAside) != 1 || !sameAside(again.SetAside[0], want) {
+			t.Errorf("a caller changed the node's set-aside reasons: %+v", again.SetAside)
+		}
+	}
 
 	// The writer's answer carries its fingerprint, which F now knows, and
 	// its readiness.

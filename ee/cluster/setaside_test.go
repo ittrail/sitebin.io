@@ -235,8 +235,6 @@ func TestSetAsideCopiesUnitsWrittenAfterTheCut(t *testing.T) {
 	}
 }
 
-// Container sites and the CLI's undrained notes are set aside as well:
-// what an app or a command wrote is in no record. The notes go.
 // The summaries a node reports of the set-asides it lists carry each
 // record's reasons.
 func TestAsideSummariesCarryWhy(t *testing.T) {
@@ -252,6 +250,8 @@ func TestAsideSummariesCarryWhy(t *testing.T) {
 	}
 }
 
+// Container sites and the CLI's undrained notes are set aside as well:
+// what an app or a command wrote is in no record. The notes go.
 func TestSetAsideIncludesContainerSitesAndInboxNotes(t *testing.T) {
 	t.Parallel()
 	dir, st := asideStore(t)

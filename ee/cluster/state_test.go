@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -476,15 +475,8 @@ func TestHandoverRecorded(t *testing.T) {
 	if rec, err := HandoverRecorded(dir); !rec || err != nil {
 		t.Fatalf("a record: %v, %v", rec, err)
 	}
-	// A file where its folder belongs: Windows reads that path as missing.
-	if runtime.GOOS == "windows" {
-		return
-	}
-	bad := t.TempDir()
-	if err := os.WriteFile(filepath.Join(bad, "cluster"), nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if rec, err := HandoverRecorded(bad); rec || err == nil || errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("an unreadable folder: %v, %v", rec, err)
+	// A path no system can look up: an error, never "no record".
+	if rec, err := HandoverRecorded(dir + "\x00"); rec || err == nil || errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a path that cannot be checked: %v, %v", rec, err)
 	}
 }

@@ -531,7 +531,8 @@ func (p *provider) handleAdminClusterToken(w http.ResponseWriter, r *http.Reques
 
 // handleAdminClusterRemove takes a member out of the cluster: node, and
 // confirm=<its name>. The writer is never removed. Removing the last
-// member in rotation needs force=1.
+// member in rotation needs force=1: with no node serving, this console
+// cannot be reached either.
 func (p *provider) handleAdminClusterRemove(w http.ResponseWriter, r *http.Request) {
 	acc, ok := p.clusterAdmin(w, r, true)
 	if !ok {
@@ -553,7 +554,12 @@ func (p *provider) handleAdminClusterRemove(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if t.Serving && r.PostFormValue("force") != "1" && p.noRotationWithout(st, t.ID) {
-		warnForce(w, "With "+t.Name+" removed, no node of this cluster serves visitors.")
+		writer := p.cluster.Self().Name
+		if wr, ok := st.Node(st.Writer); ok {
+			writer = wr.Name
+		}
+		warnForce(w, "With "+t.Name+" removed, no node of this cluster serves visitors, and this console cannot be reached either. "+
+			"To serve visitors again, run sitebin cluster serve on "+writer+" on the writer.")
 		return
 	}
 	gone, err := cluster.Remove(p.host.DataDir(), t.ID)
