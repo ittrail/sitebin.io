@@ -57,10 +57,7 @@ func cliSwitch(ctx context.Context, dataDir string, waits cliWaits, out io.Write
 		return mapNoCluster(err)
 	}
 	if st.Writer != id.NodeID {
-		if w, ok := st.Node(st.Writer); ok {
-			return fmt.Errorf("run this on the writer, %s", w.Name)
-		}
-		return ErrNotWriter
+		return onWriter(st)
 	}
 	var mk handoverMarker
 	if has, err := readMarker(dataDir, HandoverFile, &mk); err != nil {

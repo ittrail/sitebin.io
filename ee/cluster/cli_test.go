@@ -148,6 +148,25 @@ func TestCLITokenOnWriterOnly(t *testing.T) {
 	}
 }
 
+// Every command meant for the writer, run on a follower, names the writer the
+// same way, and is still ErrNotWriter for errors.Is.
+func TestCLIWriterCommandsOnAFollowerNameTheWriter(t *testing.T) {
+	w := newWriter(t, "node-a", Options{})
+	b := joinNode(t, w, "node-b", "auto", Options{})
+	for _, args := range [][]string{{"token"}, {"remove", "node-a"}, {"serve", "on", "node-b"}, {"switch", "node-a"}} {
+		_, err := runCLI(t, b.dir, nil, args...)
+		if err == nil || err.Error() != "run this on the writer, node-a" {
+			t.Errorf("%v on a follower: err = %v, want \"run this on the writer, node-a\"", args, err)
+		}
+		if !errors.Is(err, ErrNotWriter) {
+			t.Errorf("%v on a follower: err = %v, not ErrNotWriter", args, err)
+		}
+	}
+	if st, err := NewStateStore(w.dir).Current(); err != nil || len(st.Nodes) != 2 {
+		t.Fatalf("the writer's state after the refusals: %d nodes, %v", len(st.Nodes), err)
+	}
+}
+
 // On an instance with no cluster.json, `token` says there is no cluster
 // before it takes the node lock, so it creates nothing.
 func TestTokenOnPlainInstanceCreatesNothing(t *testing.T) {

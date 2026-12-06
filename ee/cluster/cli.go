@@ -183,7 +183,7 @@ func dispatch(ctx context.Context, version string, deps CommandDeps, waits cliWa
 		}
 		gone, err := Remove(env.DataDir, rest[0])
 		if err != nil {
-			return err
+			return mapNotWriter(env.DataDir, err)
 		}
 		fmt.Fprintf(out, "removed %s (%s); its certificate is refused from now on.\n", gone.Name, gone.ID)
 		return nil
@@ -248,7 +248,7 @@ func cliToken(dataDir string, out io.Writer) error {
 	}
 	tok, expires, err := CreateToken(dataDir, time.Now())
 	if err != nil {
-		return mapNoCluster(err)
+		return mapNoCluster(mapNotWriter(dataDir, err))
 	}
 	addr := "<this node's address>"
 	if id, err := LoadIdentity(dataDir); err == nil {
@@ -302,15 +302,8 @@ func cliServe(dataDir string, out io.Writer, args []string) error {
 		return mapNoCluster(err)
 	}
 	next, target, err := SetServing(dataDir, id.NodeID, args[1], on)
-	if errors.Is(err, ErrNotWriter) {
-		if st, cerr := NewStateStore(dataDir).Current(); cerr == nil {
-			if w, ok := st.Node(st.Writer); ok {
-				return fmt.Errorf("run this on the writer, %s", w.Name)
-			}
-		}
-	}
 	if err != nil {
-		return mapNoCluster(err)
+		return mapNoCluster(mapNotWriter(dataDir, err))
 	}
 	state := "off"
 	if on {
@@ -601,6 +594,37 @@ func mapNoCluster(err error) error {
 		return ErrNoCluster
 	}
 	return err
+}
+
+// notOnWriter is the refusal of a command meant for the writer, run on
+// another node: it names the writer, and is ErrNotWriter for errors.Is.
+type notOnWriter struct{ writer string }
+
+func (e notOnWriter) Error() string { return "run this on the writer, " + e.writer }
+func (e notOnWriter) Unwrap() error { return ErrNotWriter }
+
+// onWriter is the refusal of a command meant for the writer, run on another
+// node of st: "run this on the writer, <name>", or ErrNotWriter itself when
+// st does not list its writer (a valid state always does).
+func onWriter(st State) error {
+	if w, ok := st.Node(st.Writer); ok {
+		return notOnWriter{w.Name}
+	}
+	return ErrNotWriter
+}
+
+// mapNotWriter turns ErrNotWriter from a change of the state into onWriter's
+// refusal, from the node's current state. Any other error, and ErrNotWriter
+// when the state cannot be read, is answered as it is.
+func mapNotWriter(dataDir string, err error) error {
+	if !errors.Is(err, ErrNotWriter) {
+		return err
+	}
+	st, cerr := NewStateStore(dataDir).Current()
+	if cerr != nil {
+		return err
+	}
+	return onWriter(st)
 }
 
 // readLine reads one line from r; "" for none.
