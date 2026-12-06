@@ -1660,3 +1660,91 @@ func TestSingleInstanceInitUnchanged(t *testing.T) {
 		t.Errorf("a single instance's start removed %v and %v", s.removed, s.netRemoved)
 	}
 }
+
+// mailClusterHost is a cluster host with the operator's mailer
+// (ext.OperatorMailHost): it records the key of every mail, and says each
+// went out.
+type mailClusterHost struct {
+	*clusterHost
+	mu   sync.Mutex
+	keys []string
+}
+
+func (h *mailClusterHost) MailOperator(key, _, _ string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.keys = append(h.keys, key)
+	return true
+}
+
+func (h *mailClusterHost) mailed() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(h.keys)
+}
+
+// Init hands the node the host's operator mailer, and the node mails what
+// it set aside that was not mailed yet, then marks it mailed. On a host
+// without one, Init mails nothing, marks nothing and does not fail.
+func TestProviderHandsTheNodeTheOperatorMailer(t *testing.T) {
+	setAside := func(t *testing.T, dir, node string) string {
+		t.Helper()
+		name := "1-" + time.Now().UTC().Format("20060102T150405Z")
+		b, err := json.Marshal(cluster.SetAside{Epoch: 1, AfterSeq: 3, Units: []string{"license"}, Why: []string{"journal"},
+			At: time.Now(), Node: node})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(dir, filepath.FromSlash(cluster.DivergedDir), name)
+		if err := os.MkdirAll(filepath.Join(p, "units"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(p, "set-aside.json"), b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return name
+	}
+	mailedAt := func(t *testing.T, dir string) *time.Time {
+		t.Helper()
+		list, _, err := cluster.ListSetAside(dir)
+		if err != nil || len(list) != 1 {
+			t.Fatalf("ListSetAside = %+v, %v", list, err)
+		}
+		return list[0].MailedAt
+	}
+
+	t.Run("follower with a mailer", func(t *testing.T) {
+		t.Setenv("SITEBIN_ACCOUNT_MODE", "accounts")
+		dir, _ := followerFolder(t)
+		p := bootProvider(t, dir)
+		self := p.cluster.Self().NodeID
+		name := setAside(t, dir, self)
+		host := &mailClusterHost{clusterHost: &clusterHost{fakeHost: &fakeHost{dir: dir, sites: &fakeSites{infos: map[string]ext.SiteInfo{}}}}}
+		if err := initT(t, p, host); err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+		if got := host.mailed(); !slices.Equal(got, []string{self + ":setaside:" + name}) {
+			t.Errorf("mailed %q, want the set-aside once", got)
+		}
+		if mailedAt(t, dir) == nil {
+			t.Error("the set-aside is not marked mailed")
+		}
+	})
+
+	t.Run("writer without a mailer", func(t *testing.T) {
+		t.Setenv("SITEBIN_ACCOUNT_MODE", "accounts")
+		dir := writerFolder(t)
+		p := bootProvider(t, dir)
+		setAside(t, dir, p.cluster.Self().NodeID)
+		host := &clusterHost{fakeHost: &fakeHost{dir: dir, sites: &fakeSites{infos: map[string]ext.SiteInfo{}}}}
+		if _, ok := any(host).(ext.OperatorMailHost); ok {
+			t.Fatal("the plain cluster host has a mailer")
+		}
+		if err := initT(t, p, host); err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+		if at := mailedAt(t, dir); at != nil {
+			t.Errorf("the set-aside is marked mailed at %v without a mailer", at)
+		}
+	})
+}

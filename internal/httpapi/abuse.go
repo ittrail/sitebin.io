@@ -285,6 +285,13 @@ func (a *API) registerLines(b *strings.Builder, viewID string) {
 // defangRe finds the dots of anything shaped like a host name.
 var defangRe = regexp.MustCompile(`([a-zA-Z0-9-])\.([a-zA-Z0-9-])`)
 
+// urlRe finds a URL: a scheme, "://" and what follows up to a space.
+var urlRe = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*://[^\s<>"]*`)
+
+// defangURLs defangs every URL in s and leaves the rest as it is: a
+// position (3.120) or a version (1.2.3) keeps its dots.
+func defangURLs(s string) string { return urlRe.ReplaceAllStringFunc(s, defang) }
+
 // defang makes URLs and host names in untrusted text unclickable
 // (hxxps://api[.]telegram[.]org/…), so an alert that quotes a phishing kit
 // does not itself read as phishing to a mail filter.
@@ -321,11 +328,41 @@ const (
 	alertTimeout   = 30 * time.Second
 )
 
+// alertKind is what an alerter mails about: the prefix of its subjects, the
+// name its log lines give an alert, and the head of its digest, given the
+// events and the keys the digest holds.
+type alertKind struct {
+	prefix     string
+	name       string
+	digestHead func(events, keys int) string
+}
+
+// abuseKind is the abuse alerts': guard decisions, reports and retention
+// purges.
+var abuseKind = alertKind{
+	prefix: "[sitebin abuse] ",
+	name:   "abuse alert",
+	digestHead: func(events, keys int) string {
+		return fmt.Sprintf("%d abuse event(s) on %d site(s) or target(s): routine ones (retention purges, unverified CSP reports, sites whose visitors are warned) and those held back from immediate mail (one mail per site per hour, %d per hour in all).\n\n", events, keys, alertBurst)
+	},
+}
+
+// clusterKind is the cluster's (MailOperator): a node behind or out of
+// contact, changes set aside, a switchover that did not finish.
+var clusterKind = alertKind{
+	prefix: "[sitebin cluster] ",
+	name:   "cluster alert",
+	digestHead: func(events, keys int) string {
+		return fmt.Sprintf("%d cluster event(s) on %d node(s) or switchover(s), held back from immediate mail (one mail per node and kind per hour, %d per hour in all).\n\n", events, keys, alertBurst)
+	},
+}
+
 // alertEvent is one thing the operator is told.
 type alertEvent struct {
-	// key aggregates: a site's view id, or "report:<target>".
+	// key aggregates: a site's view id, or "report:<target>"; for the
+	// cluster, a node's id and the kind, or a switchover's.
 	key     string
-	subject string // without the [sitebin abuse] prefix
+	subject string // without the alerter's prefix
 	body    string
 	// line is the event in one line, for the digest.
 	line string
@@ -338,7 +375,9 @@ type alertEvent struct {
 // alerter mails the operator: at most one mail per key per hour and
 // alertBurst in all, the rest in an hourly digest. Nothing runs while
 // nothing happens: the digest is a timer armed by the first event it holds.
+// Each kind has an alerter of its own, so neither uses up the other's hour.
 type alerter struct {
+	alertKind
 	send  forms.Sender // nil: alerts are logged, not mailed
 	from  string
 	to    []string
@@ -355,9 +394,10 @@ type alerter struct {
 	wg      sync.WaitGroup
 }
 
-func newAlerter(cfg config.Config, send forms.Sender, log *slog.Logger) *alerter {
+func newAlerter(cfg config.Config, send forms.Sender, log *slog.Logger, kind alertKind) *alerter {
 	al := &alerter{
-		send: send, to: cfg.AbuseAlertsTo, log: log, now: time.Now,
+		alertKind: kind,
+		send:      send, to: cfg.AbuseAlertsTo, log: log, now: time.Now,
 		after: func(d time.Duration, f func()) { time.AfterFunc(d, f) },
 		last:  map[string]time.Time{},
 	}
@@ -369,8 +409,14 @@ func newAlerter(cfg config.Config, send forms.Sender, log *slog.Logger) *alerter
 	return al
 }
 
-// notify mails ev now, or holds it for the digest.
-func (al *alerter) notify(ev alertEvent) {
+// mails reports whether this alerter mails at all: it has a mailer and a
+// recipient.
+func (al *alerter) mails() bool { return al.send != nil && len(al.to) > 0 }
+
+// notify mails ev now, or holds it for the digest. It answers whether the
+// mail went out or waits in the digest: false without a mailer or a
+// recipient, and for an event the full digest drops.
+func (al *alerter) notify(ev alertEvent) bool {
 	al.mu.Lock()
 	defer al.mu.Unlock()
 	now := al.now()
@@ -386,13 +432,13 @@ func (al *alerter) notify(ev alertEvent) {
 		}
 	}
 	al.sent = keep
-	al.log.Info("abuse alert", "subject", ev.subject)
+	al.log.Info(al.name, "subject", ev.subject)
 	if ev.priority {
-		al.deliver(ev.subject, ev.body)
-		return
+		return al.deliver(ev.subject, ev.body)
 	}
 	if _, recent := al.last[ev.key]; recent || len(al.sent) >= alertBurst || ev.digestOnly {
-		if len(al.queue) < maxQueued {
+		queued := len(al.queue) < maxQueued
+		if queued {
 			al.queue = append(al.queue, ev)
 		} else {
 			al.dropped++
@@ -401,11 +447,11 @@ func (al *alerter) notify(ev alertEvent) {
 			al.armed = true
 			al.after(digestDelay, al.flush)
 		}
-		return
+		return queued && al.mails()
 	}
 	al.last[ev.key] = now
 	al.sent = append(al.sent, now)
-	al.deliver(ev.subject, ev.body)
+	return al.deliver(ev.subject, ev.body)
 }
 
 // flush sends the digest of everything held back.
@@ -423,7 +469,7 @@ func (al *alerter) flush() {
 		keys[e.key] = true
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "%d abuse event(s) on %d site(s) or target(s): routine ones (retention purges, unverified CSP reports, sites whose visitors are warned) and those held back from immediate mail (one mail per site per hour, %d per hour in all).\n\n", total, len(keys), alertBurst)
+	b.WriteString(al.digestHead(total, len(keys)))
 	lines := make([]string, 0, len(q))
 	for _, e := range q {
 		lines = append(lines, e.line)
@@ -442,12 +488,13 @@ func (al *alerter) flush() {
 	al.deliver(fmt.Sprintf("Digest: %d event(s)", total), b.String())
 }
 
-// deliver sends one mail to every recipient, in the background.
-func (al *alerter) deliver(subject, body string) {
-	subject = "[sitebin abuse] " + subject
-	if al.send == nil || len(al.to) == 0 {
-		al.log.Warn("abuse alert not mailed: set SITEBIN_ABUSE_ALERTS_TO and the SITEBIN_FORMS_SMTP_* mailer", "subject", subject)
-		return
+// deliver sends one mail to every recipient, in the background. It answers
+// false, and sends nothing, without a mailer or a recipient.
+func (al *alerter) deliver(subject, body string) bool {
+	subject = al.prefix + subject
+	if !al.mails() {
+		al.log.Warn(al.name+" not mailed: set SITEBIN_ABUSE_ALERTS_TO and the SITEBIN_FORMS_SMTP_* mailer", "subject", subject)
+		return false
 	}
 	at := al.now()
 	al.wg.Add(1)
@@ -461,10 +508,11 @@ func (al *alerter) deliver(subject, body string) {
 				cancel()
 			}
 			if err != nil {
-				al.log.Error("abuse alert: send failed", "to", to, "subject", subject, "err", err)
+				al.log.Error(al.name+": send failed", "to", to, "subject", subject, "err", err)
 			}
 		}
 	}()
+	return true
 }
 
 // ---- the CSP tripwire ----

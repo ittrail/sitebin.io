@@ -312,6 +312,20 @@ func (p *provider) wireClusterServing(h ext.Host) {
 	slog.Error("cluster: the host offers no statistics side (ext.HitsHost); the hits and salt routes answer followers NOT_READY, and they retry")
 }
 
+// wireClusterMail hands the node the host's operator mailer
+// (ext.OperatorMailHost), on either role, before anything else can mail:
+// the node then mails what it set aside and did not mail yet. A host
+// without one leaves the node silent, and nothing is marked mailed.
+// Nothing on a single instance.
+func (p *provider) wireClusterMail(h ext.Host) {
+	if p.cluster == nil {
+		return
+	}
+	if mh, ok := h.(ext.OperatorMailHost); ok {
+		p.cluster.SetMailer(mh.MailOperator)
+	}
+}
+
 // pauseMax bounds a switchover's pause of the projects. It applies inside
 // the hook only: the switchover hands Pause the node's run context, which
 // has no deadline, and reads that context's end as the node stopping (then

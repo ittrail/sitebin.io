@@ -37,8 +37,9 @@ import (
 //     syncs them from the writer first, asking every second; a signal
 //     meanwhile returns nil, nil once the node is done.
 //  6. The writer drains the CLI's change notes and a follower runs its
-//     replicator, in the background, and the node is returned. A role
-//     change, a removal or a leave is reported on Ended from then on.
+//     replicator, in the background, every node its operator mail loop
+//     (mail.go), and the node is returned. A role change, a removal or a
+//     leave is reported on Ended from then on.
 func Boot(ctx context.Context, dataDir string, getenv func(string) string, o Options) (*Node, error) {
 	if has, err := fileExists(abs(dataDir, LeftFile)); err != nil {
 		return nil, err
@@ -171,6 +172,9 @@ func Boot(ctx context.Context, dataDir string, getenv func(string) string, o Opt
 		}
 	}
 	n.startReplication()
+	// The operator's mail, on every role; it mails nothing until the
+	// provider's Init hands it the mailer (SetMailer).
+	n.spawn(n.mailLoop)
 	if !n.follower {
 		// The CLI's switch requests (switchwatch.go), on the writer only.
 		n.spawn(n.runSwitchWatch)

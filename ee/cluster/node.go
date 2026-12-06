@@ -125,6 +125,9 @@ type Options struct {
 	// resume ends the wait: a test gives it an error takeMarker can answer
 	// but no test folder makes (a folder that cannot be synced).
 	testTakePending func(dataDir string) (took bool, err error)
+	// testMailEvery, for this package's tests only (mail.go), when more
+	// than 0, replaces mailEvery as the period of the mail loop.
+	testMailEvery time.Duration
 }
 
 // maxHeaderBytes is the cluster listener's header limit: a forward carries
@@ -273,6 +276,10 @@ type Node struct {
 	// the requests the writer gate admitted, and the hooks that pause and
 	// freeze the process.
 	sw switchState
+
+	// mail is the operator's mail (mail.go): the mailer, this process's
+	// start, and the episodes mailed.
+	mail mailState
 }
 
 // selfReport is the changing part of this node's report, and what it heard
@@ -484,6 +491,7 @@ func Open(dataDir string, cfg Config, o Options) (*Node, error) {
 		done: make(chan struct{}), polled: make(chan struct{}), follower: follower, ended: make(chan error, 1),
 		peerToken: hex.EncodeToString(tok), fp: maps.Clone(o.fingerprint), run: ids.New()}
 	n.uid, n.gid = processIDs()
+	n.mail.start = o.Now()
 	n.setCur(st)
 	store.onStored = n.setCur
 	n.cli = n.newClient(clientOptions{})

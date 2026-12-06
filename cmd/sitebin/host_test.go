@@ -4,8 +4,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/textproto"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -103,5 +108,120 @@ func TestExtHostHitsHost(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(saltsDir, d)); !os.IsNotExist(err) {
 			t.Errorf("a salt for %s was made (%v): Salt is not the API's WriterSalt", d, err)
 		}
+	}
+}
+
+// smtpCatcher is just enough of an SMTP server to take mails: it keeps the
+// message of each.
+type smtpCatcher struct {
+	mu   sync.Mutex
+	msgs []string
+}
+
+// start serves on a loopback port until the test ends, and answers it.
+func (c *smtpCatcher) start(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go c.serve(conn)
+		}
+	}()
+	return ln.Addr().(*net.TCPAddr).Port
+}
+
+func (c *smtpCatcher) serve(conn net.Conn) {
+	defer conn.Close()
+	tp := textproto.NewConn(conn)
+	tp.PrintfLine("220 test ESMTP")
+	for {
+		line, err := tp.ReadLine()
+		if err != nil {
+			return
+		}
+		switch up := strings.ToUpper(line); {
+		case strings.HasPrefix(up, "DATA"):
+			tp.PrintfLine("354 go on")
+			b, err := tp.ReadDotBytes()
+			if err != nil {
+				return
+			}
+			c.mu.Lock()
+			c.msgs = append(c.msgs, string(b))
+			c.mu.Unlock()
+			tp.PrintfLine("250 taken")
+		case strings.HasPrefix(up, "QUIT"):
+			tp.PrintfLine("221 bye")
+			return
+		default:
+			tp.PrintfLine("250 ok")
+		}
+	}
+}
+
+func (c *smtpCatcher) taken() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.msgs...)
+}
+
+// The host serve() hands the provider's Init mails the operator about the
+// cluster (ext.OperatorMailHost) through the API's cluster alerter: a mail
+// reaches the instance's alert recipient with the cluster's prefix, and
+// without a mailer nothing is sent and the host says so.
+func TestExtHostMailsOperator(t *testing.T) {
+	var _ ext.OperatorMailHost = extHost{}
+	withProvider(t, nil)
+	host := func(env map[string]string) ext.OperatorMailHost {
+		t.Helper()
+		cfg := dataConfig(t, t.TempDir(), env)
+		st, secret, err := prepareData(cfg, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		api, err := httpapi.New(cfg, st, secret, web.Assets)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var h ext.Host = newExtHost(cfg, secret, st, api)
+		mh, ok := h.(ext.OperatorMailHost)
+		if !ok {
+			t.Fatal("the host serve() builds is not an ext.OperatorMailHost")
+		}
+		return mh
+	}
+
+	if host(map[string]string{"SITEBIN_ABUSE_ALERTS_TO": "office@operator.example"}).MailOperator("node-f:behind", "s", "b") {
+		t.Error("MailOperator = true without a mailer")
+	}
+
+	var smtp smtpCatcher
+	port := smtp.start(t)
+	h := host(map[string]string{
+		"SITEBIN_FORMS_SMTP_HOST": "127.0.0.1", "SITEBIN_FORMS_SMTP_PORT": strconv.Itoa(port),
+		"SITEBIN_FORMS_SMTP_FROM": "noreply@sitebin.example", "SITEBIN_ABUSE_ALERTS_TO": "office@operator.example",
+	})
+	if !h.MailOperator("node-f:behind", "node-f is more than 5 minutes behind the writer", "Applied: 3.120\n") {
+		t.Fatal("MailOperator = false with a mailer and a recipient")
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for len(smtp.taken()) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("no mail reached the server within 30 s")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	msgs := smtp.taken()
+	if len(msgs) != 1 || !strings.Contains(msgs[0], "Subject: [sitebin cluster] node-f is more than 5 minutes behind the writer") ||
+		!strings.Contains(msgs[0], "office@operator.example") {
+		t.Errorf("the server took %d mail(s):\n%s", len(msgs), strings.Join(msgs, "\n----\n"))
 	}
 }

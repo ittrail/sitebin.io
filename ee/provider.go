@@ -277,6 +277,7 @@ func (p *provider) Init(h ext.Host) error {
 			slog.Warn("Stripe/Paddle credentials are configured but inert; SITEBIN_BILLING selects paygate")
 		}
 	}
+	p.wireClusterMail(h)
 	if p.clusterWriter() {
 		if err := p.wireClusterWriter(h); err != nil {
 			return err

@@ -934,6 +934,7 @@ func (n *Node) swUnknown(r *switchRun) {
 	}
 	msg := unknownMessage(r.target.Name)
 	n.o.Logger.Error(msg)
+	n.mailUnknown(r)
 	n.swOutcome("unknown", msg)
 	n.swResult(r, SwitchResult{ID: r.id, Step: swUnknown.String(), Message: msg})
 }

@@ -119,6 +119,17 @@ var (
 	asideWarned   = map[string]bool{}
 )
 
+// asideMu is held by the prune for its whole pass, and by the mail of the
+// set-asides while it lists them and while it marks one mailed: a record is
+// never rewritten while the prune reads it, a folder the prune removes is
+// never made again by the mark, and a listing never holds a record open
+// while the prune removes its folder.
+var asideMu sync.Mutex
+
+// msgAsideUnreadable is what a listing, and the mark, warn of a set-aside
+// whose record cannot be read.
+const msgAsideUnreadable = "a set-aside's record cannot be read; the folder is removed 30 days after the time its name gives"
+
 func warnAsideOnce(log *slog.Logger, dataDir, name, msg string) {
 	if log == nil {
 		return // a quiet listing (the status) says nothing, and uses up no warning
@@ -160,7 +171,7 @@ func listSetAside(dataDir string, log *slog.Logger) ([]SetAside, []string, error
 		}
 		sa, err := readAside(dataDir, name)
 		if err != nil {
-			warnAsideOnce(log, dataDir, name, "a set-aside's record cannot be read; the folder is removed 30 days after the time its name gives")
+			warnAsideOnce(log, dataDir, name, msgAsideUnreadable)
 			continue
 		}
 		list = append(list, sa)
@@ -198,8 +209,11 @@ func asideSummaries(list []SetAside, names []string) []SetAsideSummary {
 // (a set-aside a crash cut before its record) by the time in the folder's
 // name. A folder whose name is no set-aside's is never removed, with a
 // warning once. It goes on past a folder that cannot be removed, and
-// answers the first error.
+// answers the first error. It holds asideMu: a record the mark rewrites is
+// read whole, before the rewrite or after it.
 func pruneDiverged(dataDir string, now time.Time, log *slog.Logger) error {
+	asideMu.Lock()
+	defer asideMu.Unlock()
 	ents, err := os.ReadDir(abs(dataDir, DivergedDir))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
@@ -542,11 +556,7 @@ func writeAside(r *os.Root, dataDir, name string, sa SetAside, log *slog.Logger)
 	if err := c.finish(); err != nil {
 		return err
 	}
-	b, err := json.Marshal(sa) // compact: a whole tree's record lists every unit
-	if err != nil {
-		return err
-	}
-	if err := writeDurable(abs(dataDir, rel+"/"+asideFile), append(b, '\n')); err != nil {
+	if err := putAsideRecord(dataDir, rel, sa); err != nil {
 		return err
 	}
 	for _, d := range []string{rel, DivergedDir, "cluster"} {
@@ -555,6 +565,40 @@ func writeAside(r *os.Root, dataDir, name string, sa SetAside, log *slog.Logger)
 		}
 	}
 	return nil
+}
+
+// putAsideRecord writes sa as the record of the set-aside folder rel:
+// compact, since a whole tree's record lists every unit, into a temporary
+// file that is synced and renamed over the record, so a write that fails
+// keeps the record that was there.
+func putAsideRecord(dataDir, rel string, sa SetAside) error {
+	b, err := json.Marshal(sa)
+	if err != nil {
+		return err
+	}
+	return writeDurable(abs(dataDir, rel+"/"+asideFile), append(b, '\n'))
+}
+
+// markAsideMailed sets MailedAt to at in the record of the set-aside name,
+// read again under asideMu: a set-aside the prune removed meanwhile, or
+// one already marked, is left as it is, and one whose record cannot be read
+// is neither marked nor rewritten (a warning once, as a listing gives).
+func markAsideMailed(dataDir, name string, at time.Time, log *slog.Logger) error {
+	asideMu.Lock()
+	defer asideMu.Unlock()
+	sa, err := readAside(dataDir, name)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return nil
+	case err != nil:
+		warnAsideOnce(log, dataDir, name, msgAsideUnreadable)
+		return nil
+	case sa.MailedAt != nil:
+		return nil
+	}
+	at = at.UTC()
+	sa.MailedAt = &at
+	return putAsideRecord(dataDir, DivergedDir+"/"+name, sa)
 }
 
 // asideCopy copies units below dst, a slash path below the data folder r.

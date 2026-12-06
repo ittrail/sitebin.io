@@ -872,3 +872,140 @@ func TestHeldWritesAreInTheTrail(t *testing.T) {
 		t.Errorf("held upload entry %+v", last)
 	}
 }
+
+// ---- the cluster's alerter ----
+
+// clusterMailEnv is an instance with the forms mailer and a recipient, each
+// alerter with a recording sender of its own: the cluster's, then the abuse
+// alerts'.
+func clusterMailEnv(t *testing.T) (*env, *recSender, *recSender) {
+	t.Helper()
+	e := newEnv(t, map[string]string{
+		"SITEBIN_FORMS_SMTP_HOST": "smtp.test", "SITEBIN_FORMS_SMTP_FROM": "noreply@sitebin.example",
+		"SITEBIN_ABUSE_ALERTS_TO": "office@operator.example",
+	})
+	cl, ab := &recSender{}, &recSender{}
+	e.api.clusterAlerts.send, e.api.alerts.send = cl, ab
+	return e, cl, ab
+}
+
+// The cluster's mail has a prefix of its own, and the abuse alerts keep
+// theirs, byte for byte.
+func TestClusterAlerterPrefix(t *testing.T) {
+	e, cl, ab := clusterMailEnv(t)
+	if !e.api.MailOperator("node-f:behind", "node-f is more than 5 minutes behind the writer", "Applied: 3.120\n") {
+		t.Fatal("MailOperator = false with a mailer and a recipient")
+	}
+	e.api.alerts.notify(alertEvent{key: "site-a", subject: "Flagged: site-a", body: "b"})
+	e.api.clusterAlerts.wg.Wait()
+	e.api.alerts.wg.Wait()
+	if cl.count() != 1 || ab.count() != 1 {
+		t.Fatalf("%d cluster and %d abuse mails, want one each", cl.count(), ab.count())
+	}
+	m := cl.last(t)
+	if raw := string(m.Data); !strings.Contains(raw, "Subject: [sitebin cluster] node-f is more than 5 minutes behind the writer\r\n") ||
+		strings.Contains(strings.ToLower(raw), "text/html") || m.To != "office@operator.example" {
+		t.Errorf("the cluster mail to %s:\n%s", m.To, raw)
+	}
+	if raw := string(ab.last(t).Data); !strings.Contains(raw, "Subject: [sitebin abuse] Flagged: site-a\r\n") {
+		t.Errorf("the abuse mail:\n%s", raw)
+	}
+}
+
+// The cluster's mail is plain text in which every URL is defanged; what
+// is no URL, a position or a version, stays as it is.
+func TestClusterMailDefangsURLs(t *testing.T) {
+	e, cl, _ := clusterMailEnv(t)
+	e.api.MailOperator("node-f:behind", "see https://evil.example/x", "see https://evil.example/login and HTTP://Other.example/\nApplied: 3.120, version 1.2.3\n")
+	e.api.clusterAlerts.wg.Wait()
+	m := cl.last(t)
+	txt := mailText(t, m)
+	for _, bad := range []string{"https://", "evil.example", "Other.example"} {
+		if strings.Contains(txt, bad) || strings.Contains(string(m.Data), bad) {
+			t.Errorf("the mail holds %q:\n%s", bad, m.Data)
+		}
+	}
+	for _, want := range []string{"hxxps://evil[.]example/login", "hxxp://Other[.]example/", "3.120", "1.2.3"} {
+		if !strings.Contains(txt, want) {
+			t.Errorf("the mail lacks %q:\n%s", want, txt)
+		}
+	}
+}
+
+// Each alerter has its own hour: a full hour of abuse alerts holds no
+// cluster mail back, nor the other way round, and the cluster's per-key
+// hour sends a second mail of a key to its own digest, which says what it
+// is.
+func TestClusterMailHasItsOwnBudget(t *testing.T) {
+	e, cl, ab := clusterMailEnv(t)
+	var clusterDigest, abuseDigest func()
+	e.api.clusterAlerts.after = func(_ time.Duration, f func()) { clusterDigest = f }
+	e.api.alerts.after = func(_ time.Duration, f func()) { abuseDigest = f }
+	for i := 0; i < alertBurst; i++ {
+		e.api.alerts.notify(alertEvent{key: fmt.Sprintf("site-%d", i), subject: "abuse", body: "b"})
+	}
+	for i := 0; i < alertBurst; i++ {
+		if !e.api.MailOperator(fmt.Sprintf("node-%d:behind", i), fmt.Sprintf("node-%d is behind", i), "b") {
+			t.Fatalf("cluster mail %d was not sent", i)
+		}
+	}
+	if !e.api.MailOperator("node-0:behind", "node-0 is behind again", "b") {
+		t.Fatal("a mail held for the digest counts as not sent")
+	}
+	e.api.alerts.notify(alertEvent{key: "site-x", subject: "abuse past the hour", body: "b"})
+	e.api.clusterAlerts.wg.Wait()
+	e.api.alerts.wg.Wait()
+	if cl.count() != alertBurst {
+		t.Errorf("%d cluster mails at once, want %d: the abuse alerts used up its hour", cl.count(), alertBurst)
+	}
+	if ab.count() != alertBurst {
+		t.Errorf("%d abuse mails at once, want %d", ab.count(), alertBurst)
+	}
+	if clusterDigest == nil || abuseDigest == nil {
+		t.Fatal("a digest was not armed")
+	}
+	clusterDigest()
+	e.api.clusterAlerts.wg.Wait()
+	m := cl.last(t)
+	txt := mailText(t, m)
+	if !strings.Contains(string(m.Data), "Subject: [sitebin cluster] Digest: 1 event(s)") || !strings.Contains(txt, "node-0 is behind again") ||
+		strings.Contains(txt, "abuse") {
+		t.Errorf("the cluster digest:\n%s", m.Data)
+	}
+	if ab.count() != alertBurst {
+		t.Error("the cluster's digest went to the abuse alerter")
+	}
+}
+
+// The community build has no cluster: nothing in the core mails about one,
+// so an instance's abuse alert leaves the cluster's alerter silent. Asked
+// without a mailer or a recipient, MailOperator sends nothing and says so.
+func TestMailOperatorCommunityPath(t *testing.T) {
+	e, cl, ab := clusterMailEnv(t)
+	e.createSite(t, nil, map[string]string{"index.html": kitHTML})
+	e.api.alerts.wg.Wait()
+	e.api.clusterAlerts.wg.Wait()
+	if ab.count() == 0 || cl.count() != 0 {
+		t.Errorf("%d abuse and %d cluster mails, want the abuse alert only", ab.count(), cl.count())
+	}
+
+	for name, vars := range map[string]map[string]string{
+		"no mailer":    {"SITEBIN_ABUSE_ALERTS_TO": "office@operator.example"},
+		"no recipient": {"SITEBIN_FORMS_SMTP_HOST": "smtp.test", "SITEBIN_FORMS_SMTP_FROM": "noreply@sitebin.example"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t, vars)
+			rs := &recSender{}
+			if e.api.clusterAlerts.send != nil {
+				e.api.clusterAlerts.send = rs
+			}
+			if e.api.MailOperator("node-f:behind", "s", "b") {
+				t.Error("MailOperator = true")
+			}
+			e.api.clusterAlerts.wg.Wait()
+			if rs.count() != 0 {
+				t.Error("a mail was sent")
+			}
+		})
+	}
+}

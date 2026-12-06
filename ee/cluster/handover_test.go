@@ -1299,6 +1299,13 @@ func TestSwitchNeverAbortsOnAPollAtE(t *testing.T) {
 // then passes unknownWait, and the outcome is unknown.
 func unknownSetup(t *testing.T, commit bool) (*switchSetup, <-chan switchOut, func()) {
 	t.Helper()
+	return unknownSetupWith(t, commit, nil)
+}
+
+// unknownSetupWith is unknownSetup with prep run on the booted cluster
+// before the switch starts.
+func unknownSetupWith(t *testing.T, commit bool, prep func(*switchSetup)) (*switchSetup, <-chan switchOut, func()) {
+	t.Helper()
 	entered, forever := make(chan struct{}), make(chan struct{})
 	var once sync.Once
 	s := bootSwitch(t, switchOpts{follower: func(o *Options) {
@@ -1314,6 +1321,9 @@ func unknownSetup(t *testing.T, commit bool) (*switchSetup, <-chan switchOut, fu
 		}
 	}})
 	t.Cleanup(func() { close(forever) })
+	if prep != nil {
+		prep(s)
+	}
 	ch := s.start(t, SwitchOptions{Force: true})
 	select {
 	case <-entered:

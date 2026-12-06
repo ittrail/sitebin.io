@@ -392,6 +392,16 @@ type SnapshotsHost interface {
 	SnapshotsAgent() string
 }
 
+// OperatorMailHost is optional on Host: it mails the operator about the
+// cluster, as plain text with every URL defanged, to SITEBIN_ABUSE_ALERTS_TO
+// through the forms mailer, with a budget of its own: one mail per key an
+// hour and ten an hour in all, the rest in an hourly digest. It answers
+// whether the mail went out or waits in the digest: false when the instance
+// has no mailer or no recipient, or the digest is full.
+type OperatorMailHost interface {
+	MailOperator(key, subject, body string) bool
+}
+
 // SiteService lets the extension read and manage sites without importing the
 // core store. Implemented by the httpapi layer (which also invalidates its
 // auth caches on mutation).

@@ -68,6 +68,7 @@ type API struct {
 	csp            *cspAggregator
 	forms          *formsState     // nil when the instance has no forms
 	alerts         *alerter        // abuse mail to the operator
+	clusterAlerts  *alerter        // the cluster's mail to the operator (MailOperator), on a budget of its own
 	tripLimiter    *auth.Limiter   // CSP tripwire verifications per site
 	tripSlots      chan struct{}   // CSP tripwire verifications running at once
 	reportKey      []byte          // signs the report page's form tickets
@@ -142,7 +143,8 @@ func New(cfg config.Config, st *store.Store, secret []byte, webFS fs.FS) (*API, 
 	if s := cfg.FormsSMTP; s != nil {
 		send = &forms.SMTPSender{Host: s.Host, Port: s.Port, User: s.User, Pass: s.Pass, ImplicitTLS: s.TLS, Timeout: alertTimeout}
 	}
-	a.alerts = newAlerter(cfg, send, a.log)
+	a.alerts = newAlerter(cfg, send, a.log, abuseKind)
+	a.clusterAlerts = newAlerter(cfg, send, a.log, clusterKind)
 	// Every decision of the store's abuse guard comes here: lock side
 	// effects and the operator's mail.
 	st.SetScanHook(a.onScan)
@@ -162,6 +164,18 @@ func New(cfg config.Config, st *store.Store, secret []byte, webFS fs.FS) (*API, 
 	a.analytics = newAnalyticsRecorder(cfg, st, a.analyticsSalts, a.analyticsGeo, a.log)
 	a.engine = analytics.NewEngine(64 << 20)
 	return a, nil
+}
+
+// MailOperator mails the operator about the cluster (ext.OperatorMailHost)
+// through the cluster's alerter: the prefix "[sitebin cluster] ", plain
+// text with every URL in the subject and the body defanged, to
+// SITEBIN_ABUSE_ALERTS_TO through the forms mailer, at most one mail per key
+// an hour and alertBurst an hour in all, the rest in an hourly digest. That
+// budget is the cluster's own: the abuse alerts never wait for it, nor it
+// for them. It answers whether the mail went out or waits in the digest.
+func (a *API) MailOperator(key, subject, body string) bool {
+	subject = defangURLs(subject)
+	return a.clusterAlerts.notify(alertEvent{key: key, subject: subject, body: defangURLs(body), line: subject})
 }
 
 // AnalyticsRecorder is the writer of every site's analytics records. The

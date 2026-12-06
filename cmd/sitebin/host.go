@@ -68,6 +68,14 @@ var _ ext.SnapshotsHost = extHost{}
 
 func (h extHost) SnapshotsAgent() string { return h.cfg.SnapshotsAgent }
 
+// MailOperator implements ext.OperatorMailHost: the cluster's mail to the
+// operator goes through the API's cluster alerter (API.MailOperator).
+var _ ext.OperatorMailHost = extHost{}
+
+func (h extHost) MailOperator(key, subject, body string) bool {
+	return h.api.MailOperator(key, subject, body)
+}
+
 func (h extHost) BaseURL() string        { return h.cfg.SiteURL(h.cfg.BaseDomain) }
 func (h extHost) MCPOAuthIssuer() string { return h.cfg.MCPOAuthIssuer }
 
