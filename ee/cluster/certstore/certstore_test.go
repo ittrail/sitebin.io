@@ -1533,33 +1533,43 @@ func TestPeerDeleteOfAFolderOnlyWhenEmpty(t *testing.T) {
 
 // --- the cluster's local CA ------------------------------------------------------------------
 
-// A follower never replaces a key of the cluster's local CA: its store, over
-// the cluster link, of a key below pki/authorities/ that the writer holds
+// A follower never replaces the root of the cluster's local CA: its store,
+// over the cluster link, of a CA's root.crt or root.key that the writer holds
 // (a file, or anything else there) is 409 EXISTS, and nothing is written,
-// made or marked; the answer names no key. The first store of a missing one
-// goes through, and so does a store of any other key. Through a follower's
-// relay the refusal reaches the module as it came. The writer's own Caddy
-// (LocalPrefix) keeps FileStorage's parity: its store replaces the key. Two
-// followers storing one missing key at once: the first wins, the second is
-// refused, the check and the write being one turn.
-func TestPeerCannotOverwriteAPKIAuthorityKey(t *testing.T) {
+// made or marked; the answer names no key. The first store of a missing root
+// file goes through. A CA's intermediate is replaced over the cluster link
+// like any other key: every node renews its own, and it chains to the stored
+// root. Through a follower's relay the refusal reaches the module as it came.
+// The writer's own Caddy (LocalPrefix) keeps FileStorage's parity: its store
+// replaces a root file. Two followers storing one missing root file at once:
+// the first wins, the second is refused, the check and the write being one
+// turn.
+func TestPeerCannotOverwriteThePKIRoot(t *testing.T) {
 	const (
-		rootKey = "pki/authorities/local/root.key"
-		inter   = "pki/authorities/local/intermediate.crt"
-		missing = "pki/authorities/local/intermediate.key"
-		cert    = "certificates/local/example.test/example.test.crt"
+		rootCrt  = "pki/authorities/local/root.crt"
+		rootKey  = "pki/authorities/local/root.key"
+		interCrt = "pki/authorities/local/intermediate.crt"
+		interKey = "pki/authorities/local/intermediate.key"
+		held     = "pki/authorities/held/root.key" // a folder, not a file
+		missing  = "pki/authorities/other/root.crt"
+		cert     = "certificates/local/example.test/example.test.crt"
 	)
 	r := newRig(t)
 	p := r.peer(t)
+	r.mustStore(t, rootCrt, "the writer's root")
 	r.mustStore(t, rootKey, "the writer's root key")
-	r.mustStore(t, inter, "the writer's intermediate")
+	r.mustStore(t, interCrt, "the writer's intermediate")
+	r.mustStore(t, interKey, "the writer's intermediate key")
+	if err := os.MkdirAll(r.path(held), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	r.marks.take()
 
 	before := storetest.Take(t, r.dir, storetest.Options{})
-	for _, k := range []string{rootKey, inter, "pki/authorities/local"} {
+	for _, k := range []string{rootCrt, rootKey, held} {
 		a := p.store(t, k, "a follower's own")
 		if a.status != http.StatusConflict || a.code() != "EXISTS" {
-			t.Errorf("a peer's store of %s, which the writer holds = %d %s, want 409 EXISTS", k, a.status, a.body)
+			t.Errorf("a peer's store of %s which the writer holds = %d %s, want 409 EXISTS", k, a.status, a.body)
 		}
 		for _, part := range []string{"pki/", "authorities", "root", "intermediate"} {
 			if strings.Contains(string(a.body), part) {
@@ -1574,7 +1584,20 @@ func TestPeerCannotOverwriteAPKIAuthorityKey(t *testing.T) {
 		t.Errorf("a refused peer store marked %q", m)
 	}
 
-	// The first store of a missing key goes through; then it is held.
+	// A follower renews its own intermediate: it replaces the writer's.
+	for _, k := range []string{interCrt, interKey} {
+		if a := p.store(t, k, "renewed by a follower"); a.status != http.StatusNoContent {
+			t.Errorf("a peer's store of %s which the writer holds = %d %s, want 204", k, a.status, a.body)
+		}
+		if b, err := os.ReadFile(r.path(k)); err != nil || string(b) != "renewed by a follower" {
+			t.Errorf("after a peer's store of %s the writer holds %q, %v", k, b, err)
+		}
+	}
+	if m := r.marks.take(); !slices.Equal(m, []string{units.CaddyName(interCrt), units.CaddyName(interKey)}) {
+		t.Errorf("a peer's intermediate stores marked %q", m)
+	}
+
+	// The first store of a missing root file goes through; then it is held.
 	if a := p.store(t, missing, "a follower's first"); a.status != http.StatusNoContent {
 		t.Errorf("a peer's first store of %s = %d %s, want 204", missing, a.status, a.body)
 	}
@@ -1595,22 +1618,27 @@ func TestPeerCannotOverwriteAPKIAuthorityKey(t *testing.T) {
 		t.Errorf("a peer's second store of a certificate left %q", b)
 	}
 
-	// Through a follower's relay.
+	// Through a follower's relay: the refusal, and an intermediate's store.
 	fc := &fakeCaller{h: r.w.Handler(ClusterPrefix)}
 	relay := httptest.NewServer(NewRelay(fc, quiet()))
 	t.Cleanup(relay.Close)
 	if a := doAt(t, r.cli, relay.URL+LocalPrefix+"/store?"+key(rootKey).Encode(), "PUT", []byte("relayed")); a.status != http.StatusConflict || a.code() != "EXISTS" {
 		t.Errorf("a store of %s through a follower's relay = %d %s, want 409 EXISTS", rootKey, a.status, a.body)
 	}
+	if a := doAt(t, r.cli, relay.URL+LocalPrefix+"/store?"+key(interCrt).Encode(), "PUT", []byte("relayed")); a.status != http.StatusNoContent {
+		t.Errorf("a store of %s through a follower's relay = %d %s, want 204", interCrt, a.status, a.body)
+	}
 
 	// The writer's own Caddy keeps FileStorage's parity.
 	r.marks.take()
-	r.mustStore(t, rootKey, "renewed by the writer")
-	if b, _ := os.ReadFile(r.path(rootKey)); string(b) != "renewed by the writer" {
-		t.Errorf("the writer's own store left %q", b)
+	for _, k := range []string{rootCrt, rootKey} {
+		r.mustStore(t, k, "renewed by the writer")
+		if b, _ := os.ReadFile(r.path(k)); string(b) != "renewed by the writer" {
+			t.Errorf("the writer's own store of %s left %q", k, b)
+		}
 	}
-	if m := r.marks.take(); !slices.Equal(m, []string{units.CaddyName(rootKey)}) {
-		t.Errorf("the writer's own store marked %q", m)
+	if m := r.marks.take(); !slices.Equal(m, []string{units.CaddyName(rootCrt), units.CaddyName(rootKey)}) {
+		t.Errorf("the writer's own stores marked %q", m)
 	}
 
 	t.Run("two followers at once", func(t *testing.T) {

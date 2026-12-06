@@ -34,9 +34,23 @@ const (
 // intermediate, certificate and key, below pki/authorities/<id>/.
 const caPrefix = "pki/authorities/"
 
-// caKey reports whether key lies below pki/authorities/: a key of a local
-// CA, which a follower never replaces.
-func caKey(key string) bool { return strings.HasPrefix(key, caPrefix) }
+// caRoot reports whether key is a local CA's root, pki/authorities/<id>/
+// root.crt or root.key: the files a follower never replaces. The root is
+// what every certificate of the CA chains to, so one node's replacement
+// would cut every other node's chain. The intermediate is not one of them:
+// Caddy renews it on every node, and a node whose renewal could not be
+// stored would keep signing with its old one until that expired. Any node
+// may replace it, since a node that runs holds the stored root (a node whose
+// store of a root is refused fails to start its CA) and so signs its
+// intermediate with that root.
+func caRoot(key string) bool {
+	rest, ok := strings.CutPrefix(key, caPrefix)
+	if !ok {
+		return false
+	}
+	id, file, ok := strings.Cut(rest, "/")
+	return ok && id != "" && (file == "root.crt" || file == "root.key")
+}
 
 // WriterOptions configure a Writer.
 type WriterOptions struct {

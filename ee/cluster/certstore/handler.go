@@ -23,7 +23,7 @@ const (
 	codeMethod         = "METHOD_NOT_ALLOWED" // 405
 	codeLocked         = "LOCKED"             // 409, Retry-After: 1
 	codeLockLost       = "LOCK_LOST"          // 409
-	codeExists         = "EXISTS"             // 409: a follower's store of a local CA's key the writer holds
+	codeExists         = "EXISTS"             // 409: a follower's store of a local CA's root file the writer holds
 	codeNotWriter      = "NOT_WRITER"         // 409: the cluster's code; the Fence refused a store or a delete
 	codeTooLarge       = "TOO_LARGE"          // 413
 	codeInternal       = "INTERNAL"           // 500: the disk failed
@@ -88,10 +88,10 @@ func (w *Writer) Handler(prefix string) http.Handler {
 			case "stat":
 				w.serveStat(rw, key)
 			case "store":
-				// Over the cluster link a local CA's key is stored only
+				// Over the cluster link a local CA's root is stored only
 				// while nothing is there; the writer's own Caddy keeps
 				// FileStorage's parity.
-				w.serveStore(rw, r, key, prefix == ClusterPrefix && caKey(key))
+				w.serveStore(rw, r, key, prefix == ClusterPrefix && caRoot(key))
 			case "delete":
 				// Over the cluster link a folder goes only when it is
 				// empty here; the writer's own Caddy keeps
@@ -142,7 +142,7 @@ func validName(name string) bool {
 
 // failed answers a store or a delete that did not happen: 409 NOT_WRITER
 // when the Fence refused it, 409 EXISTS when a follower's store would have
-// replaced a local CA's key; otherwise a disk failure, logged by its
+// replaced a local CA's root; otherwise a disk failure, logged by its
 // operation and cause alone, answered without either.
 func (w *Writer) failed(rw http.ResponseWriter, op string, err error) {
 	if errors.Is(err, errFenced) {

@@ -30,7 +30,7 @@
 //	                                 is terminal false, with no size)
 //	PUT  store?key=K                 204, or 413 TOO_LARGE (a value is at most 4 MiB);
 //	                                 under ClusterPrefix, 409 EXISTS for a local CA's
-//	                                 key the writer holds
+//	                                 root file the writer holds
 //	POST delete?key=K                204; a missing key is 204 too
 //	POST lock?name=N                 200 {"token":"..."}, or 409 LOCKED, Retry-After: 1
 //	POST refresh?name=N&token=T      204, or 409 LOCK_LOST
@@ -47,8 +47,8 @@
 // is in the cluster's wire error shape too: 404 NOT_FOUND (no such key, or
 // no such operation), 405 METHOD_NOT_ALLOWED, 409 NOT_WRITER (the Writer's
 // Fence: this node is no longer the writer; nothing was written), 409
-// EXISTS (a follower's store of a local CA's key the writer holds; nothing
-// was written), 500 INTERNAL (the disk failed; nothing was deleted on
+// EXISTS (a follower's store of a local CA's root file the writer holds;
+// nothing was written), 500 INTERNAL (the disk failed; nothing was deleted on
 // account of it), 503 INCOMPLETE_BODY (the value did not arrive whole).
 //
 // The Writer's rules:
@@ -79,17 +79,24 @@
 //     follower; its cleaner, on a follower whose copy of a site folder is
 //     still empty, can no longer remove the writer's certificate. The kept
 //     deletes are logged at Info by count, at most once a minute.
-//   - A follower never replaces a key of the cluster's local CA (Caddy's
-//     pki app, below pki/authorities/): a store that comes over the cluster
-//     link of such a key that holds anything here (a file, a folder, a link)
-//     is 409 EXISTS, and nothing is written, made or marked. A follower
-//     whose copy lacks the CA, or lags it, would otherwise replace the root
-//     or intermediate the cluster's internal certificates chain to. The
-//     first store of a missing key goes through, so a cluster can make its
-//     first CA from any node. It is decided in the same turn as the write,
-//     so of two followers storing one missing key the second is refused.
-//     The writer's own Caddy (LocalPrefix) keeps FileStorage's parity, and
-//     replaces it.
+//   - A follower never replaces the root of the cluster's local CA (Caddy's
+//     pki app, pki/authorities/<id>/root.crt and root.key): a store that
+//     comes over the cluster link of such a key that holds anything here (a
+//     file, a folder, a link) is 409 EXISTS, and nothing is written, made or
+//     marked. A follower whose copy lacks the CA, or lags it, would otherwise
+//     replace the root every node's internal certificates chain to. The
+//     first store of a missing root file goes through, so a cluster can make
+//     its first CA from any node. It is decided in the same turn as the
+//     write, so of two followers storing one missing root file the second
+//     is refused. The writer's own Caddy (LocalPrefix) keeps FileStorage's
+//     parity, and replaces it.
+//   - A CA's intermediate (intermediate.crt and intermediate.key) is stored
+//     like any other key, from any node. Caddy renews it on every node, and
+//     a node whose renewal is refused keeps signing with its old one until
+//     that expires. Any node's intermediate chains to the stored root: a
+//     node whose store of a root is refused does not start its CA, and a
+//     node never makes a root while the writer does not answer whether one
+//     exists.
 //   - Locks are an in-memory lease table: a lease runs LockLease from its
 //     grant or last refresh, and an expired lease is free. A token is 16
 //     random bytes in hex. A writer that restarts frees every lock; Caddy

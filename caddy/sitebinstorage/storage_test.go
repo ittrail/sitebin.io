@@ -48,8 +48,9 @@ const testToken = "tok"
 // makes every answer 503 NOT_READY, as a follower's relay answers while the
 // writer is unreachable; stallRefreshes makes that many refreshes hang
 // until their caller gives up, renewing nothing. peer answers as the writer
-// answers a follower's relay: a store of a key below pki/authorities/ that
-// dir already holds is 409 EXISTS, and nothing is written.
+// answers a follower's relay: a store of a local CA's root file
+// (pki/authorities/<id>/root.crt or root.key) that dir already holds is 409
+// EXISTS, and nothing is written.
 type fakeBackend struct {
 	t   *testing.T
 	dir string
@@ -132,6 +133,18 @@ func fakeLockName(name string) bool {
 	return true
 }
 
+// caRoot is the writer's rule for a key a follower's store never replaces
+// (certstore.caRoot), restated: a local CA's root, pki/authorities/<id>/
+// root.crt or root.key. The intermediate is not one of them.
+func caRoot(key string) bool {
+	rest, ok := strings.CutPrefix(key, "pki/authorities/")
+	if !ok {
+		return false
+	}
+	id, file, ok := strings.Cut(rest, "/")
+	return ok && id != "" && (file == "root.crt" || file == "root.key")
+}
+
 func (f *fakeBackend) serve(w http.ResponseWriter, r *http.Request) {
 	if subtle.ConstantTimeCompare([]byte(r.Header.Get(tokenHeader)), []byte(testToken)) != 1 {
 		f.refused.Add(1)
@@ -190,7 +203,7 @@ func (f *fakeBackend) serve(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			json.NewEncoder(w).Encode(info)
 		case "store":
-			if _, err := os.Lstat(p); err == nil && f.peer.Load() && strings.HasPrefix(key, "pki/authorities/") {
+			if _, err := os.Lstat(p); err == nil && f.peer.Load() && caRoot(key) {
 				fakeError(w, http.StatusConflict, "EXISTS")
 				return
 			}

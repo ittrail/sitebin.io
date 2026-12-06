@@ -36,9 +36,9 @@
 //	                                 (modified RFC 3339 with nanoseconds; a folder
 //	                                 is terminal false, with no size)
 //	PUT  store?key=K                 204, or 413 TOO_LARGE (a value is at most 4 MiB).
-//	                                 Through a follower's relay, a key below
-//	                                 pki/authorities/ the writer holds is 409 EXISTS
-//	                                 (nothing written)
+//	                                 Through a follower's relay, a local CA's root
+//	                                 file the writer holds is 409 EXISTS (nothing
+//	                                 written)
 //	POST delete?key=K                204; a missing key is 204 too. Through a
 //	                                 follower's relay, a folder is removed only
 //	                                 when it is empty on the writer (else 204,
@@ -67,8 +67,11 @@
 //     So Caddy's pki app on a node whose copy lacks the CA fails until the
 //     writer answers. An answer still counts: a CA the writer lacks is not
 //     there, and any node may make the cluster's first. The writer refuses a
-//     follower's store of a CA key it holds (409 EXISTS), and its own
-//     Caddy's store replaces the key, as FileStorage does.
+//     follower's store of a CA's root file it holds (root.crt, root.key: 409
+//     EXISTS, which a store returns as an error), and its own Caddy's store
+//     replaces it, as FileStorage does. A CA's intermediate is stored from
+//     any node: Caddy renews it on every node, and it chains to the stored
+//     root.
 //   - Fresh reads ask the backend first, whatever the node's copy holds:
 //     a key with a challenge_tokens segment (the writer's copy is the only
 //     current one), and a key a lock this storage holds guards,
