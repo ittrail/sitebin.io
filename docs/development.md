@@ -63,10 +63,11 @@ everything" entry point: `e2e.ps1` is the core suite and calls none of the
 others, so a full pass means running them all, each as
 `powershell -File e2e\<script>.ps1`.
 
-Every script takes `-Port`, and every one except `stack/verify.ps1` takes
-`-Image`. Scripts marked "builds it itself" run `docker build` unless you pass
-`-SkipBuild`, which reuses the tag from an earlier run. For the others, build
-the shared tags first:
+Every script takes `-Port`, except `cluster.ps1`, which takes `-HttpPort`,
+`-HttpsPort` and `-MailPort` for its load balancer and mail server, and every
+one except `stack/verify.ps1` takes `-Image`. Scripts marked "builds it
+itself" run `docker build` unless you pass `-SkipBuild`, which reuses the tag
+from an earlier run. For the others, build the shared tags first:
 
 ```bash
 docker build -t sitebin:dev .                                        # community
@@ -98,7 +99,7 @@ like product bugs, because a community binary has no accounts at all.
 | `snapshots.ps1` | snapshots and restore: an agent beside the instance (dir source), a site's versions, ZIP download, site restore with a snapshot first, the instance restore and switching back (uses the Docker socket) | enterprise | `sitebin:dev-ee` | no |
 | `redirects.ps1` | custom-domain redirects and the generated address through Caddy | enterprise | `sitebin:e2e-redirects` | yes |
 | `license.ps1` | licensing; self-contained: mints a throwaway root and bakes it into its own image | enterprise | `sitebin:e2e-license` | yes |
-| `cluster.ps1` | cluster mode: three nodes behind HAProxy with a test ACME CA, through joining, serving, replication, a switchover, a promotion and the old writer's return (uses the Docker socket) | enterprise | `sitebin:cluster-ee` | with `-Build` |
+| `cluster.ps1` | cluster mode: three nodes behind HAProxy (`-HttpPort 48080`, `-HttpsPort 48443`) with Pebble as the ACME CA, through joining, replication, certificates, the rotation, forwarding, a container site, a switchover and kill -9 during each of its steps, the staleness limit, a promotion and the old writer's return, the version rule and an instance restore. It runs in an engine of its own (one privileged Docker-in-Docker container, `sbc-dind`, the only thing it creates on the host's engine) and takes about 40 minutes; `-Until N -Keep` stops after step N and leaves the cluster up, `-From N` goes on. See [`e2e/cluster/README.md`](../e2e/cluster/README.md) | enterprise | `sitebin:cluster-ee`, with `sitebin:cluster-ee-old` (version 1.0.2) for the version rule | with `-Build` (versions 1.1.0 and 1.0.2) |
 | `consent.ps1` | the stack's consent gate: three documents asked once. Needs a running SaaS Stack and `-AdminKey <PLATFORM_ADMIN_KEY>` (see `e2e/stack/README.md`) | enterprise | `sitebin:consent-e2e` | yes |
 | `stack/verify.ps1` | the compose container against a live stack: registration, sign-in, GDPR endpoints, self-service links. It has no `-Image`; it reads `e2e/stack/.env` | enterprise | `sitebin:stack-e2e`, from `docker compose up -d --build` in `e2e/stack/` | not the script; compose does |
 

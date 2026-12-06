@@ -1,0 +1,217 @@
+# Cluster mode end-to-end run
+
+`e2e/cluster.ps1` runs three Sitebin Enterprise nodes in Docker behind HAProxy
+and walks them through every scenario of cluster mode: joining, replication,
+serving and the rotation, forwarding, certificates, a planned switchover,
+crashes during each of its steps and during an apply, the staleness limit, an
+emergency promotion and the old writer's return, the version rule and an
+instance restore. This folder holds its configuration.
+
+```powershell
+powershell -File e2e\cluster.ps1 -Build      # builds both images first
+powershell -File e2e\cluster.ps1             # reuses sitebin:cluster-ee and sitebin:cluster-ee-old
+```
+
+A run takes about 40 minutes; `-Build` adds two image builds (each runs
+`go vet` and the full `go test -tags ee` suite, 5 to 7 minutes). It needs
+Docker Desktop on this host, `git` on the PATH, and internet access for the
+image pulls and the container site's `npm install`.
+
+The cluster runs on a Docker engine of its own: `sbc-dind`, one
+Docker-in-Docker container (privileged, as Docker-in-Docker needs), is the
+only thing the script creates on this host's engine. The Sitebin images are
+copied into it with `docker save` and `docker load`; the pinned ones are
+pulled there. Its own engine gives the nodes' container projects networks
+from address pools no other project on the host uses up, and nothing a
+node does to containers, networks or volumes reaches another project.
+
+## Parameters
+
+| Parameter | Default | What it does |
+|---|---|---|
+| `-Build` | off | builds `-Image` as version 1.1.0 and `-OldImage` as 1.0.2 (`--build-arg EDITION=enterprise --build-arg VERSION=...`); the Dockerfile is the repository's |
+| `-Image` | `sitebin:cluster-ee` | the image of every node |
+| `-OldImage` | `sitebin:cluster-ee-old` | the older version for the version rule (step 15) |
+| `-BaseDomain` | `sitebin.test` | the nodes' `SITEBIN_BASE_DOMAIN`; every name the script builds from it follows |
+| `-HttpPort`, `-HttpsPort` | `48080`, `48443` | HAProxy's published ports, on 127.0.0.1 |
+| `-MailPort` | `48025` | Mailpit's web API, on 127.0.0.1 |
+| `-DindPort` | `23750` | the API of the cluster's own engine, on 127.0.0.1 (plain TCP, local only) |
+| `-PublicNet`, `-ClusterNet` | `10.231.0`, `10.231.1` | the first three octets of the two /24 networks inside the cluster's engine |
+| `-Until N` | `17` | stops after step N |
+| `-Keep` | off | leaves everything running (prints how to reach it) |
+| `-From N` | `1` | continues a kept run at step N; `-From 17` only cleans up |
+| `-Long` | off | keeps the partition of step 13 for 5 min 30 s, so the follower's "cannot reach the writer for 5 minutes" mail is checked too |
+
+## What runs
+
+Inside the cluster's engine, two networks:
+
+- `sbc-public` (`10.231.0.0/24`): HAProxy `.10`, challtestsrv `.11`, Pebble
+  `.12` (alias `pebble`), Mailpit `.13` (alias `mailpit`), the nodes
+  `.21`/`.22`/`.23`, and a curl helper `.50` that makes the requests whose
+  client address matters.
+- `sbc-cluster` (`10.231.1.0/24`): the nodes only. Each node's
+  `SITEBIN_CLUSTER_ADDRESS` is `cluster-<n>:7443`, an alias that exists on
+  this network alone, so disconnecting a node from it cuts the cluster's
+  traffic and nothing else. (Docker's DNS answers a container's own name with
+  its address on another network.)
+
+`sbc-dind` publishes each port below on 127.0.0.1 of this host, and the
+engine's API on `-DindPort`.
+
+| Container | Role | Published on 127.0.0.1 |
+|---|---|---|
+| `sbc-w` | starts as a single instance, becomes the writer | 18080, 18443, health 17444 |
+| `sbc-f` | a serving follower, without IPv6 | 28080, 28443, health 27444 |
+| `sbc-t` | a follower switched off, the switchover's target | 38080, 38443, health 37444 |
+| `sbc-x` | a fourth node, briefly, with a different mail password | none |
+| `sbc-haproxy` | `haproxy.cfg`: TCP mode, PROXY v2, `/serve` checks every second, connections to a node marked down closed, a refused connection retried on another node, only abnormal connections logged | 48080, 48443 |
+| `sbc-pebble`, `sbc-challtestsrv` | the ACME CA (`pebble-config.json`) and its DNS, which answers every name with HAProxy's address | none |
+| `sbc-mailpit` | the forms SMTP server, where the cluster's operator mail lands | 48025 |
+| `sbc-helper` | curl inside the public network | none |
+| `sbc-agent-w`, `sbc-agent-f` | `sitebin agent` beside w and f (step 16) | none |
+
+Every node's data is a `volume-subpath` of one volume, `sbc-host` (`w`, `f`,
+`t`, `x`), with a socket volume for the snapshots agent, so an agent can be
+started beside any node later. Each node runs with `--restart unless-stopped`,
+the Docker socket and one environment file (`.work/cluster/node.env`), which
+sets HTTPS through Pebble (`SITEBIN_ACME_CA`, `SITEBIN_ACME_CA_ROOT`), the
+view wildcard from the local CA (`SITEBIN_TLS_SNIPPET=issuer internal`),
+`SITEBIN_PROXY_FROM` to HAProxy's address, a staleness limit of one minute and
+`SITEBIN_CLUSTER_TEST_HOLD=1`, which is for testing only.
+
+Requests from the host go to the published ports with `curl.exe
+--connect-to`, so Host and SNI are the real names; the trust bundle is
+Pebble's issuing root plus the cluster's local CA root.
+
+## The steps
+
+1. **Init and join.** `cluster init` on a running single instance, a restart,
+   two join tokens, f and t join; `serve on f`; `status` lists three nodes at
+   epoch 1 with f in rotation and t off; `status --json` names no
+   configuration difference and prints no fingerprint value; a fourth node
+   with another `SITEBIN_SMTP_PASS` shows `config_differs: [mail]` and is
+   removed.
+2. **Syncing.** Sign-ups, a create, a replace of the site's files, a rename,
+   a site deletion, a domain with a path, a redirect, a git push and an
+   account deleted through its dashboard form each reach every node within
+   30 s; the deleted account's folder is gone on the followers. A deleted
+   site's statistics and log are a unit of their own, which the writer
+   journals at most a minute late, so its whole folder is gone within 90 s.
+3. **A held file is never served.** A page the abuse rules block is uploaded
+   to an untrusted site while the helper fetches it from f 200 times: no
+   answer carries it, and f ends at 410.
+4. **Statistics.** 20 page views through f and 5 through w count 25 views on
+   the writer and 25 page views in the analytics day.
+5. **Certificates.** A handshake at f gets a custom domain's certificate
+   issued (HTTP-01 through HAProxy); w and f serve the same serial; t holds
+   the same certificate. Out of rotation a follower's TLS check allows no
+   certificate, so t, switched off, completes no handshake for the custom
+   domain, and answers 503 over TLS for the base domain.
+6. **Rotation and refusals.** `serve off f` takes f out within one poll
+   round (every node polls the others every 10 s and learns the change
+   then) and HAProxy serves through w; a switched-off node's own port
+   answers 503. A kept-alive connection opened while w alone served, with
+   w then switched off: w refuses at once, so the requests of the two
+   seconds before HAProxy's check notices get 503; then HAProxy closes the
+   connection (`on-marked-down shutdown-sessions`) and the next request
+   opens one to f. Without that option every later request on it got 503.
+7. **Forwarding.** The client address survives in provenance; a forged
+   PROXY header from a client never sets it; security headers through f are
+   never doubled, HSTS and Alt-Svc appear once; compressed bodies equal w's;
+   a 4 MB upload with `Expect: 100-continue`; f forwards without IPv6; 2000
+   forwards and the TIME_WAIT count; a writer that vanishes makes a
+   forwarded request answer 503 within 40 s of its sending (the
+   connection's 30 s user timeout, which the kernel acts on at its next
+   retransmission timer, then at most a 5 s dial, which the lookup of the
+   vanished node's name can use up).
+8. **A container site** (the fixture of `e2e/fixtures/containers`) runs on
+   the writer only, labelled with its node id; no node warns about an
+   image; its domain answers through f while w is switched off.
+9. **The planned switchover**, measured: writes every 200 ms and reads every
+   100 ms through HAProxy while w hands over to t, with an issuance in
+   flight. No acknowledged write is lost, the longest gap is within its
+   bound, no read fails, f stays in rotation, the container moves to t. And
+   back to w.
+10. **Kill -9 during each switchover step**, with the test hold: w at
+    paused, frozen, prepared and confirmed; t at catching-up and committed;
+    and w killed while t holds at committed. Each row starts with w the
+    writer (switched back once w is promotable again), every node at w's
+    epoch, f in rotation and t promotable again. Each
+    time one writer, one epoch, no acknowledged write lost, no project on
+    two nodes.
+11. **Kill -9 during an apply**: f is killed while it stages a 300 MB file
+    and catches up after its restart.
+12. **The staleness limit**: with w stopped, f serves for the limit less
+    25 s, then leaves the rotation, and comes back within 90 s of w's start
+    (a follower asks a vanished writer again after a wait that doubles up
+    to a minute).
+13. **Emergency promotion and the returning writer**: w cut off takes two
+    writes; t is promoted; w comes back as a follower and sets its writes
+    aside; the console lists the set-aside and the hot copy; one mail says
+    so. Back to w.
+14. **The returning writer that reaches nobody** is pending, refuses
+    `sitebin backup`, and writes again after `cluster resume --yes`.
+15. **The version rule**: t on the older image is not promotable, and both
+    `switch` and `promote` refuse it for its version.
+16. **An instance restore** through the agent bumps the epoch with a restore
+    entry, and f and t reset to the restored tree; an agent on a follower's
+    folder answers 409. The agent's `backup-now` hook runs `sitebin backup`
+    as root, and w's server, which runs as the container's user, still
+    drains the change note the backup leaves.
+17. **Cleanup** of everything the run made (unless `-Keep`).
+
+At the end the script prints the measured numbers: the switchover's pause,
+the longest gap between acknowledged writes and its bound, TIME_WAIT after
+2000 forwards, how soon a vanished writer turns a forward into 503, when f
+left the rotation without a writer, and the kept connection's answers.
+
+## What it touches
+
+On this host's engine only `sbc-dind`: the script removes a leftover one at
+the start and removes it again at the end (unless `-Keep`), and with it
+everything the cluster made. It never prunes. On the host it needs its
+ports free, and it refuses to start when one is in use.
+
+Why an engine of its own:
+
+- A node's container project needs a network from the engine's address
+  pools. A busy engine runs out of them ("all predefined address pools have
+  been fully subnetted"), and the project cannot start.
+- A node that stops being the writer removes its own container projects and
+  those no node labelled, a single instance's from before it joined a
+  cluster. On a shared engine that would include another instance's
+  projects.
+
+`docker kill` counts as a stop the operator made, so `--restart
+unless-stopped` does not bring a killed node back: the script starts it, as
+a host's supervisor would.
+
+## A kept cluster
+
+```powershell
+powershell -File e2e\cluster.ps1 -Until 13 -Keep -BaseDomain sitebin.localhost
+```
+
+A browser resolves `*.localhost` to 127.0.0.1 by itself. The console is
+`https://sitebin.localhost:48443/account`, signed in as `admin@example.test`
+with the password `cluster-e2e-password` (test-only); the Cluster tab is
+under the admin view. Its certificates come from Pebble and the cluster's
+local CA (`.work/cluster/bundle.pem`), so the browser warns until you trust
+that bundle. Step 13 leaves a set-aside on w, a hot copy of the container
+site, and the warnings of the nodes. `-From 14` goes on, `-From 17` cleans
+up.
+
+## Pinned images
+
+| Variable | Image |
+|---|---|
+| `$Pebble` | `ghcr.io/letsencrypt/pebble:2.10.3@sha256:0c81f05db371f436c97fb894bd6d2ab8fc9c8e2ce40f8bef8a8e15941bcd75ef` |
+| `$Challtestsrv` | `ghcr.io/letsencrypt/pebble-challtestsrv:2.10.3@sha256:0152c8cb506e2ecba2900ed47d23932e27e3e6575a7d2c8ef93c7719ee3dea4c` |
+| `$HAProxy` | `haproxy:3.2-alpine@sha256:6e68cf7542cc9e23f052ce6bf95af9d3373685fe1f766caa58a6620188f34099` (3.2.28) |
+| `$Curl` | `curlimages/curl:8.23.0@sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93` |
+| `$Mailpit` | `axllent/mailpit:v1.34.1@sha256:1c0beb8db617aa61841cfcbb166529a6c246f606059038e3b0bf08d609fbfb3d` |
+
+Pebble and challtestsrv come from the same release. `pebble-config.json` is
+Pebble's default configuration with `httpPort` 80 and `tlsPort` 443, so its
+validation reaches HAProxy's ports.
