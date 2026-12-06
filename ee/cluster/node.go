@@ -416,6 +416,16 @@ func (n *Node) SetSetAside(s []SetAsideSummary) {
 // AttachForward ran and EdgeReady was said.
 func (n *Node) Ready() bool { return n.forwardAttached.Load() && n.edgeReady.Load() }
 
+// readyIn is the ready a poll answers at the state st: Ready, and only from
+// a process that opened in the role st gives this node. A switchover's
+// target between its commit and its start as the writer is a follower
+// process whose state names it the writer: its intake takes no write, so
+// it is not ready, and the old writer keeps the writes it holds for the
+// process that starts next.
+func (n *Node) readyIn(st State) bool {
+	return n.Ready() && (st.Writer == n.id.NodeID) == !n.follower
+}
+
 // Open loads the node's identity and CA and checks that the state lists this
 // node with the fingerprint of its certificate.
 func Open(dataDir string, cfg Config, o Options) (*Node, error) {

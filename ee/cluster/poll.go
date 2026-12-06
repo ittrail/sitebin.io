@@ -76,7 +76,8 @@ type PollRequest struct {
 }
 
 // PollResponse answers a poll with the answering node's state, its
-// configuration fingerprint and whether it is ready.
+// configuration fingerprint and whether it is ready in the role that state
+// gives it (Node.readyIn).
 type PollResponse struct {
 	Protocol    int         `json:"protocol"`
 	NodeID      string      `json:"node_id"`
@@ -242,7 +243,7 @@ func (n *Node) servePoll(w http.ResponseWriter, r *http.Request, heard func(peer
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	json.NewEncoder(w).Encode(PollResponse{Protocol: Protocol, NodeID: n.id.NodeID, Version: n.o.Version, State: st,
-		Fingerprint: n.fp, Ready: n.Ready()})
+		Fingerprint: n.fp, Ready: n.readyIn(st)})
 }
 
 // pollRequest is this node's poll request at state st, with its currency c:

@@ -109,7 +109,7 @@ func (h *hookLog) ranAt(name string) (time.Time, bool) {
 type switchOpts struct {
 	followers int  // besides T
 	quiet     bool // W and every follower poll once at their start, then once an hour
-	noForward bool // T never takes forwards, so it never answers ready
+	noForward bool // T never takes forwards, so it never answers ready, nor once it started again
 	noHooks   bool // W's hooks are never set, as before the provider's Init wired them
 	// follower edits every follower's Options last; writer W's.
 	follower func(*Options)
@@ -129,7 +129,8 @@ type switchSetup struct {
 // W with the test hold on and its clock an offsetClock, waits until every
 // follower holds what W holds, lets each take forwards (T only unless
 // noForward), sets W's hooks, and waits until W holds a fresh, promotable
-// report of every follower.
+// report of every follower. Once a commit ends T's run, T starts again as
+// the writer (targetBack).
 func bootSwitch(t *testing.T, so switchOpts) *switchSetup {
 	t.Helper()
 	clk := &offsetClock{}
@@ -164,7 +165,64 @@ func bootSwitch(t *testing.T, so switchOpts) *switchSetup {
 		w.node.SetHandoverHooks(s.hooks.hooks())
 	}
 	waitReported(t, w, fs...)
+	s.targetBack(t, !so.noForward)
 	return s
+}
+
+// targetBack starts T again in its folder once its first run ended in its
+// role change after a commit, as its restart policy would: the writer of
+// the new epoch, its Edge ready and, with forward, its forward attached.
+// That is the process W's ready step waits for: T's first run, a follower
+// whose state names it the writer, never answers ready. The first node is
+// stopped, and its end stays for requireEnded. A first run that ends any
+// other way starts nothing; the test's end stops the second run.
+func (s *switchSetup) targetBack(t *testing.T, forward bool) {
+	t.Helper()
+	first := s.tn
+	health := freeAddr(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	ended := make(chan struct{})
+	t.Cleanup(func() { cancel(); <-ended })
+	go func() {
+		defer close(ended)
+		tick := time.NewTicker(50 * time.Millisecond)
+		defer tick.Stop()
+		for !roleChanged(first.node) {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+			}
+		}
+		first.stop()
+		bctx, bcancel := context.WithCancel(ctx)
+		watchdog := time.AfterFunc(bootMax, bcancel)
+		spec := bootSpec{dir: first.dir, listen: first.listen, address: first.addr, health: health, logs: &syncBuf{}}
+		n, err := bootIn(bctx, bcancel, spec, first.opts, watchdog)
+		if err != nil {
+			if ctx.Err() == nil {
+				t.Errorf("T did not start again: %v", err)
+			}
+			return
+		}
+		defer n.stop()
+		if n.node.Follower() {
+			t.Errorf("T started again as a follower\nlog:\n%s", tail(n.logs.String()))
+			return
+		}
+		if forward {
+			n.node.AttachForward()
+		}
+		n.node.EdgeReady()
+		<-ctx.Done()
+	}()
+}
+
+// roleChanged reports whether n's run ended in a role change.
+func roleChanged(n *Node) bool {
+	n.roleMu.Lock()
+	defer n.roleMu.Unlock()
+	return n.roleChanged
 }
 
 // heardOf is what w last heard from the member id.
@@ -1539,6 +1597,82 @@ func TestReadyMaxRunsOut(t *testing.T) {
 	}
 	if !strings.Contains(w.logs.String(), "did not answer ready within 1m") {
 		t.Error("W's log does not say that T never answered ready")
+	}
+}
+
+// pollAnswer is to's answer to a poll from from, as a switchover's ready
+// step asks it.
+func pollAnswer(t *testing.T, from, to *testNode) PollResponse {
+	t.Helper()
+	st, err := from.node.State()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := mustPost(t, from, to, PollPath, from.node.pollRequest(st, from.node.Currency()))
+	var pr PollResponse
+	if a.status != http.StatusOK || json.Unmarshal(a.body, &pr) != nil {
+		t.Fatalf("the poll answered %d %s: %s", a.status, a.code, a.msg)
+	}
+	return pr
+}
+
+// While T holds its commit, its process is still the follower it opened
+// as, though its state names it the writer: its poll answer says not
+// ready. So W keeps the write it holds instead of passing it into that
+// process, whose intake would refuse it, and passes it on once T started
+// again as the writer.
+func TestHeldWriteWaitsForTheTargetToStartAsTheWriter(t *testing.T) {
+	t.Parallel()
+	c := bootRoles(t, 1)
+	e := c.epoch
+	w, old := c.node("node-w"), c.node("node-f1")
+	tid := old.node.Self().NodeID
+	writeHold(t, old.dir, "committed")
+	s, ch := c.switchTo(t, "node-f1", nil)
+	skipDrain(t, s)
+	waitHeld(t, old, "committed")
+	code := make(chan int, 1)
+	go func() { code <- uploadVia(w, c.site.EditID, c.pw, "held.txt", writeBody("held.txt")) }()
+	select {
+	case got := <-code:
+		t.Fatalf("W answered the write %d during its switchover", got)
+	case <-time.After(300 * time.Millisecond):
+	}
+	// W's confirm waits on T's hold. Cut it: W sends it again, T's process
+	// answers from the commit it holds, and W makes its Offer and waits for
+	// T to answer ready.
+	c.kitOf("node-f1").proxy.drop()
+	waitFor(t, handoverBound, "W's Offer", func() bool {
+		return slices.ContainsFunc(w.node.HandoverStatus().Steps, func(x HandoverStep) bool { return x.Step == "confirmed" })
+	})
+	if pr := pollAnswer(t, w, old); pr.State.Epoch != e+1 || pr.State.Writer != tid || pr.Ready {
+		t.Errorf("T's process that opened as a follower answers epoch %d naming %s and ready %v, want E + 1 naming T and not ready",
+			pr.State.Epoch, pr.State.Writer, pr.Ready)
+	}
+	select {
+	case got := <-code:
+		t.Fatalf("W answered the held write %d while T ran as the follower it opened as", got)
+	case <-time.After(time.Second):
+	}
+	writeHold(t, old.dir, "")
+	select {
+	case got := <-code:
+		if got != http.StatusOK {
+			t.Fatalf("the held write = %d, want 200", got)
+		}
+	case <-time.After(visitBound):
+		t.Fatal("the held write was never answered")
+	}
+	st := s.done(t, ch)
+	if !slices.ContainsFunc(st.Steps, func(x HandoverStep) bool { return x.Step == "ready" }) {
+		t.Errorf("W's steps %+v have no ready", st.Steps)
+	}
+	c.settle(t, time.Minute, func() string { return c.settled("node-f1", e+1) })
+	if got, ok := siteFile(c.node("node-f1").dir, c.site.ViewID, "held.txt"); !ok || got != writeBody("held.txt") {
+		t.Errorf("T holds held.txt %q (%v), want the held write", got, ok)
+	}
+	if strings.Contains(c.kitOf("node-f1").spec.logs.String(), "a forward reached a node that is not the writer") {
+		t.Error("a forward reached T's process that opened as a follower")
 	}
 }
 
