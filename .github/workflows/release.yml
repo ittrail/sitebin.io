@@ -52,8 +52,11 @@ jobs:
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
-      - run: go vet ./... && go test ./...              # community
-      - run: go vet -tags ee ./... && go test -tags ee ./...  # enterprise
+      # -timeout 30m, not go test's default 10m, as in the Dockerfile: the
+      # enterprise edition's cluster tests take minutes even natively, so a
+      # slow runner can push a package past 10 minutes with no test hanging.
+      - run: go vet ./... && go test -timeout 30m ./...              # community
+      - run: go vet -tags ee ./... && go test -tags ee -timeout 30m ./...  # enterprise
       # Known-vulnerable code paths in dependencies or the standard library
       # fail the build; the toolchain in go.mod is what is scanned, so a
       # stale patch level shows up here first.

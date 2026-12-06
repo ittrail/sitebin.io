@@ -111,6 +111,30 @@ func newSite(t *testing.T, st *store.Store, page string) (*store.Site, string) {
 	return s, pw
 }
 
+// uploadVia uploads one file, name holding body, into the site editID
+// through n's Edge, as a visitor's client would, and answers the status. It
+// never fails the test, so a loop in the background may call it.
+func uploadVia(n *testNode, editID, pw, name, body string) int {
+	ctx, cancel := context.WithTimeout(context.Background(), visitBound)
+	defer cancel()
+	form := "--b\r\nContent-Disposition: form-data; name=\"files\"; filename=\"" + name + "\"\r\n\r\n" + body + "\r\n--b--\r\n"
+	req := httptest.NewRequestWithContext(ctx, "POST", "/api/sites/"+editID+"/files", strings.NewReader(form))
+	req.Host = rigBase
+	req.RemoteAddr = visitorIP + ":51000"
+	req.Header.Set("X-Edit-Password", pw)
+	req.Header.Set("Content-Type", "multipart/form-data; boundary=b")
+	rec := httptest.NewRecorder()
+	n.edge.ServeHTTP(rec, req)
+	return rec.Code
+}
+
+// siteFile reads the file name of the site viewID from the data folder
+// dir; ok is false when the folder holds no such file.
+func siteFile(dir, viewID, name string) (body string, ok bool) {
+	b, err := os.ReadFile(filepath.Join(dir, "sites", viewID, "files", filepath.FromSlash(name)))
+	return string(b), err == nil
+}
+
 // echoApp stands in for the container site's app on the writer: it answers
 // what it saw, the visitor's address as X-Forwarded-For, the request target
 // and the headers, as JSON, with its own X-Content-Type-Options, and records

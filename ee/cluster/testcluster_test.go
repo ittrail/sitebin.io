@@ -38,9 +38,11 @@ type testNode struct {
 	// without waiting for it, and the node's log.
 	cancel func()
 	logs   *syncBuf
-	// Set by bootNode too: the health listener's address, and the options
-	// the node booted with.
+	// Set by bootNode too: the health listener's address, the address the
+	// cluster listener binds (addr, unless a cutProxy's address stands in
+	// front of it), and the options the node booted with.
 	health string
+	listen string
 	opts   Options
 	// Set by bootCluster (setAPI): the core's API over the node's store, with
 	// the node handed to its serving gate, its config, the API's two
@@ -55,6 +57,12 @@ type testNode struct {
 	// its hits routes hand to.
 	intake *intakeSwitch
 	hits   *hitsTap
+	// stopHits ends a follower's hits queue (setAPI); nil on the writer.
+	stopHits func()
+	// Set in a rig with kits (rig.kits): what carries over the node's
+	// restarts, and, on a writer the members wired, its handover hooks.
+	kit   *nodeKit
+	hooks *hookLog
 }
 
 func listenLoopback(t *testing.T) net.Listener {
