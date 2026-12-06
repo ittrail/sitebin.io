@@ -127,6 +127,11 @@ func (p *provider) adminAPIRoutes(routes map[string]http.Handler) {
 	routes["GET /account/api/admin/containers"] = p.captured(p.handleAdminContainers)
 	routes["GET /account/api/admin/health"] = http.HandlerFunc(p.handleAdminHealth)
 	routes["GET /account/api/admin/backups"] = http.HandlerFunc(p.handleAdminBackups)
+	// The Cluster view exists on a cluster node only: a single instance
+	// registers nothing of it.
+	if p.cluster != nil {
+		routes["GET /account/api/admin/cluster"] = http.HandlerFunc(p.handleAdminCluster)
+	}
 }
 
 type wsHealth struct {

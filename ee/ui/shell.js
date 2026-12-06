@@ -57,6 +57,7 @@ const WS = (() => {
     hold: '<path d="M12 3v18M5 7h14M5 7l-3 7h6zM19 7l-3 7h6zM8 21h8"/>',
     layout: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/>',
     out: '<path d="M15 4h4a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-4M10 17l5-5-5-5M15 12H4"/>',
+    nodes: '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="8.5" y="14" width="7" height="7" rx="1.5"/><path d="M10 6.5h4M8 10l2.5 4M16 10l-2.5 4"/>',
   };
   const ic = (n, cls) => '<svg class="i' + (cls ? " " + cls : "") + '" viewBox="0 0 24 24" aria-hidden="true">' + (ICONS[n] || "") + "</svg>";
   const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -162,7 +163,9 @@ const WS = (() => {
         await dialog({ title: a.message.title, body: a.message.body, secret: a.message.detail, err: !a.ok && !(opts && opts.quiet) });
         if (!a.ok) throw Object.assign(new Error(a.message.title), { shown: true });
       }
-      if (!res.ok) throw new Error(a.error || res.statusText);
+      // A refusal carries its answer: the cluster's warnings say there
+      // whether the operator may go on (force).
+      if (!res.ok) throw Object.assign(new Error(a.error || res.statusText), { status: res.status, data: a });
       return a;
     }
     const text = (await res.text()).trim();
@@ -354,7 +357,7 @@ const WS = (() => {
       nav("account", "user", "Account") +
       (admin ? '<div class="navh">Instance<span class="stamp s-warn">Operator</span></div>' +
         nav("op", "radar", "Overview", '<span class="badge red hidden" id="ws-op-badge"></span>') +
-        nav("register", "list", "Register", '<span class="n" id="ws-op-n-register"></span>') + nav("reports", "flag", "Reports", '<span class="n" id="ws-op-n-reports"></span>') + (a.containers ? nav("containers", "box", "Containers", '<span class="n" id="ws-op-n-containers"></span>') : "") + (a.backups ? nav("backups", "clock", "Backups") : "") : "") +
+        nav("register", "list", "Register", '<span class="n" id="ws-op-n-register"></span>') + nav("reports", "flag", "Reports", '<span class="n" id="ws-op-n-reports"></span>') + (a.containers ? nav("containers", "box", "Containers", '<span class="n" id="ws-op-n-containers"></span>') : "") + (a.backups ? nav("backups", "clock", "Backups") : "") + (a.cluster ? nav("cluster", "nodes", "Cluster") : "") : "") +
       '<div class="spacer"></div>' +
       '<a class="btn primary publish" href="' + esc(a.publish_url || "/") + '">' + ic("plus") + "Publish a new site</a>" +
       '<button class="btn ghost uiswitch" type="button" data-ws-classic title="Your choice is kept for this account; switch back here at any time.">' + ic("layout") + "Classic interface</button>";
@@ -364,7 +367,7 @@ const WS = (() => {
   let pal, pItems = [], pSel = 0;
   const VIEWS = [["Sites", "sites", "#/sites"], ["Shared with me", "share", "#/shared"], ["Inbox", "inbox", "#/inbox"], ["Domains & zones", "globe", "#/domains"],
     ["API tokens & agents", "key", "#/tokens"], ["Plan & usage", "gauge", "#/plan"], ["Account", "user", "#/account"], ["Manage tags", "tag", "/account/tags"]];
-  const OPVIEWS = [["Instance overview", "radar", "#/op"], ["Register", "list", "#/register"], ["Abuse reports", "flag", "#/reports"], ["Containers", "box", "#/containers"], ["Backups", "clock", "#/backups"]];
+  const OPVIEWS = [["Instance overview", "radar", "#/op"], ["Register", "list", "#/register"], ["Abuse reports", "flag", "#/reports"], ["Containers", "box", "#/containers"], ["Backups", "clock", "#/backups"], ["Cluster", "nodes", "#/cluster"]];
   function paletteOpen() {
     if (!state) return;
     if (!pal) {
@@ -396,7 +399,7 @@ const WS = (() => {
     const hay = (s) => (s.name + " " + s.view_url + " " + (s.domains || []).map((d) => d.Domain).join(" ") + " " + s.tags.map((t) => t.name).join(" ")).toLowerCase();
     const sites = state.sites.filter((s) => !q || hay(s).includes(q)).slice(0, 8);
     const doms = q ? state.sites.flatMap((s) => (s.domains || []).map((d) => [d.Domain, s])).filter(([d]) => d.includes(q)).slice(0, 5) : [];
-    const views = VIEWS.concat(state.account.is_admin ? OPVIEWS.filter(([, , h]) => h !== "#/backups" || state.account.backups) : []).filter(([l]) => !q || l.toLowerCase().includes(q));
+    const views = VIEWS.concat(state.account.is_admin ? OPVIEWS.filter(([, , h]) => (h !== "#/backups" || state.account.backups) && (h !== "#/cluster" || state.account.cluster)) : []).filter(([l]) => !q || l.toLowerCase().includes(q));
     pItems = sites.map((s) => ["Sites", s.name || "Untitled drop", primaryAddr(s), "sites", () => openSite(s)])
       .concat(doms.map(([d, s]) => ["Domains", d, s.name || primaryAddr(s), "globe", () => openSite(s, "addresses")]))
       .concat(views.map(([l, i, h]) => ["Go to", l, "", i, () => { location.href = h.startsWith("#") ? link(h) : h; }]));

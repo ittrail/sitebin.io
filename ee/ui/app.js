@@ -67,9 +67,9 @@
     const fn = {
       sites: renderSites, shared: renderSites, tag: renderSites, untagged: renderSites,
       inbox: renderInbox, domains: renderDomains, tokens: renderTokens, plan: renderPlan, account: renderAccount,
-      op: renderOp, register: renderRegister, reports: renderReports, containers: renderContainers, backups: renderBackups,
+      op: renderOp, register: renderRegister, reports: renderReports, containers: renderContainers, backups: renderBackups, cluster: renderCluster,
     }[r.view] || renderSites;
-    if (["op", "register", "reports", "containers", "backups"].includes(r.view) && !st().account.is_admin) { location.hash = "#/sites"; return; }
+    if (["op", "register", "reports", "containers", "backups", "cluster"].includes(r.view) && !st().account.is_admin) { location.hash = "#/sites"; return; }
     fn(r);
     if (st().account.is_admin) opBadge();
   }
@@ -894,6 +894,172 @@
         if (!(await confirm("Delete this copy?", "It is gone for good; the backups are not affected.", "Delete copy", true))) return;
         try { await post("/account/admin/backups/copies/" + encodeURIComponent(dr.dataset.drop) + "/delete", {}); toast("Copy deleted."); renderBackups(); } catch (err) { fail(err); }
       }
+    };
+  }
+
+  // ---- Cluster: every node of the cluster, and switching the writer ----
+  const SWSTEP = { holding: "Holding new writes", paused: "Stopping the container projects here", frozen: "Freezing the cluster state", preparing: "The new writer catches up", prepared: "The new writer has caught up", confirming: "Handing over", confirmed: "Handed over", ready: "Waiting for the new writer to answer", unknown: "Waiting for the new writer's answer" };
+  const EPOCHS = { init: "Cluster created", switchover: "Switchover", promote: "Promotion", restore: "Restore", resume: "Resumed" };
+  const HOT_COPY = "started from a hot copy of its database: restore it from a backup on its Backups tab if it matters";
+  const SWITCH_FOR = 10 * 60000; // how long the view follows a switch it started
+  let clusterPoll = null;
+  const secs = (x) => (x < 1 ? "under 1 s" : x < 90 ? Math.round(x) + " s" : Math.round(x / 60) + " min");
+  // clusterPost posts a cluster action. A warning the operator may override
+  // is shown, and the action is sent again with force=1 once confirmed;
+  // null when it was not.
+  async function clusterPost(path, fields, label) {
+    try {
+      return await post(path, fields);
+    } catch (err) {
+      if (!err.data || !err.data.force) throw err;
+      if (!(await confirm("Go on anyway?", err.message, label, true))) return null;
+      return await post(path, Object.assign({}, fields, { force: "1" }));
+    }
+  }
+  async function renderCluster() {
+    clearTimeout(clusterPoll);
+    const lede = "Every node of this cluster as this node sees it: which one writes, which serve visitors, and which could take over.";
+    if (!st().account.cluster) { view.innerHTML = head("Cluster", "This instance runs on its own.") + '<section class="panel"><div class="empty">Cluster mode is off on this instance.</div></section>'; return; }
+    const again = (ms) => { clusterPoll = setTimeout(() => { if (route().view === "cluster") renderCluster(); }, ms); };
+    if (!view.querySelector("[data-cluster-view]")) view.innerHTML = head("Cluster", lede) + '<p class="loading">Reading the cluster…</p>';
+    let c;
+    try { c = await adminGet("cluster"); } catch (err) {
+      if (route().view !== "cluster") return;
+      const sw = S.clusterSwitch;
+      if (sw && Date.now() - sw.at < SWITCH_FOR) {
+        // While the writer changes, this node may not answer for a moment.
+        view.innerHTML = head("Cluster", lede) + '<div class="banner"><strong>Switching the writer to ' + esc(sw.name) + "</strong>&nbsp;This node does not answer for the moment, as it may not while the writer changes. Trying again…</div>";
+        again(2000);
+        return;
+      }
+      view.innerHTML = head("Cluster", lede) + '<div class="banner err">' + esc(err.message) + "</div>";
+      return;
+    }
+    if (route().view !== "cluster") return;
+    const byID = {};
+    for (const n of c.nodes) byID[n.id] = n;
+    const nameOf = (id) => (byID[id] || {}).name || id;
+    const me = byID[c.self] || {};
+    const writer = me.role === "writer";
+    const wr = c.nodes.find((n) => n.role === "writer");
+    const h = c.handover || {};
+    // The switch this page started ends with its outcome, once its target
+    // is the writer, or after SWITCH_FOR.
+    let sw = S.clusterSwitch;
+    if (sw) {
+      const t = byID[sw.target];
+      if (h.id === sw.id && h.outcome) {
+        if (h.outcome === "done") toast(sw.name + " is the writer now.");
+        else toast("The switch to " + sw.name + (h.outcome === "aborted" ? " was aborted" : " has an unknown outcome") + (h.message ? ": " + h.message : "."), true);
+        sw = S.clusterSwitch = null;
+      } else if (t && t.role === "writer") {
+        toast(sw.name + " is the writer now.");
+        sw = S.clusterSwitch = null;
+      } else if (Date.now() - sw.at > SWITCH_FOR) sw = S.clusterSwitch = null;
+    }
+    const running = !!(h.id && !h.outcome);
+    const switching = running || !!sw;
+
+    let banner = "";
+    if (switching) {
+      banner = '<div class="banner"><strong>Switching the writer to ' + esc(running ? nameOf(h.target) : sw.name) + "</strong>&nbsp;" + esc(running ? SWSTEP[h.step] || h.step : "Starting") +
+        "… New writes wait for the new writer; the nodes in rotation keep serving visitors. This page updates by itself.</div>";
+    } else if (h.id && h.outcome && h.outcome !== "done") {
+      banner = '<div class="banner err"><strong>The last switch to ' + esc(nameOf(h.target)) + (h.outcome === "aborted" ? " was aborted" : " has an unknown outcome") + "</strong>&nbsp;" + esc(h.message || "") + "</div>";
+    }
+    if (!writer) banner += '<div class="banner"><strong>This node is a follower.</strong>&nbsp;The writer' + (wr ? ", " + esc(wr.name) + "," : "") + " changes the cluster: open its console to switch serving or the writer, to create a join token or to remove a node.</div>";
+    banner += (c.warnings || []).map((w) => '<div class="banner err">' + esc(w) + "</div>").join("");
+
+    const flag = (on, yes, no) => '<span class="st ' + (on ? "s-ok" : "s-off") + '">' + ic(on ? "dot" : "ring") + esc(on ? yes : no) + "</span>";
+    // "Make writer" is offered for a node that can take over as it stands.
+    const offer = (n) => writer && n.id !== c.self && n.promotable && !n.config_differs.length && !n.unreachable_from.length;
+    const rows = c.nodes.map((n) => {
+      const self = n.id === c.self;
+      const current = n.role === "writer" ? '<span class="faint">the source</span>' :
+        n.behind ? '<span class="st s-warn">' + ic("clock") + esc(n.behind + (n.behind === 1 ? " change" : " changes") + ", " + secs(n.lag_seconds) + " behind") + "</span>" :
+        n.serving_current ? '<span class="st s-ok">' + ic("check") + "Current</span>" : '<span class="st s-warn">' + ic("clock") + "Not current</span>";
+      const contact = self ? '<span class="faint">this node</span>' : n.last_contact ? esc(ago(n.last_contact)) : '<span class="faint">never</span>';
+      const reach = n.unreachable_from.length ? '<span class="st s-bad">' + ic("alert") + "Not reached by " + esc(n.unreachable_from.join(", ")) + "</span>" : '<span class="st s-ok">' + ic("check") + "Reached</span>";
+      const conf = n.role === "writer" ? '<span class="faint">the writer\'s</span>' : !n.config_known ? '<span class="faint">not known yet</span>' :
+        n.config_differs.length ? '<span class="st s-bad">' + ic("alert") + "Differs: " + esc(n.config_differs.join(", ")) + "</span>" : '<span class="st s-ok">' + ic("check") + "Same</span>";
+      const notes = [];
+      if (n.role !== "writer" && !n.promotable && n.reasons.length) notes.push("Not promotable: " + n.reasons.join("; ") + ".");
+      if (n.warnings.length) notes.push("Warnings: " + n.warnings.join("; ") + ".");
+      return "<tr><td><b>" + esc(n.name) + "</b>" + (self ? ' <span class="faint">(this node)</span>' : "") + '<span class="sub">' + esc(n.address || "no cluster address") + "</span></td>" +
+        "<td>" + (n.role === "writer" ? '<span class="st s-info">' + ic("edit") + "Writer</span>" : "Follower") + '</td><td class="num">' + esc(n.epoch) + '</td><td class="num">' + esc(n.version || "—") + "</td>" +
+        "<td>" + flag(n.serving, "On", "Off") + "</td><td>" + flag(n.in_rotation, "Yes", "No") + "</td><td>" + current + '</td><td class="num">' + contact + "</td><td>" + reach + "</td><td>" + conf + '</td><td class="num">' + esc(n.replicas) + "</td>" +
+        '<td class="r">' + (writer ? '<button class="btn ghost icon rowmenu" type="button" data-cmenu="' + esc(n.id) + '" aria-label="Actions for ' + esc(n.name) + '"' + (switching ? " disabled" : "") + ">" + ic("dots") + "</button>" : "") + "</td></tr>" +
+        (notes.length ? '<tr class="why"><td colspan="12">' + esc(notes.join(" ")) + "</td></tr>" : "");
+    }).join("");
+
+    const hist = (c.history || []).slice(-16).reverse();
+    const histHTML = hist.length ? '<ul class="timeline">' + hist.map((x) => "<li" + (x.kind === "promote" ? ' class="hot"' : "") + "><b>Epoch " + esc(x.epoch) + " · " + esc(EPOCHS[x.kind] || x.kind) + "</b> " + esc(nameOf(x.writer)) + " writes" +
+      (x.from_epoch ? ", from change " + esc(x.from_epoch + "." + (x.from_seq || 0)) : "") + '<span class="w">' + esc(stamp(x.at)) + "</span></li>").join("") + "</ul>" : '<p class="d" style="margin:0">No epochs recorded.</p>';
+    const asides = c.set_aside || [];
+    const asideHTML = asides.length ? '<div class="lines">' + asides.map((s) => '<div class="line">' + ic("folder") + '<div class="grow"><span class="a">' + esc(s.node) + " · " + esc(s.dir) + '</span><span class="s">' +
+      esc(s.units + (s.units === 1 ? " unit" : " units") + " written in epoch " + s.epoch + " after change " + s.after_seq + " · " + stamp(s.at) + (s.why.length ? " · why: " + s.why.join(", ") : "")) + "</span></div></div>").join("") + "</div>" :
+      '<p class="d" style="margin:0">None.</p>';
+    const hot = (c.hot_copies || []).length ? '<section class="panel"><h3>After the promotion</h3><div class="lines">' + c.hot_copies.map((id) => '<div class="line">' + ic("alert") + '<div class="grow"><a class="a" href="#/register" data-hotcopy="' + esc(id) + '">' + esc(id) + '</a><span class="s warn">' + esc(HOT_COPY) + ".</span></div></div>").join("") + "</div></section>" : "";
+    const help = '<section class="panel"><h3>When the writer is gone</h3><p class="d">A switch needs the writer, and this page runs it on the writer\'s console. With the writer gone, promote a follower by running <code>sitebin cluster promote --accept-loss</code> on it. First make sure the old writer is down or cut off from the distributor: Sitebin cannot fence it, so it could otherwise go on taking changes that the cluster then loses.</p>' +
+      '<p class="d" style="margin:0">A writer that waits after a restart, because it cannot tell whether another node was promoted meanwhile, is resumed with <code>sitebin cluster resume</code> once you are sure none was.</p></section>';
+
+    view.innerHTML = head("Cluster", lede, (writer ? '<button class="btn" type="button" data-token' + (switching ? " disabled" : "") + ">" + ic("key") + "Join token</button>" : "") + '<button class="btn" type="button" data-refresh>' + ic("refresh") + "Refresh</button>") + "<div data-cluster-view></div>" + banner +
+      '<section><h3 class="bh">Nodes <span class="faint" style="font-weight:400;font-size:12.5px">' + c.nodes.length + " · epoch " + esc(c.epoch) + '</span></h3><div class="tblwrap"><table class="tbl"><thead><tr><th>Name</th><th>Role</th><th>Epoch</th><th>Version</th><th>Serving</th><th>In rotation</th><th>Current / behind</th><th>Last contact</th><th>Reachability</th><th>Configuration</th><th>Replicas</th><th></th></tr></thead><tbody>' + rows + "</tbody></table></div></section>" +
+      hot + '<div class="wgrid" style="margin-top:16px"><div class="wcol">' +
+      '<section class="panel"><h3>Set aside</h3><p class="d">What a node wrote as the writer that the cluster did not keep, copied below cluster/diverged on that node and kept for 30 days.</p>' + asideHTML + "</section>" + help +
+      '</div><div class="wcol"><section class="panel"><h3>Epochs</h3>' + histHTML + "</section></div></div>";
+    if (switching) again(2000);
+
+    const clusterServe = async (n, on) => {
+      try {
+        if (!(await clusterPost("/account/admin/cluster/serve", { node: n.name, on: on ? "1" : "0" }, "Switch it off"))) return;
+        toast(on ? n.name + " serves visitors once it is current." : n.name + " no longer serves visitors.");
+        renderCluster();
+      } catch (err) { fail(err); }
+    };
+    const clusterSwitch = async (n, serve) => {
+      const body = "New writes wait a few seconds while " + me.name + " hands over to " + n.name + ", and the container projects stop here and start again there. " + me.name + " goes on as a follower" + (serve ? ", and " + n.name + " serves visitors from then on." : ".") + " This page follows the switch.";
+      if (!(await confirm("Make " + n.name + " the writer?", body, serve ? "Make writer and serve" : "Make writer", false))) return;
+      try {
+        const a = await clusterPost("/account/admin/cluster/switch", { node: n.name, serve: serve ? "1" : "0" }, "Switch anyway");
+        if (!a) return;
+        S.clusterSwitch = { id: a.id, target: n.id, name: n.name, at: Date.now() };
+        toast("The switch to " + n.name + " has started.");
+        renderCluster();
+      } catch (err) { fail(err); }
+    };
+    const clusterRemove = async (n) => {
+      const v = await dialog({ title: "Remove " + n.name + " from the cluster?", body: "Its certificate is refused from now on, and it leaves the cluster once it learns of it. To join again, it starts from an empty data folder with a new join token. Type its name, " + n.name + ", to go on.",
+        html: '<div class="field"><input type="text" name="confirm" autocomplete="off" placeholder="' + esc(n.name) + '" aria-label="Type the node\'s name"></div>', actions: [{ label: "Cancel", value: null }, { label: "Remove", value: true, danger: true }] });
+      if (!v) return;
+      try {
+        if (!(await clusterPost("/account/admin/cluster/remove", { node: n.name, confirm: v.fields.confirm }, "Remove it"))) return;
+        toast(n.name + " is removed from the cluster.");
+        renderCluster();
+      } catch (err) { fail(err); }
+    };
+    view.onclick = async (e) => {
+      if (e.target.closest("[data-refresh]")) { renderCluster(); return; }
+      const hc = e.target.closest("[data-hotcopy]");
+      if (hc) { e.preventDefault(); S.regOpen = hc.dataset.hotcopy; S.regQ = hc.dataset.hotcopy; location.hash = "#/register"; return; }
+      if (e.target.closest("[data-token]")) {
+        try {
+          const a = await post("/account/admin/cluster/token", {});
+          await dialog({ title: "Join token", body: "Start the new node with an empty data folder and these two settings before " + stamp(a.expires) + ". The token lets one node join, once, and is not shown again.", secret: a.join });
+        } catch (err) { fail(err); }
+        return;
+      }
+      const mb = e.target.closest("[data-cmenu]");
+      const n = mb && byID[mb.dataset.cmenu];
+      if (!n) return;
+      const member = n.id !== c.self && n.role !== "writer";
+      menu(mb, [
+        { label: n.serving ? "Switch serving off" : "Switch serving on", icon: n.serving ? "pause" : "dot", run: () => clusterServe(n, !n.serving) },
+        offer(n) ? { label: "Make writer", icon: "swap", run: () => clusterSwitch(n, false) } : null,
+        offer(n) ? { label: "Make writer and serve", icon: "swap", run: () => clusterSwitch(n, true) } : null,
+        member ? { sep: true } : null,
+        member ? { label: "Remove from the cluster…", icon: "trash", danger: true, run: () => clusterRemove(n) } : null,
+      ]);
     };
   }
 

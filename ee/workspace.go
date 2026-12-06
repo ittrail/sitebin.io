@@ -373,7 +373,10 @@ type wsAccount struct {
 	Containers bool `json:"containers"`
 	// Backups shows the console's Backups view: the instance has a
 	// snapshots agent.
-	Backups       bool   `json:"backups"`
+	Backups bool `json:"backups"`
+	// Cluster shows the console's Cluster view: this instance is a cluster
+	// node. Left out on a single instance, whose state stays as it was.
+	Cluster       bool   `json:"cluster,omitempty"`
 	UI            string `json:"ui"`
 	PublishURL    string `json:"publish_url"`
 	MCPEndpoint   string `json:"mcp_endpoint"`
@@ -644,6 +647,7 @@ func (p *provider) handleUIState(w http.ResponseWriter, r *http.Request) {
 		Email: acc.Email, Tier: tier, CSRF: token, IsAdmin: p.isAdmin(acc), UI: p.uiOf(acc),
 		Containers: p.containerLimits != nil && p.isAdmin(acc),
 		Backups:    p.snapshotsClient() != nil && p.isAdmin(acc),
+		Cluster:    p.cluster != nil && p.isAdmin(acc),
 		PublishURL: p.host.PublishURL(), MCPEndpoint: p.host.BaseURL() + "/mcp", Base: p.baseURL(),
 		AccountURL: accountURL, DeletionURL: deletionURL, CancelURL: cancelURL,
 		StackDeletion: p.stackDeletion(acc), Verified: acc.EmailVerified,
