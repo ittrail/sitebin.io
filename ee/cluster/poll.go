@@ -41,12 +41,14 @@ const (
 
 // SetAsideSummary is one set-aside this node holds: the units it wrote in
 // epoch Epoch after sequence AfterSeq that the cluster did not keep, copied
-// to Dir at At.
+// to Dir at At, and why (its record's reasons). An older release reports
+// no why.
 type SetAsideSummary struct {
 	Dir      string    `json:"dir"`
 	Epoch    uint64    `json:"epoch"`
 	AfterSeq uint64    `json:"after_seq"`
 	Units    int       `json:"units"`
+	Why      []string  `json:"why,omitempty"`
 	At       time.Time `json:"at"`
 }
 
@@ -140,9 +142,9 @@ func reportableSetAside(s SetAsideSummary) bool {
 // refused; this node never sends one that does not. A fingerprint of
 // another shape (another release's, say) is kept as none, as an answer's is:
 // unknown, so not promotable, and the rest of the poll is taken. Free text
-// (reasons, warnings, group names) is cut to maxReportText, its control
-// characters replaced, so that nothing a peer sends can drive the terminal
-// of `sitebin cluster status`.
+// (reasons, warnings, group names, a set-aside's why) is cut to
+// maxReportText, its control characters replaced, so that nothing a peer
+// sends can drive the terminal of `sitebin cluster status`.
 func checkReport(req *PollRequest) error {
 	bad := errors.New("cluster: the report is not valid")
 	if !validFingerprint(req.Fingerprint) {
@@ -156,9 +158,13 @@ func checkReport(req *PollRequest) error {
 	if req.UID != nil && *req.UID < 0 || req.GID != nil && *req.GID < 0 {
 		return bad
 	}
-	for _, s := range req.SetAside {
-		if !reportableSetAside(s) {
+	for i := range req.SetAside {
+		s := &req.SetAside[i]
+		if !reportableSetAside(*s) {
 			return bad
+		}
+		for j := range s.Why {
+			s.Why[j] = cleanText(s.Why[j])
 		}
 	}
 	if c := req.Currency; c != nil {

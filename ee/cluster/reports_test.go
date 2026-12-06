@@ -78,6 +78,12 @@ func wantOwnIDs(t *testing.T, uid, gid *int) {
 	}
 }
 
+// sameAside reports whether two set-aside summaries say the same.
+func sameAside(a, b SetAsideSummary) bool {
+	return a.Dir == b.Dir && a.Epoch == b.Epoch && a.AfterSeq == b.AfterSeq && a.Units == b.Units &&
+		a.At.Equal(b.At) && slices.Equal(a.Why, b.Why)
+}
+
 func TestPollCarriesTheReport(t *testing.T) {
 	w := newWriter(t, "node-w", Options{PollEvery: time.Hour})
 	// D is listed at an address nobody listens on.
@@ -89,7 +95,8 @@ func TestPollCarriesTheReport(t *testing.T) {
 	f.node.AttachForward()
 	f.node.EdgeReady()
 	at := time.Now().UTC().Truncate(time.Second)
-	aside := []SetAsideSummary{{Dir: "cluster/diverged/3-20261120T101500Z", Epoch: 3, AfterSeq: 41, Units: 2, At: at}}
+	aside := []SetAsideSummary{{Dir: "cluster/diverged/3-20261120T101500Z", Epoch: 3, AfterSeq: 41, Units: 2, At: at,
+		Why: []string{"journal", "git\x1b[2J"}}}
 	f.node.SetSetAside(aside)
 	f.node.SetImageWarning("1 image missing")
 
@@ -111,8 +118,12 @@ func TestPollCarriesTheReport(t *testing.T) {
 	if !r.Ready {
 		t.Error("F takes forwards and its edge listens, yet reports not ready")
 	}
-	if len(r.SetAside) != 1 || r.SetAside[0] != aside[0] {
-		t.Errorf("set-aside %+v, want %+v", r.SetAside, aside)
+	// The reasons come along, a control character replaced as in every
+	// text a peer reports.
+	want := aside[0]
+	want.Why = []string{"journal", "git?[2J"}
+	if len(r.SetAside) != 1 || !sameAside(r.SetAside[0], want) {
+		t.Errorf("set-aside %+v, want %+v", r.SetAside, want)
 	}
 	wantOwnIDs(t, r.UID, r.GID)
 	// Reports are copies: changing one changes nothing the node holds.
@@ -365,7 +376,7 @@ func TestBadSetAsideNeverCostsThePoll(t *testing.T) {
 		t.Fatalf("B's poll of the writer: %+v", p)
 	}
 	r := reportOf(t, w.node.Reports(), b.node.Self().NodeID)
-	if len(r.SetAside) != 1 || r.SetAside[0] != good {
+	if len(r.SetAside) != 1 || !sameAside(r.SetAside[0], good) {
 		t.Fatalf("the writer holds set-asides %+v, want only %+v (of %d reports)", r.SetAside, good, before)
 	}
 	out := logs.String()

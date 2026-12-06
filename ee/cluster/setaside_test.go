@@ -201,7 +201,8 @@ func TestSetAsideCopiesUnitsWrittenAfterTheCut(t *testing.T) {
 	if want := fmt.Sprintf("3-%s", now.UTC().Format("20060102T150405Z")); name != want {
 		t.Errorf("the folder is %s, want %s", name, want)
 	}
-	if len(sums) != 1 || sums[0].Dir != name || sums[0].Units != 3 || sums[0].Epoch != 3 || sums[0].AfterSeq != 42 {
+	if len(sums) != 1 || sums[0].Dir != name || sums[0].Units != 3 || sums[0].Epoch != 3 || sums[0].AfterSeq != 42 ||
+		!slices.Equal(sums[0].Why, []string{"journal"}) {
 		t.Errorf("summaries %+v", sums)
 	}
 	copyDir := abs(dir, DivergedDir+"/"+name+"/units")
@@ -236,6 +237,21 @@ func TestSetAsideCopiesUnitsWrittenAfterTheCut(t *testing.T) {
 
 // Container sites and the CLI's undrained notes are set aside as well:
 // what an app or a command wrote is in no record. The notes go.
+// The summaries a node reports of the set-asides it lists carry each
+// record's reasons.
+func TestAsideSummariesCarryWhy(t *testing.T) {
+	at := time.Now().UTC().Truncate(time.Second)
+	list := []SetAside{
+		{Epoch: 3, AfterSeq: 42, Units: []string{"site/a", "site/b"}, Why: []string{"journal", "git"}, At: at},
+		{Epoch: 4, AfterSeq: 7, Units: []string{}, At: at},
+	}
+	got := asideSummaries(list, []string{"3-a", "4-b"})
+	if len(got) != 2 || got[0].Dir != "3-a" || got[0].Units != 2 || !slices.Equal(got[0].Why, []string{"journal", "git"}) ||
+		got[1].Dir != "4-b" || got[1].Why != nil {
+		t.Fatalf("summaries %+v", got)
+	}
+}
+
 func TestSetAsideIncludesContainerSitesAndInboxNotes(t *testing.T) {
 	t.Parallel()
 	dir, st := asideStore(t)

@@ -131,7 +131,16 @@ var (
 	ErrSwitchRefused = errors.New("cluster: the switch was refused")
 	ErrSwitchAborted = errors.New("cluster: the switch was aborted")
 	ErrSwitchUnknown = errors.New("cluster: the switch's outcome is unknown")
+	// ErrSwitchNeedsForce is the one refusal that force overrides: every
+	// other check passed, but while this node and the target restart no
+	// other member would serve visitors. It is an ErrSwitchRefused too.
+	ErrSwitchNeedsForce = errors.New("cluster: the switch needs force: no other node would serve visitors")
 )
+
+// ReportFresh is how recent a member's report must be to count: a switch
+// refuses a target whose report is older, and an older report of another
+// member is no evidence of what it reaches.
+const ReportFresh = 30 * time.Second
 
 const (
 	// holdMax bounds how long AdmitWrite holds one request.
@@ -147,8 +156,6 @@ const (
 	// unknownWait: how long the confirm is resent before the outcome is
 	// unknown.
 	unknownWait = 60 * time.Second
-	// reportFresh: the target's report must be younger.
-	reportFresh = 30 * time.Second
 	// switchWatchEvery is how often the writer looks for a switch request.
 	switchWatchEvery = time.Second
 	// resultCollect bounds the wait at done for the CLI to collect its
@@ -236,11 +243,18 @@ func handoverTargetDecides(step string) (targetDecides, ok bool) {
 }
 
 // switchRefusal is a switch its checks refused: nothing ran, nothing
-// changed. reason is what the operator reads.
-type switchRefusal struct{ reason string }
+// changed. reason is what the operator reads; needsForce marks the refusal
+// that force overrides (ErrSwitchNeedsForce).
+type switchRefusal struct {
+	reason     string
+	needsForce bool
+}
 
 func (e *switchRefusal) Error() string { return ErrSwitchRefused.Error() + ": " + e.reason }
 func (e *switchRefusal) Unwrap() error { return ErrSwitchRefused }
+func (e *switchRefusal) Is(target error) bool {
+	return e.needsForce && target == ErrSwitchNeedsForce
+}
 
 func refuseSwitch(format string, a ...any) error {
 	return &switchRefusal{reason: fmt.Sprintf(format, a...)}
@@ -416,9 +430,9 @@ func (n *Node) switchChecks(target string, o SwitchOptions) (NodeEntry, error) {
 	switch {
 	case !ok || rep.ReportedAt.IsZero():
 		return NodeEntry{}, refuseSwitch("%s has not reported to this node yet", t.Name)
-	case now.Sub(rep.ReportedAt) > reportFresh:
+	case now.Sub(rep.ReportedAt) > ReportFresh:
 		return NodeEntry{}, refuseSwitch("%s last reported %s ago; it must have reported within %s",
-			t.Name, now.Sub(rep.ReportedAt).Round(time.Second), shortDuration(reportFresh))
+			t.Name, now.Sub(rep.ReportedAt).Round(time.Second), shortDuration(ReportFresh))
 	case rep.Currency == nil:
 		return NodeEntry{}, refuseSwitch("%s reported no currency", t.Name)
 	case !rep.Currency.Promotable:
@@ -448,10 +462,10 @@ func (n *Node) switchChecks(target string, o SwitchOptions) (NodeEntry, error) {
 		return NodeEntry{}, refuseSwitch("this node's last poll of %s failed: %s", t.Name, rep.LastError)
 	}
 	for _, p := range reports {
-		// A report older than reportFresh is no evidence: a member that is
+		// A report older than ReportFresh is no evidence: a member that is
 		// down keeps its last view of T, and refusing on it would block
 		// every switch while any member is down.
-		if p.NodeID == t.ID || p.ReportedAt.IsZero() || now.Sub(p.ReportedAt) > reportFresh {
+		if p.NodeID == t.ID || p.ReportedAt.IsZero() || now.Sub(p.ReportedAt) > ReportFresh {
 			continue
 		}
 		for _, u := range p.Unreachable {
@@ -466,7 +480,10 @@ func (n *Node) switchChecks(target string, o SwitchOptions) (NodeEntry, error) {
 		}
 	}
 	if !o.Force && NoRotationLeft(st, n.Currency(), reports, n.id.NodeID, t.ID) {
-		return NodeEntry{}, refuseSwitch("while %s and %s restart, no other node serves visitors; pass --force", n.id.Name, t.Name)
+		return NodeEntry{}, &switchRefusal{
+			reason:     fmt.Sprintf("while %s and %s restart, no other node serves visitors; pass --force", n.id.Name, t.Name),
+			needsForce: true,
+		}
 	}
 	return t, nil
 }

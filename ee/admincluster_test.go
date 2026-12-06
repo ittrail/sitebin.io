@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ittrail/sitebin.io/ee/account"
 	"github.com/ittrail/sitebin.io/ee/cluster"
 	"github.com/ittrail/sitebin.io/ee/cluster/journal"
 	"github.com/ittrail/sitebin.io/internal/ext"
@@ -94,20 +95,28 @@ func bootNode(t *testing.T, dir, addr string, over map[string]string) (*cluster.
 	return n, ctx, stop
 }
 
-// bootConsole boots the writer of dir and a provider on it, and signs the
-// operator up.
-func bootConsole(t *testing.T, dir, addr string, over map[string]string, sites *fakeSites) *clusterConsole {
+// consoleOn boots the node of dir and a provider on it with host, and
+// answers the provider and its routes.
+func consoleOn(t *testing.T, dir, addr string, over map[string]string, host ext.Host) (*provider, http.Handler) {
 	t.Helper()
 	n, ctx, _ := bootNode(t, dir, addr, over)
 	p := newProvider()
 	p.cluster, p.clusterCtx = n, ctx
-	if err := initT(t, p, writerHost(dir, sites)); err != nil {
+	if err := initT(t, p, host); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
 	mux := http.NewServeMux()
 	for pat, h := range p.PublicRoutes() {
 		mux.Handle(pat, h)
 	}
+	return p, mux
+}
+
+// bootConsole boots the writer of dir and a provider on it, and signs the
+// operator up.
+func bootConsole(t *testing.T, dir, addr string, over map[string]string, sites *fakeSites) *clusterConsole {
+	t.Helper()
+	p, mux := consoleOn(t, dir, addr, over, writerHost(dir, sites))
 	cookie, _ := adminUser(t, p, mux, "boss@example.com", "admin")
 	acc, err := p.accounts.ByEmail("boss@example.com")
 	if err != nil {
@@ -161,6 +170,36 @@ func (c *clusterConsole) join(t *testing.T, name string, over map[string]string)
 	}
 	c.tokens = append(c.tokens, tok)
 	return joinMember(t, c.addr, tok, name, over)
+}
+
+// followerConsole joins name to the console's cluster and boots a console
+// on it. A follower signs nobody up: the operator's session works there once
+// their account has reached it.
+func (c *clusterConsole) followerConsole(t *testing.T, name string) *clusterConsole {
+	t.Helper()
+	tok, _, err := cluster.CreateToken(c.dir, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.tokens = append(c.tokens, tok)
+	dir, addr := t.TempDir(), freeClusterAddr(t)
+	if _, err := cluster.Join(context.Background(), dir, cluster.Config{Join: c.addr, JoinToken: tok, Name: name, Address: addr}, clusterTestVersion); err != nil {
+		t.Fatalf("join %s: %v", name, err)
+	}
+	p, mux := consoleOn(t, dir, addr, nil, &clusterHost{fakeHost: &fakeHost{dir: dir, sites: &fakeSites{infos: map[string]ext.SiteInfo{}}}})
+	if !p.Follower() {
+		t.Fatalf("%s is no follower", name)
+	}
+	var acc *account.Account
+	waitUpTo(t, time.Minute, "the operator's account on "+name, func() bool {
+		a, err := p.accounts.ByEmail("boss@example.com")
+		if err != nil || a.Tier != "admin" {
+			return false
+		}
+		acc = a
+		return true
+	})
+	return &clusterConsole{p: p, mux: mux, cookie: c.cookie, csrf: p.csrf(acc), dir: dir, addr: addr}
 }
 
 // waitUpTo waits up to d for cond.
@@ -349,12 +388,19 @@ func TestAdminClusterJSON(t *testing.T) {
 	cn := c.join(t, "node-c", map[string]string{"SITEBIN_STACK_ADMIN_KEY": adminKey, "SITEBIN_SMTP_FROM": "other@example.com"})
 	aID, bID, cID := c.p.cluster.Self().NodeID, b.n.Self().NodeID, cn.n.Self().NodeID
 
+	// node-b reports two set-asides: one with its reasons, and one without,
+	// as an older release reports them.
 	bAt := time.Now().Add(-2 * time.Hour).UTC().Truncate(time.Second)
 	bDir := "1-" + bAt.Format("20060102T150405Z")
-	b.n.SetSetAside([]cluster.SetAsideSummary{{Dir: bDir, Epoch: 1, AfterSeq: 7, Units: 3, At: bAt}})
+	oldAt := bAt.Add(-time.Hour)
+	oldDir := "1-" + oldAt.Format("20060102T150405Z")
+	b.n.SetSetAside([]cluster.SetAsideSummary{
+		{Dir: bDir, Epoch: 1, AfterSeq: 7, Units: 3, Why: []string{"containers"}, At: bAt},
+		{Dir: oldDir, Epoch: 1, AfterSeq: 5, Units: 1, At: oldAt},
+	})
 	answerOf(t, c.post("serve", url.Values{"node": {"node-b"}, "on": {"1"}}), http.StatusOK)
-	c.waitReport(t, b, "a promotable report in rotation with its set-aside", func(r cluster.PeerStatus) bool {
-		return promotableReport(r) && r.Currency.InRotation && len(r.SetAside) == 1
+	c.waitReport(t, b, "a promotable report in rotation with its set-asides", func(r cluster.PeerStatus) bool {
+		return promotableReport(r) && r.Currency.InRotation && len(r.SetAside) == 2
 	})
 	c.waitReport(t, cn, "a report with its configuration", func(r cluster.PeerStatus) bool {
 		return freshReport(r) && len(r.Unreachable) == 0 && slices.Equal(r.Currency.ConfigDiffers, []string{"mail"})
@@ -402,18 +448,25 @@ func TestAdminClusterJSON(t *testing.T) {
 	if v.Handover.ID != "" || len(v.Warnings) != 0 || v.HotCopies != nil || strings.Contains(body, `"hot_copies"`) {
 		t.Errorf("handover %+v, warnings %q, hot copies %q", v.Handover, v.Warnings, v.HotCopies)
 	}
+	// Every node's reasons, its own from its folder and another's from its
+	// report; a list a node did not report stays null.
 	want := []clusterSetAside{
 		{Node: "node-a", Dir: aDir, Epoch: 1, AfterSeq: 4, Units: 2, Why: []string{"journal", "git"}, At: aAt},
-		{Node: "node-b", Dir: bDir, Epoch: 1, AfterSeq: 7, Units: 3, Why: []string{}, At: bAt},
+		{Node: "node-b", Dir: oldDir, Epoch: 1, AfterSeq: 5, Units: 1, Why: nil, At: oldAt},
+		{Node: "node-b", Dir: bDir, Epoch: 1, AfterSeq: 7, Units: 3, Why: []string{"containers"}, At: bAt},
 	}
 	if len(v.SetAside) != len(want) {
 		t.Fatalf("set-asides = %+v", v.SetAside)
 	}
 	for i, w := range want {
 		g := v.SetAside[i]
-		if g.Node != w.Node || g.Dir != w.Dir || g.Epoch != w.Epoch || g.AfterSeq != w.AfterSeq || g.Units != w.Units || !slices.Equal(g.Why, w.Why) || !g.At.Equal(w.At) {
+		if g.Node != w.Node || g.Dir != w.Dir || g.Epoch != w.Epoch || g.AfterSeq != w.AfterSeq || g.Units != w.Units ||
+			!slices.Equal(g.Why, w.Why) || (g.Why == nil) != (w.Why == nil) || !g.At.Equal(w.At) {
 			t.Errorf("set-aside %d = %+v, want %+v", i, g, w)
 		}
+	}
+	if !strings.Contains(body, `"dir":"`+oldDir+`"`) || !strings.Contains(body, `"why":null`) {
+		t.Errorf("a set-aside without reasons is not null in the JSON: %s", body)
 	}
 	for _, key := range []string{`"in_rotation"`, `"serving_current"`, `"lag_seconds"`, `"unreachable_from"`, `"config_differs"`, `"replicas":"—"`, `"set_aside"`, `"warnings":[]`} {
 		if !strings.Contains(body, key) {
@@ -547,9 +600,11 @@ func TestAdminClusterServeWarns(t *testing.T) {
 	c.waitReport(t, b, "a promotable report", promotableReport)
 
 	// node-b's serving switch is off since its join: node-a is the last
-	// node that serves visitors.
+	// node that serves visitors. The warning says that this console goes
+	// too, and how serving comes back.
 	a := answerOf(t, c.post("serve", url.Values{"node": {"node-a"}, "on": {"0"}}), http.StatusConflict)
-	if a.Error != "With node-a switched off, no node of this cluster serves visitors." || !a.Force {
+	if a.Error != "With node-a switched off, no node of this cluster serves visitors, and this console cannot be reached either. "+
+		"To switch it on again, run sitebin cluster serve on node-a on the writer." || !a.Force {
 		t.Errorf("the warning = %+v", a)
 	}
 	if e, _ := c.state(t).Find("node-a"); !e.Serving {
@@ -599,10 +654,11 @@ func TestAdminClusterSwitchStartsAsync(t *testing.T) {
 		t.Errorf("to itself = %+v", a)
 	}
 	a = answerOf(t, c.post("switch", url.Values{"node": {"node-x"}}), http.StatusConflict)
-	if a.Error != `No member is named "node-x".` {
+	if a.Error != `No member is named "node-x".` || a.Force {
 		t.Errorf("to nobody = %+v", a)
 	}
 	// node-b's serving switch is off: while both restart, nobody serves.
+	// Only that refusal of the switch offers force.
 	a = answerOf(t, c.post("switch", url.Values{"node": {"node-b"}}), http.StatusConflict)
 	if a.Error != "While node-a and node-b restart, no other node serves visitors." || !a.Force {
 		t.Errorf("the warning = %+v", a)
@@ -625,9 +681,13 @@ func TestAdminClusterSwitchStartsAsync(t *testing.T) {
 	if a.Error != handoverText {
 		t.Errorf("removal during the switch = %+v", a)
 	}
-	a = answerOf(t, c.post("switch", url.Values{"node": {"node-b"}, "force": {"1"}}), http.StatusConflict)
-	if a.Error != "A switchover is already running on this node." {
-		t.Errorf("a second switch = %+v", a)
+	// A second switch is refused for that, with or without force, and
+	// never offers force: nobody serving is not what stops it.
+	for _, force := range []string{"", "1"} {
+		a = answerOf(t, c.post("switch", url.Values{"node": {"node-b"}, "force": {force}}), http.StatusConflict)
+		if a.Error != "A switchover is already running on this node." || a.Force {
+			t.Errorf("a second switch with force %q = %+v", force, a)
+		}
 	}
 }
 
@@ -673,6 +733,103 @@ func TestAdminClusterRemove(t *testing.T) {
 	}
 	if v, _ := c.get(t); len(v.Nodes) != 1 {
 		t.Errorf("the view lists %d nodes", len(v.Nodes))
+	}
+}
+
+// On a follower the view is this node's, its configuration judged against
+// the writer's fingerprint as it last heard it. Every change is the
+// writer's: serve and remove refuse for the role before they ask for
+// force, and the token and the switch refuse too.
+func TestAdminClusterOnAFollower(t *testing.T) {
+	c := setupClusterConsole(t, nil)
+	f := c.followerConsole(t, "node-b")
+	fm := &clusterMember{n: f.p.cluster}
+	fID := fm.n.Self().NodeID
+
+	// node-b alone serves visitors: switching it off or removing it
+	// would leave nobody, which on the writer asks for force.
+	answerOf(t, c.post("serve", url.Values{"node": {"node-b"}, "on": {"1"}}), http.StatusOK)
+	c.waitReport(t, fm, "in rotation", func(r cluster.PeerStatus) bool { return freshReport(r) && r.Currency.InRotation })
+	answerOf(t, c.post("serve", url.Values{"node": {"node-a"}, "on": {"0"}}), http.StatusOK)
+	waitUpTo(t, time.Minute, "node-b's state with node-b alone serving and the writer's configuration", func() bool {
+		st, err := f.p.cluster.State()
+		a, _ := st.Find("node-a")
+		b, _ := st.Find("node-b")
+		_, known := f.p.cluster.WriterFingerprint()
+		return err == nil && !a.Serving && b.Serving && known
+	})
+	before := c.state(t)
+
+	v, body := f.get(t)
+	if v.Self != fID || len(v.Nodes) != 2 || len(v.History) != 1 {
+		t.Fatalf("view = %s", body)
+	}
+	if a := rowOf(t, v, "node-a"); a.Role != "writer" || a.Serving || !a.ConfigKnown {
+		t.Errorf("node-a = %+v", a)
+	}
+	if b := rowOf(t, v, "node-b"); b.Role != "follower" || b.ID != fID || !b.Serving || !b.ConfigKnown || len(b.ConfigDiffers) != 0 {
+		t.Errorf("node-b = %+v", b)
+	}
+
+	notWriter := "Only the writer, node-a, changes the cluster: open its console."
+	for _, tc := range []struct {
+		path   string
+		fields url.Values
+	}{
+		{"serve", url.Values{"node": {"node-b"}, "on": {"0"}}},
+		{"serve", url.Values{"node": {"node-b"}, "on": {"0"}, "force": {"1"}}},
+		{"serve", url.Values{"node": {"node-a"}, "on": {"1"}}},
+		{"remove", url.Values{"node": {"node-b"}, "confirm": {"node-b"}}},
+		{"remove", url.Values{"node": {"node-b"}, "confirm": {"node-b"}, "force": {"1"}}},
+		{"token", nil},
+	} {
+		a := answerOf(t, f.post(tc.path, tc.fields), http.StatusConflict)
+		if a.Error != notWriter || a.Force || a.Token != "" {
+			t.Errorf("%s %v on the follower = %+v", tc.path, tc.fields, a)
+		}
+	}
+	a := answerOf(t, f.post("switch", url.Values{"node": {"node-a"}}), http.StatusConflict)
+	if a.Error != "This node is not the writer." || a.Force {
+		t.Errorf("a switch on the follower = %+v", a)
+	}
+	if after := c.state(t); after.Revision != before.Revision {
+		t.Errorf("the state changed: revision %d → %d", before.Revision, after.Revision)
+	}
+}
+
+// The view warns when no node serves visitors, and when a switchover's
+// record is left on this node with no switch running: the state then stays
+// frozen, and every change says so.
+func TestAdminClusterViewWarns(t *testing.T) {
+	c := setupClusterConsole(t, nil)
+	nobody := "No node of this cluster serves visitors now: switch a node's serving on, or wait until one is current."
+	answerOf(t, c.post("serve", url.Values{"node": {"node-a"}, "on": {"0"}, "force": {"1"}}), http.StatusOK)
+	if v, _ := c.get(t); !slices.Equal(v.Warnings, []string{nobody}) {
+		t.Errorf("warnings with nobody serving = %q", v.Warnings)
+	}
+	answerOf(t, c.post("serve", url.Values{"node": {"node-a"}, "on": {"1"}}), http.StatusOK)
+	waitUpTo(t, time.Minute, "node-a in rotation again", func() bool {
+		v, _ := c.get(t)
+		return len(v.Warnings) == 0
+	})
+
+	rec := filepath.Join(c.dir, filepath.FromSlash(cluster.HandoverFile))
+	if err := os.WriteFile(rec, []byte(`{"id":"left"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Remove(rec) })
+	left := "A switchover's record (" + cluster.HandoverFile + ") is left on this node: the cluster state stays frozen until it is resolved. sitebin cluster status says more."
+	if v, _ := c.get(t); !slices.Equal(v.Warnings, []string{left}) || v.Handover.ID != "" {
+		t.Errorf("warnings with a record left = %q, handover %+v", v.Warnings, v.Handover)
+	}
+	if a := answerOf(t, c.post("serve", url.Values{"node": {"node-a"}, "on": {"0"}, "force": {"1"}}), http.StatusConflict); a.Error != handoverText {
+		t.Errorf("serve with a record left = %+v", a)
+	}
+	if err := os.Remove(rec); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := c.get(t); len(v.Warnings) != 0 {
+		t.Errorf("warnings once the record is gone = %q", v.Warnings)
 	}
 }
 
@@ -789,6 +946,9 @@ func TestWorkspaceHasTheClusterTab(t *testing.T) {
 		"sitebin cluster promote --accept-loss",
 		"sitebin cluster resume",
 		"started from a hot copy of its database: restore it from a backup on its Backups tab if it matters",
+		// Every set-aside shows its reasons, and says so when its node did
+		// not report them.
+		`" · why: " + (s.why && s.why.length ? s.why.join(", ") : "not reported")`,
 	} {
 		if !strings.Contains(string(app), want) {
 			t.Errorf("app.js has no %s", want)

@@ -497,7 +497,7 @@ func TestSwitchRefusesWithoutAPromotableTarget(t *testing.T) {
 		{"an unknown target", "node-x", true, "", nil, nil, `no member is named "node-x"`},
 		{"this node", "node-w", true, "", nil, nil, "node-w is this node"},
 		{"a stale report", "node-f1", true, tid, func() {
-			editReport(w.node, tid, func(p *PeerStatus) { p.ReportedAt = s.clk.Now().Add(-reportFresh - time.Second) })
+			editReport(w.node, tid, func(p *PeerStatus) { p.ReportedAt = s.clk.Now().Add(-ReportFresh - time.Second) })
 		}, nil, "node-f1 last reported"},
 		{"pending units on T", "node-f1", true, tid, func() {
 			editReport(w.node, tid, func(p *PeerStatus) {
@@ -554,6 +554,14 @@ func TestSwitchRefusesWithoutAPromotableTarget(t *testing.T) {
 		var ref *switchRefusal
 		if !errors.Is(err, ErrSwitchRefused) || !errors.As(err, &ref) || !strings.Contains(ref.reason, c.want) {
 			t.Errorf("%s: Switch = %v, want a refusal saying %q", c.name, err, c.want)
+		}
+		// Only the rotation check, the one Force passes, needs force: every
+		// row with Force is refused for another reason.
+		if needs := errors.Is(err, ErrSwitchNeedsForce); needs == c.force {
+			t.Errorf("%s: needs force %v, Force %v: %v", c.name, needs, c.force, err)
+		}
+		if !c.force && err != nil && err.Error() != "cluster: the switch was refused: while node-w and node-f1 restart, no other node serves visitors; pass --force" {
+			t.Errorf("%s: the refusal reads %q", c.name, err)
 		}
 		if after, _ := heardOf(w.node, c.edited); c.edited != "" && !reflect.DeepEqual(before, after) {
 			t.Errorf("%s: W's record of %s changed while the row ran:\n%+v\n%+v", c.name, c.edited, before, after)

@@ -384,6 +384,13 @@ func (s *StateStore) handoverRunning() (bool, error) {
 	}
 }
 
+// HandoverRecorded reports whether a switchover's record (HandoverFile) is
+// in the data folder dataDir: while it is, the state refuses every change.
+// An error is not "no record".
+func HandoverRecorded(dataDir string) (bool, error) {
+	return NewStateStore(dataDir).handoverRunning()
+}
+
 // writeLocked writes a validated state durably and hands it to onStored.
 // Callers hold the node lock.
 func (s *StateStore) writeLocked(st State) error {

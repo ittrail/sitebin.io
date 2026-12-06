@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"os"
-	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -35,10 +33,6 @@ import (
 // lock, which a switchover holds while it runs. A state change waits for
 // the node's lock at most, and while a switchover's record exists the
 // state refuses every change.
-
-// clusterReportFresh is how recent a member's report must be for the
-// console to offer it as the next writer: a switch refuses an older one.
-const clusterReportFresh = 30 * time.Second
 
 // clusterView is the Cluster view: the state as this node holds it, a row
 // per member, the last epochs, this node's switchover and every set-aside
@@ -93,8 +87,8 @@ type clusterNodeView struct {
 
 // clusterSetAside is one set-aside: what a member wrote as the writer of
 // Epoch after AfterSeq that the cluster did not keep, kept in Dir below
-// cluster/diverged on that member. Why is known for this node's own only;
-// another member reports the count of units.
+// cluster/diverged on that member, and why. Why is null where the member
+// did not report it, as an older release does not.
 type clusterSetAside struct {
 	Node     string    `json:"node"`
 	Dir      string    `json:"dir"`
@@ -180,7 +174,7 @@ func (p *provider) clusterRows(st cluster.State, self cluster.Currency, reports 
 		if rep.LastError != "" {
 			unreachable[id] = append(unreachable[id], me.Name)
 		}
-		if rep.ReportedAt.IsZero() || now.Sub(rep.ReportedAt) > clusterReportFresh {
+		if rep.ReportedAt.IsZero() || now.Sub(rep.ReportedAt) > cluster.ReportFresh {
 			continue
 		}
 		for _, u := range rep.Unreachable {
@@ -223,7 +217,7 @@ func (p *provider) clusterRows(st cluster.State, self cluster.Currency, reports 
 				v.LastContact = rep.LastPolledUs
 			}
 			c, fp = rep.Currency, rep.Fingerprint
-			if c != nil && !rep.ReportedAt.IsZero() && now.Sub(rep.ReportedAt) > clusterReportFresh {
+			if c != nil && !rep.ReportedAt.IsZero() && now.Sub(rep.ReportedAt) > cluster.ReportFresh {
 				stale = "it last reported " + now.Sub(rep.ReportedAt).Round(time.Second).String() + " ago"
 			}
 		}
@@ -280,12 +274,15 @@ func (p *provider) clusterView() (clusterView, error) {
 	if cluster.NoRotationLeft(st, self, reports) {
 		v.Warnings = append(v.Warnings, "No node of this cluster serves visitors now: switch a node's serving on, or wait until one is current.")
 	}
-	if v.Handover.ID == "" && p.clusterHandoverRecorded() {
+	switch rec, err := cluster.HandoverRecorded(p.host.DataDir()); {
+	case err != nil:
+		v.Warnings = append(v.Warnings, "Whether a switchover's record is left on this node cannot be checked: "+strings.TrimPrefix(err.Error(), "cluster: "))
+	case rec && v.Handover.ID == "":
 		v.Warnings = append(v.Warnings, "A switchover's record ("+cluster.HandoverFile+") is left on this node: the cluster state stays frozen until it is resolved. sitebin cluster status says more.")
 	}
 
-	// This node's set-asides from its own folder, with why; every other
-	// member's from its report, which carries the count of units.
+	// This node's set-asides from its own folder, every other member's from
+	// its report.
 	own, dirs, err := cluster.ListSetAside(p.host.DataDir())
 	if err != nil {
 		v.Warnings = append(v.Warnings, "This node's set-asides cannot be listed: "+err.Error())
@@ -303,7 +300,7 @@ func (p *provider) clusterView() (clusterView, error) {
 		}
 		e, _ := st.Node(id)
 		for _, s := range rep.SetAside {
-			v.SetAside = append(v.SetAside, clusterSetAside{Node: e.Name, Dir: s.Dir, Epoch: s.Epoch, AfterSeq: s.AfterSeq, Units: s.Units, Why: []string{}, At: s.At})
+			v.SetAside = append(v.SetAside, clusterSetAside{Node: e.Name, Dir: s.Dir, Epoch: s.Epoch, AfterSeq: s.AfterSeq, Units: s.Units, Why: slices.Clone(s.Why), At: s.At})
 		}
 	}
 	sort.SliceStable(v.SetAside, func(i, j int) bool {
@@ -333,13 +330,6 @@ func clusterEpochKind(st cluster.State, epoch uint64) string {
 		}
 	}
 	return ""
-}
-
-// clusterHandoverRecorded reports whether a switchover's record is on this
-// node: while it is, the state refuses every change.
-func (p *provider) clusterHandoverRecorded() bool {
-	_, err := os.Stat(filepath.Join(p.host.DataDir(), filepath.FromSlash(cluster.HandoverFile)))
-	return err == nil
 }
 
 // clusterSentence is a reason from the cluster package as the console
@@ -403,12 +393,28 @@ func (p *provider) clusterMember(w http.ResponseWriter, r *http.Request) (cluste
 	return st, t, true
 }
 
-// clusterFrozen answers 409 while a switchover's record is on this node.
-func (p *provider) clusterFrozen(w http.ResponseWriter, st cluster.State) bool {
-	if !p.clusterHandoverRecorded() {
+// clusterNotWriter answers 409 on a node that is not the writer: every
+// change is the writer's.
+func (p *provider) clusterNotWriter(w http.ResponseWriter, st cluster.State) bool {
+	if st.Writer == p.cluster.Self().NodeID {
 		return false
 	}
-	clusterRefusal(w, st, cluster.ErrHandover)
+	clusterRefusal(w, st, cluster.ErrNotWriter)
+	return true
+}
+
+// clusterFrozen answers 409 while a switchover's record is on this node,
+// and 500 when that cannot be checked: the state would refuse the change.
+func (p *provider) clusterFrozen(w http.ResponseWriter, st cluster.State) bool {
+	rec, err := cluster.HandoverRecorded(p.host.DataDir())
+	switch {
+	case err != nil:
+		clusterRefusal(w, st, err)
+	case rec:
+		clusterRefusal(w, st, cluster.ErrHandover)
+	default:
+		return false
+	}
 	return true
 }
 
@@ -426,7 +432,8 @@ func warnForce(w http.ResponseWriter, msg string) {
 }
 
 // handleAdminClusterServe switches a member's serving: node, on=1 or on=0.
-// Switching off the last member in rotation needs force=1.
+// Switching off the last member in rotation needs force=1: with no node
+// serving, this console cannot be reached either.
 func (p *provider) handleAdminClusterServe(w http.ResponseWriter, r *http.Request) {
 	acc, ok := p.clusterAdmin(w, r, true)
 	if !ok {
@@ -438,11 +445,12 @@ func (p *provider) handleAdminClusterServe(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	st, t, ok := p.clusterMember(w, r)
-	if !ok || p.clusterFrozen(w, st) {
+	if !ok || p.clusterNotWriter(w, st) || p.clusterFrozen(w, st) {
 		return
 	}
 	if on == "0" && t.Serving && r.PostFormValue("force") != "1" && p.noRotationWithout(st, t.ID) {
-		warnForce(w, "With "+t.Name+" switched off, no node of this cluster serves visitors.")
+		warnForce(w, "With "+t.Name+" switched off, no node of this cluster serves visitors, and this console cannot be reached either. "+
+			"To switch it on again, run sitebin cluster serve on "+t.Name+" on the writer.")
 		return
 	}
 	_, got, err := cluster.SetServing(p.host.DataDir(), p.cluster.Self().NodeID, t.ID, on == "1")
@@ -457,7 +465,8 @@ func (p *provider) handleAdminClusterServe(w http.ResponseWriter, r *http.Reques
 // handleAdminClusterSwitch starts a switch of the writer to a member: node,
 // serve=1 to put it in rotation too, force=1 past the warning that no node
 // would serve while both restart. It answers 202 with the switch's id once
-// the switch's checks passed; the view then follows it.
+// the switch's checks passed; the view then follows it. The switch's own
+// checks decide: only the one refusal that force overrides offers it.
 func (p *provider) handleAdminClusterSwitch(w http.ResponseWriter, r *http.Request) {
 	acc, ok := p.clusterAdmin(w, r, true)
 	if !ok {
@@ -470,38 +479,22 @@ func (p *provider) handleAdminClusterSwitch(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	name := strings.TrimSpace(r.PostFormValue("node"))
-	force := r.PostFormValue("force") == "1"
-	me := n.Self()
-	// The warning comes after the switch's own checks would pass, as the
-	// switch's last check: a member that cannot take over is refused with
-	// its reasons first.
-	if t, ok := st.Find(name); ok && !force && t.ID != me.NodeID && st.Writer == me.NodeID {
-		now := time.Now()
-		self := n.Currency()
-		reports := clusterReports(n, st, self)
-		for _, row := range p.clusterRows(st, self, reports, now) {
-			if row.ID == t.ID && row.Promotable && len(row.ConfigDiffers) == 0 && len(row.UnreachableFrom) == 0 &&
-				cluster.NoRotationLeft(st, self, reports, me.NodeID, t.ID) {
-				warnForce(w, "While "+me.Name+" and "+t.Name+" restart, no other node serves visitors.")
-				return
-			}
+	id, err := n.StartSwitch(name, cluster.SwitchOptions{Serve: r.PostFormValue("serve") == "1", Force: r.PostFormValue("force") == "1"})
+	switch {
+	case errors.Is(err, cluster.ErrSwitchNeedsForce):
+		target := name
+		if t, ok := st.Find(name); ok {
+			target = t.Name
 		}
-	}
-	id, err := n.StartSwitch(name, cluster.SwitchOptions{Serve: r.PostFormValue("serve") == "1", Force: force})
-	if err != nil {
-		if !errors.Is(err, cluster.ErrSwitchRefused) {
-			slog.Error("admin cluster: a switch could not start", "err", err)
-			writeJSONStatus(w, http.StatusInternalServerError, map[string]string{"error": "The switch could not start: " + err.Error()})
-			return
-		}
+		warnForce(w, "While "+n.Self().Name+" and "+target+" restart, no other node serves visitors.")
+		return
+	case errors.Is(err, cluster.ErrSwitchRefused):
 		reason := strings.TrimPrefix(strings.TrimPrefix(err.Error(), cluster.ErrSwitchRefused.Error()), ": ")
-		// The switch's own rotation check, should the reports have changed
-		// since the console looked.
-		if rest, ok := strings.CutSuffix(reason, "; pass --force"); ok {
-			warnForce(w, clusterSentence(st, rest))
-			return
-		}
 		writeJSONStatus(w, http.StatusConflict, map[string]string{"error": clusterSentence(st, reason)})
+		return
+	case err != nil:
+		slog.Error("admin cluster: a switch could not start", "err", err)
+		writeJSONStatus(w, http.StatusInternalServerError, map[string]string{"error": "The switch could not start: " + err.Error()})
 		return
 	}
 	slog.Warn("operator started a switch of the cluster's writer", "admin", acc.ID, "target", name, "switch", id)
@@ -545,7 +538,7 @@ func (p *provider) handleAdminClusterRemove(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	st, t, ok := p.clusterMember(w, r)
-	if !ok {
+	if !ok || p.clusterNotWriter(w, st) {
 		return
 	}
 	if strings.TrimSpace(r.PostFormValue("confirm")) != t.Name {

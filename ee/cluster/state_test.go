@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -459,5 +460,31 @@ func TestCurrentWithoutCluster(t *testing.T) {
 	_, err := newStore(t.TempDir()).Current()
 	if !errors.Is(err, ErrNoCluster) || !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// HandoverRecorded answers what the state's own refusal goes by: no record,
+// a record, or an error that is not "no record".
+func TestHandoverRecorded(t *testing.T) {
+	dir := t.TempDir()
+	if rec, err := HandoverRecorded(dir); rec || err != nil {
+		t.Fatalf("no record: %v, %v", rec, err)
+	}
+	if err := writeMarker(dir, HandoverFile, handoverMarker{ID: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	if rec, err := HandoverRecorded(dir); !rec || err != nil {
+		t.Fatalf("a record: %v, %v", rec, err)
+	}
+	// A file where its folder belongs: Windows reads that path as missing.
+	if runtime.GOOS == "windows" {
+		return
+	}
+	bad := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bad, "cluster"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if rec, err := HandoverRecorded(bad); rec || err == nil || errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("an unreadable folder: %v, %v", rec, err)
 	}
 }

@@ -199,7 +199,8 @@ func readAside(dataDir, name string) (SetAside, error) {
 func asideSummaries(list []SetAside, names []string) []SetAsideSummary {
 	out := make([]SetAsideSummary, 0, len(list))
 	for i, sa := range list {
-		out = append(out, SetAsideSummary{Dir: names[i], Epoch: sa.Epoch, AfterSeq: sa.AfterSeq, Units: len(sa.Units), At: sa.At})
+		out = append(out, SetAsideSummary{Dir: names[i], Epoch: sa.Epoch, AfterSeq: sa.AfterSeq, Units: len(sa.Units),
+			Why: slices.Clone(sa.Why), At: sa.At})
 	}
 	return out
 }
@@ -402,7 +403,7 @@ func setAside(dataDir string, st State, nodeID string, now time.Time, log *slog.
 				log.Warn(fmt.Sprintf("cluster: set aside %d unit(s) this node wrote as the writer of epoch %d after %d.%d: %s",
 					len(names), e, e, p.cut, abs(dataDir, DivergedDir+"/"+name)), "why", strings.Join(why, ", "))
 			}
-			out = append(out, SetAsideSummary{Dir: name, Epoch: e, AfterSeq: p.cut, Units: len(names), At: now})
+			out = append(out, SetAsideSummary{Dir: name, Epoch: e, AfterSeq: p.cut, Units: len(names), Why: slices.Clone(why), At: now})
 		}
 		if err := removeNotes(dataDir, p.notes); err != nil {
 			return out, err
