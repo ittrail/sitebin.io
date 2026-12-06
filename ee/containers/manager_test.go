@@ -39,6 +39,7 @@ type fakeEngine struct {
 	createErr  error
 	pingErr    error
 	mounts     []struct{ Type, Name, Source, Destination string }
+	hostMounts []Mount  // what an inspection names as HostConfig.Mounts
 	updates    []string // the container names ContainerUpdate changed
 	updateErr  error
 	info       EngineInfo
@@ -240,6 +241,7 @@ func (f *fakeEngine) ContainerInspect(_ context.Context, id string) (Inspect, er
 			Destination string `json:"Destination"`
 		}{m.Type, m.Name, m.Source, m.Destination})
 	}
+	in.HostConfig.Mounts = f.hostMounts
 	return in, nil
 }
 func (f *fakeEngine) ContainerLogs(_ context.Context, id string, _ int) (string, error) {
@@ -634,6 +636,29 @@ func TestNamedVolumeUsesSubpath(t *testing.T) {
 	r.reconcile(t, siteA, true)
 	mt := r.eng.containers["sb-"+siteA+"-app"].body.HostConfig.Mounts[0]
 	if mt.Type != "volume" || mt.Source != "sitebin_data" || mt.VolumeOptions == nil || mt.VolumeOptions.Subpath != "sites/"+siteA+"/files/app" || !mt.ReadOnly {
+		t.Errorf("mount = %+v %+v", mt, mt.VolumeOptions)
+	}
+}
+
+// Sitebin's data folder can itself be one folder of a named volume
+// (`--mount type=volume,src=host,dst=/data,volume-subpath=node1`), as on a
+// host whose snapshots agent swaps the folder. Docker names only the volume
+// under Mounts; the folder is in HostConfig.Mounts. A project's volume is
+// then a folder below that one, never the volume's root.
+func TestNamedVolumeSubpathOfTheDataFolder(t *testing.T) {
+	r := newRig(t)
+	r.eng.mounts[0].Type, r.eng.mounts[0].Name, r.eng.mounts[0].Source = "volume", "host", "/var/lib/docker/volumes/host/_data"
+	r.eng.hostMounts = []Mount{
+		{Type: "volume", Source: "socks", Target: "/run/sitebin-agent"},
+		{Type: "volume", Source: "host", Target: "/data/", VolumeOptions: &VolumeOptions{Subpath: "node1"}},
+	}
+	if !r.m.setup(context.Background()) {
+		t.Fatal(r.m.setupErr)
+	}
+	r.sites.add(siteA, "acct", "services:\n  app:\n    image: alpine-node-22\n    volumes: ['app:/srv']\n")
+	r.reconcile(t, siteA, true)
+	mt := r.eng.containers["sb-"+siteA+"-app"].body.HostConfig.Mounts[0]
+	if mt.Type != "volume" || mt.Source != "host" || mt.VolumeOptions == nil || mt.VolumeOptions.Subpath != "node1/sites/"+siteA+"/files/app" {
 		t.Errorf("mount = %+v %+v", mt, mt.VolumeOptions)
 	}
 }
@@ -1046,7 +1071,7 @@ func TestSetupNeedsTheDataMount(t *testing.T) {
 		t.Fatal("setup succeeded without knowing where the data lives")
 	}
 	r.m.cfg.DataMount = "volume:sitebin_data"
-	if !r.m.setup(context.Background()) || r.m.mount != (dataMount{"volume", "sitebin_data"}) {
+	if !r.m.setup(context.Background()) || r.m.mount != (dataMount{kind: "volume", source: "sitebin_data"}) {
 		t.Errorf("override: %v %+v", r.m.setupErr, r.m.mount)
 	}
 	r.m.cfg.DataMount = "relative/path"

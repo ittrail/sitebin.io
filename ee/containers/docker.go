@@ -247,6 +247,11 @@ type Inspect struct {
 		Source      string `json:"Source"`
 		Destination string `json:"Destination"`
 	} `json:"Mounts"`
+	// HostConfig.Mounts are the mounts as asked for: a volume's Subpath is
+	// only here, Mounts names the whole volume.
+	HostConfig struct {
+		Mounts []Mount `json:"Mounts"`
+	} `json:"HostConfig"`
 	NetworkSettings struct {
 		// Networks are the container's attachments by network name; the MAC
 		// address is how Sitebin finds its own interface on each.

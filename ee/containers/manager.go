@@ -696,7 +696,7 @@ func (m *Manager) resolveSetup(ctx context.Context) error {
 				case "bind":
 					mount = dataMount{kind: "bind", source: mt.Source}
 				case "volume":
-					mount = dataMount{kind: "volume", source: mt.Name}
+					mount = dataMount{kind: "volume", source: mt.Name, subpath: volumeSubpath(in, mt.Name, m.cfg.DataDir)}
 				}
 			}
 		}
@@ -741,6 +741,21 @@ func detectSelf() string {
 type dataMount struct {
 	kind   string // bind or volume
 	source string // host path, or volume name
+	// subpath is the folder of the volume that the data directory is
+	// (volume-subpath); "" for the volume's root.
+	subpath string
+}
+
+// volumeSubpath is the folder of the volume name that in mounts at dataDir:
+// Docker names only the volume under Mounts, and the folder under
+// HostConfig.Mounts. "" for the volume's root.
+func volumeSubpath(in Inspect, name, dataDir string) string {
+	for _, hm := range in.HostConfig.Mounts {
+		if hm.Type == "volume" && hm.Source == name && path.Clean(hm.Target) == path.Clean(dataDir) && hm.VolumeOptions != nil {
+			return strings.Trim(path.Clean("/"+hm.VolumeOptions.Subpath), "/")
+		}
+	}
+	return ""
 }
 
 func parseDataMount(s string) (dataMount, error) {
@@ -755,11 +770,19 @@ func parseDataMount(s string) (dataMount, error) {
 	return dataMount{}, fmt.Errorf("SITEBIN_CONTAINERS_DATA_MOUNT %q: use an absolute host path or volume:<name>", s)
 }
 
-func (d dataMount) describe() string { return d.kind + ":" + d.source }
+func (d dataMount) describe() string {
+	if d.subpath != "" {
+		return d.kind + ":" + d.source + "/" + d.subpath
+	}
+	return d.kind + ":" + d.source
+}
 
 // mountFor mounts rel (a path under the data directory) at target.
 func (d dataMount) mountFor(rel, target string, ro bool) Mount {
 	if d.kind == "volume" {
+		if d.subpath != "" {
+			rel = d.subpath + "/" + rel
+		}
 		return Mount{Type: "volume", Source: d.source, Target: target, ReadOnly: ro,
 			VolumeOptions: &VolumeOptions{NoCopy: true, Subpath: rel}}
 	}
