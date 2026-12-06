@@ -1773,12 +1773,12 @@ func TestForwardReachingTheWriterAfterItsOfferWaitsForTheTarget(t *testing.T) {
 	// answers from the commit it holds, and W makes its Offer and waits for
 	// T to answer ready.
 	c.kitOf("node-f1").proxy.drop()
+	// The step is recorded just before the Offer writes W's state, so the
+	// wait is for both: confirmed, and a state that no longer names W.
 	waitFor(t, handoverBound, "W's Offer", func() bool {
-		return slices.ContainsFunc(w.node.HandoverStatus().Steps, func(x HandoverStep) bool { return x.Step == "confirmed" })
+		return slices.ContainsFunc(w.node.HandoverStatus().Steps, func(x HandoverStep) bool { return x.Step == "confirmed" }) &&
+			!w.node.writerNow()
 	})
-	if w.node.writerNow() {
-		t.Fatal("W's state still names W after its Offer")
-	}
 	type answer struct {
 		code int
 		body string

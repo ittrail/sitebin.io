@@ -44,8 +44,10 @@
 //
 // The Intake's rules:
 //
-//   - Only the writer of the moment answers a forward (409 NOT_WRITER),
-//     and only a forward whose three headers are each there once and valid,
+//   - Only the writer of the moment answers a forward, and a writer handing
+//     over to the next, whose writer gate holds it as a local write until
+//     the target is ready (otherwise 409 NOT_WRITER); and only a forward
+//     whose three headers are each there once and valid,
 //     and never a CONNECT (400 BAD_REQUEST); neither dials Caddy.
 //   - The request goes to Caddy as the visitor sent it: its Host, its
 //     request target byte-exact, its own Accept-Encoding or none. The
