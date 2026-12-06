@@ -9,9 +9,9 @@
 #       [-ClusterNet 10.231.1] [-Until 17] [-From 1]
 #
 # e2e/cluster/README.md says what each step proves, which ports it takes and
-# which images it pins. A run takes about 40 minutes; -Build adds two image
-# builds. -Until N stops after step N (with -Keep the cluster stays up), and
-# -From N continues a kept run at step N.
+# which images it pins. A run takes about 25 minutes, about 35 with -Build
+# (two image builds). -Until N stops after step N (with -Keep the cluster
+# stays up), and -From N continues a kept run at step N.
 #
 # Everything runs on a Docker engine of its own: one Docker-in-Docker
 # container, sbc-dind, is all the script makes on this host's engine, and
@@ -82,10 +82,15 @@ $Volumes = @("sbc-host", "sbc-sock-w", "sbc-sock-f", "sbc-sock-t", "sbc-sock-x",
 $script:pass = 0; $script:fail = 0
 $script:results = New-Object System.Collections.ArrayList
 $script:measured = [ordered]@{}
+# lastReq: the last request since the previous Assert, with curl's exit code
+# when curl failed; an Assert without a detail of its own names it.
+$script:lastReq = ""
 $script:stepTimes = [ordered]@{}
 function Assert([string]$n, [bool]$c, [string]$d = "") {
+    if (-not $d -and $script:lastReq) { $d = "(last request: $($script:lastReq))" }
     if ($c) { $script:pass++; Write-Host "  ok   $n" -ForegroundColor Green; [void]$script:results.Add("ok   $n") }
     else { $script:fail++; Write-Host "  FAIL $n  $d" -ForegroundColor Red; [void]$script:results.Add("FAIL $n  $d") }
+    $script:lastReq = ""
 }
 function Measure-Note([string]$k, [string]$v) {
     $script:measured[$k] = $v
@@ -155,7 +160,16 @@ function Req([string]$m, [string]$url, [string[]]$x = @(), [string]$via = "lb", 
     $body = ""; if (Test-Path $bf) { $body = [IO.File]::ReadAllText($bf) }
     $hdr = ""; if (Test-Path $hf) { $hdr = [IO.File]::ReadAllText($hf) }
     $c = 0; [int]::TryParse("$code", [ref]$c) | Out-Null
-    return @{ code = $c; body = $body; headers = $hdr; exit = $exit }
+    $r = @{ code = $c; body = $body; headers = $hdr; exit = $exit }
+    $script:lastReq = "$m $url answered $(Got $r)"
+    return $r
+}
+# Got: a request's status for an Assert's detail, with curl's exit code when
+# curl failed (the status is then 0): 7 the connection was refused, 28 the
+# time ran out, 35 the TLS handshake failed, 52 or 56 the connection closed.
+function Got($r) {
+    if ($r.exit) { return "$($r.code) (curl exit $($r.exit))" }
+    return "$($r.code)"
 }
 function JsonArg([string]$json) {
     $p = Join-Path $work ("j" + (Get-Random) + ".json"); [IO.File]::WriteAllText($p, $json); return "@$p"
@@ -194,9 +208,10 @@ function Helper([string]$sh) { return (Dx "sbc-helper" $sh) }
 # Serial: the serial of the certificate node n serves for a name (empty
 # without a handshake) and the HTTP status, from inside the public network.
 function Serial([string]$n, [string]$name) {
-    $r = @{ serial = ""; code = "" }
+    $r = @{ serial = ""; code = ""; issuer = "" }
     foreach ($line in ((Helper "sh /work/serial.sh sbc-$n $name") -split "`n")) {
         if ($line -match '^serial=(.*)$') { $r.serial = $Matches[1].Trim() }
+        if ($line -match '^issuer=(.*)$') { $r.issuer = $Matches[1].Trim() }
         if ($line -match '^code=(.*)$') { $r.code = $Matches[1].Trim() }
     }
     return $r
@@ -245,7 +260,7 @@ function NewSite([string]$who, [hashtable]$files, [string]$via = "lb", [string[]
     $x = @("-b", (Jar $who)) + $more
     foreach ($k in $files.Keys) { $x += (FileArg $k $files[$k]) }
     $r = Req "POST" "https://$base/api/sites" $x $via
-    if ($r.code -ne 201) { return @{ ok = $false; code = $r.code; body = $r.body } }
+    if ($r.code -ne 201) { return @{ ok = $false; code = $r.code; body = $r.body; exit = $r.exit } }
     $sx = $r.body | ConvertFrom-Json
     return @{ ok = $true; code = 201; id = $sx.id; edit = ($sx.edit_url -split "/e/")[1]; pw = $sx.edit_password; body = $r.body }
 }
@@ -438,6 +453,7 @@ echo end > "$3.end"
 # for HOST (empty without a handshake), then the HTTP status.
 out=$(curl -s -o /dev/null --max-time 20 --cacert /work/bundle.pem --connect-to "::$1:443" -w '%{certs}@@%{http_code}' "https://$2/")
 echo "serial=$(echo "$out" | sed -n 's/^Serial Number: *//p' | head -1)"
+echo "issuer=$(echo "$out" | sed -n 's/^Issuer: *//p' | head -1)"
 echo "code=$(echo "$out" | sed -n 's/.*@@//p' | tail -1)"
 '@
     WriteSh "forwards.sh" @'
@@ -542,7 +558,8 @@ function Step1 {
 
     $ok = WaitUntil 240 { (Req "GET" "https://$base/" @() "lb" 15).code -eq 200 } 3000
     $r = Req "GET" "https://$base/"
-    Assert "the base domain serves through HAProxy with a certificate from Pebble" $ok "got $($r.code) (curl $($r.exit))"
+    $crt = Serial "haproxy" $base
+    Assert "the base domain serves through HAProxy with a certificate from Pebble" ($ok -and $crt.issuer -match "Pebble") "got $(Got $r), issuer '$($crt.issuer)'"
     if (-not $ok) { return $false }
 
     # F and T join with a token each.
@@ -606,40 +623,40 @@ function Step1 {
 
 function Step2 {
     $r = SignUp $Admin "admin"
-    Assert "the operator signs up through HAProxy" ($r.code -in 200, 303) "got $($r.code)"
+    Assert "the operator signs up through HAProxy" ($r.code -in 200, 303) "got $(Got $r)"
     SignUp $User "user" | Out-Null
     SignUp $Gone "gone" | Out-Null
     $sync = @("sites", "accounts")
 
     $A = NewSite "admin" @{ "index.html" = "<h1>v1</h1>"; "about.txt" = "about" }
-    Assert "a site is created" $A.ok "got $($A.code): $($A.body)"
+    Assert "a site is created" $A.ok "got $(Got $A): $($A.body)"
     $S.A = $A
     Assert "the creation reaches every node" (WaitEqual @("sites/$($A.id)") 30) $script:lastDiff
     Assert "the created site has its files on f" ((Tree "f" "sites/$($A.id)").Contains("about.txt"))
     $r = Api $A "POST" "/files?replace=true" "" ((FileArg "index.html" "<h1>v2</h1>") + (FileArg "about.txt" "about"))
-    Assert "the site's files are replaced" ($r.code -eq 200) "got $($r.code): $($r.body)"
+    Assert "the site's files are replaced" ($r.code -eq 200) "got $(Got $r): $($r.body)"
     Assert "the replace reaches every node" (WaitEqual @("sites/$($A.id)") 30) $script:lastDiff
     $r1 = Api $A "DELETE" "/files/about.txt"
     $r2 = Upload $A "about-us.txt" "about"
-    Assert "a file is renamed (deleted and added)" ($r1.code -in 200, 204 -and $r2.code -eq 200) "got $($r1.code) $($r2.code)"
+    Assert "a file is renamed (deleted and added)" ($r1.code -in 200, 204 -and $r2.code -eq 200) "got $(Got $r1) $(Got $r2)"
     Assert "the rename reaches every node" (WaitEqual @("sites/$($A.id)") 30) $script:lastDiff
     Assert "the old name is gone on t" (-not (HasFile "t" "sites/$($A.id)/files/about.txt"))
 
     $B = NewSite "admin" @{ "index.html" = "doomed" }
     WaitEqual @("sites/$($B.id)") 30 | Out-Null
     $r = Api $B "DELETE" ""
-    Assert "a site is deleted" ($r.code -in 200, 204) "got $($r.code): $($r.body)"
+    Assert "a site is deleted" ($r.code -in 200, 204) "got $(Got $r): $($r.body)"
     Assert "the deletion of the site's files and settings reaches every node within 30 s" (WaitEqual @("sites/$($B.id)/files", "sites/$($B.id)/meta.json") 30) $script:lastDiff
     # A site's statistics and its log are a unit of their own, whose changes
     # the writer journals at most a minute late (page views change it often).
     Assert "the deleted site's folder, its statistics and log with it, is gone on f and t within 90 s" (WaitEqual @("sites/$($B.id)") 90) $script:lastDiff
 
     $r = Api $A "POST" "/domains" '{"domain":"docs.customer.test/guide"}'
-    Assert "a domain with a path is added" ($r.code -eq 200) "got $($r.code): $($r.body)"
+    Assert "a domain with a path is added" ($r.code -eq 200) "got $(Got $r): $($r.body)"
     $r1 = Api $A "POST" "/domains" '{"domain":"customer.test"}'
     $r2 = Api $A "POST" "/domains" '{"domain":"www.customer.test"}'
     $r3 = Api $A "PUT" "/domains/www.customer.test/redirect" '{"to":"customer.test","code":301}'
-    Assert "a domain redirect is set" ($r1.code -eq 200 -and $r2.code -eq 200 -and $r3.code -eq 200) "got $($r1.code) $($r2.code) $($r3.code): $($r3.body)"
+    Assert "a domain redirect is set" ($r1.code -eq 200 -and $r2.code -eq 200 -and $r3.code -eq 200) "got $(Got $r1) $(Got $r2) $(Got $r3): $($r3.body)"
     Assert "the domains and the redirect reach every node" (WaitEqual (@("sites/$($A.id)") + $sync) 30) $script:lastDiff
 
     # A git push (git on the host is required).
@@ -680,7 +697,7 @@ function Step2 {
     Assert "the account to delete exists on every node" ($gid -and (WaitEqual @($gid, "sites/$($G.id)") 30)) "folder '$gid' $($script:lastDiff)"
     $r1 = Req "POST" "https://$base/account/delete" @("-b", (Jar "gone"), "--data-urlencode", "csrf=$csrf")
     $r2 = Req "POST" "https://$base/account/delete/confirm" @("-b", (Jar "gone"), "--data-urlencode", "csrf=$csrf")
-    Assert "the account is deleted through its dashboard form" ($r1.code -eq 200 -and $r2.code -in 200, 303) "got $($r1.code) $($r2.code): $($r2.body)"
+    Assert "the account is deleted through its dashboard form" ($r1.code -eq 200 -and $r2.code -in 200, 303) "got $(Got $r1) $(Got $r2): $($r2.body)"
     Assert "the account's deletion reaches every node within 30 s" (WaitEqual @($gid, "sites/$($G.id)/files", "sites/$($G.id)/meta.json") 30) $script:lastDiff
     Assert "the account's sites and the indexes are the same on every node within 90 s" (WaitEqual (@("sites/$($G.id)") + $sync) 90) $script:lastDiff
     Assert "the deleted account's folder is gone on f and t" ($gid -and -not (HasFile "f" $gid) -and -not (HasFile "t" $gid))
@@ -708,21 +725,23 @@ function Step3 {
     # An untrusted site (an ordinary account's) gets a page that the abuse
     # rules block, while the helper fetches it from f in a loop.
     $U = NewSite "user" @{ "index.html" = "<p>harmless</p>" }
-    Assert "an untrusted site is created" $U.ok "got $($U.code): $($U.body)"
+    Assert "an untrusted site is created" $U.ok "got $(Got $U): $($U.body)"
     $S.U = $U
     Assert "f serves the untrusted site" (WaitUntil 30 { (Req "GET" "$(View $U)/" @() "f" 10).code -eq 200 })
     $page = "<!DOCTYPE html><html><head><title>Pay</title></head><body><button data-deeplink=`"tez://upi/pay?pa=payee@example&am=500&cu=INR`">Pay</button></body></html>"
-    Remove-Item (Join-Path $work "held.log") -ErrorAction SilentlyContinue
+    $part = Join-Path $work "held.log.part"
+    Remove-Item (Join-Path $work "held.log"), $part -ErrorAction SilentlyContinue
     Out { docker exec -d sbc-helper sh /work/fetchloop.sh 200 sbc-f "$(View $U)/pay.html" "tez://upi" /work/held.log } | Out-Null
-    Start-Sleep -Milliseconds 800
+    # The upload races the loop once its first fetch has answered.
+    WaitUntil 15 { (Test-Path $part) -and @(Get-Content $part -ErrorAction SilentlyContinue).Count -ge 1 } 100 | Out-Null
     $r = Upload $U "pay.html" $page
-    Say "the upload answered $($r.code)"
+    Say "the upload answered $(Got $r)"
     $done = WaitUntil 120 { Test-Path (Join-Path $work "held.log") }
     $lines = @(); if ($done) { $lines = @(Get-Content (Join-Path $work "held.log")) }
     $hits = @($lines | Where-Object { $_ -match "^200 HIT" })
     Assert "a held file is never served by a follower (200 fetches raced against the upload)" ($done -and $lines.Count -eq 200 -and $hits.Count -eq 0) "lines $($lines.Count), hits $($hits.Count)"
     Measure-Note "held file: answers from f during the upload" ((($lines | Group-Object | ForEach-Object { "$($_.Name) x$($_.Count)" }) -join ", "))
-    Assert "f ends at 410 for the held page" (WaitUntil 30 { (Req "GET" "$(View $U)/pay.html" @() "f" 10).code -eq 410 }) "got $((Req 'GET' "$(View $U)/pay.html" @() 'f' 10).code)"
+    Assert "f ends at 410 for the held page" (WaitUntil 30 { (Req "GET" "$(View $U)/pay.html" @() "f" 10).code -eq 410 }) "got $(Got (Req 'GET' "$(View $U)/pay.html" @() 'f' 10))"
     return $true
 }
 
@@ -730,7 +749,7 @@ function Step4 {
     $V = NewSite "admin" @{ "index.html" = "<!DOCTYPE html><html><head><title>Stats</title></head><body><p>counted</p></body></html>" }
     $S.V = $V
     $r = Api $V "PUT" "/analytics" '{"enabled":true}'
-    Assert "analytics are switched on for a site" ($r.code -eq 200) "got $($r.code): $($r.body)"
+    Assert "analytics are switched on for a site" ($r.code -eq 200) "got $(Got $r): $($r.body)"
     WaitEqual @("sites/$($V.id)") 30 | Out-Null
     $okF = 0; $okW = 0
     foreach ($i in 1..20) { if ((Req "GET" "$(View $V)/" $Browse "f" 15).code -eq 200) { $okF++ } }
@@ -753,11 +772,11 @@ function Step5 {
     $D = NewSite "admin" @{ "index.html" = "shop" }
     $S.D = $D
     $r = Api $D "POST" "/domains" '{"domain":"shop.customer.test"}'
-    Assert "a custom domain is added to a file site" ($r.code -eq 200) "got $($r.code): $($r.body)"
+    Assert "a custom domain is added to a file site" ($r.code -eq 200) "got $(Got $r): $($r.body)"
     WaitEqual @("sites/$($D.id)", "sites") 30 | Out-Null
     $t0 = Get-Date
     $ok = WaitUntil 180 { $x = Req "GET" "https://shop.customer.test/" @() "f" 30; $x.code -eq 200 -and $x.body -eq "shop" } 3000
-    Assert "a handshake at f gets a certificate issued (HTTP-01 through HAProxy)" $ok "got $((Req 'GET' 'https://shop.customer.test/' @() 'f' 30).code)"
+    Assert "a handshake at f gets a certificate issued (HTTP-01 through HAProxy)" $ok "got $(Got (Req 'GET' 'https://shop.customer.test/' @() 'f' 30))"
     Measure-Note "first certificate through a follower" ("{0:F0} s" -f ((Get-Date) - $t0).TotalSeconds)
     $sw = Serial "w" "shop.customer.test"
     $sf = Serial "f" "shop.customer.test"
@@ -770,7 +789,7 @@ function Step5 {
     # Caddy completes no handshake for an on-demand name there.
     Assert "t, switched off, completes no handshake for the custom domain" (-not $stt.serial -and $stt.code -eq "000") "serial '$($stt.serial)' code $($stt.code)"
     $r = Req "GET" "https://$base/" @() "t" 15
-    Assert "t, switched off, answers 503 over TLS for the base domain" ($r.code -eq 503) "got $($r.code) (curl $($r.exit))"
+    Assert "t, switched off, answers 503 over TLS for the base domain" ($r.code -eq 503) "got $(Got $r)"
     return $true
 }
 
@@ -853,7 +872,7 @@ function SameHeaders([string]$what, [string]$url, [string[]]$x = @()) {
     foreach ($n in @("Strict-Transport-Security", "X-Content-Type-Options", "Referrer-Policy", "Permissions-Policy", "Content-Security-Policy", "Reporting-Endpoints", "X-Frame-Options")) {
         if ($cf[$n] -gt $cw[$n]) { $more += "$n f=$($cf[$n]) w=$($cw[$n])" }
     }
-    Assert "$what through f carries no security header more often than w's own answer" ($rf.code -eq $rw.code -and $more.Count -eq 0) "codes f $($rf.code) w $($rw.code); $($more -join '; ')"
+    Assert "$what through f carries no security header more often than w's own answer" ($rf.code -eq $rw.code -and $more.Count -eq 0) "codes f $(Got $rf) w $(Got $rw); $($more -join '; ')"
     Assert "$what through f carries HSTS and Alt-Svc exactly once" ($cf["Strict-Transport-Security"] -eq 1 -and $cf["Alt-Svc"] -eq 1) "HSTS $($cf['Strict-Transport-Security']) Alt-Svc $($cf['Alt-Svc'])"
 }
 
@@ -863,7 +882,7 @@ function Step7 {
     $csrf = Csrf "admin"
     $r = Req "POST" "https://$base/account/tokens" @("-b", (Jar "admin"), "--data-urlencode", "csrf=$csrf", "--data-urlencode", "name=cluster-e2e")
     $tok = ""; if ($r.body -match '(sbp_[A-Za-z0-9_\-]+)') { $tok = $Matches[1] }
-    Assert "the operator mints an API token" ($tok.Length -gt 10) "got $($r.code)"
+    Assert "the operator mints an API token" ($tok.Length -gt 10) "got $(Got $r)"
     $S.token = $tok
 
     $o = Helper "sh /work/create.sh $base $tok"
@@ -895,18 +914,18 @@ function Step7 {
     $rw = Req "GET" "$(View $Z)/big.txt" @("--compressed") "w" 30
     $rf = Req "GET" "$(View $Z)/big.txt" @("--compressed") "f" 30
     $ce = (HeaderCounts $rf.headers)["Content-Encoding"]
-    Assert "a 200 KB text page through f equals w's, with one Content-Encoding" ($rf.code -eq 200 -and $rf.body -eq $rw.body -and $rf.body.Length -gt 200000 -and $ce -eq 1) "f $($rf.code) len $($rf.body.Length) w len $($rw.body.Length) CE $ce"
+    Assert "a 200 KB text page through f equals w's, with one Content-Encoding" ($rf.code -eq 200 -and $rf.body -eq $rw.body -and $rf.body.Length -gt 200000 -and $ce -eq 1) "f $(Got $rf) len $($rf.body.Length) w len $($rw.body.Length) CE $ce"
     $dw = Req "GET" "https://$base/account" @("--compressed", "-b", (Jar "admin")) "w" 30
     $df = Req "GET" "https://$base/account" @("--compressed", "-b", (Jar "admin")) "f" 30
     $ce = (HeaderCounts $df.headers)["Content-Encoding"]
     $nw = $dw.body -replace 'nonce="[^"]*"', ''; $nf = $df.body -replace 'nonce="[^"]*"', ''
-    Assert "the dashboard through f equals w's, with at most one Content-Encoding" ($df.code -eq 200 -and $nf -eq $nw -and $ce -le 1) "f $($df.code) w $($dw.code) CE $ce same $($nf -eq $nw)"
+    Assert "the dashboard through f equals w's, with at most one Content-Encoding" ($df.code -eq 200 -and $nf -eq $nw -and $ce -le 1) "f $(Got $df) w $(Got $dw) CE $ce same $($nf -eq $nw)"
 
     # A 4 MB upload with Expect: 100-continue through f.
     $p = Join-Path $work "four-mb.bin"
     $bytes = New-Object byte[] (4MB); (New-Object Random 7).NextBytes($bytes); [IO.File]::WriteAllBytes($p, $bytes)
     $r = Req "POST" "https://$base/api/sites" @("-b", (Jar "admin"), "-H", "Expect: 100-continue", "-F", "files=@$p;filename=four-mb.bin") "f" 120
-    Assert "a 4 MB upload with Expect: 100-continue through f is created" ($r.code -eq 201) "got $($r.code): $($r.body)"
+    Assert "a 4 MB upload with Expect: 100-continue through f is created" ($r.code -eq 201) "got $(Got $r): $($r.body)"
 
     Assert "f, without IPv6, is in rotation and forwards the base domain" ((Health "f") -eq 200 -and (Req "GET" "https://$base/" @() "f" 30).code -eq 200)
     $o = Helper "sh /work/forwards.sh $base 2000"
@@ -941,7 +960,7 @@ function Step8 {
         "-F", "files=@$fx\sitebin-container-compose.yaml;filename=sitebin-container-compose.yaml",
         "-F", "files=@$fx\app\package.json;filename=app/package.json",
         "-F", "files=@$fx\app\server.js;filename=app/server.js") "lb" 120
-    Assert "a container site is created through HAProxy" ($r.code -eq 201) "got $($r.code): $($r.body)"
+    Assert "a container site is created through HAProxy" ($r.code -eq 201) "got $(Got $r): $($r.body)"
     if ($r.code -ne 201) { return $false }
     $sx = $r.body | ConvertFrom-Json
     $K = @{ ok = $true; id = $sx.id; edit = ($sx.edit_url -split "/e/")[1]; pw = $sx.edit_password }
@@ -963,12 +982,12 @@ function Step8 {
     SameHeaders "a container page" "$(View $K)/"
 
     $r = Api $K "POST" "/domains" '{"domain":"app.customer.test"}'
-    Assert "a custom domain is added to the container site" ($r.code -eq 200) "got $($r.code): $($r.body)"
+    Assert "a custom domain is added to the container site" ($r.code -eq 200) "got $(Got $r): $($r.body)"
     WaitUntil 30 { (Dx "sbc-f" "cat /data/sites/$($K.id)/meta.json 2>/dev/null").Contains("app.customer.test") } | Out-Null
     ClusterCli "w" @("serve", "off", "w") | Out-Null
     WaitUntil 30 { (HaState "w") -like "DOWN*" } | Out-Null
     $ok = WaitUntil 180 { $y = Req "GET" "https://app.customer.test/" @() "lb" 30; $y.code -eq 200 -and $y.body.Contains("mysql=8.4") } 3000
-    Assert "with w switched off, the container's domain answers through f" $ok "got $((Req 'GET' 'https://app.customer.test/' @() 'lb' 30).code)"
+    Assert "with w switched off, the container's domain answers through f" $ok "got $(Got (Req 'GET' 'https://app.customer.test/' @() 'lb' 30))"
     ClusterCli "w" @("serve", "on", "w") | Out-Null
     Assert "w is back in the rotation" (WaitUntil 30 { (HaState "w") -eq "UP" })
     return $true
@@ -981,17 +1000,27 @@ function LogTime([string]$n, [string]$text, [string]$since) {
     }
     return $null
 }
+# Gaps reads a write loop's log: the writes acknowledged (2xx), the longest
+# gap between two of them, the writes a node refused (any other status) and
+# those cut without an answer (000: the connection closed, as HAProxy closes
+# every one to a node it marks down).
 function Gaps([string]$file) {
-    $ok = @(); $all = @()
+    $ok = @(); $refused = @(); $cut = 0
     foreach ($l in (Get-Content $file)) {
         $p = $l.Split(" ")
         if ($p.Count -lt 3) { continue }
-        $all += , $p
         if ($p[1] -match "^2\d\d$") { $ok += , @([int]$p[0], [double]$p[2]) }
+        elseif ($p[1] -eq "000") { $cut++ }
+        else { $refused += $p[1] }
     }
     $longest = 0.0
     for ($i = 1; $i -lt $ok.Count; $i++) { $g = $ok[$i][1] - $ok[$i - 1][1]; if ($g -gt $longest) { $longest = $g } }
-    return @{ acked = @($ok | ForEach-Object { $_[0] }); longest = $longest; total = $all.Count }
+    return @{ acked = @($ok | ForEach-Object { $_[0] }); longest = $longest; refused = $refused; cut = $cut }
+}
+# Refusals: a write loop's refused writes as status x count, for a detail.
+function Refusals($g) {
+    if ($g.refused.Count -eq 0) { return "none" }
+    return (($g.refused | Group-Object | ForEach-Object { "$($_.Name) x$($_.Count)" }) -join ", ")
 }
 function Acked([string]$file, [string]$prefix) {
     $g = Gaps $file
@@ -1050,7 +1079,8 @@ function Step9 {
     $projStop = 0.0; if ($holding -and $stopped) { $projStop = ($stopped - $holding).TotalSeconds }
     $projStart = 0.0; if ($tWriter -and $tStarted) { $projStart = ($tStarted - $tWriter).TotalSeconds }
     $bound = 30 + 5 + $projStop + $projStart
-    Measure-Note "switchover pause (w's log)" $pauseLine
+    Measure-Note "switchover pause (w's log)" ("$pauseLine; writes refused: $($g.refused.Count), cut: $($g.cut)")
+    Assert "no held write is refused during a planned switchover" ($g.refused.Count -eq 0) "refused $(Refusals $g), cut $($g.cut)"
     Measure-Note "longest gap between acknowledged writes" ("{0:F1} s (bound {1:F1} s = 30 + 5 + project stop {2:F1} s + project start {3:F1} s)" -f $g.longest, $bound, $projStop, $projStart)
     Assert "the longest gap between acknowledged writes is within 30 s plus the drain lead and the project's stop and start" ($g.longest -le $bound) ("{0:F1} s > {1:F1} s" -f $g.longest, $bound)
     $reads = @(Get-Content (Join-Path $work "r9.log") | Where-Object { $_ })
@@ -1093,9 +1123,14 @@ function Step9 {
     Start-Sleep -Seconds 3
     New-Item -ItemType File (Join-Path $work "w9b.stop"), (Join-Path $work "r9b.stop") -Force | Out-Null
     WaitUntil 90 { (Test-Path (Join-Path $work "w9b.log.end")) -and (Test-Path (Join-Path $work "r9b.log.end")) } | Out-Null
-    $acked = Acked (Join-Path $work "w9b.log") "b"
+    $gb = Gaps (Join-Path $work "w9b.log")
+    $acked = @($gb.acked | ForEach-Object { "b-$_.txt" })
     $miss = MissingOn "w" $J $acked
     Assert "the switch back loses no acknowledged write" ($acked.Count -gt 5 -and $miss.Count -eq 0) "acked $($acked.Count), missing $($miss -join ',')"
+    $pauseBack = ""
+    foreach ($line in ((Logs "t" $sinceBack) -split "`n")) { if ($line -match "switchover to w: done; w is the writer of epoch 3; writes paused for ([0-9][0-9a-z.]*)") { $pauseBack = $Matches[1] } }
+    Measure-Note "switch back pause (t's log)" ("$pauseBack; writes refused: $($gb.refused.Count), cut: $($gb.cut)")
+    Assert "no held write is refused during the switch back" ($gb.refused.Count -eq 0) "refused $(Refusals $gb), cut $($gb.cut)"
     $reads = @(Get-Content (Join-Path $work "r9b.log") | Where-Object { $_ })
     $failed = @($reads | Where-Object { -not $_.StartsWith("200 ") })
     Assert "no read fails during the switch back" ($reads.Count -gt 20 -and $failed.Count -eq 0) "reads $($reads.Count), failed $($failed.Count); HAProxy: $(HaAbnormal $sinceBack)"
@@ -1210,7 +1245,7 @@ function Step11 {
         & curl.exe -s -w "`n%{http_code}" --max-time 600 --cacert $bundle --ssl-no-revoke --connect-to "::127.0.0.1:$port" `
             -b $jar -F "files=@$file;filename=big.bin" "https://$base/api/sites"
     } -ArgumentList $bundle, $Nodes.w.https, (Jar "admin"), $p, $base
-    $seen = Out { docker exec $Nodes.f.c sh -c "timeout 600 sh -c 'until ls /data/cluster/node/staging/*/* >/dev/null 2>&1; do :; done' && echo seen" }
+    $seen = Out { docker exec $Nodes.f.c sh -c "timeout 600 sh -c 'until ls /data/cluster/node/staging/*/* >/dev/null 2>&1; do sleep 0.05; done' && echo seen" }
     Out { docker kill -s KILL $Nodes.f.c } | Out-Null
     Assert "f is killed while its staging holds a part of the 300 MB file" ($seen -eq "seen") $seen
     $res = @(Receive-Job -Job $job -Wait)
@@ -1260,7 +1295,7 @@ function Step13 {
     $t0 = Get-Date
     $r1 = Upload $A "lost-a.txt" "written on w alone" "w"
     $r2 = Upload $C "lost-c.txt" "written on w alone" "w"
-    Assert "cut off from the cluster, w still takes writes on its own port" ($r1.code -eq 200 -and $r2.code -eq 200) "got $($r1.code) $($r2.code)"
+    Assert "cut off from the cluster, w still takes writes on its own port" ($r1.code -eq 200 -and $r2.code -eq 200) "got $(Got $r1) $(Got $r2)"
     # The operator's confirmation that w is gone: the distributor stops
     # sending to it.
     HaCmd "disable server sitebin_https/w" | Out-Null
@@ -1277,9 +1312,12 @@ function Step13 {
     Assert "promote --accept-loss on t is taken" ($r.code -eq 0 -or (Role "t") -eq "writer") $r.out
     $ok = WaitUntil 120 { (Role "t") -eq "writer" -and [int64](Status "t").epoch -eq ($eW + 1) } 2000
     Assert "t is the writer of the next epoch" $ok "t=$(Role 't') epoch $((Status 't').epoch)"
-    Assert "f follows t and is back in the rotation" (WaitUntil 120 { (Role "f") -eq "follower" -and [int64](Status "f").epoch -eq ($eW + 1) -and (Health "f") -eq 200 } 2000)
+    # HAProxy takes a node back after two good checks a second apart (rise
+    # 2): it sends f visitors up to 2 s after f's own /serve answers 200, and
+    # until f or t is UP there, a connection through it finds no server.
+    Assert "f follows t and is back in the rotation, HAProxy's too" (WaitUntil 120 { (Role "f") -eq "follower" -and [int64](Status "f").epoch -eq ($eW + 1) -and (Health "f") -eq 200 -and (HaState "f") -eq "UP" } 2000) "f's /serve $(Health 'f'), HAProxy $(HaState 'f')"
     $r = Upload $A "after-promotion.txt" "on t" "lb"
-    Assert "a write through HAProxy lands on t" ($r.code -eq 200 -and (WaitUntil 30 { HasFile "t" "sites/$($A.id)/files/after-promotion.txt" })) "got $($r.code)"
+    Assert "a write through HAProxy lands on t" ($r.code -eq 200 -and (WaitUntil 30 { HasFile "t" "sites/$($A.id)/files/after-promotion.txt" })) "got $(Got $r)"
     Out { docker network connect --ip $Nodes.w.clu --alias cluster-w sbc-cluster $Nodes.w.c } | Out-Null
     $ok = WaitUntil 180 { (Role "w") -eq "follower" -and [int64](Status "w").epoch -eq ($eW + 1) } 3000
     Assert "the returning writer starts again as a follower" $ok "w=$(Role 'w')"
@@ -1317,7 +1355,6 @@ function Step14 {
     Say "resume: $($r.out -replace "`n", ' / ')"
     Assert "after resume w is the writer" (WaitUntil 120 { (Role "w") -eq "writer" } 2000) "role $(Role 'w')"
     Out { docker start $Nodes.f.c $Nodes.t.c } | Out-Null
-    $e = [int64](Status "w").epoch
     Assert "f and t follow w again" (WaitUntil 180 { Settled "w" ([int64](Status "w").epoch) } 2000) "f=$(Role 'f') t=$(Role 't')"
     Assert "f is back in the rotation" (WaitUntil 120 { (Health "f") -eq 200 })
     return $true
@@ -1381,7 +1418,7 @@ function Step16 {
     Assert "the operator sees the snapshot" ($snap -ne "") ((Req "GET" "https://$base/account/api/admin/backups" @("-b", (Jar "admin"))).body)
     $csrf = Csrf "admin"
     $r = Req "POST" "https://$base/account/admin/backups/restore" @("-b", (Jar "admin"), "-H", "X-Sitebin-UI: json", "--data-urlencode", "csrf=$csrf", "--data-urlencode", "snapshot=$snap", "--data-urlencode", "confirm=restore")
-    Assert "the instance restore is accepted" ($r.code -eq 202) "got $($r.code): $($r.body)"
+    Assert "the instance restore is accepted" ($r.code -eq 202) "got $(Got $r): $($r.body)"
     $state = ""
     WaitUntil 400 {
         $x = Req "GET" "https://$base/account/api/admin/backups" @("-b", (Jar "admin")) "lb" 20

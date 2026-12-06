@@ -12,10 +12,10 @@ powershell -File e2e\cluster.ps1 -Build      # builds both images first
 powershell -File e2e\cluster.ps1             # reuses sitebin:cluster-ee and sitebin:cluster-ee-old
 ```
 
-A run takes about 40 minutes; `-Build` adds two image builds (each runs
-`go vet` and the full `go test -tags ee` suite, 5 to 7 minutes). It needs
-Docker Desktop on this host, `git` on the PATH, and internet access for the
-image pulls and the container site's `npm install`.
+A run takes about 25 minutes, about 35 with `-Build`, which adds two image
+builds (each runs `go vet` and the full `go test -tags ee` suite, 5 to 7
+minutes). It needs Docker Desktop on this host, `git` on the PATH, and
+internet access for the image pulls and the container site's `npm install`.
 
 The cluster runs on a Docker engine of its own: `sbc-dind`, one
 Docker-in-Docker container (privileged, as Docker-in-Docker needs), is the
@@ -130,9 +130,9 @@ Pebble's issuing root plus the cluster's local CA root.
    image; its domain answers through f while w is switched off.
 9. **The planned switchover**, measured: writes every 200 ms and reads every
    100 ms through HAProxy while w hands over to t, with an issuance in
-   flight. No acknowledged write is lost, the longest gap is within its
-   bound, no read fails, f stays in rotation, the container moves to t. And
-   back to w.
+   flight. No acknowledged write is lost, no held write is refused, the
+   longest gap is within its bound, no read fails, f stays in rotation, the
+   container moves to t. And back to w, again with no held write refused.
 10. **Kill -9 during each switchover step**, with the test hold: w at
     paused, frozen, prepared and confirmed; t at catching-up and committed;
     and w killed while t holds at committed. Each row starts with w the
@@ -147,9 +147,10 @@ Pebble's issuing root plus the cluster's local CA root.
     (a follower asks a vanished writer again after a wait that doubles up
     to a minute).
 13. **Emergency promotion and the returning writer**: w cut off takes two
-    writes; t is promoted; w comes back as a follower and sets its writes
-    aside; the console lists the set-aside and the hot copy; one mail says
-    so. Back to w.
+    writes; t is promoted, and a write through HAProxy lands on it once f is
+    back in HAProxy's rotation; w comes back as a follower and sets its
+    writes aside; the console lists the set-aside and the hot copy; one mail
+    says so. Back to w.
 14. **The returning writer that reaches nobody** is pending, refuses
     `sitebin backup`, and writes again after `cluster resume --yes`.
 15. **The version rule**: t on the older image is not promotable, and both
@@ -161,8 +162,9 @@ Pebble's issuing root plus the cluster's local CA root.
     drains the change note the backup leaves.
 17. **Cleanup** of everything the run made (unless `-Keep`).
 
-At the end the script prints the measured numbers: the switchover's pause,
-the longest gap between acknowledged writes and its bound, TIME_WAIT after
+At the end the script prints the measured numbers: each switchover's pause
+with the writes refused and cut during it, the longest gap between
+acknowledged writes and its bound, TIME_WAIT after
 2000 forwards, how soon a vanished writer turns a forward into 503, when f
 left the rotation without a writer, and the kept connection's answers.
 
@@ -211,6 +213,7 @@ up.
 | `$HAProxy` | `haproxy:3.2-alpine@sha256:6e68cf7542cc9e23f052ce6bf95af9d3373685fe1f766caa58a6620188f34099` (3.2.28) |
 | `$Curl` | `curlimages/curl:8.23.0@sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93` |
 | `$Mailpit` | `axllent/mailpit:v1.34.1@sha256:1c0beb8db617aa61841cfcbb166529a6c246f606059038e3b0bf08d609fbfb3d` |
+| `$Dind` | `docker:29.1.3-dind@sha256:173f284a4299164772a90f52b373e73e087583c0963f1334c9995f190ef6f3f5` (the engine of its own, on this host's engine) |
 
 Pebble and challtestsrv come from the same release. `pebble-config.json` is
 Pebble's default configuration with `httpPort` 80 and `tlsPort` 443, so its
