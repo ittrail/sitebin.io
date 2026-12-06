@@ -79,24 +79,29 @@
 //     follower; its cleaner, on a follower whose copy of a site folder is
 //     still empty, can no longer remove the writer's certificate. The kept
 //     deletes are logged at Info by count, at most once a minute.
-//   - A follower never replaces the root of the cluster's local CA (Caddy's
-//     pki app, pki/authorities/<id>/root.crt and root.key): a store that
-//     comes over the cluster link of such a key that holds anything here (a
-//     file, a folder, a link) is 409 EXISTS, and nothing is written, made or
-//     marked. A follower whose copy lacks the CA, or lags it, would otherwise
-//     replace the root every node's internal certificates chain to. The
-//     first store of a missing root file goes through, so a cluster can make
-//     its first CA from any node. It is decided in the same turn as the
-//     write, so of two followers storing one missing root file the second
-//     is refused. The writer's own Caddy (LocalPrefix) keeps FileStorage's
-//     parity, and replaces it.
+//   - A store over the cluster link never replaces the root of the
+//     cluster's local CA (Caddy's pki app, pki/authorities/<id>/root.crt and
+//     root.key): such a store of a key that holds anything here (a file, a
+//     folder, a link) is 409 EXISTS, and nothing is written, made or marked.
+//     A delete over the cluster link still removes a root file, as any file;
+//     Caddy never deletes one. A follower whose copy lacks the CA, or lags
+//     it, would otherwise replace the root every node's internal
+//     certificates chain to. The first store of a missing root file goes
+//     through, so a cluster can make its first CA from any node. It is
+//     decided in the same turn as the write, so of two followers storing one
+//     missing root file the second is refused. The writer's own Caddy
+//     (LocalPrefix) keeps FileStorage's parity, and replaces it.
 //   - A CA's intermediate (intermediate.crt and intermediate.key) is stored
 //     like any other key, from any node. Caddy renews it on every node, and
 //     a node whose renewal is refused keeps signing with its old one until
-//     that expires. Any node's intermediate chains to the stored root: a
-//     node whose store of a root is refused does not start its CA, and a
-//     node never makes a root while the writer does not answer whether one
-//     exists.
+//     that expires. Caddy reads the root from storage again for every
+//     renewal, so a renewed intermediate chains to the stored root, whatever
+//     root the node holds in memory. One case is left: when the writer and
+//     a follower make the cluster's first CA at the same moment, the
+//     writer's own store replaces the root the follower stored first, and
+//     the intermediate the follower made from its own root can stay in
+//     storage until the next renewal. A node that loads the CA meanwhile
+//     holds an intermediate that does not chain to the stored root.
 //   - Locks are an in-memory lease table: a lease runs LockLease from its
 //     grant or last refresh, and an expired lease is free. A token is 16
 //     random bytes in hex. A writer that restarts frees every lock; Caddy

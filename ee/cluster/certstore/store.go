@@ -35,14 +35,15 @@ const (
 const caPrefix = "pki/authorities/"
 
 // caRoot reports whether key is a local CA's root, pki/authorities/<id>/
-// root.crt or root.key: the files a follower never replaces. The root is
-// what every certificate of the CA chains to, so one node's replacement
-// would cut every other node's chain. The intermediate is not one of them:
-// Caddy renews it on every node, and a node whose renewal could not be
-// stored would keep signing with its old one until that expired. Any node
-// may replace it, since a node that runs holds the stored root (a node whose
-// store of a root is refused fails to start its CA) and so signs its
-// intermediate with that root.
+// root.crt or root.key: the files a store over the cluster link never
+// replaces (a delete over it removes them as any file; Caddy never sends
+// one). The root is what every certificate of the CA chains to, so one
+// node's replacement would cut every other node's chain. The intermediate
+// is not one of them: Caddy renews it on every node, and a node whose
+// renewal could not be stored would keep signing with its old one until
+// that expired. Any node may replace it, because Caddy reads the root from
+// storage again for every renewal: a renewed intermediate chains to the
+// stored root, whatever root the node holds in memory.
 func caRoot(key string) bool {
 	rest, ok := strings.CutPrefix(key, caPrefix)
 	if !ok {

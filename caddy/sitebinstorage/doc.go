@@ -70,8 +70,8 @@
 //     follower's store of a CA's root file it holds (root.crt, root.key: 409
 //     EXISTS, which a store returns as an error), and its own Caddy's store
 //     replaces it, as FileStorage does. A CA's intermediate is stored from
-//     any node: Caddy renews it on every node, and it chains to the stored
-//     root.
+//     any node: Caddy renews it on every node, and reads the root from
+//     storage again for each renewal.
 //   - Fresh reads ask the backend first, whatever the node's copy holds:
 //     a key with a challenge_tokens segment (the writer's copy is the only
 //     current one), and a key a lock this storage holds guards,

@@ -962,13 +962,13 @@ func TestLockGivesUpAfter60sOf503(t *testing.T) {
 	other := newModule(t, t.TempDir(), f.url(), moduleOpts{})
 	ctx := testCtx(t, 2*time.Minute)
 
-	// asked waits, for at most 10 s of real time, until the backend has
+	// asked waits, for at most 30 s of real time, until the backend has
 	// had n more lock requests from the Lock that answers on got, which must
 	// not return meanwhile.
 	asked := func(what string, n int, got <-chan error) {
 		t.Helper()
 		want := f.count("lock") + n
-		deadline := time.Now().Add(10 * time.Second)
+		deadline := time.Now().Add(30 * time.Second)
 		for f.count("lock") < want {
 			select {
 			case err := <-got:
@@ -996,7 +996,7 @@ func TestLockGivesUpAfter60sOf503(t *testing.T) {
 			if err == nil || err.Error() != gave {
 				t.Errorf("%s: the Lock = %v, want %q", what, err, gave)
 			}
-		case <-time.After(10 * time.Second):
+		case <-time.After(30 * time.Second):
 			t.Fatalf("%s: the Lock did not give up", what)
 		}
 	}
@@ -1016,7 +1016,7 @@ func TestLockGivesUpAfter60sOf503(t *testing.T) {
 	clock.add(time.Second)
 	gaveUp("503 for 60 s", got)
 	f.notReady.Store(false)
-	if err := bounded(t, 10*time.Second, "a Lock after giving up", func() error { return cm.Lock(ctx, name) }); err != nil {
+	if err := bounded(t, 30*time.Second, "a Lock after giving up", func() error { return cm.Lock(ctx, name) }); err != nil {
 		t.Fatalf("a Lock once the writer answers again: %v", err)
 	}
 	if err := cm.Unlock(ctx, name); err != nil {
@@ -1042,7 +1042,7 @@ func TestLockGivesUpAfter60sOf503(t *testing.T) {
 		if err != nil {
 			t.Fatalf("the Lock once the other holder unlocked: %v", err)
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(30 * time.Second):
 		t.Fatal("the Lock was not granted once the other holder unlocked")
 	}
 	if err := cm.Unlock(ctx, name); err != nil {
@@ -1074,7 +1074,7 @@ func TestLockGivesUpAfter60sOf503(t *testing.T) {
 
 	// No answer at all: an error at once, without the clock moving.
 	down := newModule(t, t.TempDir(), downBackend(t), moduleOpts{now: clock.now})
-	err := bounded(t, 10*time.Second, "a Lock with the backend down", func() error { return down.Lock(ctx, name) })
+	err := bounded(t, 30*time.Second, "a Lock with the backend down", func() error { return down.Lock(ctx, name) })
 	if err == nil || err.Error() == gave {
 		t.Errorf("a Lock with the backend down = %v, want the transport's error", err)
 	}

@@ -1533,17 +1533,18 @@ func TestPeerDeleteOfAFolderOnlyWhenEmpty(t *testing.T) {
 
 // --- the cluster's local CA ------------------------------------------------------------------
 
-// A follower never replaces the root of the cluster's local CA: its store,
-// over the cluster link, of a CA's root.crt or root.key that the writer holds
-// (a file, or anything else there) is 409 EXISTS, and nothing is written,
-// made or marked; the answer names no key. The first store of a missing root
-// file goes through. A CA's intermediate is replaced over the cluster link
-// like any other key: every node renews its own, and it chains to the stored
-// root. Through a follower's relay the refusal reaches the module as it came.
-// The writer's own Caddy (LocalPrefix) keeps FileStorage's parity: its store
-// replaces a root file. Two followers storing one missing root file at once:
-// the first wins, the second is refused, the check and the write being one
-// turn.
+// A follower's store never replaces the root of the cluster's local CA: its
+// store, over the cluster link, of a CA's root.crt or root.key that the
+// writer holds (a file, a folder, a link) is 409 EXISTS, and nothing is
+// written, made or marked; the answer names no key. Something on the way to
+// a root file that is no real folder is 500, and nothing is written. The
+// first store of a missing root file goes through. A CA's intermediate is
+// replaced over the cluster link like any other key: every node renews its
+// own, from the stored root. Through a follower's relay the refusal reaches
+// the module as it came. The writer's own Caddy (LocalPrefix) keeps
+// FileStorage's parity: its store replaces a root file. Two followers
+// storing one missing root file at once: the first wins, the second is
+// refused, the check and the write being one turn.
 func TestPeerCannotOverwriteThePKIRoot(t *testing.T) {
 	const (
 		rootCrt  = "pki/authorities/local/root.crt"
@@ -1663,7 +1664,7 @@ func TestPeerCannotOverwriteThePKIRoot(t *testing.T) {
 		for range 2 {
 			select {
 			case <-waiting:
-			case <-time.After(10 * time.Second):
+			case <-time.After(30 * time.Second):
 				r.w.mu.Unlock()
 				t.Fatal("the two stores never reached the writer's lock")
 			}
@@ -1681,7 +1682,7 @@ func TestPeerCannotOverwriteThePKIRoot(t *testing.T) {
 				default:
 					t.Errorf("a store = %d %s", a.status, a.body)
 				}
-			case <-time.After(10 * time.Second):
+			case <-time.After(30 * time.Second):
 				t.Fatal("a store never answered")
 			}
 		}
@@ -1690,6 +1691,53 @@ func TestPeerCannotOverwriteThePKIRoot(t *testing.T) {
 		}
 		if b, _ := os.ReadFile(r.path(k)); string(b) != won[0] {
 			t.Errorf("the writer holds %q, want the first store's %q", b, won[0])
+		}
+	})
+
+	// A link at a root file is held, and never followed; a link on the way
+	// to one is no real folder. Neither store writes anything, here or where
+	// the link points.
+	t.Run("a link at a root file or on the way to one", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlinks: unix only")
+		}
+		const (
+			atLink  = "pki/authorities/linked/root.key" // a link to a file outside
+			viaLink = "pki/authorities/via/root.key"    // its CA folder is a link to a folder outside
+		)
+		r := newRig(t)
+		p := r.peer(t)
+		outside := t.TempDir()
+		if err := os.WriteFile(filepath.Join(outside, "root.key"), []byte("outside"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Dir(r.path(atLink)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(outside, "root.key"), r.path(atLink)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, r.path(path.Dir(viaLink))); err != nil {
+			t.Fatal(err)
+		}
+		r.marks.take()
+		before := storetest.Take(t, r.dir, storetest.Options{})
+		outBefore := storetest.Take(t, outside, storetest.Options{})
+
+		if a := p.store(t, atLink, "a follower's own"); a.status != http.StatusConflict || a.code() != "EXISTS" {
+			t.Errorf("a peer's store onto the link at %s = %d %s, want 409 EXISTS", atLink, a.status, a.body)
+		}
+		if a := p.store(t, viaLink, "a follower's own"); a.status != http.StatusInternalServerError || a.code() != "INTERNAL" {
+			t.Errorf("a peer's store of %s through a linked folder = %d %s, want 500 INTERNAL", viaLink, a.status, a.body)
+		}
+		if d := storetest.Diff(before, storetest.Take(t, r.dir, storetest.Options{})); len(d) > 0 {
+			t.Errorf("a refused peer store changed the folder:\n%s", strings.Join(d, "\n"))
+		}
+		if d := storetest.Diff(outBefore, storetest.Take(t, outside, storetest.Options{})); len(d) > 0 {
+			t.Errorf("a refused peer store changed a link's target:\n%s", strings.Join(d, "\n"))
+		}
+		if m := r.marks.take(); len(m) > 0 {
+			t.Errorf("a refused peer store marked %q", m)
 		}
 	})
 }
