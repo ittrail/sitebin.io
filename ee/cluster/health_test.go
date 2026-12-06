@@ -141,6 +141,12 @@ func TestHealthWaitsForTheEdge(t *testing.T) {
 	if !w.node.InRotation() || !f.InRotation() {
 		t.Error("the edge's wait took a node out of rotation for the serving gate")
 	}
+	// What the nodes report follows their /serve: out, with the reason.
+	for _, c := range []Currency{w.node.Currency(), f.Currency()} {
+		if c.InRotation || !slices.Contains(c.Reasons, edgeNotReady) {
+			t.Errorf("before its edge a node reports in rotation %v, reasons %q; want out, because %q", c.InRotation, c.Reasons, edgeNotReady)
+		}
+	}
 
 	// The writer's edge runs; the follower's does not yet.
 	w.node.EdgeReady()
@@ -634,6 +640,9 @@ func TestStaleAfterFromEnv(t *testing.T) {
 			n.setCur(st)
 			fp := &fakeProgress{p: currentProgress(clk.Now())}
 			n.progress = fp.get
+			// Its Caddy listens, as a running node's does: the rotation it
+			// reports follows its /serve, which answers 503 until then.
+			n.EdgeReady()
 
 			for _, ago := range []time.Duration{c.limit - time.Second, c.limit + time.Second} {
 				fp.set(func(p *repl.Progress) { p.Contact = clk.Now().Add(-ago) })

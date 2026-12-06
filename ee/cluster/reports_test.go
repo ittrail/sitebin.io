@@ -427,6 +427,9 @@ func TestConfigDiffersCostsPromotability(t *testing.T) {
 	own := ConfigFingerprint(cid, envOf(map[string]string{"SITEBIN_TIERS": `{"tiers":[{"id":"free"}]}`}), os.ReadFile)
 	theirs := ConfigFingerprint(cid, envOf(map[string]string{"SITEBIN_TIERS": `{"tiers":[{"id":"pro"}]}`}), os.ReadFile)
 	n := openFollower(t, w, "f", true, Options{Version: "1.2.3", Now: clk.Now, fingerprint: own})
+	// Its Caddy listens, as a running node's does: the rotation it
+	// reports follows its /serve, which answers 503 until then.
+	n.EdgeReady()
 	n.progress = (&fakeProgress{p: currentProgress(clk.Now())}).get
 	wid := w.node.Self().NodeID
 	for _, r := range []struct {

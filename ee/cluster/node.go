@@ -103,11 +103,15 @@ type Options struct {
 	// confirm's Promote and is handed the real call, to delay it or to
 	// inject a failure; confirmRead runs once a confirm's first state read
 	// found no commit, before it looks at the record; confirmWaits runs when
-	// a confirm starts waiting for another confirm's claim.
+	// a confirm starts waiting for another confirm's claim; noticeServe,
+	// when set, runs first on a writer's notice and answers it itself when
+	// it reports true, as a node that does not know the notice, one that
+	// fails or one that never answers would.
 	handoverMax  func() time.Duration
 	promote      func(real func() (State, error)) (State, error)
 	confirmRead  func()
 	confirmWaits func()
+	noticeServe  func(http.ResponseWriter, *http.Request) bool
 	// For this package's tests only (handover.go, admit.go): testHoldMax
 	// and testDrainLead, when more than 0, replace the switchover's holdMax
 	// and drainLead; testAdmitted runs in AdmitWrite under the switchover's
@@ -271,14 +275,18 @@ type Node struct {
 	handovers     map[string]*handoverRecord
 	preparing     bool
 	handoverTimer *time.Timer
-	// The target's drain, under handoverMu (handover_target.go): tookOver
-	// once a confirm committed here; draining while a handover runs here or
-	// tookOver, which /serve reads; since when, by the node's clock and the
-	// process's; and the timer that checks the role again once the drain
-	// has run its drainLead.
+	// The target's drain, under handoverMu (handover_target.go): until when
+	// the writer's notice holds it, by the node's clock; tookOver once a
+	// confirm committed here; draining while a notice holds, a handover
+	// runs here or tookOver, which /serve reads; since when, by the node's
+	// clock and the process's; drainWaits when /serve answered 200 just
+	// before, so that the end waits drainLead; and the timer that checks
+	// the role again once it has.
+	noticeUntil        time.Time
 	tookOver           bool
 	draining           atomic.Bool
 	drainAt, drainReal time.Time
+	drainWaits         bool
 	drainTimer         *time.Timer
 
 	// The writer's side of a switchover (handover.go, admit.go): its phase,
@@ -804,8 +812,9 @@ func (n *Node) SetOnDemote(fn func()) {
 // node's own switchover is between frozen and ready, or its outcome is
 // unknown: the Offer, and a poll-back that adopted the target's epoch,
 // leave the writer running until done, which checks again, as an abort does.
-// A target that took over ends only once its drain has run drainLead: the
-// drain's timer checks again then (drainDefersEnd).
+// A target that took over, and was in rotation as its drain began, ends
+// only once the drain has run drainLead: the drain's timer checks again
+// then (drainDefersEnd).
 func (n *Node) checkRole() {
 	st := n.cur.Load()
 	if isWriter := st != nil && st.Writer == n.id.NodeID; st == nil || isWriter == !n.follower {

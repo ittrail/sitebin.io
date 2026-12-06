@@ -26,17 +26,23 @@ import (
 // E + 1 and ends, so that the process starts again as the writer. W's side
 // is the switch.
 //
-// T drains as W does: from the moment it takes the handover, catching up,
-// its /serve answers 503 while its gate still serves, so a distributor
-// takes it out of rotation before it ends; once it took over, it ends no
-// sooner than drainLead after /serve turned 503. The handover's end without
-// a commit (a refused prepare or confirm, an expiry) gives /serve back its
-// answer; the drain never touches the serving switch in the state.
+// T drains as W does, and at the same time: W's notice at its holding, or
+// else the prepare, turns T's /serve to 503 while its gate still serves,
+// so a distributor takes it out of rotation before it ends. Once it took
+// over, it ends no sooner than drainLead after /serve turned from 200 to
+// 503, and at once when /serve did not answer 200 as the drain began (its
+// serving switch off, its edge not running, its copy stale): a distributor
+// that held it out has nothing to drain. The notice claims no record and
+// lapses after handoverTTL; the prepare uses it up. The handover's end
+// without a commit (a refused prepare or confirm, an expiry) gives /serve
+// back its answer; the drain never touches the serving switch in the
+// state.
 
 // The handover routes, behind the peer gate, on either role.
 const (
 	HandoverPath        = "/cluster/v1/handover"
 	HandoverConfirmPath = "/cluster/v1/handover/confirm"
+	HandoverNoticePath  = "/cluster/v1/handover/notice"
 )
 
 const (
@@ -84,6 +90,13 @@ type HandoverRequest struct {
 type HandoverAnswer struct {
 	Handover string `json:"handover"`
 	Applied  string `json:"applied"`
+}
+
+// HandoverNotice is W's notice at its holding that a handover to this node
+// begins, at the epoch W writes: this node leaves the rotation now, so that
+// its drain runs beside W's.
+type HandoverNotice struct {
+	Epoch uint64 `json:"epoch"`
 }
 
 // ConfirmRequest is W's confirm of a prepared handover, at the position it
@@ -197,6 +210,9 @@ func (n *Node) serveHandover(w http.ResponseWriter, r *http.Request) {
 		n.refuse(w, r, http.StatusForbidden, codeNotTheWriter, "only the writer this node follows hands the cluster over")
 		return
 	}
+	// The writer's notice ends with its prepare: from here the prepare and
+	// the record it keeps hold the drain, and a refusal lifts it.
+	defer n.endNotice()
 	// 2. The target is a follower with a replica.
 	if !n.follower || n.replica == nil || cur.Writer == n.id.NodeID {
 		n.refuse(w, r, http.StatusConflict, codeNotFollower, "this node is the writer; a handover goes to a follower")
@@ -302,6 +318,57 @@ func (n *Node) serveHandover(w http.ResponseWriter, r *http.Request) {
 	n.handoverMu.Unlock()
 	n.o.Logger.Info("cluster: handover from " + caller.Name + ": prepared at " + to.String())
 	answerHandover(w, HandoverAnswer{Handover: rec.id, Applied: applied.String()})
+}
+
+// serveHandoverNotice is W's notice at its holding: from the writer this
+// node follows, at its epoch, to a follower, it turns /serve to 503 for
+// handoverTTL, or until the prepare that follows ends. It claims no
+// record, so a prepare is never busy with it.
+func (n *Node) serveHandoverNotice(w http.ResponseWriter, r *http.Request) {
+	if n.o.noticeServe != nil && n.o.noticeServe(w, r) {
+		return
+	}
+	caller, ok := PeerFrom(r.Context())
+	if !ok {
+		n.refuse(w, r, http.StatusUnauthorized, "CERTIFICATE_REQUIRED", "a cluster member certificate is required")
+		return
+	}
+	var req HandoverNotice
+	if !decodeHandover(w, r, maxConfirmBody, &req) {
+		n.refuse(w, r, http.StatusBadRequest, codeBadRequest, "the notice is not valid")
+		return
+	}
+	cur, err := n.store.Current()
+	switch {
+	case err != nil:
+		n.refuse(w, r, http.StatusServiceUnavailable, "STATE_UNAVAILABLE", "the cluster state cannot be read")
+		return
+	case caller.ID != cur.Writer:
+		n.refuse(w, r, http.StatusForbidden, codeNotTheWriter, "only the writer this node follows hands the cluster over")
+		return
+	case !n.follower || cur.Writer == n.id.NodeID:
+		n.refuse(w, r, http.StatusConflict, codeNotFollower, "this node is the writer; a handover goes to a follower")
+		return
+	case req.Epoch != cur.Epoch:
+		n.refuse(w, r, http.StatusConflict, codeWrongEpoch, "the notice is not at the epoch this node follows")
+		return
+	}
+	now := n.o.Now()
+	n.handoverMu.Lock()
+	n.noticeUntil = now.Add(handoverTTL)
+	n.targetDrainLocked(now)
+	n.armHandoverPruneLocked()
+	n.handoverMu.Unlock()
+	n.o.Logger.Info("cluster: handover from " + caller.Name + ": this node leaves the rotation for it")
+	answerHandover(w, struct{}{})
+}
+
+// endNotice ends the writer's notice, once its prepare has ended.
+func (n *Node) endNotice() {
+	n.handoverMu.Lock()
+	defer n.handoverMu.Unlock()
+	n.noticeUntil = time.Time{}
+	n.targetDrainLocked(n.o.Now())
 }
 
 // notPromotableFrom says why this node cannot take over from a writer of
@@ -481,26 +548,35 @@ func (n *Node) endHandoverLocked(rec *handoverRecord, now time.Time, out handove
 	n.armHandoverPruneLocked()
 }
 
-// targetDrainLocked sets the target's drain from what runs here: on while a
-// prepare catches up, a record is prepared and not past its expiry, one is
-// claimed, or this node took over; off once none of them holds. While it
-// stays on, its start stays. Callers hold handoverMu.
+// targetDrainLocked sets the target's drain from what runs here: on while
+// the writer's notice holds, a prepare catches up, a record is prepared and
+// not past its expiry, one is claimed, or this node took over; off once
+// none of them holds. As it turns on, it notes whether /serve answered 200
+// until then, which is what the end waits for; while it stays on, that and
+// its start stay. Callers hold handoverMu.
 func (n *Node) targetDrainLocked(now time.Time) {
-	on := n.preparing || n.tookOver || n.liveHandoverLocked(now)
+	on := n.preparing || n.tookOver || n.noticeLiveLocked(now) || n.liveHandoverLocked(now)
 	if on && !n.draining.Load() {
 		n.drainAt, n.drainReal = now, time.Now()
+		n.drainWaits = n.servesVisitors(n.InRotation())
 	}
 	n.draining.Store(on)
 }
 
+// noticeLiveLocked reports whether the writer's notice holds: it came, and
+// handoverTTL has not passed since. Callers hold handoverMu.
+func (n *Node) noticeLiveLocked(now time.Time) bool {
+	return !n.noticeUntil.IsZero() && !now.After(n.noticeUntil)
+}
+
 // drainDefersEnd reports whether the target's drain still holds this node
-// back from its end: it took over less than drainLead after its /serve
-// turned 503, by both clocks. Then it arms the timer that checks the role
-// again once drainLead has passed.
+// back from its end: /serve answered 200 as the drain began, and drainLead
+// has not passed since by both clocks. Then it arms the timer that checks
+// the role again once it has.
 func (n *Node) drainDefersEnd() bool {
 	n.handoverMu.Lock()
 	defer n.handoverMu.Unlock()
-	if !n.draining.Load() {
+	if !n.draining.Load() || !n.drainWaits {
 		return false
 	}
 	left := n.switchDrainLead() - max(n.o.Now().Sub(n.drainAt), time.Since(n.drainReal))
@@ -642,8 +718,9 @@ func (n *Node) armHandoverPruneLocked() {
 }
 
 // pruneHandovers is the prune timer: it removes every prepared record past
-// its expiry and every tombstone at its end, never a claimed record, and
-// arms itself again for the earliest record left that time ends.
+// its expiry and every tombstone at its end, never a claimed record, ends a
+// notice past its time, and arms itself again for the earliest of what is
+// left that time ends.
 func (n *Node) pruneHandovers() {
 	n.handoverMu.Lock()
 	defer n.handoverMu.Unlock()
@@ -660,6 +737,14 @@ func (n *Node) pruneHandovers() {
 			delete(n.handovers, id)
 		case next.IsZero() || rec.expires.Before(next):
 			next = rec.expires
+		}
+	}
+	if !n.noticeUntil.IsZero() {
+		switch {
+		case now.After(n.noticeUntil):
+			n.noticeUntil = time.Time{}
+		case next.IsZero() || n.noticeUntil.Before(next):
+			next = n.noticeUntil
 		}
 	}
 	if !next.IsZero() {

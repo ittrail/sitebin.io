@@ -167,6 +167,9 @@ const (
 	// handoverCallMax bounds the prepare and each confirm: the target's
 	// catch-up may take handoverPrepareMax.
 	handoverCallMax = handoverPrepareMax + 10*time.Second
+	// noticeMax bounds the notice to the target, which the switch never
+	// waits for.
+	noticeMax = 2 * time.Second
 	// switchTick is how often a step that waits looks again.
 	switchTick = 50 * time.Millisecond
 	// confirmResend and unknownResend: the shortest gap between two
@@ -262,10 +265,10 @@ func refuseSwitch(format string, a ...any) error {
 
 // notPromotableWhy is why a target that is not promotable is refused: the
 // reasons it reported and, when each is changes it has still to apply
-// (pendingReason) or its serving switch, which never costs promotability,
-// the hint to try again once writes calm down. The check runs before the
-// switch pauses any write, so a stream of writes that keeps the target
-// behind keeps it refused until the stream calms down.
+// (pendingReason) or what keeps it out of rotation, which never costs
+// promotability, the hint to try again once writes calm down. The check
+// runs before the switch pauses any write, so a stream of writes that
+// keeps the target behind keeps it refused until the stream calms down.
 func notPromotableWhy(reasons []string) string {
 	why := strings.Join(reasons, "; ")
 	if why == "" {
@@ -276,7 +279,7 @@ func notPromotableWhy(reasons []string) string {
 		switch {
 		case pendingReason(r):
 			pending = true
-		case r == servingOff:
+		case r == servingOff || r == edgeNotReady || r == switchoverOut:
 		default:
 			return why
 		}
@@ -554,6 +557,9 @@ func (n *Node) runSwitch(ctx context.Context, r *switchRun) {
 		n.swAbort(r, err.Error())
 		return
 	}
+	// T leaves the rotation now too, so that its drain runs beside this
+	// node's (swNotice).
+	n.swNotice(r)
 	// 2. paused: the projects stop. Pause stays BEFORE the drain:
 	// the drain counts the requests the gate admitted, and authz's
 	// admission ends before Caddy proxies to a container app, so the drain
@@ -703,6 +709,27 @@ func (n *Node) swHolding(r *switchRun) error {
 	n.sw.mu.Unlock()
 	n.swLogged(r, swHolding, "requests", inFlight)
 	return nil
+}
+
+// swNotice tells T, beside the switch, that a handover to it begins: T's
+// /serve answers 503 from then on, so a distributor drains T while it
+// drains this node, and T, in rotation until then, has drained by the time
+// it takes over. The switch never waits for it: a notice that fails, or is
+// not answered within noticeMax, only leaves T to start its drain at the
+// prepare, and a target that does not know the notice (404) is let be.
+func (n *Node) swNotice(r *switchRun) {
+	id, name, req := r.target.ID, r.target.Name, HandoverNotice{Epoch: r.e}
+	n.spawn(func(ctx context.Context) {
+		ctx, cancel := context.WithTimeout(ctx, noticeMax)
+		defer cancel()
+		switch rep := n.callPeer(ctx, id, HandoverNoticePath, req); {
+		case rep.err == nil && rep.status == http.StatusOK:
+		case rep.err == nil && rep.status == http.StatusNotFound:
+			n.o.Logger.Debug("cluster: switchover to " + name + ": it does not know the notice; it leaves the rotation at the prepare")
+		default:
+			n.o.Logger.Info("cluster: switchover to "+name+": the notice did not reach it; it leaves the rotation at the prepare", "answer", rep.describe())
+		}
+	})
 }
 
 // swEnter records step p in HandoverFile, durably, then makes it the phase.

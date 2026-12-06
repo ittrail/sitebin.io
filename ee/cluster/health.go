@@ -25,8 +25,9 @@ import (
 // which no distributor needs for a check.
 //
 //   - /serve: 200 while the node is in rotation (InRotation), no
-//     switchover of its own runs past holding, and no handover to it runs
-//     (from its prepare until it ends or the handover ends), else 503.
+//     switchover of its own runs past holding, and it does not drain for a
+//     switchover to it (from the writer's notice or its prepare until it
+//     ends or the handover ends), else 503.
 //   - /writer: 200 only on the writer of the current epoch, while its
 //     serving switch is on, else 503. Everything that must reach the writer
 //     directly (FTP, its passive range) is sent where it answers 200.
@@ -90,11 +91,7 @@ func (n *Node) HealthHandler() http.Handler {
 		var yes, no string
 		switch r.URL.Path {
 		case "/serve":
-			// From a switchover's holding on, and on its target from the
-			// prepare on, the distributor takes this node out before it
-			// refuses or ends: the gate itself still serves (InRotation)
-			// what it holds.
-			ok, yes, no = n.edgeReady.Load() && n.InRotation() && !n.sw.handing.Load() && !n.draining.Load(), healthInRotation, healthNotInRotation
+			ok, yes, no = n.servesVisitors(n.InRotation()), healthInRotation, healthNotInRotation
 		case "/writer":
 			ok, yes, no = n.edgeReady.Load() && n.servingWriter(), healthWriter, healthNotWriter
 		default:
@@ -107,6 +104,15 @@ func (n *Node) HealthHandler() http.Handler {
 			healthAnswer(w, r, http.StatusServiceUnavailable, no)
 		}
 	})
+}
+
+// servesVisitors is /serve's answer for a node whose rotation decision is
+// in: its edge runs, and no switchover takes it out. From a switchover's
+// holding on, and on its target from the writer's notice or the prepare
+// on, the distributor takes this node out before it refuses or ends: the
+// gate itself still serves (InRotation) what it holds.
+func (n *Node) servesVisitors(in bool) bool {
+	return in && n.edgeReady.Load() && !n.sw.handing.Load() && !n.draining.Load()
 }
 
 // healthAnswer writes one answer; a HEAD gets its headers only.

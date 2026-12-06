@@ -117,8 +117,9 @@ func (n *Node) prepareServing() error {
 	n.Handle("GET "+SaltPath, http.HandlerFunc(n.serveSalt))
 	n.Handle(certstore.ClusterPrefix+"/", n.clusterStorage())
 	// A switchover's target side (handover_target.go), on either role: a
-	// writer refuses the prepare, and answers a resent confirm once it is
-	// the writer the confirm made it.
+	// writer refuses the notice and the prepare, and answers a resent
+	// confirm once it is the writer the confirm made it.
+	n.Handle("POST "+HandoverNoticePath, http.HandlerFunc(n.serveHandoverNotice))
 	n.Handle("POST "+HandoverPath, http.HandlerFunc(n.serveHandover))
 	n.Handle("POST "+HandoverConfirmPath, http.HandlerFunc(n.serveHandoverConfirm))
 	n.storage.Store(&storageSide{n.localStorage()})

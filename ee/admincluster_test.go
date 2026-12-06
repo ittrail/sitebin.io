@@ -89,6 +89,9 @@ func bootNode(t *testing.T, dir, addr string, over map[string]string) (*cluster.
 		cancel()
 		t.Fatalf("Boot = %v, %v", n, err)
 	}
+	// Its Caddy listens, as a running node's does once it started: the
+	// rotation it reports follows its /serve, which answers 503 until then.
+	n.EdgeReady()
 	var once sync.Once
 	stop := func() { once.Do(func() { cancel(); <-n.Done() }) }
 	t.Cleanup(stop)

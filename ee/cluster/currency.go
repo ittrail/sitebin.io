@@ -77,9 +77,22 @@ func (c Currency) clone() Currency {
 	return c
 }
 
-// Currency decides afresh, for the console and the CLI.
+// Currency decides afresh, for the console, the CLI and this node's
+// reports. Its InRotation is what /serve answers: a node whose edge does not
+// run yet, a writer that hands over and a target that drains for a
+// switchover say they are out, though their gate still serves, so that a
+// check for a node left in rotation never counts them.
 func (n *Node) Currency() Currency {
-	return n.decide(n.o.Now(), n.cur.Load())
+	c := n.decide(n.o.Now(), n.cur.Load())
+	if c.InRotation && !n.servesVisitors(true) {
+		c.InRotation = false
+		why := switchoverOut
+		if !n.edgeReady.Load() {
+			why = edgeNotReady
+		}
+		c.Reasons = append(c.Reasons, why)
+	}
+	return c
 }
 
 // InRotation reports whether this node should answer visitors. It runs on
@@ -149,8 +162,13 @@ const (
 )
 
 // servingOff is the reason a node's serving switch is off, which costs its
-// rotation and never its promotability.
-const servingOff = "serving switch is off"
+// rotation and never its promotability. edgeNotReady and switchoverOut are
+// the reasons a node in rotation by its state is still out (Currency).
+const (
+	servingOff    = "serving switch is off"
+	edgeNotReady  = "its Caddy does not listen yet"
+	switchoverOut = "out of rotation for a switchover"
+)
 
 // pendingReason reports whether reason, from a follower's report, is one
 // of changes it has still to apply.

@@ -868,6 +868,68 @@ func TestServeAnswers503FromHolding(t *testing.T) {
 	}
 }
 
+// At its holding, W tells T that a handover to it begins: T's /serve
+// answers 503 while W is still held before its drain, before any prepare,
+// and T's gate still serves.
+func TestSwitchTakesTheTargetOutOfRotationAtHolding(t *testing.T) {
+	t.Parallel()
+	s := bootSwitch(t, switchOpts{})
+	serveOn(t, s.w, s.tn)
+	waitReported(t, s.w, s.tn)
+	h := s.tn.node.HealthHandler()
+	targetServe(t, h, "before the switch", http.StatusOK)
+	writeHold(t, s.w.dir, "paused")
+	ch := s.start(t, SwitchOptions{Force: true})
+	s.held(t, ch, "paused")
+	waitFor(t, handoverBound, "T's /serve to answer 503 while W is held at paused", func() bool {
+		return healthAsk(h, http.MethodGet, "/serve").Code == http.StatusServiceUnavailable
+	})
+	if n := recordCount(s.tn.node); n != 0 {
+		t.Errorf("T holds %d handover records before the prepare", n)
+	}
+	if !s.tn.node.InRotation() {
+		t.Error("T's gate stopped serving at W's holding")
+	}
+	writeHold(t, s.w.dir, "")
+	s.done(t, ch)
+}
+
+// The notice is best effort: a target that never answers it, one that
+// refuses it and one that does not know it (an older release) neither
+// delay the switch nor abort it.
+func TestSwitchNeverWaitsForTheNotice(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name  string
+		serve func(http.ResponseWriter, *http.Request) bool
+	}{
+		{"never answered", func(_ http.ResponseWriter, r *http.Request) bool { <-r.Context().Done(); return true }},
+		{"refused", func(w http.ResponseWriter, _ *http.Request) bool {
+			writeError(w, http.StatusInternalServerError, codeInternal, "the notice failed here")
+			return true
+		}},
+		{"unknown", func(w http.ResponseWriter, r *http.Request) bool { http.NotFound(w, r); return true }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			s := bootSwitch(t, switchOpts{follower: func(o *Options) { o.noticeServe = c.serve }})
+			st := s.done(t, s.start(t, SwitchOptions{Force: true}))
+			var holding, paused time.Time
+			for _, x := range st.Steps {
+				switch x.Step {
+				case "holding":
+					holding = x.At
+				case "paused":
+					paused = x.At
+				}
+			}
+			if gap := paused.Sub(holding); holding.IsZero() || paused.IsZero() || gap >= noticeMax/2 {
+				t.Errorf("paused came %v after holding, want no wait for the notice; steps %+v", gap, st.Steps)
+			}
+		})
+	}
+}
+
 // From holding on, the state is frozen: the serving switch (Update) and a
 // join are refused; once the switch aborted, both work again.
 func TestStateFrozenDuringAHandover(t *testing.T) {

@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -632,6 +633,53 @@ func targetServe(t *testing.T, h http.Handler, what string, code int) {
 	isHealth(t, "T's /serve "+what, healthAsk(h, http.MethodGet, "/serve"), code, body)
 }
 
+// watchServe asks h's /serve every 10 ms until the returned stop is called,
+// which answers every code other than 503 it got.
+func watchServe(h http.Handler) (stop func() []int) {
+	done, watched := make(chan struct{}), make(chan []int, 1)
+	go func() {
+		var other []int
+		for {
+			select {
+			case <-done:
+				watched <- other
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
+			if code := healthAsk(h, http.MethodGet, "/serve").Code; code != http.StatusServiceUnavailable {
+				other = append(other, code)
+			}
+		}
+	}()
+	return func() []int {
+		close(done)
+		return <-watched
+	}
+}
+
+// noticeOK sends W's notice to T at W's epoch and requires a 200.
+func noticeOK(t *testing.T, w, tn *testNode) {
+	t.Helper()
+	a := mustPost(t, w, tn, HandoverNoticePath, HandoverNotice{Epoch: mustState(t, w).Epoch})
+	if a.status != http.StatusOK {
+		t.Fatalf("the notice answered %d %s: %s", a.status, a.code, a.msg)
+	}
+}
+
+// endsPromptly requires that T ends within drainLead/2 of answered: its
+// drain holds nothing back.
+func endsPromptly(t *testing.T, tn *testNode, answered time.Time) {
+	t.Helper()
+	select {
+	case <-tn.node.Ended():
+		if took := time.Since(answered); took >= drainLead/2 {
+			t.Errorf("T ended %v after the confirm was answered, want within %v", took.Round(time.Millisecond), drainLead/2)
+		}
+	case <-time.After(handoverBound):
+		t.Fatal("T did not end after its promotion")
+	}
+}
+
 // From its first step of a handover, catching up, the target's /serve
 // answers 503 while its gate still serves, so a distributor takes it out
 // before it ends; once it took over, /serve stays 503 and T ends no sooner
@@ -662,21 +710,7 @@ func TestTargetLeavesTheRotationUntilItEnds(t *testing.T) {
 		t.Error("T's gate stopped serving while it catches up")
 	}
 	// From here until T ends, /serve never answers anything but 503.
-	stop, watched := make(chan struct{}), make(chan []int, 1)
-	go func() {
-		var other []int
-		for {
-			select {
-			case <-stop:
-				watched <- other
-				return
-			case <-time.After(10 * time.Millisecond):
-			}
-			if code := healthAsk(h, http.MethodGet, "/serve").Code; code != http.StatusServiceUnavailable {
-				other = append(other, code)
-			}
-		}
-	}()
+	stop := watchServe(h)
 	writeHold(t, tn.dir, "")
 	var a peerAnswer
 	select {
@@ -700,9 +734,124 @@ func TestTargetLeavesTheRotationUntilItEnds(t *testing.T) {
 	case <-time.After(handoverBound):
 		t.Fatal("T did not end after its promotion")
 	}
-	close(stop)
-	if other := <-watched; len(other) > 0 {
+	if other := stop(); len(other) > 0 {
 		t.Errorf("T's /serve answered %v between its handover and its end, want only 503", other)
+	}
+}
+
+// W's notice at its holding takes T out of rotation at once: /serve answers
+// 503 while the gate still serves, and T claims no record, so the prepare
+// that follows is not busy with it. With no prepare, the notice lapses
+// after handoverTTL and /serve answers as before; a prepare refused after
+// it ends it at once.
+func TestNoticeTakesTheTargetOutOfRotationUntilItLapses(t *testing.T) {
+	t.Parallel()
+	var clk offsetClock
+	w, tn, _ := targetPair(t, func(o *Options) { o.Now = clk.Now })
+	serveOn(t, w, tn)
+	h := tn.node.HealthHandler()
+	tn.node.EdgeReady()
+	targetServe(t, h, "before the notice", http.StatusOK)
+	noticeOK(t, w, tn)
+	targetServe(t, h, "after the notice", http.StatusServiceUnavailable)
+	if !tn.node.InRotation() {
+		t.Error("T's gate stopped serving after the notice")
+	}
+	if n := recordCount(tn.node); n != 0 {
+		t.Errorf("the notice left %d handover records", n)
+	}
+	clk.off.Add(int64(handoverTTL - time.Second))
+	tn.node.pruneHandovers() // what the prune timer runs
+	targetServe(t, h, "just before the notice lapses", http.StatusServiceUnavailable)
+	clk.off.Add(int64(2 * time.Second))
+	tn.node.pruneHandovers()
+	targetServe(t, h, "once the notice lapsed", http.StatusOK)
+
+	noticeOK(t, w, tn)
+	bad := prepareAt(t, w, headOf(t, w).Seq)
+	bad.Version = "dev"
+	requireAnswer(t, "a prepare of an unknown version", mustPost(t, w, tn, HandoverPath, bad), http.StatusConflict, codeNotPromotable)
+	targetServe(t, h, "once the prepare after the notice was refused", http.StatusOK)
+
+	noticeOK(t, w, tn)
+	prepareOK(t, w, tn, prepareAt(t, w, headOf(t, w).Seq))
+	targetServe(t, h, "while the handover prepared after the notice holds", http.StatusServiceUnavailable)
+}
+
+// A target whose /serve did not answer 200 as its drain began, here with
+// its serving switch off, has nothing to drain: it ends promptly after the
+// confirm, and its /serve never answers 200 in between, though the confirm
+// switches its serving on.
+func TestTargetOutOfRotationEndsPromptly(t *testing.T) {
+	t.Parallel()
+	w, tn, _ := targetPair(t, nil)
+	h := tn.node.HealthHandler()
+	tn.node.EdgeReady()
+	targetServe(t, h, "with its serving switch off", http.StatusServiceUnavailable)
+	stop := watchServe(h)
+	req := prepareAt(t, w, headOf(t, w).Seq)
+	id := prepareOK(t, w, tn, req).Handover
+	st := confirmed(t, mustPost(t, w, tn, HandoverConfirmPath, confirmFor(id, req, true)))
+	endsPromptly(t, tn, time.Now())
+	if e, ok := st.Node(tn.node.Self().NodeID); !ok || !e.Serving {
+		t.Errorf("the confirm did not switch T's serving on: %+v", e)
+	}
+	if other := stop(); len(other) > 0 {
+		t.Errorf("T's /serve answered %v between its handover and its end, want only 503", other)
+	}
+}
+
+// A target in rotation whose notice came at least drainLead before the
+// confirm has drained by then: its drain ran beside the writer's, so it
+// ends promptly after the confirm.
+func TestTargetNoticedDrainLeadBeforeEndsPromptly(t *testing.T) {
+	t.Parallel()
+	var clk offsetClock
+	w, tn, _ := targetPair(t, func(o *Options) { o.Now = clk.Now })
+	serveOn(t, w, tn)
+	h := tn.node.HealthHandler()
+	tn.node.EdgeReady()
+	targetServe(t, h, "before the notice", http.StatusOK)
+	noticeOK(t, w, tn)
+	clk.off.Add(int64(drainLead)) // the writer's drain, by T's clock
+	req := prepareAt(t, w, headOf(t, w).Seq)
+	id := prepareOK(t, w, tn, req).Handover
+	confirmed(t, mustPost(t, w, tn, HandoverConfirmPath, confirmFor(id, req, false)))
+	endsPromptly(t, tn, time.Now())
+}
+
+// A target that drains for a switchover reports itself out of rotation, as
+// its /serve answers, though its gate still serves: the writer's check for
+// a node left in rotation does not count it.
+func TestDrainingTargetReportsItselfOutOfRotation(t *testing.T) {
+	t.Parallel()
+	w, tn, _ := targetPair(t, nil)
+	serveOn(t, w, tn)
+	tn.node.EdgeReady()
+	self := tn.node.Self().NodeID
+	reported := func() *Currency {
+		t.Helper()
+		pollOnce(t, tn.node)
+		p, ok := heardOf(w.node, self)
+		if !ok || p.Currency == nil {
+			t.Fatal("W holds no report of T")
+		}
+		return p.Currency
+	}
+	if c := reported(); !c.InRotation {
+		t.Fatalf("T reports itself out of rotation before the notice: %+v", c)
+	}
+	noticeOK(t, w, tn)
+	c := reported()
+	if c.InRotation || !slices.Contains(c.Reasons, switchoverOut) {
+		t.Errorf("T's report while it drains: in rotation %v, reasons %q", c.InRotation, c.Reasons)
+	}
+	if !tn.node.InRotation() {
+		t.Error("T's gate stopped serving while it drains")
+	}
+	reports := map[string]PeerStatus{self: {NodeID: self, Currency: c}}
+	if !NoRotationLeft(mustState(t, w), w.node.Currency(), reports, w.node.Self().NodeID) {
+		t.Error("the check for a node left in rotation counts the draining target")
 	}
 }
 
@@ -1281,6 +1430,28 @@ func TestConfirmMeetingAnUnknownEndReadsAgain(t *testing.T) {
 		requireAnswer(t, "the resend", answerOf(t, "the resend", r), http.StatusServiceUnavailable, "STATE_UNAVAILABLE")
 		writeGood(t, tn, good)
 		committedAndEnded(t, tn, req, "a later resend", mustPost(t, w, tn, HandoverConfirmPath, c))
+	})
+	// The drain lifted with the unknown end: a resend that finds the commit
+	// takes T out of rotation again until it ends.
+	t.Run("a resend after the unknown end drains again", func(t *testing.T) {
+		t.Parallel()
+		ready := make(chan struct{})
+		close(ready)
+		w, tn, claimed, good := unknownPair(t, ready, func(*Options) {})
+		serveOn(t, w, tn)
+		h := tn.node.HealthHandler()
+		tn.node.EdgeReady()
+		req := prepareAt(t, w, headOf(t, w).Seq)
+		id := prepareOK(t, w, tn, req).Handover
+		c := confirmFor(id, req, false)
+		cAns := send(w, tn, c)
+		awaitClaim(t, claimed)
+		unknownEnd(t, tn, id, answerOf(t, "the claimed confirm", cAns))
+		targetServe(t, h, "once the handover ended unknown", http.StatusOK)
+		writeGood(t, tn, good)
+		a := mustPost(t, w, tn, HandoverConfirmPath, c)
+		targetServe(t, h, "once a resend found the commit", http.StatusServiceUnavailable)
+		committedAndEnded(t, tn, req, "the resend", a)
 	})
 	t.Run("a confirm that waited on the claim", func(t *testing.T) {
 		t.Parallel()

@@ -333,6 +333,9 @@ func TestFollowerCurrencyRules(t *testing.T) {
 			clk := newFakeClock()
 			w := openWriter(t, "w", Options{Version: version(r.writer)})
 			n := openFollower(t, w, "f", !r.off, Options{Version: version(r.self), Now: clk.Now})
+			// Its Caddy listens, as a running node's does: the rotation it
+			// reports follows its /serve, which answers 503 until then.
+			n.EdgeReady()
 			fp := &fakeProgress{p: currentProgress(clk.Now())}
 			if r.mut != nil {
 				fp.set(func(p *repl.Progress) { r.mut(p, clk.Now()) })
@@ -359,6 +362,9 @@ func TestFailingUnitsCostPromotabilityOnly(t *testing.T) {
 	clk := newFakeClock()
 	w := openWriter(t, "w", Options{Version: "1.2.3"})
 	n := openFollower(t, w, "f", true, Options{Version: "1.2.3", Now: clk.Now})
+	// Its Caddy listens, as a running node's does: the rotation it
+	// reports follows its /serve, which answers 503 until then.
+	n.EdgeReady()
 	fp := &fakeProgress{p: currentProgress(clk.Now())}
 	n.progress = fp.get
 	failing := func(names ...string) {
@@ -439,6 +445,9 @@ func TestFollowerCurrencyFigures(t *testing.T) {
 func TestWriterCurrency(t *testing.T) {
 	clk := newFakeClock()
 	w := openWriter(t, "w", Options{Version: "1.2.3", Now: clk.Now})
+	// Its Caddy listens, as a running node's does: the rotation it
+	// reports follows its /serve, which answers 503 until then.
+	w.node.EdgeReady()
 	// A follower's progress that fails every rule: the writer never asks it.
 	fp := &fakeProgress{}
 	w.node.progress = fp.get
@@ -489,6 +498,9 @@ func TestStaleAfterEndsRotation(t *testing.T) {
 			clk := newFakeClock()
 			w := openWriter(t, "w", Options{Version: "1.2.3"})
 			n := openFollower(t, w, "f", true, Options{Version: "1.2.3", Now: clk.Now, StaleAfter: r.staleAfter})
+			// Its Caddy listens, as a running node's does: the rotation it
+			// reports follows its /serve, which answers 503 until then.
+			n.EdgeReady()
 			fp := &fakeProgress{p: currentProgress(clk.Now())}
 			fp.set(func(p *repl.Progress) { p.Contact = clk.Now().Add(-r.ago) })
 			n.progress = fp.get
@@ -536,6 +548,9 @@ func newReplRig(t *testing.T, skew time.Duration) *replRig {
 	r := &replRig{clk: newFakeClock()}
 	w := openWriter(t, "w", Options{Version: "1.2.3"})
 	r.node = openFollower(t, w, "f", true, Options{Version: "1.2.3", Now: r.clk.Now})
+	// Its Caddy listens, as a running node's does: the rotation it
+	// reports follows its /serve, which answers 503 until then.
+	r.node.EdgeReady()
 
 	wdata, fdata := t.TempDir(), t.TempDir()
 	r.wdata = wdata
