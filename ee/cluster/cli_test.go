@@ -53,6 +53,24 @@ func TestCLIUsage(t *testing.T) {
 	}
 }
 
+// The usage's `role` line names every answer `role` can print.
+func TestUsageRoleNamesEveryRole(t *testing.T) {
+	var line string
+	for _, l := range strings.Split(Usage, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(l), "role ") {
+			line = l
+		}
+	}
+	if line == "" {
+		t.Fatalf("no role line in the usage:\n%s", Usage)
+	}
+	for _, r := range []string{"writer", "follower", "pending", "none"} {
+		if !strings.Contains(line, r) {
+			t.Errorf("the usage's role line %q does not name %q", line, r)
+		}
+	}
+}
+
 func TestCLIRoleOnSingleInstance(t *testing.T) {
 	dir := preClusterFolder(t)
 	before := treeSnapshot(t, dir)

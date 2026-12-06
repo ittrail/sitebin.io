@@ -29,7 +29,7 @@ const Usage = `usage: sitebin cluster <command>
   join <writer HOST:PORT> [token]
                               join a cluster from an empty data folder
   status [--json]             the nodes, their roles, serving switches and last contact
-  role                        print writer, follower or none
+  role                        print writer, follower, pending (a writer waiting at its start) or none
   serve on|off <node>         switch a node's serving (on the writer)
   switch <node> [--serve] [--force]   make <node> the writer (on the writer; --serve also switches it on)
   promote --accept-loss [--confirm <old writer>]
