@@ -727,10 +727,13 @@ func TestSwitchHoldsWritesAndForwardsThemToTheTarget(t *testing.T) {
 	if st.Pause <= 0 || st.Handover == "" || st.Epoch == 0 {
 		t.Errorf("status %+v", st)
 	}
+	// The done line is logged just after the status says done, which is
+	// what the switch returned on: it may come a moment later.
 	for _, step := range []string{"holding", "paused", "frozen", "confirmed", "ready", "done"} {
-		if want := "cluster: switchover to node-f1: " + step; !strings.Contains(w.logs.String(), want) {
-			t.Errorf("W's log has no %q", want)
-		}
+		want := "cluster: switchover to node-f1: " + step
+		waitFor(t, handoverBound, fmt.Sprintf("W's log to show %q", want), func() bool {
+			return strings.Contains(w.logs.String(), want)
+		})
 	}
 	if err := requireEnded(t, w, handoverBound); err == nil || !strings.Contains(err.Error(), "node-f1") {
 		t.Errorf("W ended with %v", err)
