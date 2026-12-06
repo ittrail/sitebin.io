@@ -980,6 +980,12 @@ func TestAwaitEdgeKeepsDialling(t *testing.T) {
 	if s := logs.String(); strings.Count(s, "level=ERROR") != 1 || strings.Count(s, "\n") != 1 {
 		t.Fatalf("past the bound, the log is not one ERROR:\n%s", s)
 	}
+	// The ERROR tells the operator the wait goes on and ends by itself: no
+	// restart is needed, and it names how often it checks.
+	if s := logs.String(); !strings.Contains(s, "keeps checking") || !strings.Contains(s, "by itself") ||
+		!strings.Contains(s, "every="+slow.String()) || strings.Contains(s, "starts again") {
+		t.Errorf("the ERROR does not say the node keeps checking every %v and recovers by itself:\n%s", slow, s)
+	}
 
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {

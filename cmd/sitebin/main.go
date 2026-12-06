@@ -841,8 +841,8 @@ func awaitEdge(ctx context.Context, node ext.ClusterNode, addr string, every, ma
 			return
 		}
 		if !late && !time.Now().Before(deadline) {
-			log.Error("cluster: Caddy does not listen on the intake port; this node's health listener answers 503 until it starts again",
-				"address", addr, "waited", max, "error", err)
+			log.Error("cluster: Caddy does not listen on the intake port yet; this node's health listener answers 503 until it does. The node keeps checking and takes visitors by itself once Caddy listens",
+				"address", addr, "waited", max, "every", slow, "error", err)
 			late = true
 		}
 		pace := every
