@@ -114,6 +114,9 @@ addresses.
 - [Container sites](https://sitebin.io/docs/containers/) *(Enterprise)*: a site runs the
   project its compose file declares, a Node.js or .NET app with a MySQL or PostgreSQL
   database, behind addresses of its own.
+- [Cluster mode](https://sitebin.io/docs/cluster/) *(Enterprise)*: several nodes behind a load
+  balancer serve the same sites while one of them takes the writes; hand the writer's role
+  to another node, or promote a follower when the writer is gone.
 - The [workspace](https://sitebin.io/docs/enterprise/#workspace) and the operator's
   [instance register](https://sitebin.io/docs/enterprise/#register) *(Enterprise)*.
 

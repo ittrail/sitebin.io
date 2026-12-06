@@ -131,6 +131,14 @@ services:
       # SITEBIN_DNS_TOKEN:    "your-dns-api-token"
       # Email for the ACME / Let's Encrypt account:
       # SITEBIN_ACME_EMAIL:   "ops@example.com"
+      # A private ACME CA instead of the public ones: the https:// URL of its
+      # directory, with a host, no user name or password, no white space and
+      # no { } \ in it:
+      # SITEBIN_ACME_CA:      "https://acme.example.com/acme/directory"
+      # The root that CA's own endpoint is trusted by, when the system's roots
+      # do not cover it: an absolute path to a PEM file sitebin can read (the
+      # same characters are refused). Both are refused with SITEBIN_HTTP_ONLY.
+      # SITEBIN_ACME_CA_ROOT: "/cfg/acme-root.pem"
       # For providers needing several credentials (netcup, porkbun): raw lines
       # for the tls block instead of provider/token:
       # SITEBIN_TLS_SNIPPET:  "dns netcup { customer_number 1 api_key ... }"
@@ -389,6 +397,8 @@ services:
       # An -ee image built without them trusts nothing, says so at startup, and
       # runs its 90-day trial. See https://sitebin.io/docs/enterprise/#own-image
       # and https://sitebin.io/docs/enterprise/#license-states.
+
+      # --- Cluster mode (Enterprise): its settings are at https://sitebin.io/docs/cluster/ ---
 
 volumes:
   sitebin-data:

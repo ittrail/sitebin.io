@@ -8,6 +8,47 @@ edition) and a GitHub release carrying this section as its notes.
 
 ## [Unreleased]
 
+### Added
+
+- [Cluster mode](https://sitebin.io/docs/cluster/) *(Enterprise)*: several
+  instances serve the same sites behind a load balancer. One node, the writer,
+  takes every write and the others copy it and answer visitors from their own
+  copy. Each node says on a health port of its own whether it should get
+  visitors and whether it is the writer. `sitebin cluster switch` hands the
+  writer's role to another node while reads go on, `sitebin cluster promote
+  --accept-loss` makes a follower the writer when the writer is gone, and a
+  former writer that comes back follows the new one and sets aside what the
+  cluster did not keep, never merging it. The workspace gains a Cluster view,
+  and the operator is mailed when a node falls behind, loses the writer or
+  has changes set aside. The `sitebin cluster` commands, the settings and the
+  load balancer's configuration are on the docs page.
+- In both editions, `SITEBIN_PROXY_FROM` names the load balancers or proxies
+  in front of the public ports. Caddy takes a PROXY protocol header from those
+  addresses and from nobody else, so visitors keep their own address. A range
+  that would trust every address, and an IPv4 address written as IPv6, are
+  refused at start.
+- In both editions, `SITEBIN_HTTP3=off` serves only HTTP/1.1 and HTTP/2 on the
+  TLS port (the default stays `on`). Caddy takes no PROXY header for HTTP/3, so
+  an instance with `SITEBIN_PROXY_FROM` and HTTP/3 on warns at start that
+  HTTP/3 visitors arrive with the load balancer's address unless UDP reaches
+  the instance with the visitor's own.
+- In both editions, `SITEBIN_ACME_CA` gets certificates from a private ACME CA
+  instead of the public ones, and `SITEBIN_ACME_CA_ROOT` names the root that
+  CA's own endpoint is trusted by when the system's roots do not cover it. The
+  CA must be an `https://` URL with a host and without a user name or
+  password, the root an absolute path to a readable file, and an HTTP-only
+  instance refuses both.
+
+### Changed
+
+- In both editions, an FTP client's `SITE CHMOD`, `SITE CHOWN` and `MFMT`
+  appear in a site's provenance log as property changes, as WebDAV's do.
+- The enterprise image's Caddy carries Sitebin's storage module, which a
+  cluster node's Caddy keeps its certificates with. The community image's
+  Caddy is unchanged.
+- A build with an `EDITION` other than `community` or `enterprise` fails at
+  once, instead of building the community edition.
+
 ## [1.1.0] - 2026-12-20
 
 Phishing pages that copy a login had two ways past the abuse scanner: a brand

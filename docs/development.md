@@ -20,6 +20,11 @@ A green build is a green suite for that edition only, so build both (or run
 both suites, below) before calling a change done. Multi-arch builds work with
 `docker buildx build --platform linux/amd64,linux/arm64`.
 
+BuildKit, the default builder, builds only the stages the edition needs. With
+`DOCKER_BUILDKIT=0` the classic builder builds every stage of the Dockerfile,
+so a community build then also builds the enterprise Caddy stage and runs its
+tests (those of the storage module in `caddy/sitebinstorage`).
+
 The Dockerfile takes these build arguments:
 
 | Argument | Default | Meaning |
@@ -50,11 +55,13 @@ step).
 
 ## End-to-end suites
 
-*(Windows host, Docker required.)* `e2e/` holds independent PowerShell scripts,
-plus `e2e/stack/verify.ps1` for the compose container that runs against a live
-SaaS Stack. There is no "run everything" entry point: `e2e.ps1` is the core
-suite and calls none of the others, so a full pass means running them all, each
-as `powershell -File e2e\<script>.ps1`.
+*(Windows host, Docker required.)* `e2e/` holds independent PowerShell
+scripts, one per row of the table below: twenty feature suites (`snapshots.ps1`
+among them) and `cluster.ps1`, the cluster run, plus `e2e/stack/verify.ps1` for
+the compose container that runs against a live SaaS Stack. There is no "run
+everything" entry point: `e2e.ps1` is the core suite and calls none of the
+others, so a full pass means running them all, each as
+`powershell -File e2e\<script>.ps1`.
 
 Every script takes `-Port`, and every one except `stack/verify.ps1` takes
 `-Image`. Scripts marked "builds it itself" run `docker build` unless you pass
@@ -91,6 +98,7 @@ like product bugs, because a community binary has no accounts at all.
 | `snapshots.ps1` | snapshots and restore: an agent beside the instance (dir source), a site's versions, ZIP download, site restore with a snapshot first, the instance restore and switching back (uses the Docker socket) | enterprise | `sitebin:dev-ee` | no |
 | `redirects.ps1` | custom-domain redirects and the generated address through Caddy | enterprise | `sitebin:e2e-redirects` | yes |
 | `license.ps1` | licensing; self-contained: mints a throwaway root and bakes it into its own image | enterprise | `sitebin:e2e-license` | yes |
+| `cluster.ps1` | cluster mode: three nodes behind HAProxy with a test ACME CA, through joining, serving, replication, a switchover, a promotion and the old writer's return (uses the Docker socket) | enterprise | `sitebin:cluster-ee` | with `-Build` |
 | `consent.ps1` | the stack's consent gate: three documents asked once. Needs a running SaaS Stack and `-AdminKey <PLATFORM_ADMIN_KEY>` (see `e2e/stack/README.md`) | enterprise | `sitebin:consent-e2e` | yes |
 | `stack/verify.ps1` | the compose container against a live stack: registration, sign-in, GDPR endpoints, self-service links. It has no `-Image`; it reads `e2e/stack/.env` | enterprise | `sitebin:stack-e2e`, from `docker compose up -d --build` in `e2e/stack/` | not the script; compose does |
 
@@ -115,6 +123,7 @@ powershell -File e2e\containers.ps1
 powershell -File e2e\snapshots.ps1
 powershell -File e2e\redirects.ps1
 powershell -File e2e\license.ps1
+powershell -File e2e\cluster.ps1 -Build
 # these two need a running SaaS Stack:
 powershell -File e2e\consent.ps1 -AdminKey <PLATFORM_ADMIN_KEY>
 powershell -File e2e\stack\verify.ps1
@@ -199,16 +208,23 @@ and `latest-ee`; the `sha-<7>` tags stay as first published.
 
    `git grep -n -F '<old version>'` then finds any mention left over.
 2. Merge to `main`.
-3. Try the image the merge produced, `sha-<commit>`, in both editions.
-4. Tag `vX.Y.Z` on that commit and push the tag.
-5. If the tag's run fails after images were pushed (a smoke test, or the
+3. When the enterprise tests grew a lot since the last release (the first
+   release with cluster mode is such a one), build the enterprise image for
+   `linux/arm64` once before you tag:
+   `docker buildx build --platform linux/arm64 --build-arg EDITION=enterprise .`
+   The release builds arm64 under QEMU, where the suite runs several times
+   slower than natively, and every package must pass within the Dockerfile's
+   30-minute test timeout.
+4. Try the image the merge produced, `sha-<commit>`, in both editions.
+5. Tag `vX.Y.Z` on that commit and push the tag.
+6. If the tag's run fails after images were pushed (a smoke test, or the
    release job): when the cause was transient (a registry or network error),
    re-run the failed job from the run's page in Actions. If code has to
    change, fix it on `main` and release the next patch, `vX.Y.(Z+1)`, with a
    CHANGELOG section of its own. Never move a published tag, and never delete
    it and push it again: the new run would rebuild and overwrite the `X.Y.Z`
    images that people may already have pulled.
-6. A tag is never rebuilt once it has a release: if a tag already has a GitHub
+7. A tag is never rebuilt once it has a release: if a tag already has a GitHub
    release, the workflow refuses it. A mistake gets a new tag.
 
 ## What CI refuses
