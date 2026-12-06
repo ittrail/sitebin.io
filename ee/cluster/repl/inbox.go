@@ -34,7 +34,9 @@ const (
 
 // WriteInbox writes the CLI's change note: <units.InboxDir>/<unix ns>-<8 hex>.json
 // below dataDir, durably (a temp file in the folder, fsynced, renamed, the
-// folder fsynced; folder 0700, file 0600). It writes nothing for no units.
+// folder fsynced; folder 0700, file 0600). Run as root, it gives the folder
+// and the note the node's user (GiveNodeOwner), whose server drains them. It
+// writes nothing for no units.
 func WriteInbox(dataDir string, us []InboxUnit) error {
 	if len(us) == 0 {
 		return nil
@@ -48,6 +50,9 @@ func WriteInbox(dataDir string, us []InboxUnit) error {
 		return err
 	}
 	if err := os.Chmod(dir, 0o700); err != nil && runtime.GOOS != "windows" {
+		return err
+	}
+	if err := GiveNodeOwner(dataDir, dir); err != nil {
 		return err
 	}
 	var rnd [4]byte
@@ -77,6 +82,9 @@ func WriteInbox(dataDir string, us []InboxUnit) error {
 		return err
 	}
 	if err := os.Chmod(tmp.Name(), 0o600); err != nil {
+		return err
+	}
+	if err := GiveNodeOwner(dataDir, tmp.Name()); err != nil {
 		return err
 	}
 	if err := os.Rename(tmp.Name(), filepath.Join(dir, name)); err != nil {

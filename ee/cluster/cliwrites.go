@@ -46,7 +46,9 @@ var cliNow = time.Now
 //     Observe collects the units the command changes, each once, and Finish
 //     hands them to the running server as one change note in
 //     units.InboxDir (repl.WriteInbox), whose drain journals them, and then
-//     releases the lock; it writes no note when nothing was observed.
+//     releases the lock; it writes no note when nothing was observed. Run as
+//     root, the command gives the lock file and the note the node's user
+//     (repl.GiveNodeOwner).
 //     Check, which the command's store asks before every write, refuses
 //     once this node is no longer the writer or a switchover began.
 //
@@ -92,6 +94,12 @@ func CLIWrites(dataDir string) (ext.CLIWrites, error) {
 		return ext.CLIWrites{}, errCLISwitching
 	}
 	if err != nil {
+		return ext.CLIWrites{}, err
+	}
+	// A command run as root may just have created the lock file; the
+	// switchover opens it as the node's user.
+	if err := repl.GiveNodeOwner(dataDir, abs(dataDir, CLILockFile)); err != nil {
+		release()
 		return ext.CLIWrites{}, err
 	}
 	// Asked again under the lock: a switchover that wrote its handover
