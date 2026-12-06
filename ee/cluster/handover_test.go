@@ -562,7 +562,7 @@ func TestSwitchRefusesWithoutAPromotableTarget(t *testing.T) {
 			editReport(w.node, tid, func(p *PeerStatus) {
 				p.Currency = notPromotable(p.Currency, "2 changes not applied")
 			})
-		}, nil, "node-f1 is not promotable: 2 changes not applied"},
+		}, nil, "node-f1 is not promotable: 2 changes not applied; try again once writes calm down"},
 		{"a failing unit", "node-f1", true, tid, func() {
 			editReport(w.node, tid, func(p *PeerStatus) {
 				p.Currency = notPromotable(p.Currency, "site/x cannot be applied: no space")
@@ -740,6 +740,34 @@ func TestSwitchHoldsWritesAndForwardsThemToTheTarget(t *testing.T) {
 	}
 	if target, ok := handoverTargetDecides(m.Step); m.Step != "done" || !ok || !target {
 		t.Errorf("HandoverFile once done says %q: the target decides %v (ok %v), want the target's done", m.Step, target, ok)
+	}
+}
+
+// A target that is not promotable only for changes it still has to apply
+// (and perhaps its serving switch) is refused with the hint to try again
+// once writes calm down; any other reason leaves the hint out. The
+// target's reasons stay as it reported them.
+func TestSwitchRefusalSaysToTryAgainWhileChangesAreStillToApply(t *testing.T) {
+	t.Parallel()
+	const hint = "; try again once writes calm down"
+	for _, c := range []struct {
+		reasons []string
+		want    string
+	}{
+		{[]string{"2 changes not applied"}, "2 changes not applied" + hint},
+		{[]string{"1 changes not applied for more than 5 s", "1 changes not applied"},
+			"1 changes not applied for more than 5 s; 1 changes not applied" + hint},
+		{[]string{"records not received yet"}, "records not received yet" + hint},
+		{[]string{"2 changes not applied", "serving switch is off"}, "2 changes not applied; serving switch is off" + hint},
+		{[]string{"2 changes not applied", "version unknown"}, "2 changes not applied; version unknown"},
+		{[]string{"site/x cannot be applied: no space"}, "site/x cannot be applied: no space"},
+		{[]string{"serving switch is off"}, "serving switch is off"},
+		{[]string{"x changes not applied"}, "x changes not applied"},
+		{nil, "no reason given"},
+	} {
+		if got := notPromotableWhy(c.reasons); got != c.want {
+			t.Errorf("notPromotableWhy(%q) = %q, want %q", c.reasons, got, c.want)
+		}
 	}
 }
 

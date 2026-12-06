@@ -260,6 +260,33 @@ func refuseSwitch(format string, a ...any) error {
 	return &switchRefusal{reason: fmt.Sprintf(format, a...)}
 }
 
+// notPromotableWhy is why a target that is not promotable is refused: the
+// reasons it reported and, when each is changes it has still to apply
+// (pendingReason) or its serving switch, which never costs promotability,
+// the hint to try again once writes calm down. The check runs before the
+// switch pauses any write, so a stream of writes that keeps the target
+// behind keeps it refused until the stream calms down.
+func notPromotableWhy(reasons []string) string {
+	why := strings.Join(reasons, "; ")
+	if why == "" {
+		return "no reason given"
+	}
+	pending := false
+	for _, r := range reasons {
+		switch {
+		case pendingReason(r):
+			pending = true
+		case r == servingOff:
+		default:
+			return why
+		}
+	}
+	if pending {
+		why += "; try again once writes calm down"
+	}
+	return why
+}
+
 // switchRun is one switchover, owned by its goroutine.
 type switchRun struct {
 	id          string
@@ -436,11 +463,7 @@ func (n *Node) switchChecks(target string, o SwitchOptions) (NodeEntry, error) {
 	case rep.Currency == nil:
 		return NodeEntry{}, refuseSwitch("%s reported no currency", t.Name)
 	case !rep.Currency.Promotable:
-		why := strings.Join(rep.Currency.Reasons, "; ")
-		if why == "" {
-			why = "no reason given"
-		}
-		return NodeEntry{}, refuseSwitch("%s is not promotable: %s", t.Name, why)
+		return NodeEntry{}, refuseSwitch("%s is not promotable: %s", t.Name, notPromotableWhy(rep.Currency.Reasons))
 	}
 	switch cmp, ok := compareVersions(rep.Version, n.o.Version); {
 	case !ok:

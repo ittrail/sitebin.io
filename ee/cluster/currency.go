@@ -139,6 +139,32 @@ func (n *Node) hot() Currency {
 	return c
 }
 
+// A follower's reasons for changes it has still to apply: each count is
+// of units pending, the late one serving's. They clear once the writes
+// that keep making them calm down (pendingReason).
+const (
+	changesNotApplied     = "changes not applied"
+	changesNotAppliedLate = changesNotApplied + " for more than 5 s"
+	recordsNotReceived    = "records not received yet"
+)
+
+// servingOff is the reason a node's serving switch is off, which costs its
+// rotation and never its promotability.
+const servingOff = "serving switch is off"
+
+// pendingReason reports whether reason, from a follower's report, is one
+// of changes it has still to apply.
+func pendingReason(reason string) bool {
+	if reason == recordsNotReceived {
+		return true
+	}
+	count, rest, ok := strings.Cut(reason, " ")
+	if !ok || count == "" || strings.Trim(count, "0123456789") != "" {
+		return false
+	}
+	return rest == changesNotApplied || rest == changesNotAppliedLate
+}
+
 // setCur makes st the state the hot paths read, unless cur already holds a
 // newer one: a refresh that read the file just before a change was stored
 // must not take the change back.
@@ -172,7 +198,7 @@ func (n *Node) decide(now time.Time, st *State) Currency {
 		c := Currency{Role: RoleWriter.String(), ServingCurrent: true, InRotation: self.Serving,
 			Reasons: []string{"this node is the writer"}, Warnings: warnings}
 		if !self.Serving {
-			c.Reasons = append(c.Reasons, "serving switch is off")
+			c.Reasons = append(c.Reasons, servingOff)
 		}
 		return c
 	}
@@ -214,7 +240,7 @@ func (n *Node) decide(now time.Time, st *State) Currency {
 		}
 	}
 	if late > 0 {
-		serving = append(serving, fmt.Sprintf("%d changes not applied for more than 5 s", late))
+		serving = append(serving, fmt.Sprintf("%d %s", late, changesNotAppliedLate))
 	}
 	if store.ServingFormat < p.WriterFormat {
 		serving = append(serving, fmt.Sprintf("serving format %d is older than the writer's %d; update this node", store.ServingFormat, p.WriterFormat))
@@ -256,7 +282,7 @@ func (n *Node) decide(now time.Time, st *State) Currency {
 		promote = append(promote, "container data more than 15 minutes behind")
 	}
 	if other > 0 {
-		promote = append(promote, fmt.Sprintf("%d changes not applied", other))
+		promote = append(promote, fmt.Sprintf("%d %s", other, changesNotApplied))
 	}
 	// Each unit that keeps failing, by name (at most maxFailingNamed).
 	sort.Strings(failing)
@@ -268,7 +294,7 @@ func (n *Node) decide(now time.Time, st *State) Currency {
 	// node has not received yet: a further page of the journal, or a head
 	// read after the records it answered.
 	if len(p.Pending) == 0 && p.Applied.Seq < p.Head.Seq {
-		promote = append(promote, "records not received yet")
+		promote = append(promote, recordsNotReceived)
 	}
 	// A unit either side could not read keeps it unclean.
 	if !p.ReconcileClean {
@@ -300,7 +326,7 @@ func (n *Node) decide(now time.Time, st *State) Currency {
 	// StaleAfter.
 	var rotation []string
 	if !self.Serving {
-		rotation = append(rotation, "serving switch is off")
+		rotation = append(rotation, servingOff)
 	}
 	if silent > n.o.StaleAfter {
 		rotation = append(rotation, noContact)
