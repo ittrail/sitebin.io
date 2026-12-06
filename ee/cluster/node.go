@@ -271,6 +271,15 @@ type Node struct {
 	handovers     map[string]*handoverRecord
 	preparing     bool
 	handoverTimer *time.Timer
+	// The target's drain, under handoverMu (handover_target.go): tookOver
+	// once a confirm committed here; draining while a handover runs here or
+	// tookOver, which /serve reads; since when, by the node's clock and the
+	// process's; and the timer that checks the role again once the drain
+	// has run its drainLead.
+	tookOver           bool
+	draining           atomic.Bool
+	drainAt, drainReal time.Time
+	drainTimer         *time.Timer
 
 	// The writer's side of a switchover (handover.go, admit.go): its phase,
 	// the requests the writer gate admitted, and the hooks that pause and
@@ -795,10 +804,15 @@ func (n *Node) SetOnDemote(fn func()) {
 // node's own switchover is between frozen and ready, or its outcome is
 // unknown: the Offer, and a poll-back that adopted the target's epoch,
 // leave the writer running until done, which checks again, as an abort does.
+// A target that took over ends only once its drain has run drainLead: the
+// drain's timer checks again then (drainDefersEnd).
 func (n *Node) checkRole() {
 	st := n.cur.Load()
 	if isWriter := st != nil && st.Writer == n.id.NodeID; st == nil || isWriter == !n.follower {
 		return // the role it opened with
+	}
+	if n.drainDefersEnd() {
+		return
 	}
 	n.roleMu.Lock()
 	if n.roleChanged || n.handoverAnswering > 0 || n.switchDefersRole() {

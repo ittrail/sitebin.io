@@ -622,6 +622,146 @@ func TestConfirmPromotesAndEnds(t *testing.T) {
 	}
 }
 
+// targetServe requires T's /serve answer: 200 in rotation, or 503.
+func targetServe(t *testing.T, h http.Handler, what string, code int) {
+	t.Helper()
+	body := healthInRotation
+	if code != http.StatusOK {
+		body = healthNotInRotation
+	}
+	isHealth(t, "T's /serve "+what, healthAsk(h, http.MethodGet, "/serve"), code, body)
+}
+
+// From its first step of a handover, catching up, the target's /serve
+// answers 503 while its gate still serves, so a distributor takes it out
+// before it ends; once it took over, /serve stays 503 and T ends no sooner
+// than drainLead after /serve turned 503, though the confirm came sooner.
+func TestTargetLeavesTheRotationUntilItEnds(t *testing.T) {
+	t.Parallel()
+	w, tn, _ := targetPair(t, func(o *Options) { o.testHold = true })
+	serveOn(t, w, tn)
+	h := tn.node.HealthHandler()
+	tn.node.EdgeReady()
+	targetServe(t, h, "before the handover", http.StatusOK)
+	req := prepareAt(t, w, headOf(t, w).Seq)
+	writeHold(t, tn.dir, "catching-up")
+	start := time.Now() // /serve turns 503 after this
+	prepared := make(chan peerAnswer, 1)
+	go func() {
+		a, err := postPeer(w, tn, HandoverPath, req)
+		if err != nil {
+			a = peerAnswer{msg: err.Error()}
+		}
+		prepared <- a
+	}()
+	waitFor(t, handoverBound, "the prepare held at catching-up", func() bool {
+		return strings.Contains(tn.logs.String(), "cluster: test hold at catching-up")
+	})
+	targetServe(t, h, "while it catches up", http.StatusServiceUnavailable)
+	if !tn.node.InRotation() {
+		t.Error("T's gate stopped serving while it catches up")
+	}
+	// From here until T ends, /serve never answers anything but 503.
+	stop, watched := make(chan struct{}), make(chan []int, 1)
+	go func() {
+		var other []int
+		for {
+			select {
+			case <-stop:
+				watched <- other
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
+			if code := healthAsk(h, http.MethodGet, "/serve").Code; code != http.StatusServiceUnavailable {
+				other = append(other, code)
+			}
+		}
+	}()
+	writeHold(t, tn.dir, "")
+	var a peerAnswer
+	select {
+	case a = <-prepared:
+	case <-time.After(handoverBound):
+		t.Fatal("the prepare never answered")
+	}
+	if a.status != http.StatusOK {
+		t.Fatalf("the prepare answered %d %s: %s", a.status, a.code, a.msg)
+	}
+	var ans HandoverAnswer
+	if err := json.Unmarshal(a.body, &ans); err != nil {
+		t.Fatalf("the prepare's answer %q: %v", a.body, err)
+	}
+	confirmed(t, mustPost(t, w, tn, HandoverConfirmPath, confirmFor(ans.Handover, req, false)))
+	select {
+	case <-tn.node.Ended():
+		if took := time.Since(start); took < drainLead {
+			t.Errorf("T ended %v after its /serve turned 503, want at least %v", took.Round(time.Millisecond), drainLead)
+		}
+	case <-time.After(handoverBound):
+		t.Fatal("T did not end after its promotion")
+	}
+	close(stop)
+	if other := <-watched; len(other) > 0 {
+		t.Errorf("T's /serve answered %v between its handover and its end, want only 503", other)
+	}
+}
+
+// The target's drain ends with its handover: a prepare refused after it
+// began to catch up, a prepared handover that expired unconfirmed, and a
+// refused confirm each give /serve back its answer from before, and the
+// serving switch in the state never changes.
+func TestTargetDrainEndsWithTheHandover(t *testing.T) {
+	t.Parallel()
+	var clk offsetClock
+	var deadline atomic.Int64
+	w, tn, _ := targetPair(t, func(o *Options) {
+		o.Now = clk.Now
+		o.handoverMax = func() time.Duration { return time.Duration(deadline.Load()) }
+	})
+	serveOn(t, w, tn)
+	h := tn.node.HealthHandler()
+	tn.node.EdgeReady()
+	self := tn.node.Self().NodeID
+	serving := func() bool {
+		e, ok := mustState(t, tn).Node(self)
+		return ok && e.Serving
+	}
+	wasServing := serving()
+	targetServe(t, h, "before any handover", http.StatusOK)
+
+	deadline.Store(int64(time.Second))
+	a := mustPost(t, w, tn, HandoverPath, prepareAt(t, w, headOf(t, w).Seq+5))
+	requireAnswer(t, "a prepare past the journal's head", a, http.StatusGatewayTimeout, codeTimeout)
+	deadline.Store(0)
+	targetServe(t, h, "after a prepare that timed out", http.StatusOK)
+
+	prepareOK(t, w, tn, prepareAt(t, w, headOf(t, w).Seq))
+	targetServe(t, h, "while a handover is prepared", http.StatusServiceUnavailable)
+	if !tn.node.InRotation() {
+		t.Error("T's gate stopped serving while a handover is prepared")
+	}
+	clk.off.Add(int64(handoverTTL + time.Second))
+	tn.node.pruneHandovers() // what the prune timer runs
+	targetServe(t, h, "once the prepared handover expired", http.StatusOK)
+
+	req := prepareAt(t, w, headOf(t, w).Seq)
+	id := prepareOK(t, w, tn, req).Handover
+	targetServe(t, h, "while the next handover is prepared", http.StatusServiceUnavailable)
+	c := confirmFor(id, req, false)
+	c.Seq++
+	requireAnswer(t, "a confirm at another position", mustPost(t, w, tn, HandoverConfirmPath, c), http.StatusConflict, codeMoved)
+	targetServe(t, h, "once its confirm was refused", http.StatusOK)
+
+	if serving() != wasServing {
+		t.Errorf("T's serving switch changed from %v", wasServing)
+	}
+	select {
+	case err := <-tn.node.Ended():
+		t.Fatalf("T ended: %v", err)
+	default:
+	}
+}
+
 // A confirm sent again after T committed, and one sent to T started again
 // as the writer of E + 1 (which holds no record), both answer 200 with the
 // committed state.

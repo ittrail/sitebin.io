@@ -25,6 +25,13 @@ import (
 // checks that nothing moved since, and T promotes itself to the writer of
 // E + 1 and ends, so that the process starts again as the writer. W's side
 // is the switch.
+//
+// T drains as W does: from the moment it takes the handover, catching up,
+// its /serve answers 503 while its gate still serves, so a distributor
+// takes it out of rotation before it ends; once it took over, it ends no
+// sooner than drainLead after /serve turned 503. The handover's end without
+// a commit (a refused prepare or confirm, an expiry) gives /serve back its
+// answer; the drain never touches the serving switch in the state.
 
 // The handover routes, behind the peer gate, on either role.
 const (
@@ -240,12 +247,14 @@ func (n *Node) serveHandover(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	n.preparing = true
+	n.targetDrainLocked(n.o.Now())
 	n.handoverMu.Unlock()
 	kept := false
 	defer func() {
 		if !kept {
 			n.handoverMu.Lock()
 			n.preparing = false
+			n.targetDrainLocked(n.o.Now())
 			n.handoverMu.Unlock()
 		}
 	}()
@@ -288,6 +297,7 @@ func (n *Node) serveHandover(w http.ResponseWriter, r *http.Request) {
 	}
 	n.handovers[rec.id] = rec
 	n.preparing, kept = false, true
+	n.targetDrainLocked(now)
 	n.armHandoverPruneLocked()
 	n.handoverMu.Unlock()
 	n.o.Logger.Info("cluster: handover from " + caller.Name + ": prepared at " + to.String())
@@ -447,8 +457,16 @@ func (n *Node) answerEnded(w http.ResponseWriter, r *http.Request, req ConfirmRe
 // answerCommitted answers a confirm with st, the commit it names, read from
 // the file. Memory then follows (a write that failed after its rename never
 // told it), and the role check ends this node unless a confirm is still
-// answering, so that the process starts again as the writer.
+// answering, so that the process starts again as the writer. A node that
+// opened as a follower took over: it drains until it ends (a promotion
+// whose end was unknown lifted the drain, and this starts it again).
 func (n *Node) answerCommitted(w http.ResponseWriter, st State) {
+	if n.follower {
+		n.handoverMu.Lock()
+		n.tookOver = true
+		n.targetDrainLocked(n.o.Now())
+		n.handoverMu.Unlock()
+	}
 	answerHandover(w, ConfirmAnswer{State: st})
 	n.setCur(st)
 	go n.checkRole()
@@ -459,7 +477,45 @@ func (n *Node) answerCommitted(w http.ResponseWriter, st State) {
 func (n *Node) endHandoverLocked(rec *handoverRecord, now time.Time, out handoverOutcome) {
 	rec.phase, rec.out, rec.expires = phaseExpired, out, now.Add(handoverTTL)
 	closeOnce(rec.done)
+	n.targetDrainLocked(now)
 	n.armHandoverPruneLocked()
+}
+
+// targetDrainLocked sets the target's drain from what runs here: on while a
+// prepare catches up, a record is prepared and not past its expiry, one is
+// claimed, or this node took over; off once none of them holds. While it
+// stays on, its start stays. Callers hold handoverMu.
+func (n *Node) targetDrainLocked(now time.Time) {
+	on := n.preparing || n.tookOver || n.liveHandoverLocked(now)
+	if on && !n.draining.Load() {
+		n.drainAt, n.drainReal = now, time.Now()
+	}
+	n.draining.Store(on)
+}
+
+// drainDefersEnd reports whether the target's drain still holds this node
+// back from its end: it took over less than drainLead after its /serve
+// turned 503, by both clocks. Then it arms the timer that checks the role
+// again once drainLead has passed.
+func (n *Node) drainDefersEnd() bool {
+	n.handoverMu.Lock()
+	defer n.handoverMu.Unlock()
+	if !n.draining.Load() {
+		return false
+	}
+	left := n.switchDrainLead() - max(n.o.Now().Sub(n.drainAt), time.Since(n.drainReal))
+	if left <= 0 {
+		return false
+	}
+	if n.drainTimer == nil {
+		n.drainTimer = time.AfterFunc(left, func() {
+			n.handoverMu.Lock()
+			n.drainTimer = nil
+			n.handoverMu.Unlock()
+			n.checkRole()
+		})
+	}
+	return true
 }
 
 // closeOnce closes ch unless it is closed.
@@ -568,6 +624,8 @@ func (n *Node) confirmClaimed(w http.ResponseWriter, r *http.Request, rec *hando
 	n.handoverMu.Lock()
 	rec.phase, rec.out, rec.expires = phaseCommitted, handoverOutcome{state: st}, n.o.Now().Add(handoverTTL)
 	closeOnce(rec.done)
+	n.tookOver = true
+	n.targetDrainLocked(n.o.Now())
 	n.armHandoverPruneLocked()
 	n.handoverMu.Unlock()
 	n.o.Logger.Info("cluster: handover from " + rec.fromName + ": this node is the writer of epoch " + strconv.FormatUint(st.Epoch, 10))
@@ -607,4 +665,5 @@ func (n *Node) pruneHandovers() {
 	if !next.IsZero() {
 		n.handoverTimer = time.AfterFunc(next.Sub(now)+handoverPruneSlack, n.pruneHandovers)
 	}
+	n.targetDrainLocked(now)
 }
