@@ -478,6 +478,22 @@ func printStatus(out io.Writer, rep StatusReport, now time.Time) error {
 			fmt.Fprintf(out, "  %s\n", oneLine(r))
 		}
 	}
+	// Warnings cost nothing (a node is promotable with them), and --json and
+	// the console show them too.
+	warned := false
+	for _, n := range rep.Nodes {
+		c := currency(n)
+		if c == nil {
+			continue
+		}
+		for _, w := range c.Warnings {
+			if !warned {
+				fmt.Fprint(out, "\nwarnings:\n")
+				warned = true
+			}
+			fmt.Fprintf(out, "  %s: %s\n", n.Name, oneLine(w))
+		}
+	}
 	if h := rep.Handover; h != nil {
 		if h.ID == "" {
 			fmt.Fprintf(out, "\n%s\n", oneLine(h.Message))

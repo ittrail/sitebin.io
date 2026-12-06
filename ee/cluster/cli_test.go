@@ -1438,6 +1438,39 @@ func TestStatusShowsReportsAndReasons(t *testing.T) {
 	}
 }
 
+// Text status shows the warnings a node's currency carries (a missing image),
+// as `--json` and the console do: one line per warning, with the node's name,
+// the writer's included. Without warnings there is no such block
+// (statusGolden).
+func TestStatusPrintsWarnings(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	f := statusFixture(t, now)
+	rep, err := Status(f.dir["node-a"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.SelfCurrency == nil {
+		t.Fatal("no currency of this node in the fixture")
+	}
+	rep.SelfCurrency.Warnings = []string{"1 image(s) of enabled projects are not pulled yet: example/app:1"}
+	for i := range rep.Nodes {
+		if rep.Nodes[i].Name == "node-b" {
+			rep.Nodes[i].Contact.Currency.Warnings = []string{"2 image(s) of enabled projects\nare not pulled yet: a, b"}
+		}
+	}
+	var out strings.Builder
+	if err := printStatus(&out, rep, now); err != nil {
+		t.Fatal(err)
+	}
+	want := "\nwarnings:\n" +
+		"  node-a: 1 image(s) of enabled projects are not pulled yet: example/app:1\n" +
+		"  node-b: 2 image(s) of enabled projects are not pulled yet: a, b\n"
+	if !strings.Contains(out.String(), want) {
+		t.Errorf("status lacks %q:\n%s", want, out.String())
+	}
+}
+
 const statusGolden = `cluster cccccccccccccccccccccccccc  epoch 1  revision REV
 this node: node-a (writer)
 
