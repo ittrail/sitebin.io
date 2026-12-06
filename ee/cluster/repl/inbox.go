@@ -34,7 +34,8 @@ const (
 
 // WriteInbox writes the CLI's change note: <units.InboxDir>/<unix ns>-<8 hex>.json
 // below dataDir, durably (a temp file in the folder, fsynced, renamed, the
-// folder fsynced; folder 0700, file 0600). Run as root, it gives the folder
+// folder fsynced; folder 0700, file 0600). Run as root, it refuses a folder
+// that is a link or not the node's (CheckNodeFolder), and gives the folder
 // and the note the node's user (GiveNodeOwner), whose server drains them. It
 // writes nothing for no units.
 func WriteInbox(dataDir string, us []InboxUnit) error {
@@ -46,6 +47,9 @@ func WriteInbox(dataDir string, us []InboxUnit) error {
 		return err
 	}
 	dir := filepath.Join(dataDir, filepath.FromSlash(units.InboxDir))
+	if err := CheckNodeFolder(dataDir, dir); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}

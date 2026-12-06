@@ -47,8 +47,9 @@ var cliNow = time.Now
 //     hands them to the running server as one change note in
 //     units.InboxDir (repl.WriteInbox), whose drain journals them, and then
 //     releases the lock; it writes no note when nothing was observed. Run as
-//     root, the command gives the lock file and the note the node's user
-//     (repl.GiveNodeOwner).
+//     root, the command refuses a node or inbox folder that is a link or not
+//     the node's (repl.CheckNodeFolder), and gives the lock file and the note
+//     the node's user (repl.GiveNodeOwner).
 //     Check, which the command's store asks before every write, refuses
 //     once this node is no longer the writer or a switchover began.
 //
@@ -87,6 +88,9 @@ func CLIWrites(dataDir string) (ext.CLIWrites, error) {
 		return ext.CLIWrites{}, fmt.Errorf("not the writer: this node is a follower of cluster %s; run this on the writer, %s", st.ClusterID, writer)
 	}
 	if err := refuseSwitching(dataDir); err != nil {
+		return ext.CLIWrites{}, err
+	}
+	if err := repl.CheckNodeFolder(dataDir, abs(dataDir, NodeDir)); err != nil {
 		return ext.CLIWrites{}, err
 	}
 	release, err := holdCLIShared(dataDir)
