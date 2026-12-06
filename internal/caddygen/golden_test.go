@@ -37,7 +37,9 @@ type goldenRow struct {
 // automation policies for one name, which Caddy refuses only for an ACME
 // issuer; "cluster" keeps the DNS provider a hosted install uses. The old
 // "tlssnippet" row pins today's pass-through of a raw snippet, not its
-// validity.
+// validity. "acme-ca" is a single instance with a private ACME CA, path
+// views only, so it needs no DNS module either; its root line is pinned
+// against the same file (TestACMECARootFollowsTheCA).
 var goldenRows = []goldenRow{
 	{name: "https", env: map[string]string{
 		"SITEBIN_BASE_DOMAIN":  "sitebin.example",
@@ -108,6 +110,12 @@ var goldenRows = []goldenRow{
 		"SITEBIN_VIEW_ACCESS": "both",
 		"SITEBIN_TLS_SNIPPET": "issuer acme",
 	}},
+	{name: "acme-ca", env: map[string]string{
+		"SITEBIN_BASE_DOMAIN": "sitebin.example",
+		"SITEBIN_VIEW_ACCESS": "path",
+		"SITEBIN_ACME_EMAIL":  "ops@sitebin.example",
+		"SITEBIN_ACME_CA":     "https://ca.example.test/acme/directory",
+	}},
 }
 
 // generated is the Caddyfile of one golden row, from the generator.
@@ -150,6 +158,34 @@ func TestGoldens(t *testing.T) {
 				t.Errorf("%s differs from the generated Caddyfile: %s", path, firstDiff(string(want), got))
 			}
 		})
+	}
+}
+
+// A private ACME CA's root goes into the global options right after the CA,
+// and changes nothing else: the acme-ca golden with that one line added. The
+// root must be a readable file, so its path is a temporary one and the
+// golden itself is the configuration without it.
+func TestACMECARootFollowsTheCA(t *testing.T) {
+	row := goldenNamed(t, "acme-ca")
+	want, err := os.ReadFile(filepath.Join("testdata", row.name+".caddyfile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(t.TempDir(), "root.pem")
+	if err := os.WriteFile(root, []byte("-----BEGIN CERTIFICATE-----\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{"SITEBIN_ACME_CA_ROOT": root}
+	for k, v := range row.env {
+		env[k] = v
+	}
+	ca := "\tacme_ca " + row.env["SITEBIN_ACME_CA"] + "\n"
+	if !strings.Contains(string(want), "\temail ops@sitebin.example\n"+ca) {
+		t.Fatalf("the acme-ca golden has no acme_ca line right after its email:\n%s", want)
+	}
+	expected := strings.Replace(string(want), ca, ca+"\tacme_ca_root "+root+"\n", 1)
+	if got := GenerateWith(mustLoad(t, env), row.extra); got != expected {
+		t.Errorf("with a root, the Caddyfile is not the golden with the root line added: %s", firstDiff(expected, got))
 	}
 }
 

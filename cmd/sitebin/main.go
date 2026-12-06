@@ -642,7 +642,7 @@ func serve() error {
 	slog.Info("caddy started", "caddyfile", caddyfile, "https", !cfg.HTTPOnly)
 	// A cluster node's health listener says it takes visitors only once this
 	// Caddy listens; a single instance waits for nothing.
-	go awaitEdge(ctx, node, intakeProbe, edgePollEvery, edgeWaitMax, slog.Default())
+	go awaitEdge(ctx, node, intakeProbe, edgePollEvery, edgeWaitMax, edgeSlowEvery, slog.Default())
 
 	// The node's end (it left, was removed, or its role changed) ends the
 	// run; without a node the channel is nil and never ready.
@@ -793,10 +793,11 @@ func openEdge(cfg config.Config, clustered bool, forwardAddr string, fw forwardi
 
 // How serve() waits for this node's Caddy before the node's health listener
 // may say it takes visitors (awaitEdge): a dial of the intake port every
-// edgePollEvery, for at most edgeWaitMax.
+// edgePollEvery for edgeWaitMax, then every edgeSlowEvery until it answers.
 const (
 	edgePollEvery = 200 * time.Millisecond
 	edgeWaitMax   = 60 * time.Second
+	edgeSlowEvery = 5 * time.Second
 )
 
 // intakeProbe is where awaitEdge dials this node's Caddy: the cluster
@@ -811,37 +812,47 @@ const intakeProbe = "127.0.0.1:" + caddygen.IntakePort
 // server in one pass, the intake's among them (a bind that fails ends
 // Caddy, and with it the run), so the intake port answering means the
 // configuration loaded and the public ports are bound or about to be. The
-// probe sends nothing and closes at once. A wait that runs out after max is
-// one ERROR, and the node keeps answering 503: nothing else stops. A single
-// instance has no node, and a node without the seam has nothing to be told:
-// both return at once and dial nothing. Forwarding is not this wait's:
-// openEdge turned it on before Caddy started.
-func awaitEdge(ctx context.Context, node ext.ClusterNode, addr string, every, max time.Duration, log *slog.Logger) {
+// probe sends nothing and closes at once. A wait that runs past max is one
+// ERROR, and the node keeps answering 503 while the wait dials on every
+// slow: a Caddy that binds late still puts the node in rotation, with one
+// INFO, and nothing has to be restarted. Only the run's end stops the
+// wait. A single instance has no node, and a node without the seam has
+// nothing to be told: both return at once and dial nothing. Forwarding is
+// not this wait's: openEdge turned it on before Caddy started.
+func awaitEdge(ctx context.Context, node ext.ClusterNode, addr string, every, max, slow time.Duration, log *slog.Logger) {
 	er, ok := node.(ext.EdgeReady)
 	if !ok {
 		return
 	}
 	d := net.Dialer{Timeout: every}
 	deadline := time.Now().Add(max)
+	late := false
 	for {
 		c, err := d.DialContext(ctx, "tcp", addr)
 		if err == nil {
 			c.Close()
+			if late {
+				log.Info("cluster: Caddy listens on the intake port after all", "address", addr)
+			}
 			er.EdgeReady()
 			return
 		}
 		if ctx.Err() != nil {
 			return
 		}
-		if !time.Now().Before(deadline) {
+		if !late && !time.Now().Before(deadline) {
 			log.Error("cluster: Caddy does not listen on the intake port; this node's health listener answers 503 until it starts again",
 				"address", addr, "waited", max, "error", err)
-			return
+			late = true
+		}
+		pace := every
+		if late {
+			pace = slow
 		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(every):
+		case <-time.After(pace):
 		}
 	}
 }

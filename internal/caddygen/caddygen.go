@@ -45,8 +45,8 @@ const proxyProtocolTimeout = "5s"
 func Generate(cfg config.Config) string { return GenerateWith(cfg, Extra{}) }
 
 // GenerateWith renders the complete Caddyfile for cfg and x. With x empty,
-// SITEBIN_PROXY_FROM unset and HTTP/3 on, it is the Caddyfile of a single
-// instance as it has always been.
+// SITEBIN_PROXY_FROM and SITEBIN_ACME_CA unset and HTTP/3 on, it is the
+// Caddyfile of a single instance as it has always been.
 func GenerateWith(cfg config.Config, x Extra) string {
 	var b strings.Builder
 
@@ -54,6 +54,14 @@ func GenerateWith(cfg config.Config, x Extra) string {
 	b.WriteString("{\n\tadmin off\n")
 	if cfg.ACMEEmail != "" {
 		fmt.Fprintf(&b, "\temail %s\n", cfg.ACMEEmail)
+	}
+	// A private ACME CA issues the certificates in the public CAs' stead;
+	// its endpoint is trusted by the operator's root when one is named.
+	if cfg.ACMECA != "" {
+		fmt.Fprintf(&b, "\tacme_ca %s\n", cfg.ACMECA)
+	}
+	if cfg.ACMECARoot != "" {
+		fmt.Fprintf(&b, "\tacme_ca_root %s\n", cfg.ACMECARoot)
 	}
 	if x.Cluster {
 		// Certificates live with the writer, and every node reads and writes

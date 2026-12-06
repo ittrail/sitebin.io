@@ -30,16 +30,11 @@ var testFingerprint = sync.OnceValue(func() Fingerprint {
 	return ConfigFingerprint("aaaaaaaaaaaaaaaaaaaaaaaaaa", envOf(nil), os.ReadFile)
 })
 
-// notReadYet are the table's names no code reads yet. Each later task that
-// reads one removes it here (the test fails until it does):
-//   - SITEBIN_ACME_CA and SITEBIN_ACME_CA_ROOT: a private ACME CA.
-var notReadYet = []string{"SITEBIN_ACME_CA", "SITEBIN_ACME_CA_ROOT"}
-
 // Every literal SITEBIN_* name the code reads is classified, as
 // writer-relevant with its group or as node-local, never both, and the table
 // lists names, never patterns. The other way round, every name in the table
-// is one the code reads, but notReadYet's. The table's own file is not
-// scanned: it would find every name it lists.
+// is one the code reads. The table's own file is not scanned: it would find
+// every name it lists.
 func TestEveryVariableIsClassified(t *testing.T) {
 	root := filepath.Join("..", "..")
 	if _, err := os.Stat(filepath.Join(root, "go.mod")); err != nil {
@@ -118,29 +113,15 @@ func TestEveryVariableIsClassified(t *testing.T) {
 	if !local["SITEBIN_STORAGE_TOKEN"] {
 		t.Error("SITEBIN_STORAGE_TOKEN is not node-local")
 	}
-	var stale, readNow []string
+	var stale []string
 	for _, name := range append(slices.Collect(maps.Keys(writerVars)), nodeLocalVars...) {
-		_, read := found[name]
-		switch {
-		case slices.Contains(notReadYet, name) && read:
-			readNow = append(readNow, name)
-		case !slices.Contains(notReadYet, name) && !read:
+		if _, read := found[name]; !read {
 			stale = append(stale, name)
 		}
 	}
-	for _, name := range notReadYet {
-		if _, ok := writerVars[name]; !ok && !local[name] {
-			t.Errorf("notReadYet names %s, which the table does not list", name)
-		}
-	}
 	sort.Strings(stale)
-	sort.Strings(readNow)
 	if len(stale) > 0 {
-		t.Errorf("table entries no code reads; remove them, or list them in notReadYet with the task that reads them:\n  %s",
-			strings.Join(stale, "\n  "))
-	}
-	if len(readNow) > 0 {
-		t.Errorf("the code reads these now; remove them from notReadYet:\n  %s", strings.Join(readNow, "\n  "))
+		t.Errorf("table entries no code reads; remove them:\n  %s", strings.Join(stale, "\n  "))
 	}
 }
 

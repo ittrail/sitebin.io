@@ -45,6 +45,12 @@ func nodeIDFromHost(host string) (string, bool) {
 // intake's dial to this node's own Caddy.
 const dialTimeout = 5 * time.Second
 
+// tcpUserTimeout is how long a connection to another member keeps data the
+// member has not acknowledged before it gives up (TCP_USER_TIMEOUT, Linux
+// only; dialControl): a call to a member whose host vanished fails within
+// it, not after the kernel's retransmissions, which take about 15 minutes.
+const tcpUserTimeout = 30 * time.Second
+
 // clientOptions tune a Client's transport and dialer. The zero value is the
 // node's own client for the cluster protocol.
 type clientOptions struct {
@@ -64,7 +70,7 @@ type clientOptions struct {
 }
 
 func (n *Node) newClient(co clientOptions) *Client {
-	dialer := &net.Dialer{Timeout: dialTimeout, KeepAliveConfig: co.keepAlive}
+	dialer := &net.Dialer{Timeout: dialTimeout, KeepAliveConfig: co.keepAlive, Control: dialControl}
 	tr := &http.Transport{
 		MaxIdleConnsPerHost: co.maxIdlePerHost,
 		DisableCompression:  co.disableCompression,

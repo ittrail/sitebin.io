@@ -777,19 +777,35 @@ func noDial(t *testing.T, ln net.Listener) {
 	}
 }
 
+// lockedBuffer is a log destination a test may read while the logger
+// writes to it.
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string { l.mu.Lock(); defer l.mu.Unlock(); return l.b.String() }
+func (l *lockedBuffer) Len() int       { l.mu.Lock(); defer l.mu.Unlock(); return l.b.Len() }
+
 // awaitEdge tells a cluster node its edge runs only once a dial to Caddy's
 // intake port succeeded: until then the node's health
 // listener answers 503. A single instance, and a node without the seam,
-// dial nothing and are told nothing. A Caddy that never listens is an
-// ERROR naming the address, and the node is never told; the run's end
-// stops the wait without a word.
+// dial nothing and are told nothing. A Caddy that never listens is one
+// ERROR naming the address, the node is never told, and the wait goes on
+// until the run ends; the run's end stops the wait without a word.
 func TestAwaitEdge(t *testing.T) {
-	const every = 20 * time.Millisecond
-	run := func(ctx context.Context, n ext.ClusterNode, addr string, max time.Duration) (done <-chan struct{}, logs *bytes.Buffer) {
-		logs = &bytes.Buffer{}
+	const every, slow = 20 * time.Millisecond, 20 * time.Millisecond
+	run := func(ctx context.Context, n ext.ClusterNode, addr string, max time.Duration) (done <-chan struct{}, logs *lockedBuffer) {
+		logs = &lockedBuffer{}
 		log := slog.New(slog.NewTextHandler(logs, nil))
 		d := make(chan struct{})
-		go func() { defer close(d); awaitEdge(ctx, n, addr, every, max, log) }()
+		go func() { defer close(d); awaitEdge(ctx, n, addr, every, max, slow, log) }()
 		return d, logs
 	}
 	ended := func(t *testing.T, done <-chan struct{}, what string) {
@@ -853,18 +869,30 @@ func TestAwaitEdge(t *testing.T) {
 	t.Run("Caddy never listens", func(t *testing.T) {
 		addr := freeLoopbackAddr(t)
 		n := &edgeNode{ready: make(chan struct{}, 4)}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 		start := time.Now()
-		done, logs := run(context.Background(), n, addr, 10*every)
-		ended(t, done, "at its bound")
-		if el := time.Since(start); el < 10*every {
-			t.Errorf("the wait gave up after %v, before its bound", el)
+		done, logs := run(ctx, n, addr, 10*every)
+		for logs.Len() == 0 && time.Since(start) < 30*time.Second {
+			time.Sleep(every)
 		}
+		if el := time.Since(start); el < 10*every {
+			t.Errorf("the wait logged after %v, before its bound", el)
+		}
+		time.Sleep(20 * slow) // the slow pace dials on, and says nothing more
+		select {
+		case <-done:
+			t.Fatal("the wait ended at its bound")
+		default:
+		}
+		cancel()
+		ended(t, done, "with the run")
 		if len(n.ready) != 0 {
 			t.Error("the node was told its edge runs, and nothing listened")
 		}
-		if s := logs.String(); strings.Count(s, "level=ERROR") != 1 || !strings.Contains(s, "address="+addr) ||
-			!strings.Contains(s, "health listener answers 503") {
-			t.Errorf("the wait's end is not one ERROR naming the address and its consequence:\n%s", s)
+		if s := logs.String(); strings.Count(s, "level=ERROR") != 1 || strings.Count(s, "\n") != 1 ||
+			!strings.Contains(s, "address="+addr) || !strings.Contains(s, "health listener answers 503") {
+			t.Errorf("the bound is not one ERROR naming the address and its consequence, and nothing else:\n%s", s)
 		}
 	})
 
@@ -880,6 +908,64 @@ func TestAwaitEdge(t *testing.T) {
 			t.Errorf("a wait the run ended told the node %d times and logged:\n%s", len(n.ready), logs)
 		}
 	})
+}
+
+// A Caddy that binds the intake port only after the wait's bound is still
+// found: the bound is one ERROR, the wait then dials at the slow pace, and
+// when the port answers it says so at INFO and tells the node its edge runs.
+func TestAwaitEdgeKeepsDialling(t *testing.T) {
+	const every, max, slow = 10 * time.Millisecond, 100 * time.Millisecond, 50 * time.Millisecond
+	addr := freeLoopbackAddr(t)
+	n := &edgeNode{ready: make(chan struct{}, 4)}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	logs := &lockedBuffer{}
+	log := slog.New(slog.NewTextHandler(logs, nil))
+	done := make(chan struct{})
+	start := time.Now()
+	go func() { defer close(done); awaitEdge(ctx, n, addr, every, max, slow, log) }()
+
+	time.Sleep(time.Until(start.Add(max + 3*time.Second)))
+	select {
+	case <-done:
+		t.Fatal("the wait ended at its bound")
+	default:
+	}
+	if len(n.ready) != 0 {
+		t.Fatal("the node was told its edge runs before anything listened")
+	}
+	if s := logs.String(); strings.Count(s, "level=ERROR") != 1 || strings.Count(s, "\n") != 1 {
+		t.Fatalf("past the bound, the log is not one ERROR:\n%s", s)
+	}
+
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	select {
+	case <-n.ready:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the node was never told its edge runs")
+	}
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the wait did not end once the edge was ready")
+	}
+	if extra := len(n.ready); extra != 0 {
+		t.Errorf("EdgeReady ran %d more times", extra)
+	}
+	s := logs.String()
+	if strings.Count(s, "level=ERROR") != 1 || strings.Count(s, "level=INFO") != 1 || strings.Count(s, "\n") != 2 {
+		t.Errorf("the log is not one ERROR and one INFO:\n%s", s)
+	}
+	lines := strings.Split(strings.TrimSpace(s), "\n")
+	if len(lines) == 2 && (!strings.Contains(lines[1], "level=INFO") ||
+		!strings.Contains(lines[1], `msg="cluster: Caddy listens on the intake port after all"`) ||
+		!strings.Contains(lines[1], "address="+addr)) {
+		t.Errorf("the second line does not say at INFO that Caddy listens after all, naming the address: %s", lines[1])
+	}
 }
 
 // Caddy's storage token reaches Caddy only as its environment, and only on

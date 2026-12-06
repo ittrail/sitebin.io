@@ -7,6 +7,7 @@ import (
 	"net/mail"
 	"net/netip"
 	"net/url"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -37,7 +38,14 @@ type Config struct {
 	DNSToken    string
 	TLSSnippet  string // raw lines injected into the wildcard tls block (advanced providers)
 	ACMEEmail   string
-	HTTPOnly    bool // disable TLS entirely (local/testing or behind an external proxy)
+	// ACMECA is the directory URL of a private ACME CA (SITEBIN_ACME_CA,
+	// https:// only) that Caddy gets its certificates from instead of the
+	// public CAs. ACMECARoot (SITEBIN_ACME_CA_ROOT) is a PEM file with the
+	// root that CA's own endpoint is trusted by, when the system's roots do
+	// not cover it. Both empty: the public CAs, as always.
+	ACMECA     string
+	ACMECARoot string
+	HTTPOnly   bool // disable TLS entirely (local/testing or behind an external proxy)
 	// ProxyFrom are the operator's proxies in front of the public ports
 	// (SITEBIN_PROXY_FROM), masked: Caddy takes a PROXY protocol header from
 	// these addresses, and from nobody else. Nil: the public ports take no
@@ -332,6 +340,9 @@ func Load(getenv func(string) string) (Config, error) {
 		cfg.HTTP3 = false
 	default:
 		return cfg, fmt.Errorf("SITEBIN_HTTP3 %q is invalid (want on|off)", v)
+	}
+	if cfg.ACMECA, cfg.ACMECARoot, err = acmeCA(getenv, cfg.HTTPOnly); err != nil {
+		return cfg, err
 	}
 	if cfg.WebDAVAllowed, err = boolVar(getenv, "SITEBIN_WEBDAV_ENABLED", true); err != nil {
 		return cfg, err
@@ -641,6 +652,59 @@ func proxyFrom(getenv func(string) string) ([]netip.Prefix, error) {
 		out = append(out, p)
 	}
 	return out, nil
+}
+
+// acmeCA reads SITEBIN_ACME_CA, the directory URL of a private ACME CA, and
+// SITEBIN_ACME_CA_ROOT, the PEM file with the root its endpoint is trusted
+// by. The CA must be an https:// URL, and the root a file this process can
+// read; a root without the CA would trust an endpoint nobody asks. An
+// HTTP-only instance gets no certificates, so it refuses both rather than
+// ignore them. Each value becomes one token of the Caddyfile, so neither
+// may hold white space. Unset, both are "".
+func acmeCA(getenv func(string) string, httpOnly bool) (ca, root string, err error) {
+	ca = strings.TrimSpace(getenv("SITEBIN_ACME_CA"))
+	root = strings.TrimSpace(getenv("SITEBIN_ACME_CA_ROOT"))
+	if ca != "" {
+		if httpOnly {
+			return "", "", fmt.Errorf("SITEBIN_ACME_CA: an HTTP-only instance gets no certificates (SITEBIN_HTTP_ONLY)")
+		}
+		u, perr := url.Parse(ca)
+		if perr != nil || u.Scheme != "https" || u.Host == "" || strings.ContainsFunc(ca, unicode.IsSpace) {
+			return "", "", fmt.Errorf("SITEBIN_ACME_CA: want the https:// URL of the CA's ACME directory")
+		}
+	}
+	if root == "" {
+		return ca, "", nil
+	}
+	switch {
+	case httpOnly:
+		return "", "", fmt.Errorf("SITEBIN_ACME_CA_ROOT: an HTTP-only instance gets no certificates (SITEBIN_HTTP_ONLY)")
+	case ca == "":
+		return "", "", fmt.Errorf("SITEBIN_ACME_CA_ROOT: the root of a private ACME CA needs that CA in SITEBIN_ACME_CA")
+	case strings.ContainsFunc(root, unicode.IsSpace):
+		return "", "", fmt.Errorf("SITEBIN_ACME_CA_ROOT: the path must not contain white space")
+	}
+	if err := readableFile(root); err != nil {
+		return "", "", fmt.Errorf("SITEBIN_ACME_CA_ROOT: %w", err)
+	}
+	return ca, root, nil
+}
+
+// readableFile says why path is not a file this process can read, or nil.
+func readableFile(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a file", path)
+	}
+	return nil
 }
 
 // formsSMTP reads SITEBIN_FORMS_SMTP_*. It returns nil and no error when the

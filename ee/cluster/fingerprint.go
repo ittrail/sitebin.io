@@ -101,8 +101,8 @@ var writerVars = map[string]string{
 	"SITEBIN_MCP_OAUTH_RESOURCE":   "stack",
 	"SITEBIN_GIT_OAUTH_CLIENT_ID":  "stack",
 
-	// tls: how certificates are got (SITEBIN_ACME_CA and _CA_ROOT are for a
-	// private ACME CA, not read yet).
+	// tls: how certificates are got (SITEBIN_ACME_CA and _CA_ROOT name a
+	// private ACME CA and the root its endpoint is trusted by).
 	"SITEBIN_DNS_PROVIDER": "tls",
 	"SITEBIN_DNS_TOKEN":    "tls",
 	"SITEBIN_TLS_SNIPPET":  "tls",

@@ -1,6 +1,8 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -820,6 +822,64 @@ func TestProxyHTTP3Warning(t *testing.T) {
 			}
 			if strings.Contains(got, "\n") {
 				t.Errorf("the warning is more than one line: %q", got)
+			}
+		})
+	}
+}
+
+// SITEBIN_ACME_CA points Caddy at a private ACME CA, and
+// SITEBIN_ACME_CA_ROOT at the root that CA's own endpoint is trusted by. The
+// CA is an https:// URL, the root a file this process can read, and a root
+// without the CA means nothing. HTTP-only mode gets no certificates, so it
+// refuses both. Each refusal names its variable.
+func TestLoadACMECA(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte("-----BEGIN CERTIFICATE-----\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	root, spaced := write("root.pem"), write("root ca.pem")
+	const ca = "https://ca.example.test/acme/directory"
+	for _, c := range []struct {
+		name     string
+		env      map[string]string
+		ca, root string // what Load sets
+		refused  string // the variable the error names, or "" for none
+	}{
+		{name: "unset"},
+		{name: "a valid URL", env: map[string]string{"SITEBIN_ACME_CA": ca}, ca: ca},
+		{name: "a valid URL and its root", env: map[string]string{"SITEBIN_ACME_CA": " " + ca + " ", "SITEBIN_ACME_CA_ROOT": root}, ca: ca, root: root},
+		{name: "http", env: map[string]string{"SITEBIN_ACME_CA": "http://ca.example.test/acme/directory"}, refused: "SITEBIN_ACME_CA"},
+		{name: "no scheme", env: map[string]string{"SITEBIN_ACME_CA": "ca.example.test/acme/directory"}, refused: "SITEBIN_ACME_CA"},
+		{name: "no host", env: map[string]string{"SITEBIN_ACME_CA": "https:///acme/directory"}, refused: "SITEBIN_ACME_CA"},
+		{name: "white space in the URL", env: map[string]string{"SITEBIN_ACME_CA": "https://ca.example.test/acme directory"}, refused: "SITEBIN_ACME_CA"},
+		{name: "a root without the CA", env: map[string]string{"SITEBIN_ACME_CA_ROOT": root}, refused: "SITEBIN_ACME_CA_ROOT"},
+		{name: "an unreadable root", env: map[string]string{"SITEBIN_ACME_CA": ca, "SITEBIN_ACME_CA_ROOT": filepath.Join(dir, "missing.pem")}, refused: "SITEBIN_ACME_CA_ROOT"},
+		{name: "a folder as the root", env: map[string]string{"SITEBIN_ACME_CA": ca, "SITEBIN_ACME_CA_ROOT": dir}, refused: "SITEBIN_ACME_CA_ROOT"},
+		{name: "white space in the root's path", env: map[string]string{"SITEBIN_ACME_CA": ca, "SITEBIN_ACME_CA_ROOT": spaced}, refused: "SITEBIN_ACME_CA_ROOT"},
+		{name: "HTTP-only with the CA", env: map[string]string{"SITEBIN_HTTP_ONLY": "true", "SITEBIN_ACME_CA": ca, "SITEBIN_ACME_CA_ROOT": root}, refused: "SITEBIN_ACME_CA"},
+		{name: "HTTP-only with the root", env: map[string]string{"SITEBIN_HTTP_ONLY": "true", "SITEBIN_ACME_CA_ROOT": root}, refused: "SITEBIN_ACME_CA_ROOT"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			m := map[string]string{"SITEBIN_BASE_DOMAIN": "sitebin.example", "SITEBIN_VIEW_ACCESS": "path"}
+			for k, v := range c.env {
+				m[k] = v
+			}
+			cfg, err := Load(env(m))
+			if c.refused != "" {
+				if err == nil || !strings.HasPrefix(err.Error(), c.refused+": ") {
+					t.Fatalf("err %v, want one that starts with %s", err, c.refused)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.ACMECA != c.ca || cfg.ACMECARoot != c.root {
+				t.Errorf("ACMECA %q, ACMECARoot %q; want %q, %q", cfg.ACMECA, cfg.ACMECARoot, c.ca, c.root)
 			}
 		})
 	}
