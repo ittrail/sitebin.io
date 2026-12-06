@@ -197,10 +197,17 @@ func (n *Node) writerOnly(h http.Handler, refuse http.HandlerFunc) http.Handler 
 }
 
 // intakeTakes is the Intake's writer test: the writer of the moment, and a
-// writer whose switchover reached ready, which relays to the new writer what
-// followers still send it until it ends. Never a follower.
+// writer whose own switchover runs (from holding until an abort). A forward
+// it takes then meets its writer gate as a local write does: held up to
+// holdMax, passed on to the new writer once that answers ready, applied
+// here after an abort, refused at done without ready. So the forwards
+// followers still send it between its Offer and the target's ready wait
+// instead of failing. Never a follower. One window stays: a follower that
+// adopted the new epoch forwards to the target, whose old process refuses
+// and whose restart takes no connection, so that follower answers 503 with
+// Retry-After until the target's new process listens.
 func (n *Node) intakeTakes() bool {
-	return !n.follower && (n.writerNow() || n.sw.reachedReady.Load())
+	return !n.follower && (n.writerNow() || n.sw.handing.Load())
 }
 
 // AttachForward lets the intake hand forwards to this node's own Caddy on

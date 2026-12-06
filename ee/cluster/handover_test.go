@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ittrail/sitebin.io/ee/cluster/forward"
 	"github.com/ittrail/sitebin.io/ee/cluster/internal/featured"
 	"github.com/ittrail/sitebin.io/ee/cluster/journal"
 	"github.com/ittrail/sitebin.io/ee/cluster/units"
@@ -1673,6 +1674,105 @@ func TestHeldWriteWaitsForTheTargetToStartAsTheWriter(t *testing.T) {
 	}
 	if strings.Contains(c.kitOf("node-f1").spec.logs.String(), "a forward reached a node that is not the writer") {
 		t.Error("a forward reached T's process that opened as a follower")
+	}
+}
+
+// holdLong replaces W's holdMax by 5 minutes (testHoldMax): a write W
+// holds across T's restart must outlast that restart whatever the run's
+// speed.
+func holdLong(r *rig) {
+	prev := r.writerOpts
+	r.writerOpts = func(o *Options) {
+		if prev != nil {
+			prev(o)
+		}
+		o.testHoldMax = 5 * time.Minute
+	}
+}
+
+// forwardUpload sends the forward of an upload of one file, name holding
+// body, into the site editID, from the node from to the forward route of
+// the node to over the cluster link, as from's forwarder does while its
+// state names to the writer. It answers the status and the body; it never
+// fails the test, so a goroutine may call it.
+func forwardUpload(from, to *testNode, editID, pw, name, body string) (int, string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	form := "--b\r\nContent-Disposition: form-data; name=\"files\"; filename=\"" + name + "\"\r\n\r\n" + body + "\r\n--b--\r\n"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, NodeURL(to.node.Self().NodeID, forward.Path), strings.NewReader(form))
+	if err != nil {
+		return 0, err.Error()
+	}
+	req.Header.Set(forward.ClientIPHeader, visitorIP)
+	req.Header.Set(forward.HostHeader, rigBase)
+	req.Header.Set(forward.URIHeader, "/api/sites/"+editID+"/files")
+	req.Header.Set("X-Edit-Password", pw)
+	req.Header.Set("Content-Type", "multipart/form-data; boundary=b")
+	resp, err := from.node.Client().Do(req)
+	if err != nil {
+		return 0, err.Error()
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(b)
+}
+
+// A follower's forward that reaches W between its Offer and T's ready is
+// held by W's writer gate, as a local write is, and answered by T once T
+// started again as the writer: not refused at W's intake. F still holds
+// epoch E, so its forwarder addresses W.
+func TestForwardReachingTheWriterAfterItsOfferWaitsForTheTarget(t *testing.T) {
+	t.Parallel()
+	c := bootRoles(t, 2, holdLong)
+	e := c.epoch
+	w, old, f := c.node("node-w"), c.node("node-f1"), c.node("node-f2")
+	writeHold(t, old.dir, "committed")
+	s, ch := c.switchTo(t, "node-f1", nil)
+	skipDrain(t, s)
+	waitHeld(t, old, "committed")
+	// W's confirm waits on T's hold. Cut it: W sends it again, T's process
+	// answers from the commit it holds, and W makes its Offer and waits for
+	// T to answer ready.
+	c.kitOf("node-f1").proxy.drop()
+	waitFor(t, handoverBound, "W's Offer", func() bool {
+		return slices.ContainsFunc(w.node.HandoverStatus().Steps, func(x HandoverStep) bool { return x.Step == "confirmed" })
+	})
+	if w.node.writerNow() {
+		t.Fatal("W's state still names W after its Offer")
+	}
+	type answer struct {
+		code int
+		body string
+	}
+	got := make(chan answer, 1)
+	go func() {
+		code, body := forwardUpload(f, w, c.site.EditID, c.pw, "forwarded.txt", writeBody("forwarded.txt"))
+		got <- answer{code, body}
+	}()
+	select {
+	case a := <-got:
+		t.Fatalf("W answered the forward %d while T ran as the follower it opened as: %s", a.code, a.body)
+	case <-time.After(time.Second):
+	}
+	writeHold(t, old.dir, "")
+	select {
+	case a := <-got:
+		if a.code != http.StatusOK {
+			t.Fatalf("the forward = %d %s, want 200", a.code, a.body)
+		}
+	case <-time.After(visitBound):
+		t.Fatal("the forward was never answered")
+	}
+	st := s.done(t, ch)
+	if !slices.ContainsFunc(st.Steps, func(x HandoverStep) bool { return x.Step == "ready" }) {
+		t.Errorf("W's steps %+v have no ready", st.Steps)
+	}
+	c.settle(t, time.Minute, func() string { return c.settled("node-f1", e+1) })
+	if body, ok := siteFile(c.node("node-f1").dir, c.site.ViewID, "forwarded.txt"); !ok || body != writeBody("forwarded.txt") {
+		t.Errorf("T holds forwarded.txt %q (%v), want the forwarded write", body, ok)
+	}
+	if strings.Contains(c.kitOf("node-w").spec.logs.String(), "a forward reached a node that is not the writer") {
+		t.Error("W's intake refused the forward")
 	}
 }
 

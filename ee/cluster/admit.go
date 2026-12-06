@@ -89,8 +89,8 @@ func (p swPhase) defersRole() bool {
 // switch runs (from its checks to its end; done keeps it), the hooks, the
 // status, and changed, which is closed and replaced on every change of the
 // phase or the count. handing is true from holding until an abort (Writer,
-// /serve), reachedReady once the target answered ready (AdmitForward, the
-// Intake).
+// /serve, the Intake), reachedReady once the target answered ready
+// (AdmitForward).
 type switchState struct {
 	mu       sync.Mutex
 	phase    swPhase

@@ -73,8 +73,9 @@ type IntakeOptions struct {
 	Port uint16
 	// Token is sent to Caddy as ext.PeerTokenHeader.
 	Token string
-	// Writer reports whether this node is the writer of the current epoch
-	// now. Nil is never.
+	// Writer reports whether this node takes forwards now: the writer of
+	// the current epoch, or one handing over to the next (the node's rule).
+	// Nil is never.
 	Writer func() bool
 	// Logger is slog.Default() when nil.
 	Logger *slog.Logger
@@ -105,8 +106,8 @@ type forward struct {
 	host, uri string
 }
 
-// ServeHTTP answers a forward, in order: 409 NOT_WRITER on a node that is
-// not the writer now, 400 BAD_REQUEST for a forward that is not valid or is
+// ServeHTTP answers a forward, in order: 409 NOT_WRITER on a node that takes
+// no forwards now (Writer), 400 BAD_REQUEST for a forward that is not valid or is
 // a CONNECT, both without a dial; otherwise Caddy's answer, or 502
 // CADDY_UNREACHABLE when Caddy did not answer.
 func (in *Intake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
