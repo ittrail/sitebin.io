@@ -274,8 +274,10 @@ func (c *roles) requireWrites(t *testing.T, n *testNode, names []string) {
 	}
 }
 
-// sampleWatch runs a check every 50 ms, and records each answer that was
-// not "" with the time of its sample.
+// sampleWatch runs a check when it starts, every 50 ms, and once more when
+// it stops, and records each answer that was not "" with the time of its
+// sample. The first and the last sample make a watch that a cluster
+// outruns, settling within one tick, still judge both ends.
 type sampleWatch struct {
 	quit  chan struct{}
 	ended chan struct{}
@@ -289,6 +291,16 @@ type sampleWatch struct {
 func watchSamples(t *testing.T, check func() string) *sampleWatch {
 	t.Helper()
 	r := &sampleWatch{quit: make(chan struct{}), ended: make(chan struct{})}
+	sample := func() {
+		why := check()
+		r.mu.Lock()
+		r.samples++
+		if why != "" {
+			r.out = append(r.out, time.Now().Format("15:04:05.000")+" "+why)
+		}
+		r.mu.Unlock()
+	}
+	sample()
 	go func() {
 		defer close(r.ended)
 		tick := time.NewTicker(50 * time.Millisecond)
@@ -296,16 +308,11 @@ func watchSamples(t *testing.T, check func() string) *sampleWatch {
 		for {
 			select {
 			case <-r.quit:
+				sample()
 				return
 			case <-tick.C:
 			}
-			why := check()
-			r.mu.Lock()
-			r.samples++
-			if why != "" {
-				r.out = append(r.out, time.Now().Format("15:04:05.000")+" "+why)
-			}
-			r.mu.Unlock()
+			sample()
 		}
 	}()
 	t.Cleanup(func() {
