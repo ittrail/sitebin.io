@@ -21,7 +21,9 @@ import (
 
 // The vectors in testdata/contract.json hold Caddy's own FileStorage, this
 // module and the writer's certstore (TestContractThroughTheWriter, in the
-// main module) to the same answers.
+// main module) to the same answers. A case marked peer is a follower's: the
+// writer answers it at its cluster prefix, which a follower's relay sends
+// to. FileStorage has no such side and skips it.
 
 type contractStep struct {
 	Op        string          `json:"op"`
@@ -34,6 +36,7 @@ type contractStep struct {
 
 type contractCase struct {
 	Name  string         `json:"name"`
+	Peer  bool           `json:"peer,omitempty"`
 	Steps []contractStep `json:"steps"`
 }
 
@@ -55,15 +58,19 @@ func loadContract(t *testing.T) []contractCase {
 // storages are the two sides of the contract, each over a fresh folder: the
 // reference, Caddy's FileStorage, and this module over a fake backend that
 // speaks the storage protocol over the module's own folder (on the writer, the
-// node's copy is the writer's).
+// node's copy is the writer's), as a follower's relay hands it on for a peer
+// case. Only the module has a peer side.
 var storages = []struct {
 	name string
-	make func(t *testing.T) certmagic.Storage
+	peer bool
+	make func(t *testing.T, peer bool) certmagic.Storage
 }{
-	{"FileStorage", func(t *testing.T) certmagic.Storage { return &certmagic.FileStorage{Path: t.TempDir()} }},
-	{"module", func(t *testing.T) certmagic.Storage {
+	{"FileStorage", false, func(t *testing.T, _ bool) certmagic.Storage { return &certmagic.FileStorage{Path: t.TempDir()} }},
+	{"module", true, func(t *testing.T, peer bool) certmagic.Storage {
 		dir := t.TempDir()
-		return newModule(t, dir, newFake(t, dir).url(), moduleOpts{})
+		f := newFake(t, dir)
+		f.peer.Store(peer)
+		return newModule(t, dir, f.url(), moduleOpts{})
 	}},
 }
 
@@ -74,7 +81,10 @@ func TestContract(t *testing.T) {
 			ops := map[string]bool{}
 			for _, c := range cases {
 				t.Run(c.Name, func(t *testing.T) {
-					s := st.make(t)
+					if c.Peer && !st.peer {
+						t.Skip("a follower's case: only the writer's cluster prefix answers it")
+					}
+					s := st.make(t, c.Peer)
 					ctx := testCtx(t, 30*time.Second)
 					for i, step := range c.Steps {
 						ops[step.Op+fmt.Sprint(step.Recursive)] = true
@@ -93,7 +103,10 @@ func TestContract(t *testing.T) {
 
 func runStep(t *testing.T, ctx context.Context, s certmagic.Storage, what string, step contractStep) {
 	t.Helper()
-	if step.WantErr != "" && step.WantErr != "not_exist" {
+	switch {
+	case step.WantErr == "", step.WantErr == "not_exist" && step.Op != "store":
+	case step.WantErr == "exists" && step.Op == "store":
+	default:
 		t.Fatalf("%s: unknown want_err %q", what, step.WantErr)
 	}
 	notExist := func(err error) {
@@ -107,7 +120,14 @@ func runStep(t *testing.T, ctx context.Context, s certmagic.Storage, what string
 		if step.Value == nil {
 			t.Fatalf("%s: no value", what)
 		}
-		if err := s.Store(ctx, step.Key, []byte(*step.Value)); err != nil {
+		err := s.Store(ctx, step.Key, []byte(*step.Value))
+		if step.WantErr != "" { // exists: the writer refused it, and the module says so
+			if err == nil {
+				t.Fatalf("%s succeeded, want the writer's refusal", what)
+			}
+			return
+		}
+		if err != nil {
 			t.Fatalf("%s: %v", what, err)
 		}
 	case "load":
@@ -191,7 +211,7 @@ func TestContractLocks(t *testing.T) {
 	for _, st := range storages {
 		t.Run(st.name, func(t *testing.T) {
 			t.Run("a second Lock returns only after Unlock", func(t *testing.T) {
-				s := st.make(t)
+				s := st.make(t, false)
 				ctx := testCtx(t, 30*time.Second)
 				const name = "issue_cert_example.test"
 				if err := s.Lock(ctx, name); err != nil {
@@ -220,7 +240,7 @@ func TestContractLocks(t *testing.T) {
 				}
 			})
 			t.Run("Lock honours the context", func(t *testing.T) {
-				s := st.make(t)
+				s := st.make(t, false)
 				ctx := testCtx(t, 30*time.Second)
 				const name = "storage_clean"
 				if err := s.Lock(ctx, name); err != nil {

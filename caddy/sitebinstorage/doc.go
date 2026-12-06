@@ -35,7 +35,10 @@
 //	GET  stat?key=K                  200 {"key","modified","size","terminal"}, or 404
 //	                                 (modified RFC 3339 with nanoseconds; a folder
 //	                                 is terminal false, with no size)
-//	PUT  store?key=K                 204, or 413 TOO_LARGE (a value is at most 4 MiB)
+//	PUT  store?key=K                 204, or 413 TOO_LARGE (a value is at most 4 MiB).
+//	                                 Through a follower's relay, a key below
+//	                                 pki/authorities/ the writer holds is 409 EXISTS
+//	                                 (nothing written)
 //	POST delete?key=K                204; a missing key is 204 too. Through a
 //	                                 follower's relay, a folder is removed only
 //	                                 when it is empty on the writer (else 204,
@@ -55,7 +58,17 @@
 //   - Load, Exists and Stat read the node's copy below Root (inside an
 //     os.Root). A key the copy lacks is asked of the backend, within 2 s: a
 //     certificate another node just stored need not wait for replication.
-//     If the backend cannot answer, the key is not there (fs.ErrNotExist).
+//     If the backend cannot answer, the key is not there (fs.ErrNotExist),
+//     except below pki/.
+//   - Below pki/ is Caddy's local CA (pki/authorities/<id>/). A read-through
+//     of such a key that gets no answer is an error, never "not there"
+//     (Exists says "there"): a node that took the cluster's CA for missing
+//     would make one of its own, and its store could replace the cluster's.
+//     So Caddy's pki app on a node whose copy lacks the CA fails until the
+//     writer answers. An answer still counts: a CA the writer lacks is not
+//     there, and any node may make the cluster's first. The writer refuses a
+//     follower's store of a CA key it holds (409 EXISTS), and its own
+//     Caddy's store replaces the key, as FileStorage does.
 //   - Fresh reads ask the backend first, whatever the node's copy holds:
 //     a key with a challenge_tokens segment (the writer's copy is the only
 //     current one), and a key a lock this storage holds guards,
@@ -79,8 +92,12 @@
 //     same name is unlocked: one hold per name and process,
 //     so an Unlock always sends its own token. It then asks every second
 //     while the lock is held elsewhere (409 LOCKED) or the writer cannot be
-//     reached (503), until it is granted or its context ends; a backend
-//     that does not answer at all fails it. The lease (10 s on the writer)
+//     reached (503), until it is granted or its context ends. 503 answers
+//     for 60 s in a row fail it ("the writer was unavailable for 60s"), and
+//     certmagic tries again on its own schedule; a LOCKED answer between
+//     them starts the 60 s again, so a lock held elsewhere is waited for
+//     however long it is held. A backend that does not answer at all fails
+//     it at once. The lease (10 s on the writer)
 //     is refreshed every 5 s until Unlock, each refresh bounded at 2.5 s
 //     and a failed one tried again a second later. Unlock's 409 means the
 //     lock was lost, and frees nobody else's. A lock name is sent as

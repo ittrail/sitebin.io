@@ -30,6 +30,14 @@ const (
 	maxValue      = 4 << 20
 )
 
+// caPrefix holds Caddy's local CAs: its pki app keeps each one's root and
+// intermediate, certificate and key, below pki/authorities/<id>/.
+const caPrefix = "pki/authorities/"
+
+// caKey reports whether key lies below pki/authorities/: a key of a local
+// CA, which a follower never replaces.
+func caKey(key string) bool { return strings.HasPrefix(key, caPrefix) }
+
 // WriterOptions configure a Writer.
 type WriterOptions struct {
 	Dir    string           // <data>/caddy, made when missing, opened as an os.Root: nothing outside is ever touched
@@ -74,6 +82,8 @@ var (
 	errNoValue = errors.New("certstore: no value at the key")
 	// errFenced: the Fence said this node is no longer the writer.
 	errFenced = errors.New("certstore: this node is no longer the writer")
+	// errExists: a store that may not replace a key found it held.
+	errExists = errors.New("certstore: the key is held and may not be replaced")
 )
 
 // lockDisk takes mu for a store or a delete and asks the Fence under it. On
@@ -182,7 +192,12 @@ func folders(r *os.Root, key string, create bool) error {
 // one), the folder synced, then the key marked. A store that failed before
 // the rename leaves no file, its temp included, and marks nothing; the
 // folders it made stay, as FileStorage's MkdirAll leaves them.
-func (w *Writer) store(key string, value []byte) error {
+//
+// With noReplace, a key that holds anything here already (a file, a folder,
+// a link) is errExists, and nothing is written, made or marked. That is
+// decided in the same turn as the write, so of two such stores of a missing
+// key the second finds the first's.
+func (w *Writer) store(key string, value []byte, noReplace bool) error {
 	if err := w.lockDisk(); err != nil {
 		return err
 	}
@@ -192,6 +207,14 @@ func (w *Writer) store(key string, value []byte) error {
 		return err
 	}
 	defer r.Close()
+	if noReplace {
+		switch held, err := occupied(r, key); {
+		case err != nil:
+			return err
+		case held:
+			return errExists
+		}
+	}
 	if err := folders(r, key, true); err != nil {
 		return err
 	}
@@ -220,6 +243,24 @@ func (w *Writer) store(key string, value []byte) error {
 	err = syncDir(r, dir)
 	w.o.Mark(key)
 	return err
+}
+
+// occupied reports whether anything is at key below real folders: a file, a
+// folder or a link, which is never followed. A missing folder on the way is
+// nothing there; something on the way that is no real folder is
+// errNotAFolder, as a store meets it.
+func occupied(r *os.Root, key string) (bool, error) {
+	switch err := folders(r, key, false); {
+	case errors.Is(err, errAbsent):
+		return false, nil
+	case err != nil:
+		return false, err
+	}
+	_, err := r.Lstat(native(key))
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // open opens the regular file at key for reading. Anything that is not one,

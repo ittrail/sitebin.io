@@ -23,6 +23,7 @@ const (
 	codeMethod         = "METHOD_NOT_ALLOWED" // 405
 	codeLocked         = "LOCKED"             // 409, Retry-After: 1
 	codeLockLost       = "LOCK_LOST"          // 409
+	codeExists         = "EXISTS"             // 409: a follower's store of a local CA's key the writer holds
 	codeNotWriter      = "NOT_WRITER"         // 409: the cluster's code; the Fence refused a store or a delete
 	codeTooLarge       = "TOO_LARGE"          // 413
 	codeInternal       = "INTERNAL"           // 500: the disk failed
@@ -87,7 +88,10 @@ func (w *Writer) Handler(prefix string) http.Handler {
 			case "stat":
 				w.serveStat(rw, key)
 			case "store":
-				w.serveStore(rw, r, key)
+				// Over the cluster link a local CA's key is stored only
+				// while nothing is there; the writer's own Caddy keeps
+				// FileStorage's parity.
+				w.serveStore(rw, r, key, prefix == ClusterPrefix && caKey(key))
 			case "delete":
 				// Over the cluster link a folder goes only when it is
 				// empty here; the writer's own Caddy keeps
@@ -137,11 +141,16 @@ func validName(name string) bool {
 }
 
 // failed answers a store or a delete that did not happen: 409 NOT_WRITER
-// when the Fence refused it; otherwise a disk failure, logged by its
+// when the Fence refused it, 409 EXISTS when a follower's store would have
+// replaced a local CA's key; otherwise a disk failure, logged by its
 // operation and cause alone, answered without either.
 func (w *Writer) failed(rw http.ResponseWriter, op string, err error) {
 	if errors.Is(err, errFenced) {
 		wire.WriteError(rw, http.StatusConflict, codeNotWriter, "only the writer stores Caddy's keys")
+		return
+	}
+	if errors.Is(err, errExists) {
+		wire.WriteError(rw, http.StatusConflict, codeExists, "the writer holds that key of the cluster's own CA; a follower never replaces it")
 		return
 	}
 	w.o.Logger.Error("cluster: Caddy's storage failed on the writer's disk", "op", op, "cause", cause(err))
@@ -190,7 +199,9 @@ func (w *Writer) serveStat(rw http.ResponseWriter, key string) {
 	writeJSON(rw, http.StatusOK, info)
 }
 
-func (w *Writer) serveStore(rw http.ResponseWriter, r *http.Request, key string) {
+// serveStore stores the request's value at key; with noReplace, only
+// while nothing is there.
+func (w *Writer) serveStore(rw http.ResponseWriter, r *http.Request, key string, noReplace bool) {
 	if r.ContentLength > maxValue {
 		wire.WriteError(rw, http.StatusRequestEntityTooLarge, codeTooLarge, "a value is at most 4 MiB")
 		return
@@ -205,7 +216,7 @@ func (w *Writer) serveStore(rw http.ResponseWriter, r *http.Request, key string)
 		wire.WriteError(rw, http.StatusServiceUnavailable, codeIncompleteBody, "the value did not arrive whole; send it again")
 		return
 	}
-	if err := w.store(key, value); err != nil {
+	if err := w.store(key, value, noReplace); err != nil {
 		w.failed(rw, "store", err)
 		return
 	}

@@ -33,8 +33,8 @@ const relayTimeout = 30 * time.Second
 const relayLogEvery = time.Minute
 
 // maxRefusalBody bounds how much of a 409 the relay reads to tell the
-// protocol's own (LOCKED, LOCK_LOST) from a node's refusal; the protocol's
-// are far smaller.
+// protocol's own (LOCKED, LOCK_LOST, EXISTS) from a node's refusal; the
+// protocol's are far smaller.
 const maxRefusalBody = 16 << 10
 
 // The classes of a relay's failures, the only thing its log line names.
@@ -53,9 +53,9 @@ var relayedHeaders = []string{"Content-Type", "Cache-Control", "Retry-After", "A
 // the writer's answer back. Only the protocol's operations are relayed, and
 // a value over 4 MiB is refused before anything is sent. A writer that
 // does not answer, and a refusal of the writer's node that is not the
-// protocol's (its peer gate's 401 or 403, a 409 other than LOCKED or
-// LOCK_LOST), is 503 NOT_READY, which says nothing of why: the module only
-// ever meets the protocol's answers. Its failures are
+// protocol's (its peer gate's 401 or 403, a 409 other than LOCKED,
+// LOCK_LOST or EXISTS), is 503 NOT_READY, which says nothing of why: the
+// module only ever meets the protocol's answers. Its failures are
 // logged to log by class and count, at most once a minute. Nothing is
 // ever written on the follower.
 func NewRelay(c Caller, log *slog.Logger) http.Handler {
@@ -140,7 +140,7 @@ func (rl *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			notReady(w)
 			return
 		}
-		if code := wireCode(b); len(b) > maxRefusalBody || code != codeLocked && code != codeLockLost {
+		if code := wireCode(b); len(b) > maxRefusalBody || code != codeLocked && code != codeLockLost && code != codeExists {
 			rl.failed(failRefused)
 			notReady(w)
 			return

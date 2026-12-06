@@ -5,6 +5,7 @@ package certstore
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -78,15 +79,27 @@ func (m *marks) take() []string {
 	return u
 }
 
-// rig is a writer over <tmp>/caddy, served under LocalPrefix on a test
-// server, with a bounded client.
+// rig is a writer over <tmp>/caddy, served under prefix (LocalPrefix when
+// empty) on a test server, with a bounded client.
 type rig struct {
-	dir   string
-	w     *Writer
-	srv   *httptest.Server
-	cli   *http.Client
-	marks *marks
-	clock *clock
+	dir    string
+	w      *Writer
+	srv    *httptest.Server
+	prefix string
+	cli    *http.Client
+	marks  *marks
+	clock  *clock
+}
+
+// peer is r's writer as a follower's relay reaches it: the same writer,
+// folder, marks and clock, served under ClusterPrefix.
+func (r *rig) peer(t *testing.T) *rig {
+	t.Helper()
+	p := *r
+	p.prefix = ClusterPrefix
+	p.srv = httptest.NewServer(r.w.Handler(ClusterPrefix))
+	t.Cleanup(p.srv.Close)
+	return &p
 }
 
 func newRig(t *testing.T) *rig {
@@ -124,7 +137,7 @@ func (a answer) code() string {
 // body (nil: none).
 func (r *rig) do(t *testing.T, method, op string, q url.Values, body []byte) answer {
 	t.Helper()
-	return doAt(t, r.cli, r.srv.URL+LocalPrefix+"/"+op+"?"+q.Encode(), method, body)
+	return doAt(t, r.cli, r.srv.URL+cmp.Or(r.prefix, LocalPrefix)+"/"+op+"?"+q.Encode(), method, body)
 }
 
 func doAt(t *testing.T, cli *http.Client, u, method string, body []byte) answer {
@@ -187,6 +200,7 @@ type contractStep struct {
 
 type contractCase struct {
 	Name  string         `json:"name"`
+	Peer  bool           `json:"peer,omitempty"` // asked at ClusterPrefix, as a follower's relay sends it
 	Steps []contractStep `json:"steps"`
 }
 
@@ -233,18 +247,27 @@ func list(dir, prefix string, recursive bool) ([]string, error) {
 
 // Every vector of the shared contract, through the writer's handler over
 // HTTP: store, load, stat and delete are the protocol's; exists is a stat
-// that answered; list is the module's own, over the writer's folder.
+// that answered; list is the module's own, over the writer's folder. A peer
+// case is asked at ClusterPrefix, every other at LocalPrefix, where the
+// writer keeps FileStorage's parity.
 func TestContractThroughTheWriter(t *testing.T) {
 	cases := loadContract(t)
 	ops := map[string]bool{}
 	names := map[string]bool{}
+	peers := 0
 	for _, c := range cases {
 		if names[c.Name] {
 			t.Errorf("contract.json names %q twice", c.Name)
 		}
 		names[c.Name] = true
+		if c.Peer {
+			peers++
+		}
 		t.Run(c.Name, func(t *testing.T) {
 			r := newRig(t)
+			if c.Peer {
+				r = r.peer(t)
+			}
 			for i, s := range c.Steps {
 				what := fmt.Sprintf("step %d (%s %s)", i, s.Op, s.Key)
 				ops[s.Op+fmt.Sprint(s.Recursive)] = true
@@ -257,11 +280,17 @@ func TestContractThroughTheWriter(t *testing.T) {
 			t.Errorf("contract.json has no %s step", op)
 		}
 	}
+	if peers == 0 {
+		t.Error("contract.json has no peer case")
+	}
 }
 
 func runStep(t *testing.T, r *rig, what string, s contractStep) {
 	t.Helper()
-	if s.WantErr != "" && s.WantErr != "not_exist" {
+	switch {
+	case s.WantErr == "", s.WantErr == "not_exist" && s.Op != "store":
+	case s.WantErr == "exists" && s.Op == "store":
+	default:
 		t.Fatalf("%s: unknown want_err %q", what, s.WantErr)
 	}
 	switch s.Op {
@@ -269,7 +298,14 @@ func runStep(t *testing.T, r *rig, what string, s contractStep) {
 		if s.Value == nil {
 			t.Fatalf("%s: no value", what)
 		}
-		if a := r.store(t, s.Key, *s.Value); a.status != http.StatusNoContent {
+		a := r.store(t, s.Key, *s.Value)
+		if s.WantErr != "" {
+			if a.status != http.StatusConflict || a.code() != "EXISTS" {
+				t.Fatalf("%s = %d %s, want 409 EXISTS", what, a.status, a.body)
+			}
+			return
+		}
+		if a.status != http.StatusNoContent {
 			t.Fatalf("%s = %d %s", what, a.status, a.body)
 		}
 	case "load":
@@ -1205,6 +1241,7 @@ func TestRelayMapsForeignRefusals(t *testing.T) {
 		{"the peer gate's 403", func() *http.Response { return wireAnswer(403, "NOT_A_MEMBER", nil) }, 503, "NOT_READY", ""},
 		{"LOCKED", func() *http.Response { return wireAnswer(409, "LOCKED", map[string]string{"Retry-After": "1"}) }, 409, "LOCKED", "1"},
 		{"LOCK_LOST", func() *http.Response { return wireAnswer(409, "LOCK_LOST", nil) }, 409, "LOCK_LOST", ""},
+		{"EXISTS", func() *http.Response { return wireAnswer(409, "EXISTS", nil) }, 409, "EXISTS", ""},
 		{"the peer gate's 503", func() *http.Response { return wireAnswer(503, "STATE_UNAVAILABLE", nil) }, 503, "STATE_UNAVAILABLE", ""},
 		{"BAD_KEY", func() *http.Response { return wireAnswer(400, "BAD_KEY", nil) }, 400, "BAD_KEY", ""},
 		{"NOT_FOUND", func() *http.Response { return wireAnswer(404, "NOT_FOUND", nil) }, 404, "NOT_FOUND", ""},
@@ -1492,6 +1529,141 @@ func TestPeerDeleteOfAFolderOnlyWhenEmpty(t *testing.T) {
 	if _, err := os.Lstat(r.path("tmponly")); err != nil {
 		t.Errorf("tmponly went: %v", err)
 	}
+}
+
+// --- the cluster's local CA ------------------------------------------------------------------
+
+// A follower never replaces a key of the cluster's local CA: its store, over
+// the cluster link, of a key below pki/authorities/ that the writer holds
+// (a file, or anything else there) is 409 EXISTS, and nothing is written,
+// made or marked; the answer names no key. The first store of a missing one
+// goes through, and so does a store of any other key. Through a follower's
+// relay the refusal reaches the module as it came. The writer's own Caddy
+// (LocalPrefix) keeps FileStorage's parity: its store replaces the key. Two
+// followers storing one missing key at once: the first wins, the second is
+// refused, the check and the write being one turn.
+func TestPeerCannotOverwriteAPKIAuthorityKey(t *testing.T) {
+	const (
+		rootKey = "pki/authorities/local/root.key"
+		inter   = "pki/authorities/local/intermediate.crt"
+		missing = "pki/authorities/local/intermediate.key"
+		cert    = "certificates/local/example.test/example.test.crt"
+	)
+	r := newRig(t)
+	p := r.peer(t)
+	r.mustStore(t, rootKey, "the writer's root key")
+	r.mustStore(t, inter, "the writer's intermediate")
+	r.marks.take()
+
+	before := storetest.Take(t, r.dir, storetest.Options{})
+	for _, k := range []string{rootKey, inter, "pki/authorities/local"} {
+		a := p.store(t, k, "a follower's own")
+		if a.status != http.StatusConflict || a.code() != "EXISTS" {
+			t.Errorf("a peer's store of %s, which the writer holds = %d %s, want 409 EXISTS", k, a.status, a.body)
+		}
+		for _, part := range []string{"pki/", "authorities", "root", "intermediate"} {
+			if strings.Contains(string(a.body), part) {
+				t.Errorf("the refusal names the key (%s): %s", part, a.body)
+			}
+		}
+	}
+	if d := storetest.Diff(before, storetest.Take(t, r.dir, storetest.Options{})); len(d) > 0 {
+		t.Errorf("a refused peer store changed the folder:\n%s", strings.Join(d, "\n"))
+	}
+	if m := r.marks.take(); len(m) > 0 {
+		t.Errorf("a refused peer store marked %q", m)
+	}
+
+	// The first store of a missing key goes through; then it is held.
+	if a := p.store(t, missing, "a follower's first"); a.status != http.StatusNoContent {
+		t.Errorf("a peer's first store of %s = %d %s, want 204", missing, a.status, a.body)
+	}
+	if b, err := os.ReadFile(r.path(missing)); err != nil || string(b) != "a follower's first" {
+		t.Errorf("the writer holds %q, %v", b, err)
+	}
+	if m := r.marks.take(); !slices.Equal(m, []string{units.CaddyName(missing)}) {
+		t.Errorf("the first store marked %q", m)
+	}
+	if a := p.store(t, missing, "a second follower's"); a.status != http.StatusConflict || a.code() != "EXISTS" {
+		t.Errorf("a peer's second store of %s = %d %s, want 409 EXISTS", missing, a.status, a.body)
+	}
+
+	// Any other key is replaced over the cluster link, as before.
+	p.mustStore(t, cert, "pem one")
+	p.mustStore(t, cert, "pem two")
+	if b, _ := os.ReadFile(r.path(cert)); string(b) != "pem two" {
+		t.Errorf("a peer's second store of a certificate left %q", b)
+	}
+
+	// Through a follower's relay.
+	fc := &fakeCaller{h: r.w.Handler(ClusterPrefix)}
+	relay := httptest.NewServer(NewRelay(fc, quiet()))
+	t.Cleanup(relay.Close)
+	if a := doAt(t, r.cli, relay.URL+LocalPrefix+"/store?"+key(rootKey).Encode(), "PUT", []byte("relayed")); a.status != http.StatusConflict || a.code() != "EXISTS" {
+		t.Errorf("a store of %s through a follower's relay = %d %s, want 409 EXISTS", rootKey, a.status, a.body)
+	}
+
+	// The writer's own Caddy keeps FileStorage's parity.
+	r.marks.take()
+	r.mustStore(t, rootKey, "renewed by the writer")
+	if b, _ := os.ReadFile(r.path(rootKey)); string(b) != "renewed by the writer" {
+		t.Errorf("the writer's own store left %q", b)
+	}
+	if m := r.marks.take(); !slices.Equal(m, []string{units.CaddyName(rootKey)}) {
+		t.Errorf("the writer's own store marked %q", m)
+	}
+
+	t.Run("two followers at once", func(t *testing.T) {
+		var fenced atomic.Bool
+		waiting := make(chan struct{}, 2)
+		r := fencedRig(t, &fenced, waiting)
+		p := r.peer(t)
+		const k = "pki/authorities/local/root.crt"
+		u := p.srv.URL + ClusterPrefix + "/store?" + key(k).Encode()
+		r.w.mu.Lock()
+		got := make(chan answer, 2)
+		for _, v := range []string{"one", "two"} {
+			go func() {
+				a, err := tryDo(r.cli, u, "PUT", []byte(v))
+				if err != nil {
+					a = answer{body: []byte(err.Error())}
+				}
+				a.header = http.Header{"Sent": {v}}
+				got <- a
+			}()
+		}
+		for range 2 {
+			select {
+			case <-waiting:
+			case <-time.After(10 * time.Second):
+				r.w.mu.Unlock()
+				t.Fatal("the two stores never reached the writer's lock")
+			}
+		}
+		r.w.mu.Unlock()
+		var won, refused []string
+		for range 2 {
+			select {
+			case a := <-got:
+				switch {
+				case a.status == http.StatusNoContent:
+					won = append(won, a.header.Get("Sent"))
+				case a.status == http.StatusConflict && a.code() == "EXISTS":
+					refused = append(refused, a.header.Get("Sent"))
+				default:
+					t.Errorf("a store = %d %s", a.status, a.body)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("a store never answered")
+			}
+		}
+		if len(won) != 1 || len(refused) != 1 {
+			t.Fatalf("stored %q, refused %q; want one each", won, refused)
+		}
+		if b, _ := os.ReadFile(r.path(k)); string(b) != won[0] {
+			t.Errorf("the writer holds %q, want the first store's %q", b, won[0])
+		}
+	})
 }
 
 // A switchover's freeze: Quiesce returns only once a store that

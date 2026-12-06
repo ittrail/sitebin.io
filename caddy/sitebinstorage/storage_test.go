@@ -47,13 +47,16 @@ const testToken = "tok"
 // and leases locks for the writer's 10 s, or what setLease says. notReady
 // makes every answer 503 NOT_READY, as a follower's relay answers while the
 // writer is unreachable; stallRefreshes makes that many refreshes hang
-// until their caller gives up, renewing nothing.
+// until their caller gives up, renewing nothing. peer answers as the writer
+// answers a follower's relay: a store of a key below pki/authorities/ that
+// dir already holds is 409 EXISTS, and nothing is written.
 type fakeBackend struct {
 	t   *testing.T
 	dir string
 	srv *httptest.Server
 
 	notReady       atomic.Bool
+	peer           atomic.Bool
 	stallRefreshes atomic.Int64
 	refused        atomic.Int64 // requests without the token
 
@@ -187,6 +190,10 @@ func (f *fakeBackend) serve(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			json.NewEncoder(w).Encode(info)
 		case "store":
+			if _, err := os.Lstat(p); err == nil && f.peer.Load() && strings.HasPrefix(key, "pki/authorities/") {
+				fakeError(w, http.StatusConflict, "EXISTS")
+				return
+			}
 			b, err := io.ReadAll(r.Body)
 			if err != nil {
 				fakeError(w, http.StatusServiceUnavailable, "INCOMPLETE_BODY")
@@ -270,16 +277,20 @@ func (f *fakeBackend) serve(w http.ResponseWriter, r *http.Request) {
 
 // --- the module under test ---------------------------------------------------------------
 
-// moduleOpts are a test module's timings; zero takes the test default.
+// moduleOpts are a test module's timings and clock; zero takes the test
+// default.
 type moduleOpts struct {
 	token        string
 	refreshEvery time.Duration
 	pollEvery    time.Duration
+	readThrough  time.Duration
+	now          func() time.Time
 }
 
 // newModule provisions and validates a module with root and backend, and
-// returns its certmagic.Storage. Tests poll every 20 ms and refresh every
-// 50 ms unless o says otherwise.
+// returns its certmagic.Storage. Tests poll every 20 ms, refresh every
+// 50 ms and give a read-through 1 s, on the real clock, unless o says
+// otherwise.
 func newModule(t *testing.T, root, backend string, o moduleOpts) certmagic.Storage {
 	t.Helper()
 	if o.token == "" {
@@ -291,8 +302,11 @@ func newModule(t *testing.T, root, backend string, o moduleOpts) certmagic.Stora
 	if o.pollEvery == 0 {
 		o.pollEvery = 20 * time.Millisecond
 	}
+	if o.readThrough == 0 {
+		o.readThrough = time.Second
+	}
 	s := &Storage{Root: root, Backend: backend, Token: o.token,
-		refreshEvery: o.refreshEvery, pollEvery: o.pollEvery, readThroughTimeout: time.Second}
+		refreshEvery: o.refreshEvery, pollEvery: o.pollEvery, readThroughTimeout: o.readThrough, now: o.now}
 	ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
 	t.Cleanup(cancel)
 	if err := s.Provision(ctx); err != nil {
@@ -632,6 +646,153 @@ func TestMissReadsThrough(t *testing.T) {
 	}
 }
 
+// A key below pki/ is Caddy's local CA. A node whose copy lacks one, and
+// whose read-through gets no answer (the backend times out, answers 503, or
+// is down), never takes it for missing: Caddy would make a CA of its own,
+// and its store could replace the cluster's. Load and Stat are errors that
+// are not fs.ErrNotExist, and Exists is true. A certificate's key under the
+// same conditions is still not there. An answer still counts: a CA key the
+// writer lacks is not there (so a cluster makes its first CA), one only the
+// writer holds is the writer's, and one the node holds is read from its copy
+// without the writer.
+func TestPKIReadThroughWithoutAnAnswerIsAnError(t *testing.T) {
+	const (
+		rootCrt = "pki/authorities/local/root.crt"
+		rootKey = "pki/authorities/local/root.key"
+		inter   = "pki/authorities/local/intermediate.crt"
+		cert    = "certificates/local/example.test/example.test.crt"
+	)
+	hang := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done() // never answers; the module gives up
+	}))
+	t.Cleanup(hang.Close)
+	notReady := newFake(t, t.TempDir())
+	notReady.notReady.Store(true)
+
+	for _, b := range []struct{ name, url string }{
+		{"the backend times out", hang.URL},
+		{"the backend answers 503", notReady.url()},
+		{"the backend is down", downBackend(t)},
+	} {
+		local := t.TempDir()
+		writeFile(t, local, inter, "the node's intermediate")
+		cm := newModule(t, local, b.url, moduleOpts{readThrough: 200 * time.Millisecond})
+		ctx := testCtx(t, 30*time.Second)
+		for _, k := range []string{rootCrt, rootKey} {
+			if v, err := cm.Load(ctx, k); err == nil || errors.Is(err, fs.ErrNotExist) || v != nil {
+				t.Errorf("%s: Load(%s) = %q, %v; want an error that is not fs.ErrNotExist", b.name, k, v, err)
+			}
+			if info, err := cm.Stat(ctx, k); err == nil || errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("%s: Stat(%s) = %+v, %v; want an error that is not fs.ErrNotExist", b.name, k, info, err)
+			}
+			if !cm.Exists(ctx, k) {
+				t.Errorf("%s: Exists(%s) = false; an unanswered read of the CA is not \"not there\"", b.name, k)
+			}
+		}
+		if _, err := cm.Load(ctx, cert); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("%s: Load of a certificate the node lacks = %v, want fs.ErrNotExist", b.name, err)
+		}
+		if _, err := cm.Stat(ctx, cert); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("%s: Stat of a certificate the node lacks = %v, want fs.ErrNotExist", b.name, err)
+		}
+		if cm.Exists(ctx, cert) {
+			t.Errorf("%s: Exists of a certificate the node lacks = true", b.name)
+		}
+		if v, err := cm.Load(ctx, inter); err != nil || string(v) != "the node's intermediate" {
+			t.Errorf("%s: Load of a CA key the node holds = %q, %v; want the node's copy", b.name, v, err)
+		}
+	}
+
+	// The writer answers.
+	remote := t.TempDir()
+	writeFile(t, remote, rootCrt, "the writer's root")
+	f := newFake(t, remote)
+	cm := newModule(t, t.TempDir(), f.url(), moduleOpts{})
+	ctx := testCtx(t, 10*time.Second)
+	if v, err := cm.Load(ctx, rootCrt); err != nil || string(v) != "the writer's root" {
+		t.Errorf("Load of a CA key only the writer holds = %q, %v", v, err)
+	}
+	if _, err := cm.Load(ctx, rootKey); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("Load of a CA key the writer lacks = %v, want fs.ErrNotExist", err)
+	}
+	if _, err := cm.Stat(ctx, rootKey); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("Stat of a CA key the writer lacks = %v, want fs.ErrNotExist", err)
+	}
+	if cm.Exists(ctx, rootKey) {
+		t.Error("Exists of a CA key the writer lacks = true")
+	}
+}
+
+// applyDeletion is what a follower's applier does with a Caddy key's
+// deletion: the file goes, and every folder it left empty goes with it, up
+// to but never including root.
+func applyDeletion(t *testing.T, root, key string) {
+	t.Helper()
+	p := filepath.Join(root, filepath.FromSlash(key))
+	if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		t.Fatal(err)
+	}
+	for d := filepath.Dir(p); d != root; d = filepath.Dir(d) {
+		if err := os.Remove(d); err != nil {
+			break // not empty
+		}
+	}
+}
+
+// certmagic deletes a site's certificate, key and metadata, then the site
+// folder they emptied. A follower's Caddy sends those deletes to the writer,
+// and replication applies each key's deletion to the follower's copy, whose
+// applier removes the folder the deletes emptied; the issuer's folder, which
+// holds another site, stays. Exists of the site folder there is false, as
+// FileStorage answers on the writer's tree after the same deletes, whether
+// the writer answers the read-through or not.
+func TestExistsOfADeletedFolderOnAFollower(t *testing.T) {
+	const issuer = "acme"
+	site := certmagic.StorageKeys.CertsSitePrefix(issuer, "example.test")
+	keys := []string{
+		certmagic.StorageKeys.SiteCert(issuer, "example.test"),
+		certmagic.StorageKeys.SitePrivateKey(issuer, "example.test"),
+		certmagic.StorageKeys.SiteMeta(issuer, "example.test"),
+	}
+	other := certmagic.StorageKeys.SiteCert(issuer, "other.test")
+	follower, writer := t.TempDir(), t.TempDir()
+	for _, dir := range []string{follower, writer} {
+		for _, k := range append(keys, other) {
+			writeFile(t, dir, k, "pem")
+		}
+	}
+	f := newFake(t, writer)
+	cm := newModule(t, follower, f.url(), moduleOpts{})
+	ctx := testCtx(t, 10*time.Second)
+
+	for _, k := range append(keys, site) { // certmagic's order
+		if err := cm.Delete(ctx, k); err != nil {
+			t.Fatalf("Delete(%s): %v", k, err)
+		}
+	}
+	for _, k := range keys { // replication: each key unit's deletion
+		applyDeletion(t, follower, k)
+	}
+	ref := &certmagic.FileStorage{Path: writer}
+	if ref.Exists(ctx, site) {
+		t.Fatal("FileStorage still finds the site folder after certmagic's deletes: this test would prove nothing")
+	}
+	if !ref.Exists(ctx, "certificates/"+issuer) {
+		t.Fatal("FileStorage lost the issuer's folder: this test would prove nothing")
+	}
+
+	if cm.Exists(ctx, site) {
+		t.Errorf("Exists(%s) on the follower = true; FileStorage on the writer's tree says false", site)
+	}
+	if !cm.Exists(ctx, "certificates/"+issuer) {
+		t.Error("Exists of the issuer's folder, which holds another site, = false on the follower")
+	}
+	down := newModule(t, follower, downBackend(t), moduleOpts{})
+	if down.Exists(ctx, site) {
+		t.Errorf("Exists(%s) on the follower with the writer down = true; FileStorage on the writer's tree says false", site)
+	}
+}
+
 // --- writes and the protocol's answers ---------------------------------------------------------
 
 // A store and a delete go to the backend and nowhere else; the node's copy
@@ -748,6 +909,163 @@ func TestNotReadyAnswers(t *testing.T) {
 }
 
 // --- locks ------------------------------------------------------------------------------------
+
+// testClock is a module clock the test moves by hand.
+type testClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func newTestClock() *testClock {
+	return &testClock{t: time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC)}
+}
+
+func (c *testClock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *testClock) add(d time.Duration) {
+	c.mu.Lock()
+	c.t = c.t.Add(d)
+	c.mu.Unlock()
+}
+
+// A Lock gives up once every answer for 60 s on the module's clock was 503
+// (the writer unavailable), with no other answer between them: it fails, and
+// frees the name in this process. A lock held elsewhere (409 LOCKED) is
+// waited for however long it takes, and a LOCKED answer starts the 60 s
+// again. A backend that does not answer at all fails the Lock at once.
+func TestLockGivesUpAfter60sOf503(t *testing.T) {
+	const (
+		name = "issue_cert_example.test"
+		gave = "sitebin storage: the writer was unavailable for 60s"
+	)
+	f := newFake(t, t.TempDir())
+	f.setLease(time.Hour) // the other holder's lease outlasts the test: only the module's clock is timed
+	clock := newTestClock()
+	cm := newModule(t, t.TempDir(), f.url(), moduleOpts{now: clock.now})
+	other := newModule(t, t.TempDir(), f.url(), moduleOpts{})
+	ctx := testCtx(t, 2*time.Minute)
+
+	// asked waits, for at most 10 s of real time, until the backend has
+	// had n more lock requests from the Lock that answers on got, which must
+	// not return meanwhile.
+	asked := func(what string, n int, got <-chan error) {
+		t.Helper()
+		want := f.count("lock") + n
+		deadline := time.Now().Add(10 * time.Second)
+		for f.count("lock") < want {
+			select {
+			case err := <-got:
+				t.Fatalf("%s: the Lock returned: %v", what, err)
+			default:
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: the Lock asked the backend %d times, want %d", what, f.count("lock"), want)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	waiting := func(what string, got <-chan error) {
+		t.Helper()
+		select {
+		case err := <-got:
+			t.Fatalf("%s: the Lock returned: %v", what, err)
+		default:
+		}
+	}
+	gaveUp := func(what string, got <-chan error) {
+		t.Helper()
+		select {
+		case err := <-got:
+			if err == nil || err.Error() != gave {
+				t.Errorf("%s: the Lock = %v, want %q", what, err, gave)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s: the Lock did not give up", what)
+		}
+	}
+	lock := func() <-chan error {
+		got := make(chan error, 1)
+		go func() { got <- cm.Lock(ctx, name) }()
+		return got
+	}
+
+	// 503 for 60 s.
+	f.notReady.Store(true)
+	got := lock()
+	asked("503 from the start", 2, got)
+	clock.add(59 * time.Second)
+	asked("503 for 59 s", 2, got)
+	waiting("503 for 59 s", got)
+	clock.add(time.Second)
+	gaveUp("503 for 60 s", got)
+	f.notReady.Store(false)
+	if err := bounded(t, 10*time.Second, "a Lock after giving up", func() error { return cm.Lock(ctx, name) }); err != nil {
+		t.Fatalf("a Lock once the writer answers again: %v", err)
+	}
+	if err := cm.Unlock(ctx, name); err != nil {
+		t.Fatal(err)
+	}
+
+	// 409 LOCKED for 120 s: still waiting, and granted once the holder unlocks.
+	if err := other.Lock(ctx, name); err != nil {
+		t.Fatal(err)
+	}
+	got = lock()
+	asked("LOCKED from the start", 2, got)
+	for range 4 {
+		clock.add(30 * time.Second)
+		asked("LOCKED", 2, got)
+	}
+	waiting("LOCKED for 120 s", got)
+	if err := other.Unlock(ctx, name); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-got:
+		if err != nil {
+			t.Fatalf("the Lock once the other holder unlocked: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the Lock was not granted once the other holder unlocked")
+	}
+	if err := cm.Unlock(ctx, name); err != nil {
+		t.Fatal(err)
+	}
+
+	// A LOCKED answer between 503s starts the 60 s again.
+	if err := other.Lock(ctx, name); err != nil {
+		t.Fatal(err)
+	}
+	f.notReady.Store(true)
+	got = lock()
+	asked("503 before LOCKED", 2, got)
+	clock.add(59 * time.Second)
+	asked("503 for 59 s before LOCKED", 2, got)
+	f.notReady.Store(false)
+	asked("LOCKED after 59 s of 503", 2, got)
+	f.notReady.Store(true)
+	asked("503 again", 2, got)
+	clock.add(59 * time.Second)
+	asked("503 again for 59 s", 2, got)
+	waiting("59 s of 503 since a LOCKED (118 s since the first 503)", got)
+	clock.add(time.Second)
+	gaveUp("60 s of 503 since a LOCKED", got)
+	f.notReady.Store(false)
+	if err := other.Unlock(ctx, name); err != nil {
+		t.Fatal(err)
+	}
+
+	// No answer at all: an error at once, without the clock moving.
+	down := newModule(t, t.TempDir(), downBackend(t), moduleOpts{now: clock.now})
+	err := bounded(t, 10*time.Second, "a Lock with the backend down", func() error { return down.Lock(ctx, name) })
+	if err == nil || err.Error() == gave {
+		t.Errorf("a Lock with the backend down = %v, want the transport's error", err)
+	}
+}
 
 // A lock held past three leases stays held: the module refreshes it.
 func TestLockRefreshes(t *testing.T) {

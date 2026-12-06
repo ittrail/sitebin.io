@@ -43,6 +43,11 @@ const (
 	// defaultPollEvery: a Lock asks again this often while the lock is
 	// held elsewhere or the writer cannot be reached.
 	defaultPollEvery = time.Second
+	// lockUnavailableMax: a Lock whose every answer for this long was 503
+	// (the writer cannot be reached) gives up, so its caller (certmagic
+	// retries an obtain or a renewal on its own schedule) is not held for as
+	// long as the writer stays gone. A lock held elsewhere is waited for.
+	lockUnavailableMax = 60 * time.Second
 	// defaultReadThroughTimeout bounds a read the node's copy cannot
 	// answer.
 	defaultReadThroughTimeout = 2 * time.Second
@@ -70,6 +75,10 @@ const (
 // is the only current one.
 const challengeSegment = "challenge_tokens"
 
+// pkiFolder holds Caddy's local CAs (its pki app keeps each one's root and
+// intermediate below pki/authorities/<id>/).
+const pkiFolder = "pki"
+
 // codeLocked is the protocol's 409 for a lock another holder has.
 const codeLocked = "LOCKED"
 
@@ -78,6 +87,8 @@ var (
 	errTooLarge = errors.New("sitebin storage: a value is at most 4 MiB")
 	errNotHeld  = errors.New("sitebin storage: unlock: this process does not hold that lock")
 	errLockLost = errors.New("sitebin storage: unlock: the lock was lost (its lease ran out before the unlock)")
+	// errWriterUnavailable: a Lock answered 503 for lockUnavailableMax.
+	errWriterUnavailable = fmt.Errorf("sitebin storage: the writer was unavailable for %ds", lockUnavailableMax/time.Second)
 )
 
 func init() { caddy.RegisterModule(Storage{}) }
@@ -88,8 +99,9 @@ type Storage struct {
 	Root    string `json:"root,omitempty"`    // <data>/caddy
 	Backend string `json:"backend,omitempty"` // http://127.0.0.1:9000 or http://[::1]:9000 only
 	Token   string `json:"token,omitempty"`   // a runtime placeholder ({env.SITEBIN_STORAGE_TOKEN}), resolved at Provision
-	// tests set these; zero means the default:
+	// tests set these; zero means the default (nil: the real clock):
 	refreshEvery, pollEvery, readThroughTimeout time.Duration
+	now                                         func() time.Time
 
 	st *store // made at Provision; it alone holds the resolved token
 }
@@ -117,6 +129,10 @@ func (s *Storage) Provision(ctx caddy.Context) error {
 	if token == "" {
 		return errors.New("sitebin storage: the token is empty (is SITEBIN_STORAGE_TOKEN set?)")
 	}
+	now := s.now
+	if now == nil {
+		now = time.Now
+	}
 	s.st = &store{
 		root:         s.Root,
 		backend:      s.Backend,
@@ -124,6 +140,7 @@ func (s *Storage) Provision(ctx caddy.Context) error {
 		refreshEvery: or(s.refreshEvery, defaultRefreshEvery),
 		pollEvery:    or(s.pollEvery, defaultPollEvery),
 		readThrough:  or(s.readThroughTimeout, defaultReadThroughTimeout),
+		now:          now,
 		client:       newClient(),
 		log:          ctx.Logger(),
 		held:         map[string]*hold{},
@@ -215,6 +232,7 @@ type store struct {
 	refreshEvery  time.Duration
 	pollEvery     time.Duration
 	readThrough   time.Duration
+	now           func() time.Time // the clock a Lock times the writer's unavailability by
 	client        *http.Client
 	log           *zap.Logger
 
@@ -327,7 +345,8 @@ func (sc scope) covers(key string) bool {
 
 // Load reads key from the node's copy. A key the copy lacks is asked of the
 // backend; so is a key a lock this storage holds guards, and a challenge
-// token always.
+// token always. See readFailed for a read-through the backend did not
+// answer.
 func (st *store) Load(ctx context.Context, key string) ([]byte, error) {
 	if !validKey(key) {
 		return nil, errBadKey
@@ -346,12 +365,13 @@ func (st *store) Load(ctx context.Context, key string) ([]byte, error) {
 	case err == nil && a.status == http.StatusNotFound:
 		return nil, fs.ErrNotExist
 	}
-	return nil, readFailed(fresh, "load", a, err)
+	return nil, readFailed(fresh || pkiKey(key), "load", a, err)
 }
 
 // Stat is what is at key in the node's copy. A key the copy lacks is asked
 // of the backend; so is a key a lock this storage holds guards, and a
-// challenge token always.
+// challenge token always. See readFailed for a read-through the backend did
+// not answer.
 func (st *store) Stat(ctx context.Context, key string) (certmagic.KeyInfo, error) {
 	if !validKey(key) {
 		return certmagic.KeyInfo{}, errBadKey
@@ -372,7 +392,7 @@ func (st *store) Stat(ctx context.Context, key string) (certmagic.KeyInfo, error
 			Terminal bool   `json:"terminal"`
 		}
 		if json.Unmarshal(a.body, &v) != nil {
-			return certmagic.KeyInfo{}, readFailed(fresh, "stat", a, errors.New("the backend's answer is no stat"))
+			return certmagic.KeyInfo{}, readFailed(fresh || pkiKey(key), "stat", a, errors.New("the backend's answer is no stat"))
 		}
 		info := certmagic.KeyInfo{Key: key, IsTerminal: v.Terminal}
 		info.Modified, _ = time.Parse(time.RFC3339Nano, v.Modified) // optional to certmagic
@@ -383,11 +403,12 @@ func (st *store) Stat(ctx context.Context, key string) (certmagic.KeyInfo, error
 	case err == nil && a.status == http.StatusNotFound:
 		return certmagic.KeyInfo{}, fs.ErrNotExist
 	}
-	return certmagic.KeyInfo{}, readFailed(fresh, "stat", a, err)
+	return certmagic.KeyInfo{}, readFailed(fresh || pkiKey(key), "stat", a, err)
 }
 
 // Exists is whether Stat finds key, as FileStorage's: anything but "not
-// there" is there, so a fresh read the backend did not answer is there.
+// there" is there, so a fresh read, or one below pki/, that the backend did
+// not answer is there.
 func (st *store) Exists(ctx context.Context, key string) bool {
 	if !validKey(key) {
 		return false
@@ -396,18 +417,27 @@ func (st *store) Exists(ctx context.Context, key string) bool {
 	return !errors.Is(err, fs.ErrNotExist)
 }
 
-// readFailed is a read-through the backend did not answer. A fresh read's
-// is an error, never "not there" and never the node's copy: a challenge
-// token another node is solving would fail, and under a lock certmagic
-// would act on a copy that may be stale (obtain again, or clean away the
-// writer's renewed certificate). For a key the node merely lacks, it is not
-// there.
-func readFailed(fresh bool, op string, a answer, err error) error {
-	if fresh {
-		return failure(op+" (fresh)", a, err)
+// readFailed is a read-through the backend did not answer. A strict one's
+// is an error, never "not there" and never the node's copy:
+//
+//   - a fresh read's: a challenge token another node is solving would fail,
+//     and under a lock certmagic would act on a copy that may be stale
+//     (obtain again, or clean away the writer's renewed certificate);
+//   - a read below pki/, Caddy's local CA, which the node's copy lacks: a
+//     node that took the cluster's CA for missing would make one of its
+//     own, and its store could replace the cluster's. Caddy's pki app fails
+//     instead, until the writer answers.
+//
+// For any other key the node merely lacks, it is not there.
+func readFailed(strict bool, op string, a answer, err error) error {
+	if strict {
+		return failure(op+" read through", a, err)
 	}
 	return fmt.Errorf("%w (%v)", fs.ErrNotExist, failure(op+" read through", a, err))
 }
+
+// pkiKey reports whether key is pki/ or below it: Caddy's local CA.
+func pkiKey(key string) bool { return under(key, pkiFolder) }
 
 // List lists prefix in the node's copy only, as FileStorage does: every
 // entry below it (folders included), one level or all of them. Names that
@@ -516,9 +546,10 @@ func (st *store) Delete(ctx context.Context, key string) error {
 // same name here has not been unlocked, it waits for that Unlock, and asks
 // the backend nothing. It then asks the backend every
 // pollEvery while another holder has the name (409 LOCKED) or the writer
-// cannot be reached (503), until it is granted or ctx ends. The granted
-// lease is refreshed until Unlock. A backend that does not answer at all
-// fails the Lock.
+// cannot be reached (503), until it is granted or ctx ends; 503 answers
+// for lockUnavailableMax in a row fail it (errWriterUnavailable). The
+// granted lease is refreshed until Unlock. A backend that does not answer
+// at all fails the Lock at once.
 func (st *store) Lock(ctx context.Context, name string) error {
 	wire := lockName(name)
 	h, err := st.claim(ctx, wire, scopeOf(name))
@@ -566,8 +597,11 @@ func (st *store) release(wire string, h *hold) {
 }
 
 // acquire asks the backend for wire until it is granted (its token) or the
-// Lock fails.
+// Lock fails. Only 503 answers in a row make the streak that fails it after
+// lockUnavailableMax, timed by the store's clock from the first of them: a
+// LOCKED answer says the writer answers, and starts the streak again.
 func (st *store) acquire(ctx context.Context, wire string) (string, error) {
+	var unavailableSince time.Time // the first 503 of the current streak; zero when there is none
 	for {
 		a, err := st.call(ctx, http.MethodPost, "lock", url.Values{"name": {wire}}, nil, callTimeout)
 		if err != nil {
@@ -585,8 +619,17 @@ func (st *store) acquire(ctx context.Context, wire string) (string, error) {
 				return "", errors.New("sitebin storage: lock: the backend's grant carries no token")
 			}
 			return v.Token, nil
-		case a.status == http.StatusConflict && a.code == codeLocked, a.status == http.StatusServiceUnavailable:
-			// Held elsewhere, or the writer cannot be reached: ask again.
+		case a.status == http.StatusConflict && a.code == codeLocked:
+			// Held elsewhere: ask again, however long that takes.
+			unavailableSince = time.Time{}
+		case a.status == http.StatusServiceUnavailable:
+			// The writer cannot be reached: ask again, up to the bound.
+			now := st.now()
+			if unavailableSince.IsZero() {
+				unavailableSince = now
+			} else if now.Sub(unavailableSince) >= lockUnavailableMax {
+				return "", errWriterUnavailable
+			}
 		default:
 			return "", failure("lock", a, nil)
 		}

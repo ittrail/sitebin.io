@@ -55,6 +55,22 @@
     ]
   },
   {
+    "name": "a peer's store of a local CA key the writer holds is refused with EXISTS, and nothing is written; any other key is replaced",
+    "peer": true,
+    "steps": [
+      {"op": "store", "key": "pki/authorities/local/root.key", "value": "the first root key"},
+      {"op": "store", "key": "pki/authorities/local/root.key", "value": "another root key", "want_err": "exists"},
+      {"op": "load", "key": "pki/authorities/local/root.key", "want": "the first root key"},
+      {"op": "stat", "key": "pki/authorities/local/root.key", "want": {"key": "pki/authorities/local/root.key", "size": 18, "terminal": true}},
+      {"op": "store", "key": "pki/authorities/local/intermediate.crt", "value": "the first intermediate"},
+      {"op": "store", "key": "pki/authorities/local/intermediate.crt", "value": "another intermediate", "want_err": "exists"},
+      {"op": "load", "key": "pki/authorities/local/intermediate.crt", "want": "the first intermediate"},
+      {"op": "store", "key": "certificates/local/example.test/example.test.crt", "value": "pem one"},
+      {"op": "store", "key": "certificates/local/example.test/example.test.crt", "value": "pem two"},
+      {"op": "load", "key": "certificates/local/example.test/example.test.crt", "want": "pem two"}
+    ]
+  },
+  {
     "name": "delete of a file removes it and keeps the folder it emptied, as os.RemoveAll does",
     "steps": [
       {"op": "store", "key": "certificates/i/a.test/a.test.key", "value": "k"},

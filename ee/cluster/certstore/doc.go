@@ -16,11 +16,11 @@
 // The Relay is a follower's half: it hands each request at LocalPrefix to
 // the writer's ClusterPrefix as it came, and the writer's answer back. A
 // writer that does not answer, and a refusal of its node that is not the
-// protocol's (the peer gate's 401 or 403, a 409 other than LOCKED or
-// LOCK_LOST), is 503 NOT_READY: the module only meets the protocol's
-// answers. Its failures are logged by class and count, at most once a
-// minute. Nothing is ever written on the follower, whose copy changes only
-// by replication.
+// protocol's (the peer gate's 401 or 403, a 409 other than LOCKED,
+// LOCK_LOST or EXISTS), is 503 NOT_READY: the module only meets the
+// protocol's answers. Its failures are logged by class and count, at most
+// once a minute. Nothing is ever written on the follower, whose copy
+// changes only by replication.
 //
 // The protocol, the same under both prefixes:
 //
@@ -28,7 +28,9 @@
 //	GET  stat?key=K                  200 {"key","modified","size","terminal"}, or 404
 //	                                 (modified RFC 3339 with nanoseconds; a folder
 //	                                 is terminal false, with no size)
-//	PUT  store?key=K                 204, or 413 TOO_LARGE (a value is at most 4 MiB)
+//	PUT  store?key=K                 204, or 413 TOO_LARGE (a value is at most 4 MiB);
+//	                                 under ClusterPrefix, 409 EXISTS for a local CA's
+//	                                 key the writer holds
 //	POST delete?key=K                204; a missing key is 204 too
 //	POST lock?name=N                 200 {"token":"..."}, or 409 LOCKED, Retry-After: 1
 //	POST refresh?name=N&token=T      204, or 409 LOCK_LOST
@@ -44,9 +46,10 @@
 // 255 bytes of 0x21-0x7e without "/", is 400 BAD_KEY. Every other refusal
 // is in the cluster's wire error shape too: 404 NOT_FOUND (no such key, or
 // no such operation), 405 METHOD_NOT_ALLOWED, 409 NOT_WRITER (the Writer's
-// Fence: this node is no longer the writer; nothing was written), 500
-// INTERNAL (the disk failed; nothing was deleted on account of it), 503
-// INCOMPLETE_BODY (the value did not arrive whole).
+// Fence: this node is no longer the writer; nothing was written), 409
+// EXISTS (a follower's store of a local CA's key the writer holds; nothing
+// was written), 500 INTERNAL (the disk failed; nothing was deleted on
+// account of it), 503 INCOMPLETE_BODY (the value did not arrive whole).
 //
 // The Writer's rules:
 //
@@ -76,6 +79,17 @@
 //     follower; its cleaner, on a follower whose copy of a site folder is
 //     still empty, can no longer remove the writer's certificate. The kept
 //     deletes are logged at Info by count, at most once a minute.
+//   - A follower never replaces a key of the cluster's local CA (Caddy's
+//     pki app, below pki/authorities/): a store that comes over the cluster
+//     link of such a key that holds anything here (a file, a folder, a link)
+//     is 409 EXISTS, and nothing is written, made or marked. A follower
+//     whose copy lacks the CA, or lags it, would otherwise replace the root
+//     or intermediate the cluster's internal certificates chain to. The
+//     first store of a missing key goes through, so a cluster can make its
+//     first CA from any node. It is decided in the same turn as the write,
+//     so of two followers storing one missing key the second is refused.
+//     The writer's own Caddy (LocalPrefix) keeps FileStorage's parity, and
+//     replaces it.
 //   - Locks are an in-memory lease table: a lease runs LockLease from its
 //     grant or last refresh, and an expired lease is free. A token is 16
 //     random bytes in hex. A writer that restarts frees every lock; Caddy
