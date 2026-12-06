@@ -122,7 +122,7 @@ func TestMailBehindOncePerEpisode(t *testing.T) {
 	if got[0].subject != "node-f is more than 5 minutes behind the writer" {
 		t.Errorf("subject %q", got[0].subject)
 	}
-	wantIn(t, "the mail", got[0].body, "node-w", "Applied:         1.120\n", "Lag:             6m\n",
+	wantIn(t, "the mail", got[0].body, "node-f is more than 5 minutes behind the writer node-w, by its last report.\n", "Applied:         1.120\n", "Lag:             6m\n",
 		"Serving-current: no\n", "  - 3 changes not applied for more than 5 s\n", "sitebin cluster status")
 	for i := range 30 {
 		minute(7*time.Minute+time.Duration(i)*time.Minute, false)
@@ -180,7 +180,7 @@ func TestMailNotPolled(t *testing.T) {
 	if got[0].subject != "node-f has not polled the writer for 5 minutes" {
 		t.Errorf("subject %q", got[0].subject)
 	}
-	wantIn(t, "the mail", got[0].body, "node-w", "sitebin cluster status")
+	wantIn(t, "the mail", got[0].body, "The writer node-w has had no poll from node-f for 5 minutes or more.", "sitebin cluster status")
 
 	// A member listed just now counts from when it joined.
 	_, g := listMember(t, w, "node-g", "")
@@ -245,7 +245,8 @@ func TestFollowerMailsItsLossOfTheWriter(t *testing.T) {
 	if got[0].subject != "node-f cannot reach the writer node-w for 5 minutes" {
 		t.Errorf("subject %q", got[0].subject)
 	}
-	wantIn(t, "the mail", got[0].body, "1.10", "it leaves rotation after 1h", "sitebin cluster promote --accept-loss", "highest position")
+	wantIn(t, "the mail", got[0].body, "node-f has had no answer from the writer node-w for 5 minutes or more.\n", "1.10",
+		"it leaves rotation after 1h", "sitebin cluster promote --accept-loss", "highest position")
 	for range 30 {
 		round(time.Minute)
 	}
@@ -261,6 +262,32 @@ func TestFollowerMailsItsLossOfTheWriter(t *testing.T) {
 	}
 	if got := m.kind(":behind"); len(got) != 0 {
 		t.Errorf("the follower mailed what the writer mails: %+v", got)
+	}
+}
+
+// A follower that its state names the writer, promoted before its process
+// ends, mails nothing: it has no writer to lose, and it is not yet the
+// writer that watches its members.
+func TestPromotedFollowerMailsNothing(t *testing.T) {
+	clk := newFakeClock()
+	w := openWriter(t, "node-w", Options{Version: "1.2.3", Now: clk.Now})
+	f := openFollower(t, w, "node-f", true, Options{Version: "1.2.3", Now: clk.Now})
+	fp := &fakeProgress{p: currentProgress(clk.Now())}
+	f.progress = fp.get
+	m := &fakeMailer{}
+	f.SetMailer(m.send)
+	if _, err := f.store.Promote(f.Self().NodeID, PromoteOptions{Kind: KindPromote, Serve: true, Now: clk.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if st := f.cur.Load(); st == nil || st.Writer != f.Self().NodeID || !f.Follower() {
+		t.Fatalf("not a follower whose state names it the writer: follower %v, state %+v", f.Follower(), st)
+	}
+	for range 30 {
+		clk.Advance(time.Minute)
+		f.mailRound()
+	}
+	if got := m.all(); len(got) != 0 {
+		t.Errorf("the promoted follower mailed %d mail(s): %+v", len(got), got)
 	}
 }
 
@@ -360,41 +387,50 @@ func TestMailSetAsideOnceAtInit(t *testing.T) {
 	}
 }
 
-// Marking a set-aside mailed and the prune never meet: a young record that
-// is rewritten is never removed as unreadable, and an old folder the prune
-// removes is never made again by the mark.
+// Marking a set-aside mailed never meets the prune: the mark waits while
+// the prune's pass holds the set-asides, and reads the record again once
+// it may go on, so a folder the prune removed meanwhile is never made
+// again.
 func TestMailMarkNeverRacesThePrune(t *testing.T) {
 	clk := newFakeClock()
 	w := openWriter(t, "node-w", Options{Now: clk.Now})
-	self := w.node.Self().NodeID
-	for round := range 20 {
-		now := clk.Now()
-		young := asideAt(round*2+2, now.Add(-time.Hour))
-		old := asideAt(round*2+1, now.Add(-31*24*time.Hour))
-		for name, at := range map[string]time.Time{young: now.Add(-time.Hour), old: now.Add(-31 * 24 * time.Hour)} {
-			writeAsideRecordOf(t, w.dir, name, SetAside{Epoch: 1, AfterSeq: 1, Units: []string{"license"}, Why: []string{whyJournal}, At: at, Node: self})
+	at := clk.Now().Add(-31 * 24 * time.Hour)
+	old := asideAt(1, at)
+	writeAsideRecordOf(t, w.dir, old, SetAside{Epoch: 1, AfterSeq: 1, Units: []string{"license"}, Why: []string{whyJournal}, At: at, Node: w.node.Self().NodeID})
+	folder := abs(w.dir, DivergedDir+"/"+old)
+
+	// The prune's pass begins: it holds the set-asides.
+	asideMu.Lock()
+	held := true
+	defer func() {
+		if held {
+			asideMu.Unlock()
 		}
-		var wg sync.WaitGroup
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
-			for range 5 {
-				if err := pruneDiverged(w.dir, now, quietLogger()); err != nil {
-					t.Error(err)
-				}
-			}
-		}()
-		go func() {
-			defer wg.Done()
-			w.node.SetMailer((&fakeMailer{}).send)
-		}()
-		wg.Wait()
-		if sa, err := readAside(w.dir, young); err != nil || sa.MailedAt == nil {
-			t.Fatalf("round %d: the young set-aside after the mark and the prune: %+v %v", round, sa, err)
+	}()
+	done := make(chan error, 1)
+	go func() { done <- markAsideMailed(w.dir, old, clk.Now(), quietLogger()) }()
+	select {
+	case err := <-done:
+		t.Fatalf("the mark went on while the prune held the set-asides (it answered %v)", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	// The pass removes the old folder, and ends.
+	if err := removeAside(folder); err != nil {
+		t.Fatal(err)
+	}
+	held = false
+	asideMu.Unlock()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("the mark of a set-aside the prune removed = %v", err)
 		}
-		if ok, _ := fileExists(abs(w.dir, DivergedDir+"/"+old)); ok {
-			t.Fatalf("round %d: the old set-aside's folder is there after the prune", round)
-		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the mark did not end within 30s of the prune")
+	}
+	if ok, err := fileExists(folder); ok || err != nil {
+		t.Fatalf("the folder the prune removed is there again after the mark (%v)", err)
 	}
 }
 
@@ -460,6 +496,30 @@ func TestMailLoopRunsOnEveryNodeUntilItsRunEnds(t *testing.T) {
 		return len(fm.keyed(f.node.Self().NodeID+":writer-contact")) == 1
 	})
 	stopWithin(t, f, 30*time.Second)
+}
+
+// The mails write each threshold from its constant: whole minutes and
+// hours in words, anything else as a duration.
+func TestMailSpan(t *testing.T) {
+	for _, c := range []struct {
+		d    time.Duration
+		want string
+	}{
+		{mailBehind, "5 minutes"},
+		{mailNoContact, "5 minutes"},
+		{mailWriterContact, "5 minutes"},
+		{time.Minute, "1 minute"},
+		{45 * time.Minute, "45 minutes"},
+		{time.Hour, "1 hour"},
+		{2 * time.Hour, "2 hours"},
+		{90 * time.Minute, "1h30m"},
+		{90 * time.Second, "1m30s"},
+		{30 * time.Second, "30s"},
+	} {
+		if got := mailSpan(c.d); got != c.want {
+			t.Errorf("mailSpan(%v) = %q, want %q", c.d, got, c.want)
+		}
+	}
 }
 
 // stopWithin ends n's run and waits at most d for everything it ran, the

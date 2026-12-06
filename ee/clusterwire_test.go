@@ -1715,6 +1715,7 @@ func TestProviderHandsTheNodeTheOperatorMailer(t *testing.T) {
 
 	t.Run("follower with a mailer", func(t *testing.T) {
 		t.Setenv("SITEBIN_ACCOUNT_MODE", "accounts")
+		errorLines(t) // the provider's own lines stay out of the test's output
 		dir, _ := followerFolder(t)
 		p := bootProvider(t, dir)
 		self := p.cluster.Self().NodeID
@@ -1733,12 +1734,13 @@ func TestProviderHandsTheNodeTheOperatorMailer(t *testing.T) {
 
 	t.Run("writer without a mailer", func(t *testing.T) {
 		t.Setenv("SITEBIN_ACCOUNT_MODE", "accounts")
+		errorLines(t) // the provider's own lines stay out of the test's output
 		dir := writerFolder(t)
 		p := bootProvider(t, dir)
 		setAside(t, dir, p.cluster.Self().NodeID)
-		host := &clusterHost{fakeHost: &fakeHost{dir: dir, sites: &fakeSites{infos: map[string]ext.SiteInfo{}}}}
-		if _, ok := any(host).(ext.OperatorMailHost); ok {
-			t.Fatal("the plain cluster host has a mailer")
+		host := writerHost(dir, &fakeSites{infos: map[string]ext.SiteInfo{}})
+		if _, ok := host.(ext.OperatorMailHost); ok {
+			t.Fatal("the writer's host has a mailer")
 		}
 		if err := initT(t, p, host); err != nil {
 			t.Fatalf("Init: %v", err)

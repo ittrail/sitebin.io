@@ -108,6 +108,12 @@ func (n *Node) mailLoop(ctx context.Context) {
 // mailRound mails each condition that holds now and was not mailed in its
 // episode, and ends the episodes of those that no longer hold. Without a
 // mailer no episode begins.
+//
+// A follower mails only while its state names another node the writer. One
+// that its state names the writer (promoted, until its process ends and it
+// starts as the writer) mails nothing: it has no writer to lose, and the
+// members do not poll it yet. A writer that its state no longer names
+// (demoted, until its process ends) mails nothing either.
 func (n *Node) mailRound() {
 	now := n.o.Now()
 	st := n.cur.Load()
@@ -115,9 +121,9 @@ func (n *Node) mailRound() {
 	var held []opMail
 	switch {
 	case st == nil:
-	case n.follower:
+	case n.follower && st.Writer != n.id.NodeID:
 		held = n.followerMails(now, st)
-	case st.Writer == n.id.NodeID:
+	case !n.follower && st.Writer == n.id.NodeID:
 		held = n.writerMails(now, st)
 	}
 	send := n.mail.send
@@ -221,7 +227,7 @@ func (n *Node) followerMails(now time.Time, st *State) []opMail {
 func (n *Node) behindMail(e NodeEntry, p PeerStatus) opMail {
 	c := p.Currency
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s is more than 5 minutes behind the writer %s, by its last report.\n\n", e.Name, n.id.Name)
+	fmt.Fprintf(&b, "%s is more than %s behind the writer %s, by its last report.\n\n", e.Name, mailSpan(mailBehind), n.id.Name)
 	mailLine(&b, "Applied", mailPosition(c.AppliedEpoch, c.Applied))
 	mailLine(&b, "Lag", shortDuration(c.Lag.Round(time.Second)))
 	mailLine(&b, "Serving-current", yesNo(c.ServingCurrent))
@@ -234,7 +240,7 @@ func (n *Node) behindMail(e NodeEntry, p PeerStatus) opMail {
 		}
 	}
 	fmt.Fprintf(&b, "\nRun sitebin cluster status on the writer %s to see every node, and look in the log of %s for what keeps it behind.\n", n.id.Name, e.Name)
-	return opMail{key: e.ID + ":behind", subject: e.Name + " is more than 5 minutes behind the writer", body: b.String()}
+	return opMail{key: e.ID + ":behind", subject: e.Name + " is more than " + mailSpan(mailBehind) + " behind the writer", body: b.String()}
 }
 
 // contactMail is the writer's mail of member e, which has not polled it:
@@ -242,7 +248,8 @@ func (n *Node) behindMail(e NodeEntry, p PeerStatus) opMail {
 // started.
 func (n *Node) contactMail(e NodeEntry, p PeerStatus, polled bool) opMail {
 	var b strings.Builder
-	fmt.Fprintf(&b, "The writer %s has had no poll from %s for 5 minutes or more. Every member polls the writer every few seconds; one that does not is stopped, cannot reach the writer, or is refused by it.\n\n", n.id.Name, e.Name)
+	fmt.Fprintf(&b, "The writer %s has had no poll from %s for %s or more. Every member polls the writer every few seconds; one that does not is stopped, cannot reach the writer, or is refused by it.\n\n",
+		n.id.Name, e.Name, mailSpan(mailNoContact))
 	switch {
 	case polled:
 		mailLine(&b, "Last poll", mailTime(p.LastPolledUs))
@@ -255,7 +262,7 @@ func (n *Node) contactMail(e NodeEntry, p PeerStatus, polled bool) opMail {
 		mailLine(&b, "Joined", mailTime(e.JoinedAt))
 	}
 	fmt.Fprintf(&b, "\nCheck that sitebin runs on %s and reaches the cluster address of %s, and run sitebin cluster status on %s.\n", e.Name, n.id.Name, n.id.Name)
-	return opMail{key: e.ID + ":contact", subject: e.Name + " has not polled the writer for 5 minutes", body: b.String()}
+	return opMail{key: e.ID + ":contact", subject: e.Name + " has not polled the writer for " + mailSpan(mailNoContact), body: b.String()}
 }
 
 // writerContactMail is a follower's mail of its own lost contact with the
@@ -263,7 +270,7 @@ func (n *Node) contactMail(e NodeEntry, p PeerStatus, polled bool) opMail {
 func (n *Node) writerContactMail(writer string, c Currency) opMail {
 	self := n.id.Name
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s has had no answer from the writer %s for 5 minutes or more.\n\n", self, writer)
+	fmt.Fprintf(&b, "%s has had no answer from the writer %s for %s or more.\n\n", self, writer, mailSpan(mailWriterContact))
 	if c.LastContact.IsZero() {
 		mailLine(&b, "Last contact", "none since "+self+" started at "+mailTime(n.mail.start))
 	} else {
@@ -274,7 +281,7 @@ func (n *Node) writerContactMail(writer string, c Currency) opMail {
 	fmt.Fprintf(&b, "If %s is down only for a while, start it again: the followers catch up by themselves. "+
 		"If it is gone for good, make the follower with the highest position the writer: run sitebin cluster status on each follower to see its position, "+
 		"then sitebin cluster promote --accept-loss on that one. What %s wrote after that position is lost.\n", writer, writer)
-	return opMail{key: n.id.NodeID + ":writer-contact", subject: self + " cannot reach the writer " + writer + " for 5 minutes", body: b.String()}
+	return opMail{key: n.id.NodeID + ":writer-contact", subject: self + " cannot reach the writer " + writer + " for " + mailSpan(mailWriterContact), body: b.String()}
 }
 
 // mailSetAside mails each set-aside of this node whose record says it was
@@ -349,6 +356,28 @@ func (n *Node) mailUnknown(r *switchRun) {
 // mailLine writes one "Label:  value" line of a mail, the values aligned.
 func mailLine(b *strings.Builder, label, value string) {
 	fmt.Fprintf(b, "%-17s%s\n", label+":", value)
+}
+
+// mailSpan is a threshold as the mails write it: whole hours, or whole
+// minutes under an hour, in words ("5 minutes"); anything else as the
+// settings write a duration ("1h30m").
+func mailSpan(d time.Duration) string {
+	switch {
+	case d <= 0:
+	case d%time.Hour == 0:
+		return plural(int64(d/time.Hour), "hour")
+	case d < time.Hour && d%time.Minute == 0:
+		return plural(int64(d/time.Minute), "minute")
+	}
+	return shortDuration(d)
+}
+
+// plural is n units, in words.
+func plural(n int64, unit string) string {
+	if n == 1 {
+		return "1 " + unit
+	}
+	return fmt.Sprintf("%d %ss", n, unit)
 }
 
 // mailPosition is a journal position as the mails write it, epoch.seq.
