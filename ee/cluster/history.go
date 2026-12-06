@@ -103,17 +103,32 @@ func (s State) EpochStart(epoch uint64) (journal.Position, bool) {
 // An entry without a from (init, restore) takes no epoch, so epoch 0 is never
 // answered.
 func (s State) TakenAt(epoch uint64) (uint64, bool) {
+	by, ok := s.takenBy(epoch)
+	return by.FromSeq, ok
+}
+
+// takenBy is the entry that took epoch, the one TakenAt reads: the entry
+// with the highest epoch among those taken from it. Epoch 0 has none.
+func (s State) takenBy(epoch uint64) (EpochEntry, bool) {
 	if epoch == 0 {
-		return 0, false
+		return EpochEntry{}, false
 	}
-	var at, seq uint64
+	var by EpochEntry
 	found := false
 	for _, e := range s.History {
-		if e.FromEpoch == epoch && (!found || e.Epoch > at) {
-			found, at, seq = true, e.Epoch, e.FromSeq
+		if e.FromEpoch == epoch && (!found || e.Epoch > by.Epoch) {
+			found, by = true, e
 		}
 	}
-	return seq, found
+	return by, found
+}
+
+// endedInSwitchover reports whether a completed switchover ended epoch: the
+// entry that took it is a switchover. A promotion, a resume, a restore (it
+// takes no epoch) or an end the history no longer holds is not one.
+func (s State) endedInSwitchover(epoch uint64) bool {
+	by, ok := s.takenBy(epoch)
+	return ok && by.Kind == KindSwitchover
 }
 
 // PromoteOptions describe a promotion of this node to the writer.

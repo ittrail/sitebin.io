@@ -319,11 +319,12 @@ func (p asidePlan) copies() bool { return p.recorded == "" && (len(p.set) > 0 ||
 // setAside sets aside, for every epoch below st's whose segments this
 // node's journal holds, what this node wrote in it after the cut,
 // and then removes those segments. Once for the start, with the newest of
-// those epochs, it also sets aside every enabled container site, every unit
-// an undrained CLI note names (and removes the notes) and every repository
-// written after the cut's record without a record. Without such an epoch
-// it does nothing: a node that never was a writer neither drains an inbox
-// nor runs apps, and what it holds is kept as it is.
+// those epochs, it also sets aside every enabled container site (unless a
+// switchover ended that epoch), every unit an undrained CLI note names (and
+// removes the notes) and every repository written after the cut's record
+// without a record. Without such an epoch it does nothing: a node that
+// never was a writer neither drains an inbox nor runs apps, and what it
+// holds is kept as it is.
 //
 // The whole tree is set aside where records after the cut cannot be
 // trusted to be all there: they are no longer retained, their seqs leave a
@@ -439,8 +440,9 @@ func recordedEpochs(dataDir, nodeID string, log *slog.Logger) (map[uint64]string
 
 // planAside plans epoch e's set-aside (setAside); newest says it is the
 // newest epoch below st's, which also takes the notes, the container sites
-// and the repositories; recorded is the folder of a record this node holds
-// for e already, if any. It reads and copies nothing.
+// (unless a switchover ended e) and the repositories; recorded is the
+// folder of a record this node holds for e already, if any. It reads and
+// copies nothing.
 func planAside(r *os.Root, dataDir, jdir string, st State, e uint64, newest bool, recorded string, now time.Time, log *slog.Logger) (asidePlan, error) {
 	p := asidePlan{epoch: e, set: asideUnits{}, recorded: recorded}
 	p.cut, _ = st.TakenAt(e)
@@ -494,12 +496,19 @@ func planAside(r *os.Root, dataDir, jdir string, st State, e uint64, newest bool
 		for _, u := range named {
 			p.set.add(u, whyInbox)
 		}
-		apps, err := enabledContainerSites(r)
-		if err != nil {
-			return p, err
-		}
-		for _, id := range apps {
-			p.set.add(store.SiteUnit(id), whyContainers)
+		// A switchover paused every project before the freeze, and the new
+		// writer caught up on the whole tree from digests walked after it,
+		// the projects' data folders included: the container sites hold
+		// nothing it lacks. Any other end may have left the new writer a
+		// copy taken while an app still wrote into its folders.
+		if !st.endedInSwitchover(e) {
+			apps, err := enabledContainerSites(r)
+			if err != nil {
+				return p, err
+			}
+			for _, id := range apps {
+				p.set.add(store.SiteUnit(id), whyContainers)
+			}
 		}
 		if cut > 0 && haveRef {
 			repos, err := reposWrittenAfter(r, refMs)

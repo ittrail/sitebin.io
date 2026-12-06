@@ -64,6 +64,11 @@ func takenFrom(epoch, from, seq uint64) State {
 	return State{Epoch: epoch, History: []EpochEntry{{Epoch: epoch, Kind: KindPromote, FromEpoch: from, FromSeq: seq, At: time.Now()}}}
 }
 
+// switchedFrom is a state at epoch, taken from (from, seq) by a switchover.
+func switchedFrom(epoch, from, seq uint64) State {
+	return State{Epoch: epoch, History: []EpochEntry{{Epoch: epoch, Kind: KindSwitchover, FromEpoch: from, FromSeq: seq, At: time.Now()}}}
+}
+
 // asideStore is a data folder with a store over it.
 func asideStore(t *testing.T) (string, *store.Store) {
 	t.Helper()
@@ -286,6 +291,63 @@ func TestSetAsideIncludesContainerSitesAndInboxNotes(t *testing.T) {
 	}
 	if ents, err := os.ReadDir(abs(dir, units.InboxDir)); err != nil || len(ents) != 0 {
 		t.Fatalf("the inbox after the set-aside: %v %v", ents, err)
+	}
+}
+
+// The container sites are set aside only for an epoch no switchover ended.
+// A switchover paused every project before the freeze, and the new writer
+// caught up on the whole tree, the projects' data folders included, so
+// the old writer's container sites hold nothing it lacks. After a
+// promotion or a restore the new writer may have started on a copy taken
+// while an app still wrote, and they are set aside.
+func TestSetAsideContainerSitesUnlessASwitchoverEndedTheEpoch(t *testing.T) {
+	t.Parallel()
+	restored := State{Epoch: 4, History: []EpochEntry{{Epoch: 4, Kind: KindRestore, At: time.Now()}}}
+	for _, c := range []struct {
+		name  string
+		st    State
+		aside bool // the container site is set aside
+	}{
+		{"switchover", switchedFrom(4, 3, 42), false},
+		{"promotion", takenFrom(4, 3, 42), true},
+		{"restore", restored, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			dir, st := asideStore(t)
+			app, _ := newSite(t, st, "<p>app</p>")
+			plain, _ := newSite(t, st, "<p>plain</p>")
+			if err := st.Update(app, func(m *store.Meta) error {
+				m.Mode, m.Container = store.ModeContainer, &store.ContainerMeta{Enabled: true}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now()
+			at := func(s uint64) time.Time { return now.Add(-time.Hour + time.Duration(s)*time.Second) }
+			var seqUnits []any
+			for s := 1; s <= 42; s++ {
+				seqUnits = append(seqUnits, s, store.SiteUnit(plain.ViewID))
+			}
+			writeSegment(t, dir, 3, 1, recs(at, seqUnits...))
+			sums, err := setAside(dir, c.st, "node-w-id", now, quietLogger(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !c.aside {
+				if len(sums) != 0 {
+					t.Fatalf("setAside = %+v, want nothing set aside", sums)
+				}
+				if ok, _ := fileExists(abs(dir, DivergedDir)); ok {
+					t.Fatal("something was set aside after a switchover")
+				}
+				return
+			}
+			sa, _ := onlySetAside(t, dir)
+			if !slices.Contains(sa.Units, store.SiteUnit(app.ViewID)) || !slices.Contains(sa.Why, whyContainers) {
+				t.Fatalf("set-aside.json = %+v, want the container site with why containers", sa)
+			}
+		})
 	}
 }
 

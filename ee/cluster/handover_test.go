@@ -1965,17 +1965,15 @@ func TestSwitchCutsALongUploadCleanly(t *testing.T) {
 	if !f.node.Follower() {
 		t.Fatal("W started again as the writer")
 	}
-	// Nothing W wrote after N is set aside: only its enabled container
-	// sites are, which a set-aside always takes (an app writes without
-	// records), never the upload's site.
+	// Nothing is set aside after a planned switch: not the upload's site,
+	// and not the enabled container sites either, which the switch paused
+	// before the freeze.
 	list, _, err := ListSetAside(w.dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, sa := range list {
-		if len(sa.Why) != 1 || sa.Why[0] != whyContainers || slices.Contains(sa.Units, store.SiteUnit(site.ViewID)) {
-			t.Errorf("W set aside %+v after a planned switch", sa)
-		}
+	if len(list) != 0 {
+		t.Errorf("W set aside %+v after a planned switch", list)
 	}
 	// The set-aside ran: the epoch's segments are gone.
 	if ep, err := journal.Epochs(jdir); err != nil || len(ep) != 0 {

@@ -452,23 +452,24 @@ func TestPlannedSwitchoverLosesNothing(t *testing.T) {
 	if last.Epoch != e+1 || last.Kind != KindSwitchover || last.FromEpoch != e || last.FromSeq != head.Seq {
 		t.Errorf("T's history ends with %+v, want epoch %d a switchover from (%d, %d)", last, e+1, e, head.Seq)
 	}
-	// W follows T. Nothing it wrote through its journal is set aside: only
-	// the container site, whose app writes without records, as on every
-	// former writer's start.
+	// W follows T with nothing set aside, its container site included: the
+	// switchover paused the projects before the freeze, and T caught up on
+	// all of it.
 	w = c.node("node-w")
 	if n := c.bootCount("node-w"); n != 2 {
 		t.Errorf("W booted %d times, want twice", n)
 	}
-	list, _, err := listSetAside(w.dir, quietLogger())
-	app := store.SiteUnit(c.root.Sites["container"].ViewID)
-	if err != nil || len(list) != 1 || list[0].Epoch != e || list[0].AfterSeq != head.Seq ||
-		!slices.Equal(list[0].Units, []string{app}) || !slices.Equal(list[0].Why, []string{whyContainers}) {
-		t.Errorf("W set aside %+v (%v), want only %s, for its containers, after (%d, %d)", list, err, app, e, head.Seq)
+	if list, _, err := listSetAside(w.dir, quietLogger()); err != nil || len(list) != 0 {
+		t.Errorf("W set aside %+v (%v), want nothing", list, err)
 	}
 	waitSynced(t, tn, f, 2*time.Minute)
 	waitSynced(t, tn, w, 2*time.Minute)
 	if samples, out := watch.stop(); len(out) > 0 || samples < minSamples {
 		t.Errorf("F left the rotation in %d of %d samples, first at %v", len(out), samples, out)
+	}
+	wid := w.node.Self().NodeID
+	if got := c.kitOf("node-w").mail.kind(wid + ":setaside:"); len(got) != 0 {
+		t.Errorf("W mailed %d set-aside(s), want none: %+v", len(got), got)
 	}
 }
 
@@ -639,9 +640,9 @@ func TestEmergencyPromotion(t *testing.T) {
 // A writer cut off from the others takes two writes; T is promoted, and
 // once the partition ends W adopts T's epoch, ends, starts again as a
 // follower and sets aside exactly the two sites it wrote, besides its
-// container site, which every former writer sets aside. The cluster
-// serves T's versions, W reports the set-aside and mails it once, and F
-// mailed once that it had no answer from W for mailWriterContact.
+// container site, which a writer replaced by a promotion sets aside. The
+// cluster serves T's versions, W reports the set-aside and mails it once,
+// and F mailed once that it had no answer from W for mailWriterContact.
 func TestReturningWriterSetsAside(t *testing.T) {
 	t.Parallel()
 	c := bootRoles(t, 2)
