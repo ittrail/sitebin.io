@@ -73,6 +73,7 @@ func TestStoreErrorFollowerIsUnavailable(t *testing.T) {
 	if got := logs.above(slog.LevelInfo); len(got) != 0 {
 		t.Errorf("logged above INFO: %v", got)
 	}
+	honestCut(t, "the API's answer", w.Body.String(), "site list", "by its id")
 
 	// Through a route: an upload into a store in follower mode.
 	e := newEnv(t, nil)
@@ -84,6 +85,39 @@ func TestStoreErrorFollowerIsUnavailable(t *testing.T) {
 	if rec.Code != 503 || rec.Header().Get("Retry-After") != "30" || rec.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("an upload into a follower = %d %s, Retry-After %q", rec.Code, rec.Body, rec.Header().Get("Retry-After"))
 	}
+	if got := logs.above(slog.LevelInfo); len(got) != 0 {
+		t.Errorf("logged above INFO: %v", got)
+	}
+}
+
+// honestCut requires that the answer to a write the barrier cut admits
+// that the request may have taken effect, and asks for a check, with the
+// ways to check named, before it is sent again: what it wrote before the
+// cut stays, and a creation sent again blindly would make a second site.
+func honestCut(t *testing.T, what, answer string, checks ...string) {
+	t.Helper()
+	for _, bad := range []string{"nothing was changed", "nothing changed", "try again in a moment"} {
+		if strings.Contains(strings.ToLower(answer), bad) {
+			t.Errorf("%s says %q: %s", what, bad, answer)
+		}
+	}
+	for _, want := range append([]string{"may have taken effect in part or in full", "check what it changed"}, checks...) {
+		if !strings.Contains(answer, want) {
+			t.Errorf("%s does not say %q: %s", what, want, answer)
+		}
+	}
+}
+
+// MCP answers a cut write as the API does: the call may have taken effect,
+// so the agent checks, with the tools named, before it calls again. It is
+// an expected end of a switchover: nothing is logged above INFO.
+func TestMCPCutWriteAsksForACheck(t *testing.T) {
+	logs := &slogRecorder{}
+	err := mcpOps{a: &API{log: slog.New(logs)}}.mcpError(fmt.Errorf("create site: %w", store.ErrFollower))
+	if err == nil {
+		t.Fatal("no error for a cut write")
+	}
+	honestCut(t, "the MCP answer", err.Error(), "list_sites", "get_site", "edit_id")
 	if got := logs.above(slog.LevelInfo); len(got) != 0 {
 		t.Errorf("logged above INFO: %v", got)
 	}

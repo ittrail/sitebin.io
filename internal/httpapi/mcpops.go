@@ -101,6 +101,12 @@ func (o mcpOps) mcpError(err error) error {
 		return errors.New(held.Error())
 	case errors.Is(err, store.ErrLocked):
 		return errors.New(store.LockedMessage(nil))
+	case errors.Is(err, store.ErrFollower):
+		// The write barrier cut the call: this node turned cluster follower
+		// while it ran, as storeError says. An expected end of a
+		// switchover, not an internal error.
+		o.a.log.Info("an mcp write was refused: this node turned cluster follower while it ran")
+		return errors.New(msgFollowerMCP)
 	default:
 		o.a.log.Error("mcp internal error", "err", err)
 		return errors.New("internal error")

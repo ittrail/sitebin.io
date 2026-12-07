@@ -467,8 +467,15 @@ const msgReplaceBusy = "another replace or atomic upload of this site is still r
 const msgAccountFull = "account storage limit exceeded: your sites together hold all the storage your plan allows — delete files or sites, or upgrade"
 
 // msgFollower answers a write the store refused because this node turned
-// cluster follower while it ran (store.ErrFollower).
-const msgFollower = "temporarily unavailable: this server stopped taking writes while the request ran, and nothing was changed — try again in a moment"
+// cluster follower while it ran (store.ErrFollower). The cut falls between
+// two writes of one request, so what the request wrote before it stays: a
+// creation may have left the site behind, an upload some of its files. The
+// text says so, and asks for a check before the request is sent again,
+// never a blind retry that would create a second site.
+const msgFollower = "temporarily unavailable: this server stopped taking writes while the request ran, and it may have taken effect in part or in full — before you send it again, check what it changed: whether a new site now exists (in your site list), or what a site holds (by its id)"
+
+// msgFollowerMCP is msgFollower for an agent, naming the tools that check.
+const msgFollowerMCP = "the server stopped taking writes while this call ran, and the call may have taken effect in part or in full — before you call it again, check what it changed: list_sites shows whether a new site now exists, get_site and list_files what a site holds by its edit_id"
 
 // storeError maps store sentinel errors onto HTTP responses.
 func storeError(w http.ResponseWriter, err error) {
@@ -528,11 +535,12 @@ func storeError(w http.ResponseWriter, err error) {
 	case errors.Is(err, store.ErrFollower):
 		// The write barrier refused or cut the write: this node turned
 		// cluster follower (a planned switchover) while the request was on
-		// its way, and nothing changed. The cluster gate's answer (503,
-		// Retry-After, no-store), which a client retries, and the gate then
-		// sends it to the new writer; WebDAV answers the same
-		// (webdavfs.go). An expected end of a switchover, not an error. A
-		// single instance's store never turns follower.
+		// its way. The write it refused changed nothing, but those the
+		// request made before it stay (msgFollower). The cluster gate's
+		// answer (503, Retry-After, no-store); a request sent again reaches
+		// the new writer through the gate. WebDAV answers with the gate's
+		// page (webdavfs.go). An expected end of a switchover, not an error.
+		// A single instance's store never turns follower.
 		slog.Info("a write was refused: this node turned cluster follower while it ran")
 		w.Header().Set("Retry-After", strconv.Itoa(gateRetryAfter))
 		w.Header().Set("Cache-Control", "no-store")
