@@ -1484,6 +1484,9 @@ func TestConfirmMeetingAnUnknownEndReadsAgain(t *testing.T) {
 					return State{}, err
 				}
 				tn.node.cur.Store(old) // the rename landed; memory never heard of it
+				tn.node.handoverMu.Lock()
+				tn.node.tookOver = false // nor of the drain its learning raised
+				tn.node.handoverMu.Unlock()
 				return State{}, errInjected
 			}
 		})
