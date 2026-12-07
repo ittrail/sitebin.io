@@ -550,6 +550,43 @@ func TestForwardWriterDown(t *testing.T) {
 	}
 }
 
+// A follower that drains for a role change, here from the writer's notice
+// of a switchover to it, refuses a forward at once and dials nothing: the
+// writer would hold it until the new writer answers, which waits for this
+// node's own restart, so the visitor's connection would be cut with nothing
+// answered. Once the drain lifts, forwards reach the writer again.
+func TestForwardRefusedWhileThisNodeDrains(t *testing.T) {
+	var clk offsetClock
+	w, caddy := forwardWriter(t, Options{}, true)
+	f := joinNode(t, w, "node-b", "auto", Options{PollEvery: time.Hour, Now: clk.Now})
+	noticeOK(t, w, f)
+	if !f.node.draining.Load() {
+		t.Fatal("the notice did not start the follower's drain")
+	}
+	dials := countDials(f.node)
+	start := time.Now()
+	rec := httptest.NewRecorder()
+	if p, err := forwardWithin(t, f.node, rec, visitorRequest(t, http.MethodPost, strings.NewReader("a write"))); p != nil || !errors.Is(err, ext.ErrWriterUnreachable) {
+		t.Fatalf("Forward while draining = %v (panic %v), want ErrWriterUnreachable", err, p)
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Errorf("Forward while draining took %v to refuse", d)
+	}
+	if rec.Body.Len() != 0 || len(rec.Header()) != 0 {
+		t.Errorf("Forward while draining wrote to the visitor: %v %q", rec.Header(), rec.Body)
+	}
+	if n, c := dials.Load(), caddy.dials.Load(); n != 0 || c != 0 {
+		t.Errorf("Forward while draining dialed the writer %d times, the writer's Caddy %d times", n, c)
+	}
+
+	clk.off.Add(int64(handoverTTL + time.Second))
+	f.node.pruneHandovers() // what the prune timer runs
+	if f.node.draining.Load() {
+		t.Fatal("the drain did not lift once the notice lapsed")
+	}
+	forwardOK(t, f.node, visitorRequest(t, http.MethodGet, nil))
+}
+
 // The forward caller sends every forward to the writer's forward route, with
 // no path or query of its own, and refuses an answer in another protocol.
 func TestForwardCallerAddressesTheWritersForwardRoute(t *testing.T) {

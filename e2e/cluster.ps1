@@ -1049,6 +1049,15 @@ function Rotation([string]$file) {
     $text = "no samples"; if ($runs.Count -gt 0) { $text = $runs -join " > " }
     return @{ runs = $text; firstOut = $firstOut }
 }
+# Refused503: how long node n took for each 503 it answered since $since to
+# an upload into the site whose edit id is $edit (its request log), in ms.
+function Refused503([string]$n, [string]$since, [string]$edit) {
+    $ms = @()
+    foreach ($line in ((Logs $n $since) -split "`n")) {
+        if ($line.Contains("method=POST") -and $line.Contains("path=/api/sites/$edit/files status=503 ") -and $line -match " ms=(\d+) ") { $ms += [int]$Matches[1] }
+    }
+    return , $ms
+}
 # Refusals: a write loop's refused writes as status x count, for a detail.
 function Refusals($g) {
     if ($g.refused.Count -eq 0) { return "none" }
@@ -1204,7 +1213,16 @@ function Step9 {
     $pauseBack = ""
     foreach ($line in ((Logs "t" $sinceBack) -split "`n")) { if ($line -match "switchover to w: done; w is the writer of epoch 3; writes paused for ([0-9][0-9a-z.]*)") { $pauseBack = $Matches[1] } }
     Measure-Note "switch back pause (t's log)" ("$pauseBack; writes refused: $($gb.refused.Count), cut: $($gb.cut)")
-    Assert "no held write is refused during the switch back" ($gb.refused.Count -eq 0) "refused $(Refusals $gb), cut $($gb.cut)"
+    # w is in rotation as the switch back begins, so a write can reach it
+    # on a connection HAProxy opened before its check saw w's 404. A
+    # draining node refuses such a write at once, with 503, rather than
+    # forward it to t, which would hold it until w's own restart cut it.
+    # Any other refusal, and any on t or f, is a write the hold failed.
+    $byW = Refused503 "w" $sinceBack $J.edit; $byT = Refused503 "t" $sinceBack $J.edit; $byF = Refused503 "f" $sinceBack $J.edit
+    $slow = @($byW | Where-Object { $_ -ge 1000 })
+    $other = @($gb.refused | Where-Object { $_ -ne "503" })
+    Assert "a write refused during the switch back is only the target's own 503, answered at once" ($other.Count -eq 0 -and $gb.refused.Count -eq $byW.Count -and $byT.Count -eq 0 -and $byF.Count -eq 0 -and $slow.Count -eq 0) "refused $(Refusals $gb); 503 logged by w: $($byW.Count) ($(($byW | ForEach-Object { "$_ ms" }) -join ', ')), by t: $($byT.Count), by f: $($byF.Count)"
+    Measure-Note "switch back: writes the target refused while it drained" "$($byW.Count)"
     Assert "no held write is cut during the switch back" ($gb.cut -eq 0) "cut $($gb.cut), refused $(Refusals $gb); HAProxy: $(HaAbnormal $sinceBack)"
     # Both in rotation as it begins: the writer t from its holding and the
     # target w from t's notice answer /serve 404, HAProxy's soft stop.

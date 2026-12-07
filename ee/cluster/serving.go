@@ -58,6 +58,7 @@ const intakeAddr = "127.0.0.1:" + caddygen.IntakePort
 
 var (
 	errNoForwardTarget = errors.New("cluster: no other node is the writer in the cluster state")
+	errDrainingForward = errors.New("cluster: this node drains for a role change")
 	// errForwardRoundTrip replaces a round trip's error that is not the
 	// connection's own: Go's transport quotes the method or a header name
 	// in its errors, and the Forwarder logs what its Caller returns.
@@ -225,8 +226,18 @@ func (n *Node) PeerToken() string { return n.peerToken }
 // Forward sends r to the writer the state in memory names and relays its
 // answer to w (ext.ClusterRouter). A state that names no writer, or this
 // node, is ext.ErrWriterUnreachable before anything is dialed: a forward
-// never comes back to the node that sent it.
+// never comes back to the node that sent it. So is a forward while this
+// node drains for a role change (a switchover's target from the writer's
+// notice, a promoted node), which reaches it only on a connection the
+// distributor opened before it took the node out, such as a kept-alive
+// one: the writer would hold it until the new writer answers, which waits
+// for this node's own restart, so the visitor's connection would be cut
+// with nothing answered. The core's 503 with Retry-After asks it to come
+// back instead.
 func (n *Node) Forward(w http.ResponseWriter, r *http.Request, f ext.Forwarded) error {
+	if n.draining.Load() {
+		return fmt.Errorf("%w: %w", ext.ErrWriterUnreachable, errDrainingForward)
+	}
 	if _, ok := n.forwardTarget(); !ok || n.forwarder == nil {
 		return ext.ErrWriterUnreachable
 	}
