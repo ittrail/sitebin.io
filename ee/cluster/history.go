@@ -40,6 +40,23 @@ const maxHistory = 16
 // ErrAlreadyWriter: a promotion asked of the node that is the writer already.
 var ErrAlreadyWriter = errors.New("cluster: this node is the writer already")
 
+// ErrStateMoved: the state a promotion was checked against is not the state
+// any more (PromoteOptions.Checked). Nothing was written.
+var ErrStateMoved = errors.New("cluster: the cluster state moved since the promotion was checked; nothing was promoted")
+
+// StateMark names one version of the cluster state: its epoch, its writer
+// and its revision.
+type StateMark struct {
+	Epoch    uint64
+	Writer   string
+	Revision uint64
+}
+
+// Mark is st's StateMark.
+func (st State) Mark() StateMark {
+	return StateMark{Epoch: st.Epoch, Writer: st.Writer, Revision: st.Revision}
+}
+
 func validKind(k string) bool {
 	switch k {
 	case KindInit, KindSwitchover, KindPromote, KindRestore, KindResume:
@@ -141,11 +158,18 @@ type PromoteOptions struct {
 	Serve bool
 	// Now is the entry's time; the store's clock when zero.
 	Now time.Time
+	// Checked is the state the caller checked the promotion against.
+	// Promote reads the state again under the node lock and refuses with
+	// ErrStateMoved unless it is still that one: an epoch is only ever
+	// taken from the state it was decided on, never from one adopted,
+	// resumed or changed in between. Required: its zero value refuses.
+	Checked StateMark
 }
 
 // Promote makes self the writer of epoch + 1 (revision 1), from the state
 // this node holds: for a switchover the copy it adopted from the old writer.
-// Every other field stays as it is; the history gains the entry.
+// Every other field stays as it is; the history gains the entry. The state
+// read under the node lock must still be o.Checked (ErrStateMoved).
 //
 // Under the node lock, after Validate, it writes PromotedFile, then
 // StartContainersFile, then the state, each durably. A failure before the
@@ -155,6 +179,9 @@ type PromoteOptions struct {
 func (s *StateStore) Promote(self string, o PromoteOptions) (State, error) {
 	if o.Kind != KindSwitchover && o.Kind != KindPromote {
 		return State{}, fmt.Errorf("cluster: a promotion is a %s or a %s, not %q", KindSwitchover, KindPromote, o.Kind)
+	}
+	if o.Checked.Epoch == 0 {
+		return State{}, errors.New("cluster: a promotion needs the state it was checked against")
 	}
 	now := o.Now
 	if now.IsZero() {
@@ -171,6 +198,9 @@ func (s *StateStore) Promote(self string, o PromoteOptions) (State, error) {
 		}
 		if cur.Writer == self {
 			return ErrAlreadyWriter
+		}
+		if cur.Mark() != o.Checked {
+			return ErrStateMoved
 		}
 		next := cur
 		next.Epoch = cur.Epoch + 1 // cur is valid, so epoch + 2 does not wrap

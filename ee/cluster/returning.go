@@ -227,7 +227,7 @@ func (n *Node) startCheck(ctx context.Context, st State, sw *handoverMarker) (ou
 		}
 		ev.last = res
 		if weigh {
-			if e, ok := res.epochOf[sw.Target]; ok && e == sw.Epoch && res.Higher == 0 && ev.clear() {
+			if res.foundAt(sw.Target, sw.Epoch) && ev.clear() {
 				return startWriter, target, nil
 			}
 			if !refusalSaid {
@@ -375,10 +375,13 @@ func quoteBounded(s string) string {
 }
 
 // confirmAnswered decides on a resent confirm's answer rep: the
-// commit is offered and makes this node follow; an explicit refusal
-// (nothing committed) is startRefused, which the start check weighs
-// against its next round; anything else (no answer, 500, 503, an answer
-// that is not the commit) decides nothing (startStopped, no error).
+// commit is offered and makes this node follow, and so does the state a
+// 409 SUPERSEDED carries (the target's state is past the switchover's
+// epoch) once it names another writer; an explicit refusal (nothing
+// committed) is startRefused, which the start check weighs against its
+// next round; anything else (no answer, 500, 503, an answer that is not
+// the commit, a SUPERSEDED state not taken) decides nothing (startStopped,
+// no error).
 func (n *Node) confirmAnswered(sw *handoverMarker, target string, rep peerReply) (startOutcome, error) {
 	var ans ConfirmAnswer
 	switch {
@@ -396,6 +399,13 @@ func (n *Node) confirmAnswered(sw *handoverMarker, target string, rep peerReply)
 			return startFollower, err
 		}
 		return startStopped, nil
+	case rep.err == nil && rep.status == http.StatusConflict && rep.code == codeSuperseded && n.takeSuperseded(sw.Target, target, rep):
+		follows, err := n.followsAnother()
+		if err != nil || !follows {
+			return startStopped, err
+		}
+		n.o.Logger.Info("cluster: "+target+" answered the switchover's confirm with a newer state; this node starts as a follower", "epoch", rep.state.Epoch)
+		return startFollower, nil
 	case rep.err == nil && rep.status == http.StatusConflict &&
 		(rep.code == codeHandoverExpired || rep.code == codeWrongEpoch || rep.code == codeMoved):
 		return startRefused, nil

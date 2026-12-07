@@ -451,7 +451,7 @@ func (c *roles) promote(t *testing.T, name string) PromotePlan {
 	if err != nil {
 		t.Fatalf("the promotion's plan on %s: %v", name, err)
 	}
-	if _, err := NewStateStore(n.dir).Promote(n.node.Self().NodeID, PromoteOptions{From: plan.Applied, Kind: KindPromote}); err != nil {
+	if _, err := NewStateStore(n.dir).Promote(n.node.Self().NodeID, PromoteOptions{From: plan.Applied, Kind: KindPromote, Checked: plan.checked}); err != nil {
 		t.Fatal(err)
 	}
 	return plan
@@ -660,6 +660,104 @@ func TestSwitchoverKillPoints(t *testing.T) {
 			}
 		})
 	}
+}
+
+// quietWriter makes W poll once at its start, then once an hour: during a
+// switchover it learns a newer state only from what it is answered.
+func quietWriter(r *rig) {
+	prev := r.writerOpts
+	r.writerOpts = func(o *Options) {
+		if prev != nil {
+			prev(o)
+		}
+		o.PollEvery = time.Hour
+	}
+}
+
+// T commits E + 1, but its answer to W's confirm is lost, and T moves on
+// to E + 2 (it starts again from a restore) before W's confirm reaches it
+// again. W, cut off from every poll but its own (hourly) meanwhile, never
+// thaws on T's answer: T answers with its state, W adopts it, ends the
+// switchover without a thaw, and starts again as a follower of E + 2.
+func TestResentConfirmToATargetThatMovedOn(t *testing.T) {
+	t.Parallel()
+	c := bootRoles(t, 1, quietWriter)
+	w, e := c.node("node-w"), c.epoch
+	wk, tk := c.kitOf("node-w"), c.kitOf("node-f1")
+	writeHold(t, tk.dir, "committed")
+	s, ch := c.switchTo(t, "node-f1", nil)
+	skipDrain(t, s)
+	waitHeld(t, c.node("node-f1"), "committed")
+	// T committed E + 1. Its answer is lost: every connection to T is cut,
+	// and none reaches it until it moved on; none reaches W either, so W
+	// hears of T's epochs only through its confirm.
+	wk.proxy.refuse("quiet", true)
+	tk.proxy.refuse("lost", true)
+	if err := store.WriteClusterRestored(tk.dir, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	before := c.bootCount("node-f1")
+	writeHold(t, tk.dir, "")
+	tn := c.up(t, "node-f1", before, time.Minute)
+	if st := mustState(t, tn); st.Epoch != e+2 || st.Writer != tn.node.Self().NodeID {
+		t.Fatalf("T started again at epoch %d naming %s, want the writer of %d", st.Epoch, st.Writer, e+2)
+	}
+	if !w.node.writerNow() {
+		t.Fatal("W learned T's epoch before its confirm reached T")
+	}
+	tk.proxy.refuse("lost", false)
+	out := s.outcome(t, ch)
+	if !errors.Is(out.err, ErrSwitchAborted) || !strings.Contains(out.st.Message, fmt.Sprintf("its state of epoch %d", e+2)) {
+		t.Fatalf("the switch = %+v, %v, want aborted on T's state of epoch %d", out.st, out.err, e+2)
+	}
+	if got := w.hooks.list(); !slices.Equal(got, []string{"Pause", "Freeze"}) {
+		t.Errorf("W's hooks %v, want Pause, Freeze: nothing thawed or unpaused", got)
+	}
+	wk.proxy.refuse("quiet", false)
+	c.settle(t, time.Minute, func() string { return c.settled("node-f1", e+2) })
+	if n := c.bootCount("node-w"); n != 2 {
+		t.Errorf("W booted %d times, want twice", n)
+	}
+}
+
+// A target that adopted a third node's promotion while W held its
+// prepared handover answers W's confirm with that state. W, cut off from
+// every poll but its own (hourly), never thaws on it: it adopts the
+// promotion, ends the switchover without a thaw, and starts again as a
+// follower of the promoted node.
+func TestConfirmToATargetThatFollowsAPromotion(t *testing.T) {
+	t.Parallel()
+	c := bootRoles(t, 2, quietWriter)
+	w, e := c.node("node-w"), c.epoch
+	wk := c.kitOf("node-w")
+	writeHold(t, wk.dir, "prepared")
+	s, ch := c.switchTo(t, "node-f1", nil)
+	skipDrain(t, s)
+	s.held(t, ch, "prepared")
+	wk.proxy.refuse("quiet", true)
+	c.promote(t, "node-f2")
+	f, err := LoadIdentity(c.kitOf("node-f2").dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tn := c.node("node-f1")
+	waitFor(t, time.Minute, "T following node-f2's promotion", func() bool {
+		st, err := NewStateStore(tn.dir).Current()
+		return err == nil && st.Epoch == e+1 && st.Writer == f.NodeID
+	})
+	if !w.node.writerNow() {
+		t.Fatal("W learned node-f2's promotion before its confirm")
+	}
+	writeHold(t, wk.dir, "")
+	out := s.outcome(t, ch)
+	if !errors.Is(out.err, ErrSwitchAborted) || !strings.Contains(out.st.Message, fmt.Sprintf("its state of epoch %d, naming node-f2", e+1)) {
+		t.Fatalf("the switch = %+v, %v, want aborted on T's state of epoch %d naming node-f2", out.st, out.err, e+1)
+	}
+	if got := w.hooks.list(); !slices.Equal(got, []string{"Pause", "Freeze"}) {
+		t.Errorf("W's hooks %v, want Pause, Freeze: nothing thawed or unpaused", got)
+	}
+	wk.proxy.refuse("quiet", false)
+	c.settle(t, time.Minute, func() string { return c.settled("node-f2", e+1) })
 }
 
 // With W stopped, T's promotion passes once its clock is past

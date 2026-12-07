@@ -853,11 +853,12 @@ func (n *Node) swFreeze(r *switchRun) error {
 
 // peerReply is what a peer answered a switchover's call: the status, and
 // the error's code and message or the body of a 200; err when no answer
-// came.
+// came. state is the state a confirm's 409 SUPERSEDED carries.
 type peerReply struct {
 	status    int
 	code, msg string
 	body      []byte
+	state     *State
 	err       error
 }
 
@@ -873,7 +874,8 @@ func (p peerReply) describe() string {
 }
 
 // callPeer posts v as JSON to path on the member id, bounded by
-// handoverCallMax, and reads the answer whole (at most maxPollResponse).
+// handoverCallMax, and reads the answer whole (at most maxPollResponse),
+// a refusal too: a 409 SUPERSEDED carries a state as large as a poll's.
 func (n *Node) callPeer(ctx context.Context, id, path string, v any) peerReply {
 	b, err := json.Marshal(v)
 	if err != nil {
@@ -891,18 +893,48 @@ func (n *Node) callPeer(ctx context.Context, id, path string, v any) peerReply {
 		return peerReply{err: err}
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		var pe *PeerError
-		if errors.As(decodePeerError(resp), &pe) {
-			return peerReply{status: pe.Status, code: pe.Code, msg: pe.Message}
-		}
-		return peerReply{status: resp.StatusCode}
-	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxPollResponse))
+	if resp.StatusCode != http.StatusOK {
+		return refusalReply(resp.StatusCode, body)
+	}
 	if err != nil {
 		return peerReply{err: err}
 	}
 	return peerReply{status: http.StatusOK, body: body}
+}
+
+// refusalReply reads a peer's refusal as decodePeerError does: the
+// cluster's error shape, or HTTP_<status> for a body that is not it; and
+// the state a 409 SUPERSEDED carries.
+func refusalReply(status int, body []byte) peerReply {
+	var e SupersededAnswer
+	if json.Unmarshal(body, &e) != nil || e.Error == "" {
+		return peerReply{status: status, code: fmt.Sprintf("HTTP_%d", status), msg: http.StatusText(status)}
+	}
+	rep := peerReply{status: status, code: e.Error, msg: e.Message}
+	if status == http.StatusConflict && e.Error == codeSuperseded && e.State.Epoch > 0 {
+		rep.state = &e.State
+	}
+	return rep
+}
+
+// takeSuperseded offers the state a target's 409 SUPERSEDED carries (rep),
+// as a poll's answer is offered: a state this node cannot take (one that
+// drops it, one of another cluster, one not valid) is logged and left.
+// false: the answer carried no state.
+func (n *Node) takeSuperseded(id, name string, rep peerReply) bool {
+	if rep.state == nil {
+		return false
+	}
+	adopted, _, err := n.store.offer(*rep.state, id)
+	switch {
+	case err != nil:
+		n.o.Logger.Warn("cluster: "+name+" answered the switchover's confirm with a newer state, which this node does not take",
+			"epoch", rep.state.Epoch, "error", err)
+	case adopted:
+		n.o.Logger.Info("cluster state adopted", "epoch", rep.state.Epoch, "revision", rep.state.Revision, "from", name)
+	}
+	return true
 }
 
 // swPrepare is step 6's call: T prepares at (E, N) from W's frozen state S.
@@ -927,11 +959,25 @@ func (n *Node) swPrepare(ctx context.Context, r *switchRun) error {
 // swConfirm is step 7: the confirm is sent and kept open; it
 // is sent again only once the open one failed, at least confirmResend
 // after the last, and unknownResend apart once the outcome is unknown,
-// which it is unknownWait after the first send by either clock. Only a 200
-// at E + 1 naming T, or T's explicit refusal (409 HANDOVER_EXPIRED,
-// WRONG_EPOCH or MOVED: nothing committed), decides; a resume by the
-// operator ends the run. It answers the new state, and false when it did
-// not get one (aborted, resumed, or the node's run ended).
+// which it is unknownWait after the first send by either clock. Only these
+// answers decide:
+//   - a 200 at E + 1 naming T: the switchover goes on;
+//   - T's 409 SUPERSEDED: T's state is past E, and the answer carries it.
+//     This node offers it; once the state in memory no longer names this
+//     node, the switchover ends without a thaw (swAbort), and the role
+//     check demotes it. A state that still names it (an operator's resume)
+//     leaves it frozen;
+//   - T's explicit refusal (409 HANDOVER_EXPIRED, WRONG_EPOCH or MOVED:
+//     nothing committed), weighed as a writer start weighs it: the
+//     switchover is undone and the node thaws only once one poll round
+//     after the refusal found T at E, with nothing higher or split
+//     (roundResult.foundAt). A round that adopted a state naming another
+//     writer ends it without a thaw. Any other round leaves it frozen, and
+//     the confirm goes on;
+//   - a resume by the operator ends the run.
+//
+// It answers the new state, and false when it did not get one (aborted,
+// resumed, or the node's run ended).
 func (n *Node) swConfirm(ctx context.Context, r *switchRun) (State, bool) {
 	req := ConfirmRequest{Handover: r.handover, Epoch: r.e, Seq: r.seq, Serve: r.o.Serve}
 	replies := make(chan peerReply, 1)
@@ -943,6 +989,9 @@ func (n *Node) swConfirm(ctx context.Context, r *switchRun) (State, bool) {
 	}
 	first, firstReal := n.o.Now(), time.Now()
 	unknown := false
+	// refusalSaid, supersededSaid: the log said once that an answer left
+	// this node frozen.
+	refusalSaid, supersededSaid := false, false
 	tick := time.NewTicker(switchTick)
 	defer tick.Stop()
 	send()
@@ -962,10 +1011,34 @@ func (n *Node) swConfirm(ctx context.Context, r *switchRun) (State, bool) {
 					n.swOutcome("", "")
 				}
 				return ans.State, true
+			case rep.err == nil && rep.status == http.StatusConflict && rep.code == codeSuperseded && n.takeSuperseded(r.target.ID, r.target.Name, rep):
+				if !n.writerNow() {
+					n.swAbort(r, fmt.Sprintf("%s answered the confirm with its state of epoch %d, naming %s: the cluster moved past this switchover",
+						r.target.Name, rep.state.Epoch, nodeName(*rep.state, rep.state.Writer)))
+					return State{}, false
+				}
+				if !supersededSaid {
+					supersededSaid = true
+					n.o.Logger.Warn(fmt.Sprintf("cluster: switchover to %s: %s answered the confirm with its state of epoch %d, but this node still names itself the writer; it stays frozen and asks again",
+						r.target.Name, r.target.Name, rep.state.Epoch))
+				}
 			case rep.err == nil && rep.status == http.StatusConflict &&
 				(rep.code == codeHandoverExpired || rep.code == codeWrongEpoch || rep.code == codeMoved):
-				n.swAbort(r, fmt.Sprintf("%s refused the confirm: %s: %s", r.target.Name, rep.code, rep.msg))
-				return State{}, false
+				res, err := n.pollRound(ctx)
+				if ctx.Err() != nil {
+					n.swStopped(r)
+					return State{}, false
+				}
+				removed := errors.Is(err, ErrLeft) || errors.Is(err, ErrNotMember)
+				if !n.writerNow() || !removed && res.foundAt(r.target.ID, r.e) {
+					n.swAbort(r, fmt.Sprintf("%s refused the confirm: %s: %s", r.target.Name, rep.code, rep.msg))
+					return State{}, false
+				}
+				if !refusalSaid {
+					refusalSaid = true
+					n.o.Logger.Warn(fmt.Sprintf("cluster: switchover to %s: %s refused the confirm (%s), but the round after it did not find %s at epoch %d with nothing higher or split; this node stays frozen and asks again",
+						r.target.Name, r.target.Name, rep.code, r.target.Name, r.e))
+				}
 			default:
 				n.o.Logger.Warn("cluster: switchover to "+r.target.Name+": the confirm got no answer that decides; it is sent again",
 					"answer", rep.describe())

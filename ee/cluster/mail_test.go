@@ -276,7 +276,7 @@ func TestPromotedFollowerMailsNothing(t *testing.T) {
 	f.progress = fp.get
 	m := &fakeMailer{}
 	f.SetMailer(m.send)
-	if _, err := f.store.Promote(f.Self().NodeID, PromoteOptions{Kind: KindPromote, Serve: true, Now: clk.Now()}); err != nil {
+	if _, err := f.store.Promote(f.Self().NodeID, PromoteOptions{Kind: KindPromote, Serve: true, Now: clk.Now(), Checked: checkedOf(t, f.dir)}); err != nil {
 		t.Fatal(err)
 	}
 	if st := f.cur.Load(); st == nil || st.Writer != f.Self().NodeID || !f.Follower() {

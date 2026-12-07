@@ -43,6 +43,9 @@ type PromotePlan struct {
 	Databases []string
 
 	self NodeEntry
+	// checked is the state the plan was made on, which the promotion
+	// must still find (PromoteOptions.Checked).
+	checked StateMark
 	// configUnknown: this node does not know the writer's configuration.
 	configUnknown bool
 	// databasesErr is why the database sites could not be listed.
@@ -123,7 +126,7 @@ func planPromote(dataDir string, deps CommandDeps, now time.Time) (PromotePlan, 
 	if peers.UpdatedAt.IsZero() || now.Sub(peers.UpdatedAt) > PeersStaleAfter {
 		return PromotePlan{}, errors.New("the sitebin server on this node is not running; start it, then promote")
 	}
-	plan := PromotePlan{Writer: w, self: self, Databases: []string{}}
+	plan := PromotePlan{Writer: w, self: self, checked: st.Mark(), Databases: []string{}}
 	byID := map[string]PeerStatus{}
 	for _, p := range peers.Peers {
 		byID[p.NodeID] = p
@@ -284,7 +287,10 @@ func cliPromote(dataDir string, deps CommandDeps, env ext.CommandEnv, out io.Wri
 	if again.Writer.ID != plan.Writer.ID {
 		return fmt.Errorf("the state names another writer now, %s: nothing changed; run sitebin cluster status", again.Writer.Name)
 	}
-	st, err := NewStateStore(dataDir).Promote(again.self.ID, PromoteOptions{From: again.Applied, Kind: KindPromote})
+	st, err := NewStateStore(dataDir).Promote(again.self.ID, PromoteOptions{From: again.Applied, Kind: KindPromote, Checked: again.checked})
+	if errors.Is(err, ErrStateMoved) {
+		return errors.New("the cluster state changed while the promotion was checked: nothing changed; run sitebin cluster status, then promote again")
+	}
 	if err != nil {
 		return mapNoCluster(err)
 	}

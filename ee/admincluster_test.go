@@ -951,7 +951,11 @@ func promotedConsole(t *testing.T, kind string, sites *fakeSites) *clusterConsol
 	b.stop()
 	stopA()
 	from := journal.Position{Epoch: 1, Seq: b.n.Currency().Applied}
-	if _, err := cluster.NewStateStore(b.dir).Promote(b.n.Self().NodeID, cluster.PromoteOptions{From: from, Kind: kind}); err != nil {
+	cur, err := cluster.NewStateStore(b.dir).Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cluster.NewStateStore(b.dir).Promote(b.n.Self().NodeID, cluster.PromoteOptions{From: from, Kind: kind, Checked: cur.Mark()}); err != nil {
 		t.Fatal(err)
 	}
 	return bootConsole(t, b.dir, b.addr, nil, sites)

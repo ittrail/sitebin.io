@@ -1405,7 +1405,7 @@ func abortOnADemotedNode(t *testing.T, promote bool) {
 		if err != nil {
 			t.Fatalf("planPromote on F = %v", err)
 		}
-		if _, err := NewStateStore(f.dir).Promote(f.node.Self().NodeID, PromoteOptions{From: plan.Applied, Kind: KindPromote}); err != nil {
+		if _, err := NewStateStore(f.dir).Promote(f.node.Self().NodeID, PromoteOptions{From: plan.Applied, Kind: KindPromote, Checked: plan.checked}); err != nil {
 			t.Fatal(err)
 		}
 		waitFor(t, handoverBound, "W polls F's promotion", func() bool {
@@ -1450,6 +1450,45 @@ func abortOnADemotedNode(t *testing.T, promote bool) {
 	}
 	if !strings.Contains(w.logs.String(), "this node is no longer the writer; it stays frozen and ends") {
 		t.Error("W's log does not say why it stays frozen")
+	}
+}
+
+// A target that never committed refuses the confirm (its prepared
+// handover expired by its clock while W held at prepared), and W undoes
+// the switchover and thaws, but only once a poll round after the refusal
+// found T at E with nothing higher or split: W polled T after it went on
+// to confirm, and before its Thaw.
+func TestRefusedConfirmThawsOnlyAfterARound(t *testing.T) {
+	t.Parallel()
+	tclk := &offsetClock{}
+	s := bootSwitch(t, switchOpts{quiet: true, follower: func(o *Options) { o.Now = tclk.Now }})
+	w, tid := s.w, s.tn.node.Self().NodeID
+	writeHold(t, w.dir, "prepared")
+	ch := s.start(t, SwitchOptions{Force: true})
+	s.held(t, ch, "prepared")
+	tclk.off.Add(int64(handoverTTL + time.Second))
+	released := s.clk.Now() // W's clock, which its record of a poll uses
+	writeHold(t, w.dir, "")
+	out := s.outcome(t, ch)
+	if !errors.Is(out.err, ErrSwitchAborted) || !strings.Contains(out.st.Message, codeHandoverExpired) {
+		t.Fatalf("the switch = %+v, %v\nW's log:\n%s", out.st, out.err, tail(w.logs.String()))
+	}
+	if got := s.hooks.list(); !slices.Equal(got, []string{"Pause", "Freeze", "Thaw", "Unpause"}) {
+		t.Errorf("hooks %v, want Pause, Freeze, Thaw, Unpause", got)
+	}
+	p, ok := heardOf(w.node, tid)
+	thawed, _ := s.hooks.ranAt("Thaw")
+	switch {
+	case !ok || !p.LastReached.After(released):
+		t.Errorf("W did not poll T after the refusal: last reached %v, the confirm went on at %v", p.LastReached, released)
+	case thawed.Before(p.LastReached):
+		t.Errorf("W thawed at %v, before its poll of T at %v", thawed, p.LastReached)
+	}
+	if !w.node.writerNow() || s.root.Store.Follower() {
+		t.Errorf("W is not the writer taking writes again: writer %v, store frozen %v", w.node.writerNow(), s.root.Store.Follower())
+	}
+	if hasHandoverFile(t, w.dir) {
+		t.Error("HandoverFile left")
 	}
 }
 

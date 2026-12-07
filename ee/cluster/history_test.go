@@ -42,7 +42,7 @@ func TestPromoteWritesEpochPlusOneNamingSelf(t *testing.T) {
 	var stored []State
 	s.onStored = func(st State) { stored = append(stored, st) }
 
-	got, err := s.Promote(idF, PromoteOptions{From: journal.Position{Epoch: 3, Seq: 41}, Kind: KindSwitchover, Serve: true, Now: t1})
+	got, err := s.Promote(idF, PromoteOptions{From: journal.Position{Epoch: 3, Seq: 41}, Kind: KindSwitchover, Serve: true, Now: t1, Checked: checkedOf(t, dir)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,7 +86,7 @@ func TestPromoteWritesEpochPlusOneNamingSelf(t *testing.T) {
 	// Without Serve, the node's serving flag stays as it was.
 	dir2 := t.TempDir()
 	seed(t, dir2, threeNodes(3, 7))
-	got, err = newStore(dir2).Promote(idF, PromoteOptions{From: journal.Position{Epoch: 3, Seq: 41}, Kind: KindPromote, Now: t1})
+	got, err = newStore(dir2).Promote(idF, PromoteOptions{From: journal.Position{Epoch: 3, Seq: 41}, Kind: KindPromote, Now: t1, Checked: checkedOf(t, dir2)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +132,7 @@ func TestPromoteRefuses(t *testing.T) {
 			before := readBytes(t, dir)
 			s := newStore(dir)
 			s.onStored = func(State) { t.Fatal("a refused promotion stored a state") }
-			_, err := s.Promote(c.self, PromoteOptions{From: c.from, Kind: c.kind, Serve: true, Now: t1})
+			_, err := s.Promote(c.self, PromoteOptions{From: c.from, Kind: c.kind, Serve: true, Now: t1, Checked: checkedOf(t, dir)})
 			if err == nil || (c.err != errAny && !errors.Is(err, c.err)) {
 				t.Fatalf("err = %v, want %v", err, c.err)
 			}
@@ -148,13 +148,69 @@ func TestPromoteRefuses(t *testing.T) {
 	}
 	t.Run("no cluster", func(t *testing.T) {
 		dir := t.TempDir()
-		if _, err := newStore(dir).Promote(idF, PromoteOptions{From: from, Kind: KindPromote}); !errors.Is(err, ErrNotMember) {
+		checked := StateMark{Epoch: 3, Writer: idW, Revision: 7}
+		if _, err := newStore(dir).Promote(idF, PromoteOptions{From: from, Kind: KindPromote, Checked: checked}); !errors.Is(err, ErrNotMember) {
 			t.Fatalf("err = %v", err)
 		}
 		if markerExists(t, dir, StateFile) || markerExists(t, dir, PromotedFile) || markerExists(t, dir, StartContainersFile) {
 			t.Fatal("a refused promotion wrote a file")
 		}
 	})
+}
+
+// checkedOf is the state in dir as a promotion checks it
+// (PromoteOptions.Checked).
+func checkedOf(t *testing.T, dir string) StateMark {
+	t.Helper()
+	st, err := NewStateStore(dir).Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st.Mark()
+}
+
+// A promotion whose state moved between the caller's check and the node
+// lock (another epoch adopted, another writer, a revision written) is
+// refused with nothing written, and so is one that names no checked state:
+// an epoch is never taken from a state it was not decided on.
+func TestPromoteRefusesAStateThatMoved(t *testing.T) {
+	from := journal.Position{Epoch: 3, Seq: 41}
+	for _, c := range []struct {
+		name string
+		move func(*State)
+		want error
+	}{
+		{"another epoch adopted", func(s *State) { s.Epoch, s.Revision = 4, 1 }, ErrStateMoved},
+		{"another writer", func(s *State) { s.Writer = idX }, ErrStateMoved},
+		{"another revision", func(s *State) { s.Revision++ }, ErrStateMoved},
+		{"no checked state", nil, errAny},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			seed(t, dir, threeNodes(3, 7))
+			checked := checkedOf(t, dir)
+			if c.move != nil {
+				rewriteState(t, dir, c.move)
+			} else {
+				checked = StateMark{}
+			}
+			before := readBytes(t, dir)
+			s := newStore(dir)
+			s.onStored = func(State) { t.Fatal("a refused promotion stored a state") }
+			_, err := s.Promote(idF, PromoteOptions{From: from, Kind: KindSwitchover, Now: t1, Checked: checked})
+			if err == nil || (c.want != errAny && !errors.Is(err, c.want)) {
+				t.Fatalf("err = %v, want %v", err, c.want)
+			}
+			if string(readBytes(t, dir)) != string(before) {
+				t.Fatal("a refused promotion changed the state")
+			}
+			for _, m := range []string{PromotedFile, StartContainersFile} {
+				if markerExists(t, dir, m) {
+					t.Fatalf("a refused promotion wrote %s", m)
+				}
+			}
+		})
+	}
 }
 
 func TestBumpEpoch(t *testing.T) {
@@ -256,7 +312,7 @@ func TestHistoryBounded(t *testing.T) {
 		if cur.Writer == idF {
 			self = idW
 		}
-		if _, err := s.Promote(self, PromoteOptions{From: journal.Position{Epoch: cur.Epoch, Seq: uint64(i)}, Kind: KindSwitchover, Now: t1}); err != nil {
+		if _, err := s.Promote(self, PromoteOptions{From: journal.Position{Epoch: cur.Epoch, Seq: uint64(i)}, Kind: KindSwitchover, Now: t1, Checked: cur.Mark()}); err != nil {
 			t.Fatalf("promotion %d: %v", i, err)
 		}
 	}
@@ -417,7 +473,7 @@ func TestAdoptOfAPromotedState(t *testing.T) {
 	// node-a, both still at (3, rev 9), adopt the promoted state from T.
 	dirT := t.TempDir()
 	seed(t, dirT, threeNodes(3, 9))
-	promoted, err := newStore(dirT).Promote(idF, PromoteOptions{From: journal.Position{Epoch: 3, Seq: 12}, Kind: KindPromote, Now: t1})
+	promoted, err := newStore(dirT).Promote(idF, PromoteOptions{From: journal.Position{Epoch: 3, Seq: 12}, Kind: KindPromote, Now: t1, Checked: checkedOf(t, dirT)})
 	if err != nil {
 		t.Fatal(err)
 	}

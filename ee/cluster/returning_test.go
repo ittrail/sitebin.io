@@ -732,6 +732,8 @@ func TestConfirmAnswersThatDecideNothing(t *testing.T) {
 	same := st
 	same.Revision++
 	sameBody, _ := json.Marshal(ConfirmAnswer{State: same})
+	foreign := st
+	foreign.Epoch, foreign.Revision, foreign.Writer, foreign.ClusterID = st.Epoch+2, 1, ms[1].id.NodeID, ids.New()
 	for _, c := range []struct {
 		name string
 		rep  peerReply
@@ -746,6 +748,8 @@ func TestConfirmAnswersThatDecideNothing(t *testing.T) {
 		{"no answer", peerReply{err: context.DeadlineExceeded}, startStopped},
 		{"200 at the same epoch", peerReply{status: http.StatusOK, body: sameBody}, startStopped},
 		{"200 not json", peerReply{status: http.StatusOK, body: []byte("{")}, startStopped},
+		{"superseded without a state", peerReply{status: http.StatusConflict, code: codeSuperseded}, startStopped},
+		{"superseded with a state of another cluster", peerReply{status: http.StatusConflict, code: codeSuperseded, state: &foreign}, startStopped},
 	} {
 		out, err := wn.confirmAnswered(sw, "node-t", c.rep)
 		if err != nil || out != c.want {
@@ -766,6 +770,38 @@ func TestConfirmAnswersThatDecideNothing(t *testing.T) {
 	}
 	if cur := mustState(t, &testNode{dir: ms[0].dir, node: wn}); cur.Epoch != st.Epoch+1 || cur.Writer != ms[1].id.NodeID {
 		t.Fatalf("200 at E + 1: W's state is epoch %d naming %s", cur.Epoch, cur.Writer)
+	}
+}
+
+// A resent confirm answered 409 SUPERSEDED with the target's state past
+// the switchover's epoch (it took over and moved on to E + 2) makes the
+// waiting writer adopt that state and start as a follower.
+func TestConfirmAnsweredWithANewerStateFollows(t *testing.T) {
+	t.Parallel()
+	ms := clusterOf(t, "node-w", "node-t")
+	wn, err := Open(ms[0].dir, Config{Listen: ms[0].addr}, Options{Logger: quietLogger()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := NewStateStore(ms[0].dir).Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sw := &handoverMarker{Handover: "h-1", Step: "confirming", Target: ms[1].id.NodeID, Epoch: st.Epoch, Seq: 7}
+	promoteIn(t, ms[1], st.Epoch+1, journal.Position{Epoch: st.Epoch, Seq: 7}, KindSwitchover, false)
+	moved, err := NewStateStore(ms[1].dir).BumpEpoch(ms[1].id.NodeID, KindRestore, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(SupersededAnswer{Error: codeSuperseded, Message: "past", State: moved})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := wn.confirmAnswered(sw, "node-t", refusalReply(http.StatusConflict, body)); err != nil || out != startFollower {
+		t.Fatalf("confirmAnswered = %v, %v, want a follower", out, err)
+	}
+	if cur := mustState(t, &testNode{dir: ms[0].dir, node: wn}); cur.Epoch != moved.Epoch || cur.Writer != ms[1].id.NodeID {
+		t.Fatalf("W's state is epoch %d naming %s, want %d naming node-t", cur.Epoch, cur.Writer, moved.Epoch)
 	}
 }
 
@@ -1372,7 +1408,7 @@ func TestNewWriterFinishesAStagedApply(t *testing.T) {
 	if b, err := os.ReadFile(plans[0]); err != nil || !strings.Contains(string(b), "files/staged.txt") {
 		t.Fatalf("the staged plan does not place the file: %s %v", b, err)
 	}
-	if _, err := NewStateStore(f.dir).Promote(f.node.Self().NodeID, PromoteOptions{Kind: KindPromote}); err != nil {
+	if _, err := NewStateStore(f.dir).Promote(f.node.Self().NodeID, PromoteOptions{Kind: KindPromote, Checked: checkedOf(t, f.dir)}); err != nil {
 		t.Fatal(err)
 	}
 

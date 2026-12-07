@@ -75,6 +75,7 @@ const (
 	codeHandoverBusy    = "HANDOVER_BUSY"    // 409: another handover runs here
 	codeHandoverExpired = "HANDOVER_EXPIRED" // 409: no such handover is prepared (also for an unknown id)
 	codeMoved           = "MOVED"            // 409: this node's position or state is no longer W's
+	codeSuperseded      = "SUPERSEDED"       // 409: this node's state is past the confirm's epoch; the answer carries it
 	codeTimeout         = "TIMEOUT"          // 504: the catch-up did not reach the position in time
 )
 
@@ -118,6 +119,15 @@ type ConfirmAnswer struct {
 	State State `json:"state"`
 }
 
+// SupersededAnswer is a confirm's 409 SUPERSEDED: the cluster's error
+// shape, and this node's state, whose epoch is past the confirm's. The
+// writer offers that state as a poll's answer (swConfirm).
+type SupersededAnswer struct {
+	Error   string `json:"error"`
+	Message string `json:"message"`
+	State   State  `json:"state"`
+}
+
 // The phases of a handover record: prepared until a confirm claims it,
 // claimed while that confirm runs, then a tombstone of its outcome,
 // committed or expired.
@@ -149,7 +159,7 @@ type handoverRecord struct {
 // handoverOutcome is how a claim ended: the committed state, or the answer
 // that refused it (status not 0). unknown marks the end of a promotion that
 // failed and could not tell whether it committed (its re-read failed): a
-// confirm that meets it answers from a state read of its own (answerEnded),
+// confirm that meets it answers from a state read of its own (refuseConfirm),
 // never from the stored refusal.
 type handoverOutcome struct {
 	state     State
@@ -426,7 +436,7 @@ func (n *Node) committedFrom(st State, epoch, seq uint64) bool {
 // anything is checked, so that expiry cannot take it meanwhile. One claim
 // decides; a confirm that finds the record claimed waits for that outcome.
 // A confirm that finds the handover ended or gone answers from a state read
-// taken after it looked (answerEnded), never from its first one.
+// taken after it looked (refuseConfirm), never from its first one.
 func (n *Node) serveHandoverConfirm(w http.ResponseWriter, r *http.Request) {
 	caller, ok := PeerFrom(r.Context())
 	if !ok {
@@ -460,7 +470,7 @@ func (n *Node) serveHandoverConfirm(w http.ResponseWriter, r *http.Request) {
 		// Ended, or gone (a tombstone the prune removed is gone too): the
 		// read of step 1 may predate a promotion that ended meanwhile.
 		n.handoverMu.Unlock()
-		n.answerEnded(w, r, req, "no handover with this id is prepared on this node")
+		n.refuseConfirm(w, r, req, http.StatusConflict, codeHandoverExpired, "no handover with this id is prepared on this node")
 		return
 	case rec.phase == phaseClaimed || rec.phase == phaseCommitted:
 		done := rec.done
@@ -479,7 +489,7 @@ func (n *Node) serveHandoverConfirm(w http.ResponseWriter, r *http.Request) {
 		const msg = "the handover was not confirmed in time"
 		n.endHandoverLocked(rec, now, handoverOutcome{status: http.StatusConflict, code: codeHandoverExpired, msg: msg})
 		n.handoverMu.Unlock()
-		n.refuse(w, r, http.StatusConflict, codeHandoverExpired, msg)
+		n.refuseConfirm(w, r, req, http.StatusConflict, codeHandoverExpired, msg)
 		return
 	}
 	rec.phase = phaseClaimed
@@ -489,41 +499,70 @@ func (n *Node) serveHandoverConfirm(w http.ResponseWriter, r *http.Request) {
 
 // answerOutcome answers a confirm that waited for another's claim of rec:
 // that claim's outcome, for a confirm of the same handover by its writer at
-// its position.
+// its position. Every 409 goes through refuseConfirm.
 func (n *Node) answerOutcome(w http.ResponseWriter, r *http.Request, rec *handoverRecord, caller NodeEntry, req ConfirmRequest) {
 	out := rec.out // done is closed: out is set and stays
 	switch {
 	case out.unknown:
-		n.answerEnded(w, r, req, "the handover ended: this node's promotion failed, and its state shows no commit")
+		n.refuseConfirm(w, r, req, http.StatusConflict, codeHandoverExpired, "the handover ended: this node's promotion failed, and its state shows no commit")
+	case out.status == http.StatusConflict:
+		n.refuseConfirm(w, r, req, out.status, out.code, out.msg)
 	case out.status != 0:
 		n.refuse(w, r, out.status, out.code, out.msg)
 	case caller.ID != rec.from || req.Epoch != rec.epoch:
-		n.refuse(w, r, http.StatusConflict, codeWrongEpoch, "the confirm is not the prepared writer's at its epoch")
+		n.refuseConfirm(w, r, req, http.StatusConflict, codeWrongEpoch, "the confirm is not the prepared writer's at its epoch")
 	case req.Seq != rec.seq:
-		n.refuse(w, r, http.StatusConflict, codeMoved, "the confirm names another position than the prepared one")
+		n.refuseConfirm(w, r, req, http.StatusConflict, codeMoved, "the confirm names another position than the prepared one")
 	default:
 		answerHandover(w, ConfirmAnswer{State: out.state})
 	}
 }
 
-// answerEnded answers a confirm whose handover is not open on this node (no
-// record, an expired tombstone, or a claim that ended unknown) from a state
-// read taken after it looked: the commit if the state holds it, 503 while
-// the state cannot be read, else 409 HANDOVER_EXPIRED with msg. The
-// confirm's first read is not enough: it may predate a promotion that
-// ended in between, unknown whether it committed. A read at
-// E taken after that promotion returned proves it never landed, since the
-// state's rename is atomic.
-func (n *Node) answerEnded(w http.ResponseWriter, r *http.Request, req ConfirmRequest, msg string) {
+// refuseConfirm answers a confirm this node does not take (no record, an
+// expired tombstone, a claim that ended unknown, any 409 of the checks)
+// from a state read taken now. The confirm's first read is not enough: it
+// may predate a promotion that ended in between, unknown whether it
+// committed. That read answers:
+//   - 503 while the state cannot be read;
+//   - the commit, if the state holds it;
+//   - 409 SUPERSEDED carrying the state, when its epoch is past the
+//     confirm's: this node took over and the cluster moved on since (a
+//     later switchover, a restore), or it follows an epoch another node
+//     took (a promotion it adopted). Neither is "never committed", which
+//     would let the writer carry on at its epoch: the writer offers the
+//     state instead;
+//   - else the refusal given (status, code, msg), which says nothing was
+//     committed: a read at the confirm's epoch taken after a promotion
+//     returned proves it never landed, since the state's rename is atomic.
+//     The writer still weighs it against a poll round before it carries
+//     on.
+func (n *Node) refuseConfirm(w http.ResponseWriter, r *http.Request, req ConfirmRequest, status int, code, msg string) {
 	cur, err := n.store.Current()
 	switch {
 	case err != nil:
 		n.refuse(w, r, http.StatusServiceUnavailable, "STATE_UNAVAILABLE", "the cluster state cannot be read")
 	case n.committedFrom(cur, req.Epoch, req.Seq):
 		n.answerCommitted(w, cur)
+	case cur.Epoch > req.Epoch:
+		n.answerSuperseded(w, r, req, cur)
 	default:
-		n.refuse(w, r, http.StatusConflict, codeHandoverExpired, msg)
+		n.refuse(w, r, status, code, msg)
 	}
+}
+
+// answerSuperseded answers a confirm of an epoch this node's state st is
+// past: 409 SUPERSEDED, carrying st.
+func (n *Node) answerSuperseded(w http.ResponseWriter, r *http.Request, req ConfirmRequest, st State) {
+	writer := nodeName(st, st.Writer)
+	n.o.Logger.Info(fmt.Sprintf("cluster: a confirm of epoch %d is answered with this node's state of epoch %d, naming %s: the cluster moved past it",
+		req.Epoch, st.Epoch, writer))
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(refusalDrain))
+	w.Header().Set("Connection", "close")
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusConflict)
+	json.NewEncoder(w).Encode(SupersededAnswer{Error: codeSuperseded, State: st,
+		Message: fmt.Sprintf("this node's state is past epoch %d: it is at epoch %d, naming %s", req.Epoch, st.Epoch, writer)})
 }
 
 // answerCommitted answers a confirm with st, the commit it names, read from
@@ -636,6 +675,10 @@ func (n *Node) confirmClaimed(w http.ResponseWriter, r *http.Request, rec *hando
 		n.handoverMu.Lock()
 		n.endHandoverLocked(rec, n.o.Now(), out)
 		n.handoverMu.Unlock()
+		if out.status == http.StatusConflict {
+			n.refuseConfirm(w, r, req, out.status, out.code, out.msg)
+			return
+		}
 		n.refuse(w, r, out.status, out.code, out.msg)
 	}
 	refuse := func(status int, code, msg string) {
@@ -680,14 +723,26 @@ func (n *Node) confirmClaimed(w http.ResponseWriter, r *http.Request, rec *hando
 		n.roleMu.Unlock()
 		go n.checkRole()
 	}()
+	// The state checked here, which the promotion must still find under
+	// the node lock: a state adopted meanwhile (another node's promotion,
+	// the writer's restore) is never promoted from.
+	checked := StateMark{Epoch: rec.epoch, Writer: rec.from, Revision: rec.rev}
 	promote := func() (State, error) {
-		return n.store.Promote(n.id.NodeID, PromoteOptions{From: at, Kind: KindSwitchover, Serve: req.Serve})
+		return n.store.Promote(n.id.NodeID, PromoteOptions{From: at, Kind: KindSwitchover, Serve: req.Serve, Checked: checked})
 	}
 	var st State
 	if n.o.promote != nil {
 		st, err = n.o.promote(promote)
 	} else {
 		st, err = promote()
+	}
+	if errors.Is(err, ErrStateMoved) {
+		// Refused under the node lock before anything was written: the
+		// state moved since the checks above. A refusal, answered from the
+		// state as it is now.
+		n.o.Logger.Warn("cluster: the handover from " + rec.fromName + " is refused: this node's cluster state moved before it could promote itself")
+		refuse(http.StatusConflict, codeMoved, "this node's cluster state moved before it could promote itself; nothing was promoted")
+		return
 	}
 	if err != nil {
 		n.o.Logger.Error("cluster: the promotion of a handover failed", "from", rec.fromName, "error", err)
@@ -699,7 +754,7 @@ func (n *Node) confirmClaimed(w http.ResponseWriter, r *http.Request, rec *hando
 			// expired tombstone a prepare is not busy with; an unknown end
 			// is marked. A confirm that meets the tombstone in step 2,
 			// perhaps with a step-1 read from before this promotion,
-			// answers from a state read taken after it met it (answerEnded),
+			// answers from a state read taken after it met it (refuseConfirm),
 			// and so does one that waited on this claim when the end is
 			// unknown; a waiter of a known end answers its 500. That read
 			// answers the commit if the state holds it, 503 while the state

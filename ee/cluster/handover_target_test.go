@@ -905,7 +905,7 @@ func promotedFollower(t *testing.T, serving bool, contact time.Time) (w *testNod
 // after a round (refreshCur).
 func promoteByCommand(t *testing.T, dir, id string) State {
 	t.Helper()
-	st, err := NewStateStore(dir).Promote(id, PromoteOptions{Kind: KindPromote})
+	st, err := NewStateStore(dir).Promote(id, PromoteOptions{Kind: KindPromote, Checked: checkedOf(t, dir)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1119,6 +1119,102 @@ func TestConfirmResentAfterCommitAnswersTheState(t *testing.T) {
 	if after := confirmed(t, mustPost(t, w, t2, HandoverConfirmPath, c)); stateJSON(t, after) != stateJSON(t, first) {
 		t.Errorf("the restarted T's state:\n%s\nwant\n%s", stateJSON(t, after), stateJSON(t, first))
 	}
+}
+
+// requireSuperseded requires a confirm's 409 SUPERSEDED that carries
+// want, the target's state, whole.
+func requireSuperseded(t *testing.T, what string, a peerAnswer, want State) {
+	t.Helper()
+	requireAnswer(t, what, a, http.StatusConflict, codeSuperseded)
+	var ans SupersededAnswer
+	if err := json.Unmarshal(a.body, &ans); err != nil {
+		t.Fatalf("%s: the answer %q: %v", what, a.body, err)
+	}
+	if got := stateJSON(t, ans.State); got != stateJSON(t, want) {
+		t.Errorf("%s carries the state\n%s\nwant\n%s", what, got, stateJSON(t, want))
+	}
+}
+
+// A confirm whose epoch T's state has moved past is answered with that
+// state (409 SUPERSEDED), never with the refusal that says nothing was
+// committed: after T committed E + 1 and moved on to E + 2 (a restore),
+// and after T adopted a newer epoch while the handover was prepared, or
+// between the confirm's checks and its promotion. In the last case the
+// promotion is refused under the node lock: T never takes E + 2 "from
+// (E, N)" over the state it adopted.
+func TestConfirmPastTheEpochAnswersTheState(t *testing.T) {
+	t.Parallel()
+	t.Run("committed then moved on", func(t *testing.T) {
+		t.Parallel()
+		w, tn, _ := targetPair(t, nil)
+		req := prepareAt(t, w, headOf(t, w).Seq)
+		id := prepareOK(t, w, tn, req).Handover
+		c := confirmFor(id, req, false)
+		if st := confirmed(t, mustPost(t, w, tn, HandoverConfirmPath, c)); st.Epoch != req.Epoch+1 {
+			t.Fatalf("T committed epoch %d, want %d", st.Epoch, req.Epoch+1)
+		}
+		tn.stop()
+		if err := store.WriteClusterRestored(tn.dir, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		t2 := bootNode(t, tn.dir, tn.addr, tn.opts)
+		st := mustState(t, t2)
+		if t2.node.Follower() || st.Epoch != req.Epoch+2 || st.Writer != t2.node.Self().NodeID {
+			t.Fatalf("T started again at epoch %d naming %s (follower %v), want the writer of %d", st.Epoch, st.Writer, t2.node.Follower(), req.Epoch+2)
+		}
+		requireSuperseded(t, "the confirm resent to T at E + 2", mustPost(t, w, t2, HandoverConfirmPath, c), st)
+	})
+	t.Run("a newer epoch adopted while prepared", func(t *testing.T) {
+		t.Parallel()
+		w, tn, _ := targetPair(t, nil)
+		req := prepareAt(t, w, headOf(t, w).Seq)
+		id := prepareOK(t, w, tn, req).Handover
+		newer, err := NewStateStore(tn.dir).BumpEpoch(w.node.Self().NodeID, KindRestore, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireSuperseded(t, "the confirm", mustPost(t, w, tn, HandoverConfirmPath, confirmFor(id, req, false)), newer)
+		if p, ok := phaseOf(tn.node, id); !ok || p != phaseExpired {
+			t.Errorf("the record: %q %v, want an expired tombstone", p, ok)
+		}
+		if st := mustState(t, tn); stateJSON(t, st) != stateJSON(t, newer) {
+			t.Errorf("T's state changed:\n%s\nwant\n%s", stateJSON(t, st), stateJSON(t, newer))
+		}
+	})
+	t.Run("a newer epoch adopted before the promotion", func(t *testing.T) {
+		t.Parallel()
+		var dir, writer atomic.Pointer[string]
+		var newer atomic.Pointer[State]
+		w, tn, _ := targetPair(t, func(o *Options) {
+			o.promote = func(real func() (State, error)) (State, error) {
+				st, err := NewStateStore(*dir.Load()).BumpEpoch(*writer.Load(), KindRestore, time.Now())
+				if err != nil {
+					return State{}, err
+				}
+				newer.Store(&st)
+				return real()
+			}
+		})
+		dir.Store(&tn.dir)
+		wid := w.node.Self().NodeID
+		writer.Store(&wid)
+		req := prepareAt(t, w, headOf(t, w).Seq)
+		id := prepareOK(t, w, tn, req).Handover
+		a := mustPost(t, w, tn, HandoverConfirmPath, confirmFor(id, req, false))
+		if newer.Load() == nil {
+			t.Fatalf("the promote hook never ran: %d %s %s", a.status, a.code, a.msg)
+		}
+		requireSuperseded(t, "the confirm", a, *newer.Load())
+		if st := mustState(t, tn); stateJSON(t, st) != stateJSON(t, *newer.Load()) {
+			t.Errorf("T's state is\n%s\nwant the adopted one\n%s", stateJSON(t, st), stateJSON(t, *newer.Load()))
+		}
+		if ok, err := fileExists(abs(tn.dir, PromotedFile)); err != nil || ok {
+			t.Errorf("T wrote its promotion marker (%v)", err)
+		}
+		if p, ok := phaseOf(tn.node, id); !ok || p != phaseExpired {
+			t.Errorf("the record: %q %v, want an expired tombstone", p, ok)
+		}
+	})
 }
 
 // The confirm claims the record before its checks: held before its

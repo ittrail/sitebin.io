@@ -340,6 +340,17 @@ type roundResult struct {
 	epochOf map[string]uint64
 }
 
+// foundAt reports whether the round found the member id at epoch, with
+// nothing higher or split anywhere. A switchover's target that refuses the
+// confirm (nothing committed) lets its writer carry on only with a round
+// after the refusal that holds this (startCheck, swConfirm): a target the
+// cluster has moved past may refuse too, and must not make a second
+// writer.
+func (r roundResult) foundAt(id string, epoch uint64) bool {
+	e, ok := r.epochOf[id]
+	return ok && e == epoch && r.Higher == 0 && r.Split == 0 && r.blocked == 0
+}
+
 // classify counts the answer p of the member id against st, the state the
 // round began with.
 func (r *roundResult) classify(st State, id string, p peerPoll) {
