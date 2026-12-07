@@ -117,9 +117,10 @@ func (n *Node) HealthHandler() http.Handler {
 //
 //   - 200 while the node serves visitors (servesVisitors).
 //   - 404 while it would, but drains for a role change: the writer of a
-//     switchover from its holding until it ends or the switch aborts, and
-//     its target from the writer's notice or its prepare until it ends or
-//     the drain lifts.
+//     switchover from its holding until it ends or the switch aborts, its
+//     target from the writer's notice or its prepare until it ends or the
+//     drain lifts, and a follower promoted outside a handover from the
+//     moment the state names it the writer until it ends.
 //   - 503 for every other reason it is out: its edge does not run, its
 //     serving switch is off, it is stale or not current. A drain at the
 //     same time changes nothing: the distributor marks such a node down,
@@ -159,10 +160,10 @@ func (n *Node) ownServing() bool {
 
 // servesVisitors reports whether /serve answers 200 for a node whose
 // rotation decision is in: its edge runs, and no drain for a role change
-// takes it out. From a switchover's holding on, and on its target from the
-// writer's notice or the prepare on, the distributor takes this node out
-// before it refuses or ends: the gate itself still serves (InRotation)
-// what it holds.
+// takes it out. From a switchover's holding on, on its target from the
+// writer's notice or the prepare on, and on a follower from the moment the
+// state names it the writer, the distributor takes this node out before it
+// refuses or ends: the gate itself still serves (InRotation) what it holds.
 func (n *Node) servesVisitors(in bool) bool {
 	return in && n.edgeReady.Load() && !n.sw.handing.Load() && !n.draining.Load()
 }

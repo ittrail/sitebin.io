@@ -879,6 +879,125 @@ func TestTargetNoticedDrainLeadBeforeEndsPromptly(t *testing.T) {
 	endsPromptly(t, tn, time.Now())
 }
 
+// promotedFollower opens a writer and a follower of it, neither started,
+// the follower's edge running and its copy current, with its serving
+// switch as serving and its last contact with the writer at contact.
+func promotedFollower(t *testing.T, serving bool, contact time.Time) (w *testNode, f *Node) {
+	t.Helper()
+	w = openWriter(t, "node-w", Options{Version: "1.2.3"})
+	f = openFollower(t, w, "node-f", serving, Options{Version: "1.2.3"})
+	p := currentProgress(time.Now())
+	p.Contact = contact
+	f.progress = (&fakeProgress{p: p}).get
+	f.EdgeReady()
+	return w, f
+}
+
+// promoteByCommand promotes the member id in the folder dir as sitebin
+// cluster promote does from its own process: the state file names id the
+// writer of the next epoch. The node in dir reads it as its poll loop does
+// after a round (refreshCur).
+func promoteByCommand(t *testing.T, dir, id string) State {
+	t.Helper()
+	st, err := NewStateStore(dir).Promote(id, PromoteOptions{Kind: KindPromote})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+// A follower in rotation that a promotion names the writer drains like a
+// switchover's target: its /serve answers 404 from the moment it reads the
+// promoted state, while its gate still serves, and it ends no sooner than
+// drainLead after that.
+func TestPromotedFollowerDrainsBeforeItEnds(t *testing.T) {
+	t.Parallel()
+	_, f := promotedFollower(t, true, time.Now().Add(-time.Second))
+	h := f.HealthHandler()
+	targetServe(t, h, "before the promotion", http.StatusOK)
+	start := time.Now() // /serve leaves 200 after this
+	st := promoteByCommand(t, f.dir, f.Self().NodeID)
+	f.refreshCur()
+	targetServe(t, h, "once it read the promotion", http.StatusNotFound)
+	if !f.InRotation() {
+		t.Error("the promoted follower's gate stopped serving")
+	}
+	stop := watchServe(h, http.StatusNotFound)
+	f.checkRole() // what the poll loop runs after its round
+	select {
+	case err := <-f.Ended():
+		if took := time.Since(start); took < drainLead {
+			t.Errorf("the promoted follower ended %v after its /serve left 200, want at least %v", took.Round(time.Millisecond), drainLead)
+		}
+		if !errors.Is(err, ErrRoleChanged) || !strings.Contains(err.Error(), fmt.Sprintf("(epoch %d)", st.Epoch)) {
+			t.Errorf("Ended = %v", err)
+		}
+	case <-time.After(handoverBound):
+		t.Fatal("the promoted follower did not end")
+	}
+	if other := stop(); len(other) > 0 {
+		t.Errorf("the promoted follower's /serve answered %v between its promotion and its end, want only 404", other)
+	}
+}
+
+// A promoted follower whose /serve did not answer 200 as it read the
+// promotion has nothing to drain, and ends promptly: its serving switch
+// off, or its copy stale, though the writer's rules would put a stale one
+// in rotation at once.
+func TestPromotedFollowerOutOfRotationEndsPromptly(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name    string
+		serving bool
+		silent  time.Duration // since the last contact with the writer
+	}{
+		{"switched off", false, time.Second},
+		{"stale", true, DefaultStaleAfter + time.Minute},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			_, f := promotedFollower(t, c.serving, time.Now().Add(-c.silent))
+			targetServe(t, f.HealthHandler(), "before the promotion", http.StatusServiceUnavailable)
+			promoteByCommand(t, f.dir, f.Self().NodeID)
+			learned := time.Now()
+			f.refreshCur()
+			f.checkRole()
+			select {
+			case <-f.Ended():
+				if took := time.Since(learned); took >= drainLead/2 {
+					t.Errorf("the promoted follower ended %v after it read the promotion, want within %v", took.Round(time.Millisecond), drainLead/2)
+				}
+			case <-time.After(handoverBound):
+				t.Fatal("the promoted follower did not end")
+			}
+		})
+	}
+}
+
+// A writer in rotation that a promotion of another node demotes still
+// ends at once: a writer drains only for its own switchover.
+func TestDemotedWriterEndsPromptly(t *testing.T) {
+	t.Parallel()
+	w, f := promotedFollower(t, true, time.Now().Add(-time.Second))
+	w.node.EdgeReady()
+	isHealth(t, "W's /serve before the demotion", healthAsk(w.node.HealthHandler(), http.MethodGet, "/serve"), http.StatusOK, healthInRotation)
+	promoteByCommand(t, w.dir, f.Self().NodeID)
+	learned := time.Now()
+	w.node.refreshCur()
+	w.node.checkRole()
+	select {
+	case err := <-w.node.Ended():
+		if took := time.Since(learned); took >= drainLead/2 {
+			t.Errorf("the demoted writer ended %v after it read the promotion, want within %v", took.Round(time.Millisecond), drainLead/2)
+		}
+		if !errors.Is(err, ErrRoleChanged) {
+			t.Errorf("Ended = %v", err)
+		}
+	case <-time.After(handoverBound):
+		t.Fatal("the demoted writer did not end")
+	}
+}
+
 // A target that drains for a switchover reports itself out of rotation, as
 // its /serve answers, though its gate still serves: the writer's check for
 // a node left in rotation does not count it.

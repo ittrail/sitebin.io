@@ -186,13 +186,30 @@ func pendingReason(reason string) bool {
 // setCur makes st the state the hot paths read, unless cur already holds a
 // newer one: a refresh that read the file just before a change was stored
 // must not take the change back.
+//
+// A follower that st names the writer for the first time learns here that
+// it is (learnedWriter): a promotion, read from the file the promote
+// command wrote, or the commit of a handover to it. What /serve answered
+// until then is the decision the hot paths answered from last, made
+// against the state before; one made against st would ask the writer's
+// rules. It runs under the node lock when this node's own write stored st,
+// so it reads no file and takes no lock of the state's.
 func (n *Node) setCur(st State) {
 	for {
 		old := n.cur.Load()
 		if old != nil && (st.Epoch < old.Epoch || st.Epoch == old.Epoch && st.Revision < old.Revision) {
 			return
 		}
+		learns := n.follower && st.Writer == n.id.NodeID && (old == nil || old.Writer != n.id.NodeID)
+		var served bool
+		if learns {
+			d := n.decided.Load()
+			served = d != nil && n.servesVisitors(d.c.InRotation)
+		}
 		if n.cur.CompareAndSwap(old, &st) {
+			if learns {
+				n.learnedWriter(served)
+			}
 			return
 		}
 	}

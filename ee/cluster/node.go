@@ -276,8 +276,9 @@ type Node struct {
 	preparing     bool
 	handoverTimer *time.Timer
 	// The target's drain, under handoverMu (handover_target.go): until when
-	// the writer's notice holds it, by the node's clock; tookOver once a
-	// confirm committed here; draining while a notice holds, a handover
+	// the writer's notice holds it, by the node's clock; tookOver once this
+	// follower learned it is the writer (a confirm committed here, or the
+	// state named it: learnedWriter); draining while a notice holds, a handover
 	// runs here or tookOver, which /serve reads; since when, by the node's
 	// clock and the process's; drainWaits when /serve answered 200 just
 	// before, so that the end waits drainLead; and the timer that checks
@@ -812,9 +813,10 @@ func (n *Node) SetOnDemote(fn func()) {
 // node's own switchover is between frozen and ready, or its outcome is
 // unknown: the Offer, and a poll-back that adopted the target's epoch,
 // leave the writer running until done, which checks again, as an abort does.
-// A target that took over, and was in rotation as its drain began, ends
-// only once the drain has run drainLead: the drain's timer checks again
-// then (drainDefersEnd).
+// A follower that took over, by a handover or a promotion, and was in
+// rotation as its drain began, ends only once the drain has run drainLead:
+// the drain's timer checks again then (drainDefersEnd). A writer that
+// became a follower ends at once.
 func (n *Node) checkRole() {
 	st := n.cur.Load()
 	if isWriter := st != nil && st.Writer == n.id.NodeID; st == nil || isWriter == !n.follower {

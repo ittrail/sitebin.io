@@ -34,11 +34,14 @@ import (
 // once when /serve did not answer 200 as the drain began (its serving
 // switch off, its edge not running, its copy stale; /serve answers 503
 // then, drain or not): a distributor that held it out has nothing to
-// drain. The notice claims no record and
-// lapses after handoverTTL; the prepare uses it up. The handover's end
-// without a commit (a refused prepare or confirm, an expiry) gives /serve
-// back its answer; the drain never touches the serving switch in the
-// state.
+// drain. The notice claims no record and lapses after handoverTTL; the
+// prepare uses it up. The handover's end without a commit (a refused
+// prepare or confirm, an expiry) gives /serve back its answer; the drain
+// never touches the serving switch in the state.
+//
+// A follower promoted outside a handover (sitebin cluster promote) drains
+// the same way from the moment the state names it the writer
+// (learnedWriter), by the same rule for its end.
 
 // The handover routes, behind the peer gate, on either role.
 const (
@@ -563,6 +566,24 @@ func (n *Node) targetDrainLocked(now time.Time) {
 		n.drainWaits = n.servesVisitors(n.InRotation())
 	}
 	n.draining.Store(on)
+}
+
+// learnedWriter raises the drain of a follower the state just named the
+// writer (setCur), with served, whether /serve answered 200 until then: a
+// promotion drains like a switchover's target, so the node ends no sooner
+// than drainLead after /serve left 200, and at once when it did not
+// answer 200. A drain that runs already, a handover's, keeps its start and
+// what it waits for. It takes handoverMu alone: setCur may run under the
+// node lock, which no holder of handoverMu takes.
+func (n *Node) learnedWriter(served bool) {
+	n.handoverMu.Lock()
+	defer n.handoverMu.Unlock()
+	if !n.draining.Load() {
+		n.drainAt, n.drainReal = n.o.Now(), time.Now()
+		n.drainWaits = served
+		n.draining.Store(true)
+	}
+	n.tookOver = true
 }
 
 // noticeLiveLocked reports whether the writer's notice holds: it came, and
