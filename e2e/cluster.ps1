@@ -1050,13 +1050,17 @@ function Rotation([string]$file) {
     return @{ runs = $text; firstOut = $firstOut }
 }
 # Refused503: how long node n took for each 503 it answered since $since to
-# an upload into the site whose edit id is $edit (its request log), in ms.
+# an upload into the site whose edit id is $edit (its request log), in ms:
+# before, by the process that ran at $since; after, by any process that
+# started since (from its "sitebin backend up" line on).
 function Refused503([string]$n, [string]$since, [string]$edit) {
-    $ms = @()
+    $r = @{ before = @(); after = @() }
+    $key = "before"
     foreach ($line in ((Logs $n $since) -split "`n")) {
-        if ($line.Contains("method=POST") -and $line.Contains("path=/api/sites/$edit/files status=503 ") -and $line -match " ms=(\d+) ") { $ms += [int]$Matches[1] }
+        if ($line.Contains('msg="sitebin backend up"')) { $key = "after"; continue }
+        if ($line.Contains("method=POST") -and $line.Contains("path=/api/sites/$edit/files status=503 ") -and $line -match " ms=(\d+) ") { $r[$key] += [int]$Matches[1] }
     }
-    return , $ms
+    return $r
 }
 # Refusals: a write loop's refused writes as status x count, for a detail.
 function Refusals($g) {
@@ -1217,11 +1221,13 @@ function Step9 {
     # on a connection HAProxy opened before its check saw w's 404. A
     # draining node refuses such a write at once, with 503, rather than
     # forward it to t, which would hold it until w's own restart cut it.
-    # Any other refusal, and any on t or f, is a write the hold failed.
-    $byW = Refused503 "w" $sinceBack $J.edit; $byT = Refused503 "t" $sinceBack $J.edit; $byF = Refused503 "f" $sinceBack $J.edit
+    # Any other refusal, one by w's new process, and any on t or f, is a
+    # write the hold failed.
+    $rw = Refused503 "w" $sinceBack $J.edit; $rt = Refused503 "t" $sinceBack $J.edit; $rf = Refused503 "f" $sinceBack $J.edit
+    $byW = @($rw.before); $byWNew = @($rw.after); $byT = @($rt.before) + @($rt.after); $byF = @($rf.before) + @($rf.after)
     $slow = @($byW | Where-Object { $_ -ge 1000 })
     $other = @($gb.refused | Where-Object { $_ -ne "503" })
-    Assert "a write refused during the switch back is only the target's own 503, answered at once" ($other.Count -eq 0 -and $gb.refused.Count -eq $byW.Count -and $byT.Count -eq 0 -and $byF.Count -eq 0 -and $slow.Count -eq 0) "refused $(Refusals $gb); 503 logged by w: $($byW.Count) ($(($byW | ForEach-Object { "$_ ms" }) -join ', ')), by t: $($byT.Count), by f: $($byF.Count)"
+    Assert "a write refused during the switch back is only the target's own 503, answered at once before its restart" ($other.Count -eq 0 -and $gb.refused.Count -eq $byW.Count -and $byWNew.Count -eq 0 -and $byT.Count -eq 0 -and $byF.Count -eq 0 -and $slow.Count -eq 0) "refused $(Refusals $gb); 503 logged by w before its restart: $($byW.Count) ($(($byW | ForEach-Object { "$_ ms" }) -join ', ')), by w after it: $($byWNew.Count), by t: $($byT.Count), by f: $($byF.Count)"
     Measure-Note "switch back: writes the target refused while it drained" "$($byW.Count)"
     Assert "no held write is cut during the switch back" ($gb.cut -eq 0) "cut $($gb.cut), refused $(Refusals $gb); HAProxy: $(HaAbnormal $sinceBack)"
     # Both in rotation as it begins: the writer t from its holding and the
