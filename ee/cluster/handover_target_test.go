@@ -642,8 +642,8 @@ func targetServe(t *testing.T, h http.Handler, what string, code int) {
 }
 
 // watchServe asks h's /serve every 10 ms until the returned stop is called,
-// which answers every code other than want it got.
-func watchServe(h http.Handler, want int) (stop func() []int) {
+// which answers every code it got that is none of want.
+func watchServe(h http.Handler, want ...int) (stop func() []int) {
 	done, watched := make(chan struct{}), make(chan []int, 1)
 	go func() {
 		var other []int
@@ -654,7 +654,7 @@ func watchServe(h http.Handler, want int) (stop func() []int) {
 				return
 			case <-time.After(10 * time.Millisecond):
 			}
-			if code := healthAsk(h, http.MethodGet, "/serve").Code; code != want {
+			if code := healthAsk(h, http.MethodGet, "/serve").Code; !slices.Contains(want, code) {
 				other = append(other, code)
 			}
 		}
@@ -790,7 +790,9 @@ func TestNoticeTakesTheTargetOutOfRotationUntilItLapses(t *testing.T) {
 // A target whose /serve did not answer 200 as its drain began, here with
 // its serving switch off, has nothing to drain: it ends promptly after the
 // confirm, and its /serve never answers 200 in between, though the confirm
-// switches its serving on.
+// switches its serving on. Until the commit it answers 503, as a node
+// switched off does; from the commit, which makes it the writer with its
+// switch on, it would answer 200 but for the drain, so 404 is right there.
 func TestTargetOutOfRotationEndsPromptly(t *testing.T) {
 	t.Parallel()
 	w, tn, _ := targetPair(t, nil)
@@ -800,13 +802,17 @@ func TestTargetOutOfRotationEndsPromptly(t *testing.T) {
 	stop := watchServe(h, http.StatusServiceUnavailable)
 	req := prepareAt(t, w, headOf(t, w).Seq)
 	id := prepareOK(t, w, tn, req).Handover
+	if other := stop(); len(other) > 0 {
+		t.Errorf("T's /serve answered %v while its handover was prepared, want only 503", other)
+	}
+	stop = watchServe(h, http.StatusServiceUnavailable, http.StatusNotFound)
 	st := confirmed(t, mustPost(t, w, tn, HandoverConfirmPath, confirmFor(id, req, true)))
 	endsPromptly(t, tn, time.Now())
 	if e, ok := st.Node(tn.node.Self().NodeID); !ok || !e.Serving {
 		t.Errorf("the confirm did not switch T's serving on: %+v", e)
 	}
 	if other := stop(); len(other) > 0 {
-		t.Errorf("T's /serve answered %v between its handover and its end, want only 503", other)
+		t.Errorf("T's /serve answered %v between the confirm and its end, want 503 or 404, never 200", other)
 	}
 }
 
