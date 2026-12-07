@@ -49,6 +49,13 @@ func TestHandoverLeftOnlyWithoutASwitchOfThisProcess(t *testing.T) {
 	}
 }
 
+// switchClaims is how many switches n claimed in this process.
+func switchClaims(n *Node) uint64 {
+	n.sw.mu.Lock()
+	defer n.sw.mu.Unlock()
+	return n.sw.claims
+}
+
 // HandoverLeftAt reads the record in the data folder it is given.
 func TestHandoverLeftAtReadsTheFolder(t *testing.T) {
 	dir := t.TempDir()

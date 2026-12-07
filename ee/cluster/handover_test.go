@@ -1297,8 +1297,19 @@ func TestSwitchAbortsAndCarriesOn(t *testing.T) {
 	w, tn := s.w, s.tn
 	before := mustState(t, w)
 	writeHold(t, w.dir, "paused")
+	claims := switchClaims(w.node)
 	ch := s.start(t, SwitchOptions{Force: true})
 	s.held(t, ch, "paused")
+	// The running switch's record is on disk, and it is not a left one.
+	if n := switchClaims(w.node); n != claims+1 {
+		t.Errorf("claims after the switch started = %d, want %d", n, claims+1)
+	}
+	if !hasHandoverFile(t, w.dir) {
+		t.Fatal("no HandoverFile while the switch holds")
+	}
+	if left, err := w.node.HandoverLeftAt(w.dir); left || err != nil {
+		t.Errorf("the running switch's record taken for a left one: %v, %v", left, err)
+	}
 	plain := s.root.Sites["plain"]
 	unit := store.SiteUnit(plain.ViewID)
 	meta := filepath.Join(plain.Dir(), "meta.json")
@@ -1353,6 +1364,13 @@ func TestSwitchAbortsAndCarriesOn(t *testing.T) {
 	// A refused switch answers no status of its own, not the abort's.
 	if st, err := w.node.Switch(context.Background(), "node-x", SwitchOptions{Force: true}); !errors.Is(err, ErrSwitchRefused) || !reflect.DeepEqual(st, HandoverStatus{}) {
 		t.Errorf("a refused switch after the abort = %+v, %v; want the zero status", st, err)
+	}
+	// Its claim counted too, and nothing runs now.
+	if n := switchClaims(w.node); n != claims+2 {
+		t.Errorf("claims after the refused switch = %d, want %d", n, claims+2)
+	}
+	if left, err := w.node.HandoverLeftAt(w.dir); left || err != nil {
+		t.Errorf("left after the abort removed the record = %v, %v", left, err)
 	}
 	// The journal records again: a write after the abort reaches T.
 	if err := os.WriteFile(meta, good, 0o644); err != nil {
