@@ -559,7 +559,14 @@ function Step1 {
     $ok = WaitUntil 240 { (Req "GET" "https://$base/" @() "lb" 15).code -eq 200 } 3000
     $r = Req "GET" "https://$base/"
     $crt = Serial "haproxy" $base
-    Assert "the base domain serves through HAProxy with a certificate from Pebble" ($ok -and $crt.issuer -match "Pebble") "got $(Got $r), issuer '$($crt.issuer)'"
+    # Caddy asks no ACME CA for a name that cannot have a public
+    # certificate (localhost and .localhost, .local, .internal, .home.arpa):
+    # it issues one from its local authority instead.
+    if ($base -match '(^|\.)(localhost|local|internal|home\.arpa)$') {
+        Assert "the base domain serves through HAProxy with a certificate from Caddy's local authority" ($ok -and $crt.issuer -match "Caddy Local Authority") "got $(Got $r), issuer '$($crt.issuer)'"
+    } else {
+        Assert "the base domain serves through HAProxy with a certificate from Pebble" ($ok -and $crt.issuer -match "Pebble") "got $(Got $r), issuer '$($crt.issuer)'"
+    }
     if (-not $ok) { return $false }
 
     # F and T join with a token each.
