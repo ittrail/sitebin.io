@@ -1178,13 +1178,46 @@ func replDiff(t *testing.T, a, b string) []string {
 	return storetest.Diff(replSnap(t, a), replSnap(t, b))
 }
 
+// replDiffAt is replDiff without the salts past their life at now
+// (analytics.SaltPathExpired). The product leaves such a salt out of its
+// unit's digest (units.SkipAt) and a follower never fetches one, so each
+// node drops it by its own clock: a follower as it applies the salts, the
+// writer at its next prune (its analytics housekeeping, once per UTC day).
+// Until both did, one side holds it and the other does not, and both are
+// right; once the writer pruned, the trees agree again, salts and all.
+func replDiffAt(t *testing.T, a, b string, now time.Time) []string {
+	t.Helper()
+	sa, sb := replSnap(t, a), replSnap(t, b)
+	for _, s := range []storetest.Snapshot{sa, sb} {
+		for p := range s {
+			if analytics.SaltPathExpired(p, now) {
+				delete(s, p)
+			}
+		}
+	}
+	return storetest.Diff(sa, sb)
+}
+
+// latestClock is the latest of the nodes' clocks and the process's: a salt
+// past its life by it may be gone on one node and kept on another.
+func latestClock(nodes ...*testNode) time.Time {
+	now := time.Now()
+	for _, n := range nodes {
+		if c := n.node.o.Now(); c.After(now) {
+			now = c
+		}
+	}
+	return now
+}
+
 // pendingUnit reports whether unit is pending on the follower f.
 func pendingUnit(f *testNode, unit string) bool {
 	return slices.ContainsFunc(f.node.Replica().Progress().Pending, func(u repl.PendingUnit) bool { return u.Unit == unit })
 }
 
 // waitSynced waits until the follower f has reconciled, has nothing pending,
-// and holds what the writer holds.
+// and holds what the writer holds, salts past their life at either node's
+// clock aside (replDiffAt).
 func waitSynced(t *testing.T, w, f *testNode, d time.Duration) {
 	t.Helper()
 	var last []string
@@ -1193,7 +1226,7 @@ func waitSynced(t *testing.T, w, f *testNode, d time.Duration) {
 	for {
 		p = f.node.Replica().Progress()
 		if p.Reconciled && len(p.Pending) == 0 {
-			if last = replDiff(t, w.dir, f.dir); len(last) == 0 {
+			if last = replDiffAt(t, w.dir, f.dir, latestClock(w, f)); len(last) == 0 {
 				return
 			}
 		}
@@ -2490,6 +2523,61 @@ func TestCutOffFollowerPrunesExpiredSalt(t *testing.T) {
 	if d := replDiff(t, w.dir, f.dir); len(d) > 0 {
 		t.Fatalf("the follower differs from the writer:\n%s", strings.Join(d, "\n"))
 	}
+}
+
+// A follower whose clock passes midnight UTC drops yesterday's salt of the
+// day before as it applies the salts, while its writer, whose clock has not
+// passed it, still holds it: the follower is caught up all the same, as the
+// product judges it (the salt is in neither digest), and the compare leaves
+// the salt out. Once the writer's clock passes midnight too, its prune
+// removes the salt and the two trees agree again, salts and all.
+func TestCaughtUpAcrossMidnightLeavesOutExpiringSalts(t *testing.T) {
+	t.Parallel()
+	clock := &offsetClock{}
+	w, fs, _ := bootCluster(t, 1, func(r *rig) { r.fnow = clock.Now })
+	f := fs[0]
+	waitSynced(t, w, f, 2*time.Minute)
+	dates := saltDates(t, w.dir)
+	slices.Sort(dates)
+	if len(dates) != 2 || !slices.Equal(saltDates(t, f.dir), dates) {
+		t.Fatalf("the writer holds the salts %v and the follower %v, want today's and yesterday's on both", dates, saltDates(t, f.dir))
+	}
+	day, err := time.Parse("2006-01-02", dates[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The follower's clock one minute past the midnight after the newest
+	// salt's day: the older salt is past its life there, not on the writer.
+	after := day.AddDate(0, 0, 1).Add(time.Minute)
+	clock.off.Store(int64(time.Until(after)))
+	if !analytics.SaltExpired(dates[0], clock.Now()) {
+		t.Fatalf("the salt of %s is not past its life at the follower's clock", dates[0])
+	}
+	w.node.Journal().Mark(store.UnitSalts, true)
+	waitApplied(t, w, f)
+	if got := saltDates(t, f.dir); !slices.Equal(got, dates[1:]) {
+		t.Fatalf("the follower holds the salts %v past midnight, want %v", got, dates[1:])
+	}
+	if got := saltDates(t, w.dir); !slices.Equal(got, dates) {
+		t.Fatalf("the writer holds the salts %v before its midnight, want %v", got, dates)
+	}
+	if d := replDiff(t, w.dir, f.dir); len(d) != 1 || !strings.Contains(d[0], analytics.SaltsDir+"/"+dates[0]) {
+		t.Fatalf("the raw trees differ by %v, want the expiring salt alone", d)
+	}
+	waitSynced(t, w, f, 30*time.Second)
+
+	// The writer's clock passes midnight: its prune, as its housekeeping
+	// runs it, removes the salt and marks the unit.
+	wsalts := analytics.NewSalts(w.dir)
+	wsalts.OnChange(func() { w.node.Journal().Mark(store.UnitSalts, true) })
+	if err := wsalts.PruneDue(after); err != nil {
+		t.Fatal(err)
+	}
+	waitApplied(t, w, f)
+	if d := replDiff(t, w.dir, f.dir); len(d) > 0 {
+		t.Fatalf("after the writer's prune the trees differ:\n%s", strings.Join(d, "\n"))
+	}
+	waitSynced(t, w, f, 30*time.Second)
 }
 
 // A commit halted after its deletions (as by a kill) is finished by the next
