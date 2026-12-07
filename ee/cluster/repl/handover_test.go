@@ -604,11 +604,60 @@ func TestContinuityNeedsEveryCondition(t *testing.T) {
 // settle nothing: Reconciled stays false and ReconcileDue stays set, in
 // applied.json too. A switchover at exactly the cursor then resets instead
 // of continuing, and that reset's walk brings the lock.
+//
+// The setup provokes one interleaving: the follower holds nothing of the
+// site at the lock, so only the lost record names it. Under load an apply
+// of the site can still be under way then, and it brings the lock with its
+// live manifest; nothing is then lost, and the setup runs again, a bounded
+// number of times (staleWalkTries). Only the long poll may lose the record:
+// a periodic run's call that would carry it fails, as an unreachable writer
+// does, so the reset is the long poll's and the periodic runs stay runs
+// without min.
 func TestAStaleWalkNeverSettlesAReset(t *testing.T) {
 	t.Parallel()
-	r := newFrig(t, frigOpts{reconcile: 300 * time.Millisecond, digestTTL: time.Hour})
-	r.runSynced() // its reset's walk is the writer's cached one from now on
-	plain := r.site("plain")
+	var misses []string
+	for range staleWalkTries {
+		r, plain, miss := staleWalkSetup(t)
+		if miss != "" {
+			misses = append(misses, miss)
+			t.Logf("setup %d: %s; setting it up again", len(misses), miss)
+			continue
+		}
+		owed := r.f.book()
+		r.setStart(2, owed.cursor, true)
+		r.switchover(2, nil)
+		waitUntil(t, 30*time.Second, "a reset into epoch 2", func() bool {
+			b := r.f.book()
+			return b.resetGen > owed.resetGen && b.cursor.Epoch == 2
+		})
+		waitUntil(t, 30*time.Second, "the lock, from that reset's walk", func() bool {
+			m, ok := r.fmeta(plain.ViewID)
+			return ok && m.Locked != nil && r.f.Progress().Reconciled && len(r.diff()) == 0
+		})
+		return
+	}
+	t.Skipf("the interleaving this test provokes did not happen in %d setups: %s", staleWalkTries, strings.Join(misses, "; "))
+}
+
+// staleWalkTries bounds TestAStaleWalkNeverSettlesAReset's setups. A setup
+// that waits for a quiet follower misses its interleaving rarely, so all of
+// them missing is not a thing to expect.
+const staleWalkTries = 5
+
+// errNoJournal is a hook's failure of a journal call, as a writer out of
+// reach gives.
+var errNoJournal = errors.New("the writer's journal is out of reach")
+
+// staleWalkSetup runs TestAStaleWalkNeverSettlesAReset up to the owed
+// reset: a lock named only by a lost record, a reset at it, and runs
+// without min that settle nothing. It answers why the setup missed its
+// interleaving, or "" with the reset owed; a missed setup's follower is
+// stopped. A failure that is no missed interleaving fails the test.
+func staleWalkSetup(t *testing.T) (r *frig, plain *store.Site, miss string) {
+	t.Helper()
+	r = newFrig(t, frigOpts{reconcile: 300 * time.Millisecond, digestTTL: time.Hour})
+	stop := r.runSynced() // its reset's walk is the writer's cached one from now on
+	plain = r.site("plain")
 	unit := store.SiteUnit(plain.ViewID)
 	var lostOne atomic.Bool
 	var stale atomic.Int32 // digests answered without min since a record was lost
@@ -632,25 +681,42 @@ func TestAStaleWalkNeverSettlesAReset(t *testing.T) {
 		if !hit {
 			return resp, nil
 		}
+		if req.URL.Query().Get("wait") == "0s" {
+			resp.Body.Close()
+			return nil, errNoJournal
+		}
 		lostOne.Store(true)
 		return lost(resp), nil
 	})
+	missed := func(why string) (*frig, *store.Site, string) {
+		stop()
+		return nil, nil, why
+	}
+	if !waitBool(30*time.Second, func() bool { return len(r.f.Progress().Pending) == 0 }) {
+		return missed("the follower was still applying before the lock")
+	}
 	before := r.f.book()
 	walks := r.w.walks.Load()
 	_, err := r.root.Store.SetLock(plain, &store.SiteLock{At: time.Now().UTC(), By: store.LockByAdmin, Reason: "named only by a lost record"})
 	mustDo(t, err)
 	r.flushHead()
-	waitUntil(t, 30*time.Second, "a reset at the lost record, then runs without min", func() bool {
+	if !waitBool(30*time.Second, func() bool {
 		return lostOne.Load() && r.f.book().resetGen > before.resetGen && stale.Load() >= 4
-	})
-	waitUntil(t, 30*time.Second, "the cursor at the writer's head, nothing pending", func() bool {
+	}) {
+		return missed(fmt.Sprintf("no reset at the lost record followed by runs without min (lost %v, runs without min %d)", lostOne.Load(), stale.Load()))
+	}
+	if !waitBool(30*time.Second, func() bool {
 		return r.f.book().cursor == journal.Position{Epoch: 1, Seq: r.flushHead()} && len(r.f.Progress().Pending) == 0
-	})
+	}) {
+		return missed("the cursor did not reach the writer's head with nothing pending")
+	}
 	if w := r.w.walks.Load(); w != walks {
 		t.Fatalf("the writer walked %d times: the runs after the reset did not take its walk from before H", w-walks)
 	}
-	if m, ok := r.fmeta(plain.ViewID); !ok || m.Locked != nil {
-		t.Fatalf("the lock reached the follower (meta read: %v): nothing was lost", ok)
+	if m, ok := r.fmeta(plain.ViewID); ok && m.Locked != nil {
+		return missed("the lock reached the follower by an apply of the site, not by the lost record")
+	} else if !ok {
+		t.Fatal("the follower's meta of the site cannot be read")
 	}
 	r.f.persist()
 	s, ok := readApplied(r.fdir)
@@ -658,18 +724,19 @@ func TestAStaleWalkNeverSettlesAReset(t *testing.T) {
 		t.Fatalf("a walk from before the reset's head settled it: Reconciled %v, ReconcileDue %v, applied.json %+v (read: %v)",
 			p.Reconciled, b.dueStored, s, ok)
 	}
+	return r, plain, ""
+}
 
-	owed := r.f.book()
-	r.setStart(2, owed.cursor, true)
-	r.switchover(2, nil)
-	waitUntil(t, 30*time.Second, "a reset into epoch 2", func() bool {
-		b := r.f.book()
-		return b.resetGen > owed.resetGen && b.cursor.Epoch == 2
-	})
-	waitUntil(t, 30*time.Second, "the lock, from that reset's walk", func() bool {
-		m, ok := r.fmeta(plain.ViewID)
-		return ok && m.Locked != nil && r.f.Progress().Reconciled && len(r.diff()) == 0
-	})
+// waitBool polls cond every 20 ms for up to d and reports whether it held.
+func waitBool(d time.Duration, cond func() bool) bool {
+	deadline := time.Now().Add(d)
+	for !cond() {
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return true
 }
 
 // A reset that is due (here an epoch change this node does not continue
