@@ -65,7 +65,7 @@ engine's API on `-DindPort`.
 | `sbc-f` | a serving follower, without IPv6 | 28080, 28443, health 27444 |
 | `sbc-t` | a follower switched off, the switchover's target | 38080, 38443, health 37444 |
 | `sbc-x` | a fourth node, briefly, with a different mail password | none |
-| `sbc-haproxy` | `haproxy.cfg`: TCP mode, PROXY v2, `/serve` checks every second, connections to a node marked down closed, a refused connection retried on another node, only abnormal connections logged | 48080, 48443 |
+| `sbc-haproxy` | `haproxy.cfg`: TCP mode, PROXY v2, `/serve` checks every second, a draining node's 404 a soft stop that keeps its open connections, connections to a node marked down closed, a refused connection retried on another node, only abnormal connections logged | 48080, 48443 |
 | `sbc-pebble`, `sbc-challtestsrv` | the ACME CA (`pebble-config.json`) and its DNS, which answers every name with HAProxy's address | none |
 | `sbc-mailpit` | the forms SMTP server, where the cluster's operator mail lands | 48025 |
 | `sbc-helper` | curl inside the public network | none |
@@ -130,9 +130,12 @@ Pebble's issuing root plus the cluster's local CA root.
    image; its domain answers through f while w is switched off.
 9. **The planned switchover**, measured: writes every 200 ms and reads every
    100 ms through HAProxy while w hands over to t, with an issuance in
-   flight. No acknowledged write is lost, no held write is refused, the
-   longest gap is within its bound, no read fails, f stays in rotation, the
-   container moves to t. And back to w, again with no held write refused.
+   flight. No acknowledged write is lost, no held write is refused or cut,
+   the longest gap is within its bound, no read fails, f stays in rotation,
+   HAProxy soft-stops w (NOLB) before it marks it down, the container moves
+   to t. And back to w, again with no held write refused or cut, and both t
+   and w soft-stopped. Measured besides: what three slow downloads open on
+   w (one to its own port, two through HAProxy) get when w ends.
 10. **Kill -9 during each switchover step**, with the test hold: w at
     paused, frozen, prepared and confirmed; t at catching-up and committed;
     and w killed while t holds at committed. Each row starts with w the
@@ -163,8 +166,9 @@ Pebble's issuing root plus the cluster's local CA root.
 17. **Cleanup** of everything the run made (unless `-Keep`).
 
 At the end the script prints the measured numbers: each switchover's pause
-with the writes refused and cut during it, the longest gap between
-acknowledged writes and its bound, TIME_WAIT after
+with the writes refused and cut during it, HAProxy's states of w and t
+during each switch, what the downloads open on w got as it ended, the
+longest gap between acknowledged writes and its bound, TIME_WAIT after
 2000 forwards, how soon a vanished writer turns a forward into 503, when f
 left the rotation without a writer, and the kept connection's answers.
 

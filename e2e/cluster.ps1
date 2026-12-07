@@ -447,6 +447,15 @@ while [ ! -f "$4" ]; do
 done
 echo end > "$3.end"
 '@
+    WriteSh "dl.sh" @'
+#!/bin/sh
+# dl.sh URL VIA OUT: one slow download of URL (200 KB/s) through VIA's port
+# 443; OUT gets the status, the bytes received, curl's exit code and the
+# seconds it took, once it ended.
+r=$(curl -s -o /dev/null --limit-rate 200k --max-time 150 --cacert /work/bundle.pem --connect-to "::$2:443" \
+  -w '%{http_code} %{size_download} %{exitcode} %{time_total}' "$1")
+echo "$r" > "$3.part" && mv "$3.part" "$3"
+'@
     WriteSh "serial.sh" @'
 #!/bin/sh
 # serial.sh TARGET HOST: the serial number of the certificate TARGET serves
@@ -1024,6 +1033,22 @@ function Gaps([string]$file) {
     for ($i = 1; $i -lt $ok.Count; $i++) { $g = $ok[$i][1] - $ok[$i - 1][1]; if ($g -gt $longest) { $longest = $g } }
     return @{ acked = @($ok | ForEach-Object { $_[0] }); longest = $longest; refused = $refused; cut = $cut }
 }
+# Rotation reads a rotlog.sh log: HAProxy's states of one node, sampled every
+# second, as runs ("UP x12 > NOLB x7 > DOWN x3 > UP x4"), and the first
+# state that was not UP.
+function Rotation([string]$file) {
+    $samples = @(Get-Content (Join-Path $work $file) -ErrorAction SilentlyContinue | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    $runs = @(); $last = $null; $n = 0; $firstOut = ""
+    foreach ($s in $samples) {
+        if (-not $firstOut -and $s -ne "UP") { $firstOut = $s }
+        if ($s -eq $last) { $n++; continue }
+        if ($null -ne $last) { $runs += "$last x$n" }
+        $last = $s; $n = 1
+    }
+    if ($null -ne $last) { $runs += "$last x$n" }
+    $text = "no samples"; if ($runs.Count -gt 0) { $text = $runs -join " > " }
+    return @{ runs = $text; firstOut = $firstOut }
+}
 # Refusals: a write loop's refused writes as status x count, for a detail.
 function Refusals($g) {
     if ($g.refused.Count -eq 0) { return "none" }
@@ -1055,9 +1080,29 @@ function Step9 {
     $L = NewSite "admin" @{ "index.html" = "late" }
     Api $L "POST" "/domains" '{"domain":"late.customer.test"}' | Out-Null
     WaitEqual @("sites/$($L.id)") 30 | Out-Null
+    # What w's end does to a connection still open on it, measured, not
+    # asserted: slow downloads of a 16 MiB file, one to w's own port and two
+    # through HAProxy, opened while f is drained there so that both land on
+    # w (t is switched off), all still running when w ends.
+    $bigBytes = 16MB
+    $B = NewSite "admin" @{ "big.txt" = ("x" * $bigBytes) }
+    if (-not $B.ok) { Say "the 16 MiB site for the download measurement could not be made: $($B.code) $($B.body)" }
+    WaitEqual @("sites/$($B.id)") 60 | Out-Null
+    $dls = @(@{ out = "dl-own.out"; via = "sbc-w"; what = "to w's own port" },
+        @{ out = "dl-lb1.out"; via = "sbc-haproxy"; what = "through HAProxy to w, first" },
+        @{ out = "dl-lb2.out"; via = "sbc-haproxy"; what = "through HAProxy to w, second" })
+    foreach ($d in $dls) { Remove-Item (Join-Path $work $d.out) -ErrorAction SilentlyContinue }
+    HaCmd "set server sitebin_https/f state drain" | Out-Null
+    $dlAt = (Get-Date).ToUniversalTime()
+    foreach ($d in $dls) { Out { docker exec -d sbc-helper sh /work/dl.sh "$(View $B)/big.txt" $d.via "/work/$($d.out)" } | Out-Null }
+    Start-Sleep -Seconds 2
+    HaCmd "set server sitebin_https/f state ready" | Out-Null
+    WaitUntil 15 { (HaState "f") -eq "UP" } | Out-Null
 
-    foreach ($f in "w9.log", "w9.stop", "r9.log", "r9.stop", "rot-f.log", "rot-f.stop") { Remove-Item (Join-Path $work $f) -ErrorAction SilentlyContinue }
+    foreach ($f in "w9.log", "w9.stop", "r9.log", "r9.stop", "rot-f.log", "rot-f.stop", "rot-w.log", "rot-t.log") { Remove-Item (Join-Path $work $f) -ErrorAction SilentlyContinue }
     Out { docker exec -d sbc-haproxy sh /work/rotlog.sh f /work/rot-f.log /work/rot-f.stop } | Out-Null
+    Out { docker exec -d sbc-haproxy sh /work/rotlog.sh w /work/rot-w.log /work/rot-f.stop } | Out-Null
+    Out { docker exec -d sbc-haproxy sh /work/rotlog.sh t /work/rot-t.log /work/rot-f.stop } | Out-Null
     Out { docker exec -d sbc-helper sh /work/writeloop.sh $base $J.edit $J.pw w 0.2 /work/w9.log /work/w9.stop } | Out-Null
     Out { docker exec -d sbc-helper sh /work/readloop.sh "$(View $R)/" 0.1 /work/r9.log /work/r9.stop } | Out-Null
     WaitUntil 30 { (Gaps (Join-Path $work "w9.log")).acked.Count -ge 5 } 500 | Out-Null
@@ -1088,6 +1133,26 @@ function Step9 {
     $bound = 30 + 5 + $projStop + $projStart
     Measure-Note "switchover pause (w's log)" ("$pauseLine; writes refused: $($g.refused.Count), cut: $($g.cut)")
     Assert "no held write is refused during a planned switchover" ($g.refused.Count -eq 0) "refused $(Refusals $g), cut $($g.cut)"
+    Assert "no held write is cut during a planned switchover" ($g.cut -eq 0) "cut $($g.cut), refused $(Refusals $g); HAProxy: $(HaAbnormal $since)"
+    # The writer drains with /serve 404, HAProxy's soft stop: no new
+    # connections, the open ones kept. t, switched off, answers 503 and stays
+    # down until it serves as the writer.
+    $rotW = Rotation "rot-w.log"; $rotT = Rotation "rot-t.log"
+    Measure-Note "HAProxy's states during the switchover" "w: $($rotW.runs); t: $($rotT.runs)"
+    Assert "HAProxy soft-stops w (NOLB) as its switchover begins, before it marks it down" ($rotW.firstOut -like "NOLB*") "w: $($rotW.runs)"
+    # The downloads that were open on w as it ended.
+    $wEnds = LogTime "w" "this node is no longer the writer" $since
+    WaitUntil 150 { @($dls | Where-Object { -not (Test-Path (Join-Path $work $_.out)) }).Count -eq 0 } 2000 | Out-Null
+    foreach ($d in $dls) {
+        $o = ""; try { $o = ([IO.File]::ReadAllText((Join-Path $work $d.out))).Trim() } catch { }
+        $p = @($o -split " ")
+        if ($p.Count -lt 4) { Measure-Note "a download open on w as it ends, $($d.what)" "no result: $o"; continue }
+        $rel = "an unknown time"
+        if ($wEnds) { $rel = "{0:F1} s" -f ($dlAt.AddSeconds([double]$p[3]) - $wEnds).TotalSeconds }
+        Measure-Note "a download open on w as it ends, $($d.what)" ("status {0}, {1:F1} of {2:F1} MiB, curl exit {3} after {4} s: it ended {5} after w logged that it is no longer the writer" -f $p[0], ([double]$p[1] / 1MB), ($bigBytes / 1MB), $p[2], $p[3], $rel)
+    }
+    Measure-Note "HAProxy's abnormal connections since the switchover began" (HaAbnormal $since)
+    Api $B "DELETE" "" | Out-Null
     Measure-Note "longest gap between acknowledged writes" ("{0:F1} s (bound {1:F1} s = 30 + 5 + project stop {2:F1} s + project start {3:F1} s)" -f $g.longest, $bound, $projStop, $projStart)
     Assert "the longest gap between acknowledged writes is within 30 s plus the drain lead and the project's stop and start" ($g.longest -le $bound) ("{0:F1} s > {1:F1} s" -f $g.longest, $bound)
     $reads = @(Get-Content (Join-Path $work "r9.log") | Where-Object { $_ })
@@ -1117,8 +1182,10 @@ function Step9 {
 
     # And back to w, the same checks without the measurement, once w follows
     # again and t reports it promotable.
-    WaitUntil 180 { (Settled "t" 2) -and (Health "w") -eq 200 -and (Promotable "t" "w") } 2000 | Out-Null
-    foreach ($f in "w9b.log", "w9b.stop", "r9b.log", "r9b.stop") { Remove-Item (Join-Path $work $f) -ErrorAction SilentlyContinue }
+    WaitUntil 180 { (Settled "t" 2) -and (Health "w") -eq 200 -and (Promotable "t" "w") -and (HaState "w") -eq "UP" -and (HaState "t") -eq "UP" } 2000 | Out-Null
+    foreach ($f in "w9b.log", "w9b.stop", "r9b.log", "r9b.stop", "rot-wb.log", "rot-tb.log", "rot-b.stop") { Remove-Item (Join-Path $work $f) -ErrorAction SilentlyContinue }
+    Out { docker exec -d sbc-haproxy sh /work/rotlog.sh w /work/rot-wb.log /work/rot-b.stop } | Out-Null
+    Out { docker exec -d sbc-haproxy sh /work/rotlog.sh t /work/rot-tb.log /work/rot-b.stop } | Out-Null
     Out { docker exec -d sbc-helper sh /work/writeloop.sh $base $J.edit $J.pw b 0.2 /work/w9b.log /work/w9b.stop } | Out-Null
     Out { docker exec -d sbc-helper sh /work/readloop.sh "$(View $R)/" 0.1 /work/r9b.log /work/r9b.stop } | Out-Null
     WaitUntil 30 { (Gaps (Join-Path $work "w9b.log")).acked.Count -ge 5 } 500 | Out-Null
@@ -1128,7 +1195,7 @@ function Step9 {
     $settled = WaitUntil 180 { Settled "w" 3 } 2000
     Assert "the switch back makes w the writer of epoch 3" $settled "w=$(Role 'w') f=$(Role 'f') t=$(Role 't')"
     Start-Sleep -Seconds 3
-    New-Item -ItemType File (Join-Path $work "w9b.stop"), (Join-Path $work "r9b.stop") -Force | Out-Null
+    New-Item -ItemType File (Join-Path $work "w9b.stop"), (Join-Path $work "r9b.stop"), (Join-Path $work "rot-b.stop") -Force | Out-Null
     WaitUntil 90 { (Test-Path (Join-Path $work "w9b.log.end")) -and (Test-Path (Join-Path $work "r9b.log.end")) } | Out-Null
     $gb = Gaps (Join-Path $work "w9b.log")
     $acked = @($gb.acked | ForEach-Object { "b-$_.txt" })
@@ -1138,6 +1205,13 @@ function Step9 {
     foreach ($line in ((Logs "t" $sinceBack) -split "`n")) { if ($line -match "switchover to w: done; w is the writer of epoch 3; writes paused for ([0-9][0-9a-z.]*)") { $pauseBack = $Matches[1] } }
     Measure-Note "switch back pause (t's log)" ("$pauseBack; writes refused: $($gb.refused.Count), cut: $($gb.cut)")
     Assert "no held write is refused during the switch back" ($gb.refused.Count -eq 0) "refused $(Refusals $gb), cut $($gb.cut)"
+    Assert "no held write is cut during the switch back" ($gb.cut -eq 0) "cut $($gb.cut), refused $(Refusals $gb); HAProxy: $(HaAbnormal $sinceBack)"
+    # Both in rotation as it begins: the writer t from its holding and the
+    # target w from t's notice answer /serve 404, HAProxy's soft stop.
+    $rotW = Rotation "rot-wb.log"; $rotT = Rotation "rot-tb.log"
+    Measure-Note "HAProxy's states during the switch back" "t: $($rotT.runs); w: $($rotW.runs)"
+    Assert "HAProxy soft-stops t (NOLB) as its switch back begins, before it marks it down" ($rotT.firstOut -like "NOLB*") "t: $($rotT.runs)"
+    Assert "HAProxy soft-stops w (NOLB) as the switch back to it begins, before it marks it down" ($rotW.firstOut -like "NOLB*") "w: $($rotW.runs)"
     $reads = @(Get-Content (Join-Path $work "r9b.log") | Where-Object { $_ })
     $failed = @($reads | Where-Object { -not $_.StartsWith("200 ") })
     Assert "no read fails during the switch back" ($reads.Count -gt 20 -and $failed.Count -eq 0) "reads $($reads.Count), failed $($failed.Count); HAProxy: $(HaAbnormal $sinceBack)"
