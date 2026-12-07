@@ -830,10 +830,11 @@ func TestSwitchWritesAppliedForItself(t *testing.T) {
 	}
 }
 
-// From holding on, the health listener's /serve answers 503, while content
-// still serves through the gate; the freeze comes at least
-// drainLead after holding.
-func TestServeAnswers503FromHolding(t *testing.T) {
+// From holding on, the health listener's /serve answers 404, while content
+// still serves through the gate, and it keeps answering 404 until the
+// writer ends, though the state it adopts at the confirm names the target;
+// the freeze comes at least drainLead after holding.
+func TestServeAnswers404FromHolding(t *testing.T) {
 	t.Parallel()
 	s := bootSwitch(t, switchOpts{})
 	w := s.w
@@ -845,12 +846,13 @@ func TestServeAnswers503FromHolding(t *testing.T) {
 	writeHold(t, w.dir, "paused")
 	ch := s.start(t, SwitchOptions{Force: true})
 	s.held(t, ch, "paused")
-	if code, _, _ := healthGet(t, "GET", serve, nil); code != http.StatusServiceUnavailable {
-		t.Errorf("/serve during the hold = %d, want 503", code)
+	if code, body, _ := healthGet(t, "GET", serve, nil); code != http.StatusNotFound || body != healthDraining {
+		t.Errorf("/serve during the hold = %d %q, want 404 %q", code, body, healthDraining)
 	}
 	if rec := visit(t, w, "GET", viewHost(w, site.ViewID), "/", "", nil); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "held") {
 		t.Errorf("content during the hold = %d %s", rec.Code, rec.Body)
 	}
+	stop := watchServe(w.node.HealthHandler(), http.StatusNotFound)
 	writeHold(t, w.dir, "")
 	st := s.done(t, ch)
 	var holding time.Time
@@ -863,13 +865,39 @@ func TestServeAnswers503FromHolding(t *testing.T) {
 	if !ok || frozeAt.Sub(holding) < drainLead {
 		t.Errorf("Freeze ran %v after holding, want at least %v", frozeAt.Sub(holding), drainLead)
 	}
-	if code, _, _ := healthGet(t, "GET", serve, nil); code != http.StatusServiceUnavailable {
-		t.Errorf("/serve after done = %d, want 503", code)
+	requireEnded(t, w, handoverBound)
+	if code, _, _ := healthGet(t, "GET", serve, nil); code != http.StatusNotFound {
+		t.Errorf("/serve once W ended = %d, want 404", code)
+	}
+	if other := stop(); len(other) > 0 {
+		t.Errorf("W's /serve answered %v between its holding and its end, want only 404", other)
+	}
+}
+
+// A switch that aborts gives the writer's /serve its 200 back at once.
+func TestServeAnswers200AfterAnAbort(t *testing.T) {
+	t.Parallel()
+	s := bootSwitch(t, switchOpts{})
+	serve := "http://" + s.w.health + "/serve"
+	writeHold(t, s.w.dir, "paused")
+	ch := s.start(t, SwitchOptions{Force: true})
+	s.held(t, ch, "paused")
+	if code, _, _ := healthGet(t, "GET", serve, nil); code != http.StatusNotFound {
+		t.Errorf("/serve during the hold = %d, want 404", code)
+	}
+	// T gone: the prepare fails, and the switch aborts.
+	s.tn.stop()
+	writeHold(t, s.w.dir, "")
+	if out := s.outcome(t, ch); !errors.Is(out.err, ErrSwitchAborted) {
+		t.Fatalf("the switch = %+v, %v", out.st, out.err)
+	}
+	if code, body, _ := healthGet(t, "GET", serve, nil); code != http.StatusOK || body != healthInRotation {
+		t.Errorf("/serve after the abort = %d %q, want 200 %q", code, body, healthInRotation)
 	}
 }
 
 // At its holding, W tells T that a handover to it begins: T's /serve
-// answers 503 while W is still held before its drain, before any prepare,
+// answers 404 while W is still held before its drain, before any prepare,
 // and T's gate still serves.
 func TestSwitchTakesTheTargetOutOfRotationAtHolding(t *testing.T) {
 	t.Parallel()
@@ -881,8 +909,8 @@ func TestSwitchTakesTheTargetOutOfRotationAtHolding(t *testing.T) {
 	writeHold(t, s.w.dir, "paused")
 	ch := s.start(t, SwitchOptions{Force: true})
 	s.held(t, ch, "paused")
-	waitFor(t, handoverBound, "T's /serve to answer 503 while W is held at paused", func() bool {
-		return healthAsk(h, http.MethodGet, "/serve").Code == http.StatusServiceUnavailable
+	waitFor(t, handoverBound, "T's /serve to answer 404 while W is held at paused", func() bool {
+		return healthAsk(h, http.MethodGet, "/serve").Code == http.StatusNotFound
 	})
 	if n := recordCount(s.tn.node); n != 0 {
 		t.Errorf("T holds %d handover records before the prepare", n)

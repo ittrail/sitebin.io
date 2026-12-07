@@ -24,10 +24,13 @@ import (
 // 505 for a request it cannot read) are plain text too, without no-store,
 // which no distributor needs for a check.
 //
-//   - /serve: 200 while the node is in rotation (InRotation), no
-//     switchover of its own runs past holding, and it does not drain for a
-//     switchover to it (from the writer's notice or its prepare until it
-//     ends or the handover ends), else 503.
+//   - /serve: 200 while the node is in rotation (InRotation) and does not
+//     drain; 404 while it would answer 200 but drains for a role change
+//     (serveStatus); 503 for every other reason it is out, also while it
+//     drains. A distributor that reads 404 as a soft stop (HAProxy's
+//     http-check disable-on-404) sends a draining node no new connections
+//     and keeps the ones open on it; one that reads it as 503 takes the
+//     node out as before.
 //   - /writer: 200 only on the writer of the current epoch, while its
 //     serving switch is on, else 503. Everything that must reach the writer
 //     directly (FTP, its passive range) is sent where it answers 200.
@@ -56,6 +59,7 @@ const (
 const (
 	healthInRotation    = "in rotation\n"
 	healthNotInRotation = "not in rotation\n"
+	healthDraining      = "draining for a role change\n"
 	healthWriter        = "writer\n"
 	healthNotWriter     = "not the writer\n"
 	healthNotFound      = "not found\n"
@@ -87,30 +91,78 @@ func (n *Node) HealthHandler() http.Handler {
 			healthAnswer(w, r, http.StatusMethodNotAllowed, healthNotAllowed)
 			return
 		}
-		var ok bool
-		var yes, no string
 		switch r.URL.Path {
 		case "/serve":
-			ok, yes, no = n.servesVisitors(n.InRotation()), healthInRotation, healthNotInRotation
+			switch code := n.serveStatus(); code {
+			case http.StatusOK:
+				healthAnswer(w, r, code, healthInRotation)
+			case http.StatusNotFound:
+				healthAnswer(w, r, code, healthDraining)
+			default:
+				healthAnswer(w, r, code, healthNotInRotation)
+			}
 		case "/writer":
-			ok, yes, no = n.edgeReady.Load() && n.servingWriter(), healthWriter, healthNotWriter
+			if n.edgeReady.Load() && n.servingWriter() {
+				healthAnswer(w, r, http.StatusOK, healthWriter)
+			} else {
+				healthAnswer(w, r, http.StatusServiceUnavailable, healthNotWriter)
+			}
 		default:
 			healthAnswer(w, r, http.StatusNotFound, healthNotFound)
-			return
-		}
-		if ok {
-			healthAnswer(w, r, http.StatusOK, yes)
-		} else {
-			healthAnswer(w, r, http.StatusServiceUnavailable, no)
 		}
 	})
 }
 
-// servesVisitors is /serve's answer for a node whose rotation decision is
-// in: its edge runs, and no switchover takes it out. From a switchover's
-// holding on, and on its target from the writer's notice or the prepare
-// on, the distributor takes this node out before it refuses or ends: the
-// gate itself still serves (InRotation) what it holds.
+// serveStatus is /serve's status code.
+//
+//   - 200 while the node serves visitors (servesVisitors).
+//   - 404 while it would, but drains for a role change: the writer of a
+//     switchover from its holding until it ends or the switch aborts, and
+//     its target from the writer's notice or its prepare until it ends or
+//     the drain lifts.
+//   - 503 for every other reason it is out: its edge does not run, its
+//     serving switch is off, it is stale or not current. A drain at the
+//     same time changes nothing: the distributor marks such a node down,
+//     and closes what is open on it if it is told to.
+//
+// The writer of a switchover keeps the rotation it had as the writer until
+// it ends: its serving switch. The state it adopts at the confirm names
+// the target, and its own rotation decision then says out, but the
+// connections still open on it must stay.
+func (n *Node) serveStatus() int {
+	handing := n.sw.handing.Load()
+	var in bool
+	if handing {
+		in = n.ownServing()
+	} else {
+		in = n.InRotation()
+	}
+	switch {
+	case !in || !n.edgeReady.Load():
+		return http.StatusServiceUnavailable
+	case handing || n.draining.Load():
+		return http.StatusNotFound
+	}
+	return http.StatusOK
+}
+
+// ownServing reports whether this node's serving switch is on in the state
+// in memory.
+func (n *Node) ownServing() bool {
+	st := n.cur.Load()
+	if st == nil {
+		return false
+	}
+	self, ok := st.Node(n.id.NodeID)
+	return ok && self.Serving
+}
+
+// servesVisitors reports whether /serve answers 200 for a node whose
+// rotation decision is in: its edge runs, and no drain for a role change
+// takes it out. From a switchover's holding on, and on its target from the
+// writer's notice or the prepare on, the distributor takes this node out
+// before it refuses or ends: the gate itself still serves (InRotation)
+// what it holds.
 func (n *Node) servesVisitors(in bool) bool {
 	return in && n.edgeReady.Load() && !n.sw.handing.Load() && !n.draining.Load()
 }

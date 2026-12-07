@@ -146,7 +146,7 @@ const (
 	// holdMax bounds how long AdmitWrite holds one request.
 	holdMax = 15 * time.Second
 	// drainLead: the freeze comes at least this long after holding, so a
-	// distributor has seen /serve answer 503.
+	// distributor has seen /serve answer 404 (serveStatus).
 	drainLead = 5 * time.Second
 	// drainMax bounds the wait for the admitted requests, and for the CLI
 	// lock.
@@ -551,8 +551,8 @@ func containsString(list []string, s string) bool {
 func (n *Node) runSwitch(ctx context.Context, r *switchRun) {
 	// 1. holding: HandoverFile written, and the frozen state S read, in one
 	// hold of the node lock. From here on the state is frozen (Update
-	// and the join refuse), AdmitWrite holds, /serve answers 503 and
-	// Writer is false.
+	// and the join refuse), AdmitWrite holds, /serve answers 404 while
+	// the serving switch is on, and Writer is false.
 	if err := n.swHolding(r); err != nil {
 		n.swAbort(r, err.Error())
 		return
@@ -712,7 +712,7 @@ func (n *Node) swHolding(r *switchRun) error {
 }
 
 // swNotice tells T, beside the switch, that a handover to it begins: T's
-// /serve answers 503 from then on, so a distributor drains T while it
+// /serve answers 404 from then on, so a distributor drains T while it
 // drains this node, and T, in rotation until then, has drained by the time
 // it takes over. The switch never waits for it: a notice that fails, or is
 // not answered within noticeMax, only leaves T to start its drain at the

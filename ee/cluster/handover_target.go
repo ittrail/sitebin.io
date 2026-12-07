@@ -27,12 +27,14 @@ import (
 // is the switch.
 //
 // T drains as W does, and at the same time: W's notice at its holding, or
-// else the prepare, turns T's /serve to 503 while its gate still serves,
-// so a distributor takes it out of rotation before it ends. Once it took
-// over, it ends no sooner than drainLead after /serve turned from 200 to
-// 503, and at once when /serve did not answer 200 as the drain began (its
-// serving switch off, its edge not running, its copy stale): a distributor
-// that held it out has nothing to drain. The notice claims no record and
+// else the prepare, turns T's /serve from 200 to 404 while its gate still
+// serves, so a distributor takes it out of rotation before it ends, and
+// one that reads 404 as a soft stop keeps what is open on it. Once it took
+// over, it ends no sooner than drainLead after /serve left 200, and at
+// once when /serve did not answer 200 as the drain began (its serving
+// switch off, its edge not running, its copy stale; /serve answers 503
+// then, drain or not): a distributor that held it out has nothing to
+// drain. The notice claims no record and
 // lapses after handoverTTL; the prepare uses it up. The handover's end
 // without a commit (a refused prepare or confirm, an expiry) gives /serve
 // back its answer; the drain never touches the serving switch in the
@@ -321,8 +323,8 @@ func (n *Node) serveHandover(w http.ResponseWriter, r *http.Request) {
 }
 
 // serveHandoverNotice is W's notice at its holding: from the writer this
-// node follows, at its epoch, to a follower, it turns /serve to 503 for
-// handoverTTL, or until the prepare that follows ends. It claims no
+// node follows, at its epoch, to a follower, it turns /serve from 200 to
+// 404 for handoverTTL, or until the prepare that follows ends. It claims no
 // record, so a prepare is never busy with it.
 func (n *Node) serveHandoverNotice(w http.ResponseWriter, r *http.Request) {
 	if n.o.noticeServe != nil && n.o.noticeServe(w, r) {

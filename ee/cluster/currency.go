@@ -78,10 +78,10 @@ func (c Currency) clone() Currency {
 }
 
 // Currency decides afresh, for the console, the CLI and this node's
-// reports. Its InRotation is what /serve answers: a node whose edge does not
-// run yet, a writer that hands over and a target that drains for a
-// switchover say they are out, though their gate still serves, so that a
-// check for a node left in rotation never counts them.
+// reports. Its InRotation is true exactly when /serve answers 200: a node
+// whose edge does not run yet, a writer that hands over and a target that
+// drains for a switchover say they are out, though their gate still
+// serves, so that a check for a node left in rotation never counts them.
 func (n *Node) Currency() Currency {
 	c := n.decide(n.o.Now(), n.cur.Load())
 	if c.InRotation && !n.servesVisitors(true) {
