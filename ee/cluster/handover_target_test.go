@@ -789,30 +789,50 @@ func TestNoticeTakesTheTargetOutOfRotationUntilItLapses(t *testing.T) {
 
 // A target whose /serve did not answer 200 as its drain began, here with
 // its serving switch off, has nothing to drain: it ends promptly after the
-// confirm, and its /serve never answers 200 in between, though the confirm
-// switches its serving on. Until the commit it answers 503, as a node
-// switched off does; from the commit, which makes it the writer with its
-// switch on, it would answer 200 but for the drain, so 404 is right there.
+// confirm, and its /serve answers 503 from its first step to its end, as a
+// node switched off does: also from the commit, which makes it the writer
+// with its switch on, since the distributor held it out and nothing open on
+// it is to be kept (a 404 there would ask a distributor to keep it).
 func TestTargetOutOfRotationEndsPromptly(t *testing.T) {
 	t.Parallel()
-	w, tn, _ := targetPair(t, nil)
+	w, tn, _ := targetPair(t, func(o *Options) { o.testHold = true })
 	h := tn.node.HealthHandler()
 	tn.node.EdgeReady()
 	targetServe(t, h, "with its serving switch off", http.StatusServiceUnavailable)
+	// From here until T ends, /serve never answers anything but 503: its
+	// drain began while it served nothing, so it has nothing to keep, also
+	// once the confirm switched its serving on.
 	stop := watchServe(h, http.StatusServiceUnavailable)
 	req := prepareAt(t, w, headOf(t, w).Seq)
 	id := prepareOK(t, w, tn, req).Handover
-	if other := stop(); len(other) > 0 {
-		t.Errorf("T's /serve answered %v while its handover was prepared, want only 503", other)
+	writeHold(t, tn.dir, "committed")
+	answered := make(chan peerAnswer, 1)
+	go func() {
+		a, err := postPeer(w, tn, HandoverConfirmPath, confirmFor(id, req, true))
+		if err != nil {
+			a = peerAnswer{msg: err.Error()}
+		}
+		answered <- a
+	}()
+	waitHeld(t, tn, "committed")
+	if st := mustState(t, tn); st.Writer != tn.node.Self().NodeID {
+		t.Fatalf("T is held after its commit, but its state names %s", st.Writer)
 	}
-	stop = watchServe(h, http.StatusServiceUnavailable, http.StatusNotFound)
-	st := confirmed(t, mustPost(t, w, tn, HandoverConfirmPath, confirmFor(id, req, true)))
+	targetServe(t, h, "between its commit and its end", http.StatusServiceUnavailable)
+	writeHold(t, tn.dir, "")
+	var a peerAnswer
+	select {
+	case a = <-answered:
+	case <-time.After(handoverBound):
+		t.Fatal("the confirm never answered")
+	}
+	st := confirmed(t, a)
 	endsPromptly(t, tn, time.Now())
 	if e, ok := st.Node(tn.node.Self().NodeID); !ok || !e.Serving {
 		t.Errorf("the confirm did not switch T's serving on: %+v", e)
 	}
 	if other := stop(); len(other) > 0 {
-		t.Errorf("T's /serve answered %v between the confirm and its end, want 503 or 404, never 200", other)
+		t.Errorf("T's /serve answered %v between its handover and its end, want only 503", other)
 	}
 }
 
@@ -842,8 +862,10 @@ func TestDrainingNodeOutOfRotationAnswers503(t *testing.T) {
 		tn.node.edgeReady.Store(false) // as before its Caddy listens; the rig made it ready
 		noticeOK(t, w, tn)
 		targetServe(t, h, "after the notice before its edge runs", http.StatusServiceUnavailable)
+		// The drain began while /serve answered 503: nothing on the node
+		// is to be kept, so it stays 503 until that drain ends.
 		tn.node.EdgeReady()
-		targetServe(t, h, "after the notice once its edge runs", http.StatusNotFound)
+		targetServe(t, h, "after the notice once its edge runs", http.StatusServiceUnavailable)
 	})
 	t.Run("a writer switched off", func(t *testing.T) {
 		t.Parallel()
@@ -864,6 +886,36 @@ func TestDrainingNodeOutOfRotationAnswers503(t *testing.T) {
 		s.done(t, ch)
 		isHealth(t, "W's /serve switched off after done", healthAsk(h, http.MethodGet, "/serve"), http.StatusServiceUnavailable, healthNotInRotation)
 	})
+}
+
+// A follower that took over, and stores a newer state that names another
+// writer before it ends (that writer promoted again, a resume), took over
+// no longer: its drain lifts and /serve answers as before, without a
+// restart, and the role check keeps it a follower.
+func TestTakeoverUndoneByANewerStateLiftsTheDrain(t *testing.T) {
+	t.Parallel()
+	w, f := promotedFollower(t, true, time.Now().Add(-time.Second))
+	h := f.HealthHandler()
+	targetServe(t, h, "before the promotion", http.StatusOK)
+	promoted := promoteByCommand(t, f.dir, f.Self().NodeID)
+	f.refreshCur()
+	targetServe(t, h, "once it read the promotion", http.StatusNotFound)
+	back := promoteByCommand(t, f.dir, w.node.Self().NodeID)
+	if back.Epoch != promoted.Epoch+1 || back.Writer != w.node.Self().NodeID {
+		t.Fatalf("the second promotion stored epoch %d naming %s", back.Epoch, back.Writer)
+	}
+	f.refreshCur()
+	if f.draining.Load() {
+		t.Error("the follower still drains once a newer state names another writer")
+	}
+	targetServe(t, h, "once a newer state names another writer", http.StatusOK)
+	f.checkRole()
+	select {
+	case err := <-f.Ended():
+		t.Fatalf("the follower ended though the newest state names another writer: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	targetServe(t, h, "after the role check", http.StatusOK)
 }
 
 // A target in rotation whose notice came at least drainLead before the

@@ -32,9 +32,10 @@ import (
 // one that reads 404 as a soft stop keeps what is open on it. Once it took
 // over, it ends no sooner than drainLead after /serve left 200, and at
 // once when /serve did not answer 200 as the drain began (its serving
-// switch off, its edge not running, its copy stale; /serve answers 503
-// then, drain or not): a distributor that held it out has nothing to
-// drain. The notice claims no record and lapses after handoverTTL; the
+// switch off, its edge not running, its copy stale): a distributor that
+// held it out has nothing to drain, and /serve answers 503 for as long as
+// that drain runs, even once the node would serve (a confirm that switches
+// its serving on, its edge starting), never 404. The notice claims no record and lapses after handoverTTL; the
 // prepare uses it up. The handover's end without a commit (a refused
 // prepare or confirm, an expiry) gives /serve back its answer; the drain
 // never touches the serving switch in the state.
@@ -572,14 +573,14 @@ func (n *Node) answerSuperseded(w http.ResponseWriter, r *http.Request, req Conf
 // opened as a follower took over: it drains until it ends (a promotion
 // whose end was unknown lifted the drain, and this starts it again).
 func (n *Node) answerCommitted(w http.ResponseWriter, st State) {
+	n.setCur(st)
 	if n.follower {
 		n.handoverMu.Lock()
-		n.tookOver = true
+		n.tookOver = n.namedWriter()
 		n.targetDrainLocked(n.o.Now())
 		n.handoverMu.Unlock()
 	}
 	answerHandover(w, ConfirmAnswer{State: st})
-	n.setCur(st)
 	go n.checkRole()
 }
 
@@ -613,16 +614,54 @@ func (n *Node) targetDrainLocked(now time.Time) {
 // than drainLead after /serve left 200, and at once when it did not
 // answer 200. A drain that runs already, a handover's, keeps its start and
 // what it waits for. It takes handoverMu alone: setCur may run under the
-// node lock, which no holder of handoverMu takes.
+// node lock, which no holder of handoverMu takes. A newer state that named
+// another writer before it took handoverMu took it back already
+// (lostWriter).
 func (n *Node) learnedWriter(served bool) {
 	n.handoverMu.Lock()
 	defer n.handoverMu.Unlock()
+	if !n.namedWriter() {
+		return
+	}
 	if !n.draining.Load() {
 		n.drainAt, n.drainReal = n.o.Now(), time.Now()
 		n.drainWaits = served
 		n.draining.Store(true)
 	}
 	n.tookOver = true
+}
+
+// lostWriter ends what learnedWriter, or a handover's commit, began on a
+// follower: a newer state names another writer before this node ended
+// (setCur), so it took over no longer. Its drain is set again from what
+// still runs here (targetDrainLocked), and /serve answers as a
+// follower's again once nothing else holds it, without a restart. It
+// takes handoverMu alone, as learnedWriter does.
+func (n *Node) lostWriter() {
+	n.handoverMu.Lock()
+	defer n.handoverMu.Unlock()
+	if n.tookOver && !n.namedWriter() {
+		n.tookOver = false
+		n.targetDrainLocked(n.o.Now())
+	}
+}
+
+// namedWriter reports whether the state in memory names this node the
+// writer. Whoever sets or clears tookOver reads it under handoverMu, after
+// its own state reached memory, so the last of them to take the lock sees
+// the newest state: a takeover is never left standing by a state that
+// named another writer meanwhile.
+func (n *Node) namedWriter() bool {
+	st := n.cur.Load()
+	return st != nil && st.Writer == n.id.NodeID
+}
+
+// drainWaitsNow reports whether /serve answered 200 as the running drain
+// began (drainWaits): only then has the distributor something to drain.
+func (n *Node) drainWaitsNow() bool {
+	n.handoverMu.Lock()
+	defer n.handoverMu.Unlock()
+	return n.drainWaits
 }
 
 // noticeLiveLocked reports whether the writer's notice holds: it came, and
@@ -778,7 +817,7 @@ func (n *Node) confirmClaimed(w http.ResponseWriter, r *http.Request, rec *hando
 	n.handoverMu.Lock()
 	rec.phase, rec.out, rec.expires = phaseCommitted, handoverOutcome{state: st}, n.o.Now().Add(handoverTTL)
 	closeOnce(rec.done)
-	n.tookOver = true
+	n.tookOver = n.namedWriter()
 	n.targetDrainLocked(n.o.Now())
 	n.armHandoverPruneLocked()
 	n.handoverMu.Unlock()

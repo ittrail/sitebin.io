@@ -192,8 +192,11 @@ func pendingReason(reason string) bool {
 // command wrote, or the commit of a handover to it. What /serve answered
 // until then is the decision the hot paths answered from last, made
 // against the state before; one made against st would ask the writer's
-// rules. It runs under the node lock when this node's own write stored st,
-// so it reads no file and takes no lock of the state's.
+// rules. A follower the state named the writer that stores a newer state
+// naming another, before it ended (another node's promotion, a resume),
+// took over no longer (lostWriter): its drain lifts unless something else
+// holds it. It runs under the node lock when this node's own write stored
+// st, so it reads no file and takes no lock of the state's.
 func (n *Node) setCur(st State) {
 	for {
 		old := n.cur.Load()
@@ -201,14 +204,18 @@ func (n *Node) setCur(st State) {
 			return
 		}
 		learns := n.follower && st.Writer == n.id.NodeID && (old == nil || old.Writer != n.id.NodeID)
+		loses := n.follower && st.Writer != n.id.NodeID && old != nil && old.Writer == n.id.NodeID
 		var served bool
 		if learns {
 			d := n.decided.Load()
 			served = d != nil && n.servesVisitors(d.c.InRotation)
 		}
 		if n.cur.CompareAndSwap(old, &st) {
-			if learns {
+			switch {
+			case learns:
 				n.learnedWriter(served)
+			case loses:
+				n.lostWriter()
 			}
 			return
 		}

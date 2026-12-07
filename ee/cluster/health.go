@@ -124,7 +124,11 @@ func (n *Node) HealthHandler() http.Handler {
 //   - 503 for every other reason it is out: its edge does not run, its
 //     serving switch is off, it is stale or not current. A drain at the
 //     same time changes nothing: the distributor marks such a node down,
-//     and closes what is open on it if it is told to.
+//     and closes what is open on it if it is told to. Nor does a drain
+//     that began while /serve did not answer 200 (drainWaits): such a node
+//     answers 503 until that drain ends, even once it would serve (the
+//     confirm switches its serving on, its edge starts), since the
+//     distributor holds it out and nothing on it is to be kept.
 //
 // The writer of a switchover keeps the rotation it had as the writer until
 // it ends: its serving switch. The state it adopts at the confirm names
@@ -141,7 +145,12 @@ func (n *Node) serveStatus() int {
 	switch {
 	case !in || !n.edgeReady.Load():
 		return http.StatusServiceUnavailable
-	case handing || n.draining.Load():
+	case handing:
+		return http.StatusNotFound
+	case n.draining.Load():
+		if !n.drainWaitsNow() {
+			return http.StatusServiceUnavailable
+		}
 		return http.StatusNotFound
 	}
 	return http.StatusOK
