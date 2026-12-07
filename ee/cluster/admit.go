@@ -86,16 +86,17 @@ func (p swPhase) defersRole() bool {
 
 // switchState is this node's switchover, on the writer. Under mu: the
 // phase, the requests AdmitWrite admitted whose done has not run, whether a
-// switch runs (from its checks to its end; done keeps it), the hooks, the
-// status, and changed, which is closed and replaced on every change of the
-// phase or the count. handing is true from holding until an abort (Writer,
-// /serve, the Intake), reachedReady once the target answered ready
-// (AdmitForward).
+// switch runs (from its checks to its end; done keeps it) and how many were
+// claimed in this process, the hooks, the status, and changed, which is
+// closed and replaced on every change of the phase or the count. handing is
+// true from holding until an abort (Writer, /serve, the Intake),
+// reachedReady once the target answered ready (AdmitForward).
 type switchState struct {
 	mu       sync.Mutex
 	phase    swPhase
 	admitted int
 	claimed  bool
+	claims   uint64
 	hooks    HandoverHooks
 	hooksSet bool // SetHandoverHooks ran; until then every switch is refused
 	status   HandoverStatus

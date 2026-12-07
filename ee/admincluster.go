@@ -274,10 +274,12 @@ func (p *provider) clusterView() (clusterView, error) {
 	if cluster.NoRotationLeft(st, self, reports) {
 		v.Warnings = append(v.Warnings, "No node of this cluster serves visitors now: switch a node's serving on, or wait until one is current.")
 	}
-	switch rec, err := cluster.HandoverRecorded(p.host.DataDir()); {
+	// The record of a switch this node runs is not left, even before the
+	// switch's status names it.
+	switch left, err := n.HandoverLeftAt(p.host.DataDir()); {
 	case err != nil:
 		v.Warnings = append(v.Warnings, "Whether a switchover's record is left on this node cannot be checked: "+strings.TrimPrefix(err.Error(), "cluster: "))
-	case rec && v.Handover.ID == "":
+	case left && v.Handover.ID == "":
 		v.Warnings = append(v.Warnings, "A switchover's record ("+cluster.HandoverFile+") is left on this node: the cluster state stays frozen until it is resolved. sitebin cluster status says more.")
 	}
 

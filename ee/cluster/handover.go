@@ -343,6 +343,32 @@ func (n *Node) HandoverStatus() HandoverStatus {
 	return s
 }
 
+// HandoverLeftAt reports whether a switchover's record (HandoverFile) is
+// left in the data folder dataDir with no switch of this process behind it,
+// as one a crash or a stopped node leaves. A switch writes its record
+// durably before its status names it, so the record of a switch that just
+// started is never taken for a left one. An error is not "no record".
+func (n *Node) HandoverLeftAt(dataDir string) (bool, error) {
+	return n.handoverLeft(func() (bool, error) { return HandoverRecorded(dataDir) })
+}
+
+// handoverLeft is HandoverLeftAt with the record read by recorded. The
+// claims are read on both sides of it: a switch that runs at either read,
+// or claims in between (it may have written its record and ended by the
+// second read), is this process's.
+func (n *Node) handoverLeft(recorded func() (bool, error)) (bool, error) {
+	n.sw.mu.Lock()
+	claimed, claims := n.sw.claimed, n.sw.claims
+	n.sw.mu.Unlock()
+	rec, err := recorded()
+	if err != nil || !rec {
+		return false, err
+	}
+	n.sw.mu.Lock()
+	defer n.sw.mu.Unlock()
+	return !claimed && !n.sw.claimed && n.sw.claims == claims, nil
+}
+
 // Switch hands the cluster to target (a member's name or id) and waits for
 // the outcome, or for ctx: nil once done, ErrSwitchRefused (nothing ran),
 // ErrSwitchAborted (thawed, nothing changed) or ErrSwitchUnknown (frozen
@@ -417,6 +443,7 @@ func (n *Node) beginSwitch(id, target string, o SwitchOptions, fromRequest bool)
 		return nil, refuseSwitch(switchStarting)
 	}
 	n.sw.claimed = true
+	n.sw.claims++
 	hooks := n.sw.hooks
 	n.sw.mu.Unlock()
 	t, err := n.switchChecks(target, o)
