@@ -205,8 +205,8 @@ func (p *provider) handleAdoptPost(w http.ResponseWriter, r *http.Request) {
 	// 8. The marker. meta.json is the truth: the owner filter of every
 	// account page reads it, so the site is already the account's and a
 	// failed marker costs nothing visible. It is logged loudly, the visitor
-	// is told it worked (it did), and the background loop that reconciles
-	// markers with meta.json (Task 10) links it later.
+	// is told it worked (it did), and the ownership loop links it later: it
+	// brings the markers back in line with meta.json (reconcileMarkers).
 	if err := p.accounts.LinkSite(acc, viewID); err != nil {
 		slog.Error("adopt: the site is adopted but its marker could not be written; meta.json owns it and the reconciliation loop will link it",
 			"account", acc.ID, "site", viewID, "err", err)
