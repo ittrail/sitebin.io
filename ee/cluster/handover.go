@@ -306,6 +306,9 @@ type switchRun struct {
 
 	holdAt, holdReal time.Time // holding, by the node's clock and the process's
 	readyAt          time.Time // ready, by the process's clock
+	// resumeSaid: the log said that an operator's resume won the record
+	// after T had answered (recordAfterConfirm).
+	resumeSaid bool
 }
 
 // since reports whether d has passed since at (the node's clock) or real
@@ -743,13 +746,59 @@ func (n *Node) swEnter(r *switchRun, p swPhase, note string) error {
 	return nil
 }
 
-// swEnterAfterConfirm is swEnter once the confirm was answered: the phase
-// changes whether the record could be written or not, since T decided.
+// swEnterAfterConfirm is swEnter once the confirm was sent: the phase
+// changes whether the record could be written or not, since T decides
+// (recordAfterConfirm).
 func (n *Node) swEnterAfterConfirm(r *switchRun, p swPhase) error {
 	r.marker.Step = p.String()
-	err := withNodeLock(n.dir, func() error { return writeMarker(n.dir, HandoverFile, r.marker) })
+	err := n.recordAfterConfirm(r, p)
 	n.swSet(r, p, "")
 	return err
+}
+
+// recordAfterConfirm writes r's record at step p once the confirm was
+// sent, unless an operator's resume won it: `sitebin cluster resume`
+// removes HandoverFile and writes ResumeFile in one hold of the node lock
+// (resumeSwitchover), and this write looks for that under the same lock,
+// so it never puts back a record the resume removed. At unknown the run
+// takes the resume at its next look (swResumed). Past T's answer
+// (confirmed, ready, done) the resume and T's takeover are two outcomes of
+// one switchover: the log says so once, at ERROR, and the run goes on. The
+// restart sorts it out, as for any resume over a takeover: memory holds
+// T's state of E + 1, so the node ends, and it starts again on the
+// resume's E + 2 on disk; T follows that epoch and sets aside what it
+// wrote as the writer.
+func (n *Node) recordAfterConfirm(r *switchRun, p swPhase) error {
+	won := false
+	err := withNodeLock(n.dir, func() error {
+		if resumed, err := resumeWon(n.dir); err != nil || resumed {
+			won = resumed
+			return err
+		}
+		return writeMarker(n.dir, HandoverFile, r.marker)
+	})
+	if won && p != swUnknown && !r.resumeSaid {
+		r.resumeSaid = true
+		n.o.Logger.Error(fmt.Sprintf("cluster: switchover to %s: %s answered that it took over as the writer of epoch %d, but sitebin cluster resume made this node the writer of epoch %d meanwhile; "+
+			"the switchover's record is not written again. This node ends and starts again on the resume's epoch, and %s sets aside what it wrote as the writer once it follows",
+			r.target.Name, r.target.Name, r.e+1, r.e+2, r.target.Name))
+	}
+	return err
+}
+
+// resumeWon reports whether an operator's resume took this node's
+// switchover over: ResumeFile is there and HandoverFile is gone. Callers
+// hold the node lock.
+func resumeWon(dir string) (bool, error) {
+	resume, err := fileExists(abs(dir, ResumeFile))
+	if err != nil || !resume {
+		return false, err
+	}
+	handover, err := fileExists(abs(dir, HandoverFile))
+	if err != nil {
+		return false, err
+	}
+	return !handover, nil
 }
 
 // swSet makes p the phase, notes the step in the status, logs it and, for a
@@ -1189,7 +1238,7 @@ func (n *Node) targetReady(ctx context.Context, r *switchRun) bool {
 // so the role check waits. HandoverFile stays for the follower start.
 func (n *Node) swDone(ctx context.Context, r *switchRun) {
 	r.marker.Step = swDone.String()
-	if err := withNodeLock(n.dir, func() error { return writeMarker(n.dir, HandoverFile, r.marker) }); err != nil {
+	if err := n.recordAfterConfirm(r, swDone); err != nil {
 		n.o.Logger.Error("cluster: switchover to "+r.target.Name+": the step cannot be recorded", "error", err)
 	}
 	if err := repl.WriteApplied(n.dir, journal.Position{Epoch: r.e, Seq: r.seq}); err != nil {

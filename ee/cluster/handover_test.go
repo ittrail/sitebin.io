@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"net"
 	"net/http"
@@ -1489,6 +1490,71 @@ func TestRefusedConfirmThawsOnlyAfterARound(t *testing.T) {
 	}
 	if hasHandoverFile(t, w.dir) {
 		t.Error("HandoverFile left")
+	}
+}
+
+// An operator's resume that removed the switchover's record while T's
+// answer was on its way wins the record: no step after the confirm writes
+// it again (unknown, confirmed, ready, done), and the log says once, at
+// ERROR, that T took over as the writer of E + 1 while the resume made
+// this node the writer of E + 2. At unknown, where T has not answered,
+// nothing is said: the run takes the resume at its next look. Without a
+// resume each step is recorded.
+func TestResumeThatRemovedTheRecordWinsIt(t *testing.T) {
+	t.Parallel()
+	logs := &syncBuf{}
+	w := openWriter(t, "node-w", Options{Version: "1.2.3", Logger: slog.New(slog.NewTextHandler(logs, nil))})
+	e := mustState(t, w).Epoch
+	r := &switchRun{id: ids.New(), target: NodeEntry{ID: ids.New(), Name: "node-t"}, e: e, seq: 7}
+	r.marker = handoverMarker{ID: r.id, Target: r.target.ID, Epoch: e, Seq: 7, Revision: 1, Handover: ids.New(), Started: time.Now()}
+	step := func() (string, bool) {
+		t.Helper()
+		var mk handoverMarker
+		ok, err := readMarker(w.dir, HandoverFile, &mk)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return mk.Step, ok
+	}
+	if err := w.node.swEnterAfterConfirm(r, swConfirming); err != nil {
+		t.Fatal(err)
+	}
+	if s, ok := step(); !ok || s != swConfirming.String() {
+		t.Fatalf("the record without a resume: %q %v", s, ok)
+	}
+	// The resume, as resumeSwitchover writes it in one hold of the node lock.
+	if err := withNodeLock(w.dir, func() error {
+		if _, err := takeMarker(w.dir, HandoverFile); err != nil {
+			return err
+		}
+		return writeMarker(w.dir, ResumeFile, nil)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const conflict = "sitebin cluster resume made this node the writer of epoch"
+	for _, p := range []swPhase{swUnknown, swConfirmed, swReady, swDone} {
+		var err error
+		if p == swDone {
+			err = w.node.recordAfterConfirm(r, p)
+		} else {
+			err = w.node.swEnterAfterConfirm(r, p)
+		}
+		if err != nil {
+			t.Fatalf("%s: %v", p, err)
+		}
+		if s, ok := step(); ok {
+			t.Fatalf("%s wrote the record again, at %q", p, s)
+		}
+		if n := strings.Count(logs.String(), conflict); p == swUnknown && n != 0 || p != swUnknown && n != 1 {
+			t.Fatalf("after %s the log names the resume over the takeover %d times:\n%s", p, n, logs.String())
+		}
+	}
+	want := fmt.Sprintf("node-t answered that it took over as the writer of epoch %d, but %s %d", e+1, conflict, e+2)
+	if line := logs.String(); !strings.Contains(line, "level=ERROR") || !strings.Contains(line, want) {
+		t.Errorf("the log does not say, at ERROR, %q:\n%s", want, line)
+	}
+	if ok, err := fileExists(abs(w.dir, ResumeFile)); err != nil || !ok {
+		t.Errorf("the resume marker is gone (%v)", err)
 	}
 }
 
