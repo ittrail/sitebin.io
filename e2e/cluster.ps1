@@ -1216,8 +1216,12 @@ function Step10 {
         } 2000
         $rolesNow = ($Three | ForEach-Object { "$_=$(Role $_)" }) -join " "
         Assert "$($row.name): within 90 s exactly one node reports writer and the members agree on the epoch" $ok "$rolesNow epochs $(((Epochs).GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ',')"
+        # The wait above can end while the old writer still restarts: it
+        # ends up to 5 s after it learns of the new writer (its listener
+        # drains), so its role is not readable until it is back.
+        $settled = WaitUntil 30 { ((WriterNode) -eq $writer) -and (Settled $writer $epoch) } 1000
         $wn = WriterNode
-        Assert "$($row.name): the writer is the expected one" ($wn -eq $writer -and (Settled $writer $epoch)) "writer $wn, want $writer at $epoch"
+        Assert "$($row.name): the writer is the expected one" $settled "writer $wn, want $writer at $epoch; $(($Three | ForEach-Object { "$_=$(Role $_)" }) -join ' ')"
         $miss = @(); if ($wn) { $miss = MissingOn $wn $J $acked }
         Assert "$($row.name): every write acknowledged before the kill is on the writer" ($acked.Count -ge 2 -and $miss.Count -eq 0) "acked $($acked.Count), missing $($miss -join ',')"
         $p = Projects $S.K.id
