@@ -473,6 +473,10 @@ func tableRows(e *env, open *store.Site) (local, forward []tableRoute) {
 		{"the analytics beacon", req("POST", openHost, "/_sitebin/analytics/send", "{}", map[string]string{"Content-Type": "text/plain"})},
 		{"the opt-out page", req("GET", openHost, "/_sitebin/analytics/opt-out", "", nil)},
 		{"the opt-out", req("POST", openHost, "/_sitebin/analytics/opt-out", "action=out", nil)},
+		// Going on past the warning page; posted from another site, so the
+		// answer is the warning page again and carries no cookie, whose
+		// signature would name the second it was made in.
+		{"going on past the warning page", req("POST", openHost, "/_sitebin/continue", "redirect=%2F", map[string]string{"Sec-Fetch-Site": "cross-site"})},
 		{"an unknown /_sitebin/ route", req("GET", openHost, "/_sitebin/nope", "", nil)},
 		{"a local route by another method", req("POST", openHost, "/_sitebin/embed.js", "", nil)},
 		{"embed.js on a custom domain", req("GET", "m.at", "/_sitebin/embed.js", "", nil)},
