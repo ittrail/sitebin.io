@@ -80,6 +80,7 @@ like product bugs, because a community binary has no accounts at all.
 | `analytics.ps1` | site analytics through Caddy: server-mode counts, the script, send, opt-out, funnels | community | `sitebin:dev` | no |
 | `forms.ps1` | site forms by mail; pulls `axllent/mailpit` as its SMTP server | community | `sitebin:dev` | no |
 | `notfound.ps1` | not-found pages | community | `sitebin:dev` | yes |
+| `warning.ps1` | the warning page before an untrusted page with a password field, the login-page hold, `X-Robots-Tag` | community | `sitebin:dev` | yes |
 | `caching.ps1` | the `Cache-Control` a visitor receives, per policy, through Caddy | community | `sitebin:e2e-caching` | yes |
 | `accounts.ps1` | accounts mode | enterprise | `sitebin:dev-ee` | no |
 | `frontdoor.ps1` | the front door: drop form, session origins, app root | enterprise | `sitebin:dev-ee` | no |
@@ -103,6 +104,7 @@ powershell -File e2e\git.ps1
 powershell -File e2e\analytics.ps1
 powershell -File e2e\forms.ps1
 powershell -File e2e\notfound.ps1
+powershell -File e2e\warning.ps1
 powershell -File e2e\caching.ps1
 powershell -File e2e\accounts.ps1
 powershell -File e2e\frontdoor.ps1

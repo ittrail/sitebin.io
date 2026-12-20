@@ -36,6 +36,18 @@ const grace = 24 * time.Hour
 // case that asks every sweep, and the answer comes from the extension's own
 // per-account cache.
 func reconcileTrust(st *store.Store, site *store.Site) {
+	p, ok := ext.Get()
+	if !ok {
+		// Community build: no accounts and no tiers, so every site is trusted.
+		// Creation says so; a site without the marker lost it to a sweep that
+		// took every ownerless site for an anonymous one.
+		if !st.Trusted(site) {
+			if err := st.SetTrusted(site, true); err != nil {
+				slog.Error("cleanup: restore trust marker", "id", site.ViewID, "err", err)
+			}
+		}
+		return
+	}
 	if site.Meta.OwnerAccountID == "" {
 		if st.Trusted(site) {
 			// An anonymous site must never carry the marker. One here means a
@@ -43,10 +55,6 @@ func reconcileTrust(st *store.Store, site *store.Site) {
 			st.SetTrusted(site, false)
 		}
 		return
-	}
-	p, ok := ext.Get()
-	if !ok {
-		return // community build: creation already marked everything trusted
 	}
 	grant, known, err := p.QuotaFor(site.Meta.OwnerAccountID)
 	if err != nil || !known {
@@ -197,6 +205,15 @@ func Sweep(st *store.Store, now time.Time, opts Options) (int, error) {
 			slog.Info("cleanup: purged analytics past retention", "id", site.ViewID, "files", n)
 		}
 		reconcileTrust(st, site)
+		// The visitors' warning goes once the page that asked for a password
+		// is gone, by whatever way it went.
+		if site.Meta.VisitorWarning != nil {
+			if lifted, err := st.RecheckWarning(site); err != nil {
+				slog.Error("cleanup: recheck the visitors' warning", "id", site.ViewID, "err", err)
+			} else if lifted {
+				slog.Info("cleanup: lifted the visitors' warning, the site no longer asks for a password", "id", site.ViewID)
+			}
+		}
 		reconcileGit(st, site)
 		reconcileAccountBytes(st, site)
 		reconcileAnalytics(st, site)

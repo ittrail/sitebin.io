@@ -58,6 +58,10 @@ func (a *API) onScan(ev store.ScanEvent) {
 		// files do not bear out goes to the digest and spends no one's
 		// budget, so forged reports cannot push real alerts back an hour.
 		al.digestOnly = true
+	case ev.Decision == store.DecisionWarned:
+		// Its visitors are warned already, and most such pages are harmless:
+		// for the operator to look at, not to be woken by.
+		al.digestOnly = true
 	}
 	a.alerts.notify(al)
 }
@@ -85,6 +89,9 @@ func (a *API) scanAlert(ev store.ScanEvent) alertEvent {
 	case ev.Held():
 		subject = "Site held: " + ev.ViewID + " (" + what + ")"
 		lede = "An upload matched a blocking abuse rule. The site was locked before the file became visible and is held for review."
+	case ev.Decision == store.DecisionWarned:
+		subject = "Asks for a password: " + ev.ViewID + " (" + what + ")"
+		lede = "A page of an untrusted site asks for a password. Visitors now see a warning page first; the site was not locked."
 	default:
 		subject = "Flagged: " + ev.ViewID + " (" + what + ")"
 		lede = "Content matched an abuse rule. The site was not locked (" + ev.Decision + ")."
@@ -416,7 +423,7 @@ func (al *alerter) flush() {
 		keys[e.key] = true
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "%d abuse event(s) on %d site(s) or target(s): routine ones (retention purges, unverified CSP reports) and those held back from immediate mail (one mail per site per hour, %d per hour in all).\n\n", total, len(keys), alertBurst)
+	fmt.Fprintf(&b, "%d abuse event(s) on %d site(s) or target(s): routine ones (retention purges, unverified CSP reports, sites whose visitors are warned) and those held back from immediate mail (one mail per site per hour, %d per hour in all).\n\n", total, len(keys), alertBurst)
 	lines := make([]string, 0, len(q))
 	for _, e := range q {
 		lines = append(lines, e.line)

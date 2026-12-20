@@ -197,6 +197,13 @@ var basePageTmpl = template.Must(template.New("page").Parse(`<!doctype html>
     <button type="submit">Unlock site</button>
   </form>
   {{end}}
+  {{if .Continue}}
+  <form method="post" action="{{.Mount}}/_sitebin/continue">
+    <input type="hidden" name="redirect" value="{{.Redirect}}">
+    {{if .Site}}<input type="hidden" name="site" value="{{.Site}}">{{end}}
+    <button type="submit" class="quiet">Continue to the page</button>
+  </form>
+  {{end}}
   {{if .Action}}
   <form method="post" action="{{.Action}}">
     <input type="hidden" name="t" value="{{.Token}}">
@@ -225,6 +232,8 @@ type pageData struct {
 	Redirect string
 	Error    string
 	Site     string // view id (path mode only; empty on subdomains)
+	// Continue shows the warning page's button, with Redirect and Site.
+	Continue bool
 	// Mount is the path of a custom domain with a path the page is shown
 	// under: Sitebin's own routes are below it there.
 	Mount string
@@ -262,7 +271,9 @@ type pageChoice struct {
 func (a *API) renderPage(w http.ResponseWriter, status int, d pageData) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Referrer-Policy", "no-referrer")
+	if w.Header().Get("Referrer-Policy") == "" {
+		w.Header().Set("Referrer-Policy", "no-referrer")
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	basePageTmpl.Execute(w, d)

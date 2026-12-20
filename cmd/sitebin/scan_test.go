@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -73,5 +75,37 @@ func TestCLIScanLocks(t *testing.T) {
 	}
 	if err := scanSites(st, &out, "nosuchsite", false, false); err == nil {
 		t.Error("an unknown site is an error")
+	}
+}
+
+// A page that asks for a password is listed on an untrusted site, where it
+// means something, and --lock sets its visitors' warning.
+func TestCLIScanWarns(t *testing.T) {
+	st := cliStore(t)
+	asks, _, _ := st.Create()
+	trusted, _, _ := st.Create()
+	st.SetTrusted(trusted, true)
+	for _, s := range []*store.Site{asks, trusted} {
+		if err := os.WriteFile(filepath.Join(s.ContentDir(), "index.html"), []byte(`<input type="password">`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var out bytes.Buffer
+	if err := scanSites(st, &out, "", true, false); err != nil {
+		t.Fatal(err)
+	}
+	o := out.String()
+	if !strings.Contains(o, asks.ViewID) || !strings.Contains(o, "would be given the "+store.DecisionWarned) || !strings.Contains(o, "1 would be warned about") {
+		t.Errorf("report:\n%s", o)
+	}
+	if strings.Contains(o, trusted.ViewID) {
+		t.Errorf("a trusted site's login is nobody's business:\n%s", o)
+	}
+	if got, _ := st.ByViewID(asks.ViewID); got.Meta.VisitorWarning != nil {
+		t.Error("a report-only scan set a warning")
+	}
+	scanSites(st, &out, "", true, true)
+	if got, _ := st.ByViewID(asks.ViewID); got.Meta.VisitorWarning == nil || got.Meta.Locked != nil {
+		t.Errorf("after --lock: warning %v, lock %+v", got.Meta.VisitorWarning, got.Meta.Locked)
 	}
 }

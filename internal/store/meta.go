@@ -117,9 +117,14 @@ type Meta struct {
 	// Abuse is what the abuse guard found in the site's content and which
 	// contents the operator has since reviewed. Nil on every site that never
 	// had a hit. Never shown to the owner. See guard.go.
-	Abuse     *AbuseState `json:"abuse,omitempty"`
-	CreatedAt time.Time   `json:"created_at"`
-	UpdatedAt time.Time   `json:"updated_at"`
+	Abuse *AbuseState `json:"abuse,omitempty"`
+	// VisitorWarning is since when a visitor of this site is shown a warning
+	// page first, because a page of it asks for a password. Only an untrusted
+	// file site shows it (httpapi's authz asks for both). Nil: no warning.
+	// See guard.go.
+	VisitorWarning *time.Time `json:"visitor_warning,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
+	UpdatedAt      time.Time  `json:"updated_at"`
 }
 
 // SiteAdmin is one account the site is shared with; Until, when set, is when

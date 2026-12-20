@@ -83,7 +83,11 @@ const permissionsPolicy = `geolocation=(), camera=(), microphone=(), payment=(),
 // against the site root, and, with proxies, after forward_auth, because a
 // container is told apart by the upstream authz names (upstreamHeader). The
 // route removes a client's copy of that header before the gate.
-func writeSecurityHeaders(b *strings.Builder, ind, untrusted string, proxies bool) {
+//
+// generated is an address Sitebin made up — a view subdomain or a path view —
+// where an untrusted site is kept out of search engines; a custom domain is
+// its owner's name.
+func writeSecurityHeaders(b *strings.Builder, ind, untrusted string, proxies, generated bool) {
 	// Keyed on the ABSENCE of the trust marker. That polarity is the point: a
 	// marker that was never written, or was lost in a restore, leaves a site
 	// served too strictly — never unprotected.
@@ -91,6 +95,9 @@ func writeSecurityHeaders(b *strings.Builder, ind, untrusted string, proxies boo
 	fmt.Fprintf(b, "%sheader @untrusted {\n", ind)
 	writeCommonHeaders(b, ind+"\t", "no-referrer", untrusted)
 	fmt.Fprintf(b, "%s\tReporting-Endpoints %q\n", ind, `csp="`+cspReportPath+`"`)
+	if generated {
+		fmt.Fprintf(b, "%s\tX-Robots-Tag %q\n", ind, "noindex, nofollow")
+	}
 	fmt.Fprintf(b, "%s}\n", ind)
 
 	if !proxies {

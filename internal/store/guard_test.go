@@ -114,7 +114,7 @@ func TestHeldBeforeVisible(t *testing.T) {
 func TestCleanUploadsTouchNothing(t *testing.T) {
 	s, h := guardedStore(t)
 	site, _, _ := s.Create()
-	if err := s.SaveFile(site, "index.html", strings.NewReader(`<form><input type="password"></form>`)); err != nil {
+	if err := s.SaveFile(site, "index.html", strings.NewReader(`<form><input type="text"></form>`)); err != nil {
 		t.Fatal(err)
 	}
 	got := reload(t, s, site)

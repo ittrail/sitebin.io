@@ -26,6 +26,9 @@ const (
 	// Block holds an untrusted site for review: it is locked before the file
 	// that matched becomes visible.
 	Block Severity = "block"
+	// Warn puts a warning page in front of an untrusted site: visitors read
+	// who made the page, and continue if they choose to.
+	Warn Severity = "warn"
 	// Flag records the hit and alerts the operator, nothing more.
 	Flag Severity = "flag"
 	// Off disables a rule (in a rules file, to switch off a built-in one).
@@ -47,8 +50,11 @@ const (
 // A pattern is a case-insensitive substring, or a regular expression (RE2)
 // when it starts with "re:". Content is lowercased before it is matched, so a
 // regular expression is written in lowercase too (escapes such as \S keep
-// their meaning). Files, when set, limits the rule to those extensions (no
-// dot).
+// their meaning). One that starts with "page:" asks about an HTML document as
+// a whole (page.go). Files, when set, limits the rule to those extensions (no
+// dot). UntrustedOnly is for a rule about what a page asks for rather than
+// whose kit it is: on a site the guard never holds — a trusted tier, a
+// container, the operator's own — its hit is not even recorded.
 type Rule struct {
 	ID          string   `json:"id"`
 	Description string   `json:"description,omitempty"`
@@ -56,6 +62,8 @@ type Rule struct {
 	All         []string `json:"all,omitempty"`
 	Any         []string `json:"any,omitempty"`
 	Files       []string `json:"files,omitempty"`
+
+	UntrustedOnly bool `json:"untrusted_only,omitempty"`
 }
 
 // Destination is an exfiltration endpoint the CSP-report tripwire watches
@@ -74,6 +82,9 @@ func (d Destination) Needle() string { return d.host + d.path }
 
 // pw is a password input, written as markup or built from script.
 const pw = `re:type\s*[=:]\s*["'` + "`" + `]?password\b`
+
+// masked is a text field that hides what is typed, as a password input does.
+const masked = `re:text-security\s*:\s*(disc|circle|square)\b`
 
 var markup = []string{"html", "htm", "xhtml", "shtml", "svg"}
 
@@ -102,7 +113,7 @@ var defaultRules = []Rule{
 		Description: "decodes the victim's address from the URL fragment next to a password input"},
 	{ID: "brand-login-title", Severity: Block,
 		All: []string{
-			`re:<title[^>]*>[^<]{0,200}(microsoft|office\s*365|outlook|onedrive|sharepoint|docusign|adobe|wetransfer|account verification|verify your account)`,
+			`re:<title[^>]*>[^<]{0,200}(microsoft|office\s*365|outlook|onedrive|sharepoint|docusign|adobe|wetransfer|account verification|verify your account|paypal|venmo|zelle|cash app|revolut|coinbase|binance|metamask|trust wallet)`,
 			pw,
 		},
 		Description: "a page titled after a brand's or an account sign-in, with a password input"},
@@ -117,6 +128,26 @@ var defaultRules = []Rule{
 			"verify your email account", "confirm your email password", "your mailbox is full", "mailbox storage limit"},
 		All:         []string{pw},
 		Description: "a lure sentence next to a password input"},
+	{ID: "bank-login", Severity: Block,
+		// "l.nea" is línea, linea, and the í of a Latin-1 page, which is no
+		// valid UTF-8.
+		Any: []string{"re:banca en l.nea", "re:banca m.vil", "banca por internet", "banca digital", "sucursal virtual",
+			"online banking", "online-banking", "onlinebanking", "internet banking", "internet-banking", "internetbanking",
+			"net banking", "netbank", "home banking", "e-banking", "ebanking", "mobile banking", "banque en ligne",
+			"bankowość internetowa", "bankowość elektroniczna", "internet bankacılığı", "internetové bankovnictví",
+			"интернет-банк", "онлайн-банк", "网上银行", "網上銀行"},
+		All:         []string{pw},
+		Description: "online banking, in one of several languages, next to a password input"},
+	{ID: "lookalike-login", Severity: Block,
+		Any:         []string{"0ffice", "0utlook", "0nedrive", "0ne drive", "micr0soft", "g00gle", "faceb00k", "amaz0n", "paypa1"},
+		All:         []string{pw},
+		Description: "a brand spelled with digits for letters next to a password input"},
+	{ID: "password-posts-away", Severity: Block, All: []string{"page:" + pagePasswordPostsAway},
+		Description: "a form that sends a password to another host"},
+	{ID: "login-page", Severity: Block, UntrustedOnly: true, All: []string{"page:" + pageLogin},
+		Description: "a page that is a login and little else, on a site nobody vouches for"},
+	{ID: "password-field", Severity: Warn, UntrustedOnly: true, Any: []string{pw, masked},
+		Description: "asks for a password, on a site nobody vouches for"},
 	{ID: "wallet-deeplink", Severity: Block, Any: []string{"tez://upi", "phonepe://", "paytmmp://", "gpay://"},
 		Description: "opens a payment app on a hard-coded payee, the UPI scam page's mechanism"},
 	{ID: "upi-deeplink", Severity: Flag, Any: []string{"upi://pay"},
@@ -157,12 +188,13 @@ var defaultDestinations = []Destination{
 // pattern is one compiled pattern: a lowercase literal or a regexp. need is
 // a literal every match of the regexp contains, when it has one: a chunk
 // without it is skipped without running the regexp, which is most of the
-// scan's speed.
+// scan's speed. page is set for a page pattern alone.
 type pattern struct {
 	src  string
 	lit  []byte
 	re   *regexp.Regexp
 	need []byte
+	page string // a page pattern, answered in Scan.Result
 }
 
 type compiledRule struct {
@@ -177,6 +209,7 @@ type RuleSet struct {
 	rules    []compiledRule
 	patterns []pattern
 	dests    []Destination
+	pages    bool // some pattern is a page pattern
 }
 
 // Rules and Destinations report what the set holds, for logs and the CLI.
@@ -219,7 +252,12 @@ func compile(rules []Rule, dests []Destination) (*RuleSet, error) {
 			return 0, fmt.Errorf("pattern %q is empty or longer than %d characters", src, maxPatternLen)
 		}
 		p := pattern{src: src}
-		if expr, ok := strings.CutPrefix(src, "re:"); ok {
+		if name, ok := strings.CutPrefix(src, "page:"); ok {
+			if name != pageLogin && name != pagePasswordPostsAway {
+				return 0, fmt.Errorf("pattern %q: want page:%s or page:%s", src, pageLogin, pagePasswordPostsAway)
+			}
+			p.page, rs.pages = name, true
+		} else if expr, ok := strings.CutPrefix(src, "re:"); ok {
 			re, err := regexp.Compile(expr)
 			if err != nil {
 				return 0, fmt.Errorf("pattern %q: %v", src, err)
@@ -242,11 +280,11 @@ func compile(rules []Rule, dests []Destination) (*RuleSet, error) {
 		}
 		seen[r.ID] = true
 		switch r.Severity {
-		case Block, Flag:
+		case Block, Warn, Flag:
 		case Off:
 			continue
 		default:
-			return nil, fmt.Errorf("rule %q: severity %q (want block, flag or off)", r.ID, r.Severity)
+			return nil, fmt.Errorf("rule %q: severity %q (want block, warn, flag or off)", r.ID, r.Severity)
 		}
 		if len(r.All)+len(r.Any) == 0 {
 			return nil, fmt.Errorf("rule %q has no patterns", r.ID)

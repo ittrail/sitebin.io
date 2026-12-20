@@ -114,8 +114,12 @@ func TestLegitimateLoginFormsDoNotTrip(t *testing.T) {
 			path = "assets/app.js"
 		}
 		r := scanString(t, path, content)
-		if len(r.Hits) > 0 {
-			t.Errorf("%s: unexpected hits %v", name, hitIDs(r))
+		for _, id := range hitIDs(r) {
+			// What a page asks for and its shape are judged on untrusted
+			// sites only (page_test.go); no signature may see a kit here.
+			if id != "password-field" && id != "login-page" {
+				t.Errorf("%s: unexpected hit %s", name, id)
+			}
 		}
 	}
 }

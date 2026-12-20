@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ittrail/sitebin.io/internal/abuse"
@@ -66,10 +67,11 @@ type AbuseState struct {
 	Findings []Finding `json:"findings,omitempty"`
 	// Reviewed are the fingerprints of file contents the operator released
 	// (by unlocking the site or dismissing its findings): the SHA-256 of a
-	// content reviewed with a blocking finding, or "<sha256>:flag" for one
-	// reviewed only as a flag. The same bytes are not recorded or held again
-	// at that severity or below — a kit dismissed as a flag in notes.txt is
-	// still held as index.html. Any other content is scanned as usual.
+	// content reviewed with a blocking finding, or "<sha256>:warn" and
+	// "<sha256>:flag" for one reviewed only as that. The same bytes are not
+	// recorded, warned about or held again at that severity or below — a kit
+	// dismissed as a flag in notes.txt is still held as index.html. Any other
+	// content is scanned as usual.
 	Reviewed []string `json:"reviewed,omitempty"`
 }
 
@@ -87,6 +89,7 @@ type Finding struct {
 // Decisions, as logged and reported to the hook.
 const (
 	DecisionHeld       = "held"
+	DecisionWarned     = "warning page"
 	DecisionFlagged    = "flagged"
 	DecisionTrusted    = "exempt: trusted"
 	DecisionContainer  = "exempt: container"
@@ -161,18 +164,26 @@ func (s *Store) emit(ev ScanEvent) {
 //
 // The policy: a file whose fingerprint was reviewed is ignored; every other
 // hit is recorded as a finding (a block hit outside an active file as a
-// flag); and the site is held — locked By scanner — when a block finding
-// exists and the site is lockable: unlocked, untrusted, not a container
-// site, not the operator's.
+// flag, a warn hit there not at all); the site is held — locked By scanner —
+// when a block finding exists and the site is lockable: unlocked, untrusted,
+// not a container site, not the operator's; and a warn finding on such a
+// site sets the warning its visitors see first (Meta.VisitorWarning). A hit
+// of a rule for untrusted sites only is dropped on every other site.
 //
 // asServed judges a container site as the file site it is about to become
 // (leaving container mode), without the container exemption.
 func (s *Store) judge(site *Site, meta *Meta, results []abuse.Result, source, blocked string, asServed bool) (ev ScanEvent, changed bool) {
 	ev = ScanEvent{ViewID: site.ViewID, Owner: meta.OwnerAccountID, Source: source, Blocked: blocked}
 	now := time.Now().UTC()
+	// Asked at most once, and only when a hit needs the answer: the question
+	// about the operator leaves the store.
+	exempt := sync.OnceValue(func() string { return s.exemption(site, meta, asServed) })
 	var found []Finding
 	reviewed := 0
 	for _, r := range results {
+		r.Hits = slices.DeleteFunc(slices.Clone(r.Hits), func(h abuse.Hit) bool {
+			return h.Severity == abuse.Warn && !r.Active || h.UntrustedOnly && exempt() != ""
+		})
 		if len(r.Hits) == 0 {
 			continue
 		}
@@ -202,20 +213,27 @@ func (s *Store) judge(site *Site, meta *Meta, results []abuse.Result, source, bl
 		return ev, false
 	}
 	ev.Findings = found
-	var first *Finding
-	for i := range found {
-		if found[i].Severity == string(abuse.Block) {
-			first = &found[i]
-			break
+	firstOf := func(sev abuse.Severity) *Finding {
+		if i := slices.IndexFunc(found, func(f Finding) bool { return f.Severity == string(sev) }); i >= 0 {
+			return &found[i]
 		}
+		return nil
+	}
+	first, warn := firstOf(abuse.Block), firstOf(abuse.Warn)
+	if warn != nil && exempt() == "" {
+		meta.VisitorWarning = &now
 	}
 	switch {
+	case first == nil && warn != nil:
+		if ev.Decision = exempt(); ev.Decision == "" {
+			ev.Decision = DecisionWarned
+		}
 	case first == nil:
 		ev.Decision = DecisionFlagged
 	case meta.Locked != nil:
 		ev.Decision = DecisionLocked
 	default:
-		if ev.Decision = s.exemption(site, meta, asServed); ev.Decision == "" {
+		if ev.Decision = exempt(); ev.Decision == "" {
 			ev.Decision = DecisionHeld
 			reason := "held for review: " + first.Rule + " in " + first.Path
 			if blocked != "" {
@@ -251,17 +269,30 @@ func (s *Store) exemption(site *Site, meta *Meta, asServed bool) string {
 // reviewedContent reports whether the operator has already released this
 // content at the severity it now has.
 func reviewedContent(meta *Meta, r abuse.Result) bool {
-	if meta.Abuse == nil || r.SHA256 == "" {
-		return false
+	sev := abuse.Flag
+	switch {
+	case r.Blocks():
+		sev = abuse.Block
+	case r.Warns():
+		sev = abuse.Warn
 	}
-	if slices.Contains(meta.Abuse.Reviewed, r.SHA256) {
-		return true // reviewed with a blocking finding: covers any severity
-	}
-	return !r.Blocks() && slices.Contains(meta.Abuse.Reviewed, r.SHA256+reviewedFlag)
+	return reviewedAs(meta, r.SHA256, sev)
 }
 
-// reviewedFlag marks a fingerprint reviewed only as a flag.
-const reviewedFlag = ":flag"
+// reviewKeys are what a fingerprint reviewed at a severity, or above it, is
+// stored as: the bare hash for a blocking finding, which covers everything.
+var reviewKeys = map[abuse.Severity][]string{
+	abuse.Block: {""},
+	abuse.Warn:  {":warn", ""},
+	abuse.Flag:  {":flag", ":warn", ""},
+}
+
+func reviewedAs(meta *Meta, sha string, sev abuse.Severity) bool {
+	if meta.Abuse == nil || sha == "" {
+		return false
+	}
+	return slices.ContainsFunc(reviewKeys[sev], func(suffix string) bool { return slices.Contains(meta.Abuse.Reviewed, sha+suffix) })
+}
 
 func (s *Store) logDecision(ev ScanEvent) {
 	var rules []string
@@ -291,19 +322,20 @@ func mergeFindings(have, found []Finding) []Finding {
 	return out
 }
 
-// reviewMeta moves every finding's fingerprint into the reviewed set and
-// clears the findings: the operator has looked, and these bytes are fine.
+// reviewMeta moves every finding's fingerprint into the reviewed set, clears
+// the findings and lifts the visitors' warning: the operator has looked, and
+// these bytes are fine.
 func reviewMeta(m *Meta) bool {
+	warned := m.VisitorWarning != nil
+	m.VisitorWarning = nil
 	if m.Abuse == nil || len(m.Abuse.Findings) == 0 {
-		return false
+		return warned
 	}
-	for _, f := range m.Abuse.Findings {
-		key := f.SHA256
-		if f.Severity != string(abuse.Block) {
-			key += reviewedFlag
-		}
-		if f.SHA256 != "" && !slices.Contains(m.Abuse.Reviewed, key) {
-			m.Abuse.Reviewed = append(m.Abuse.Reviewed, key)
+	for _, sev := range []abuse.Severity{abuse.Block, abuse.Warn, abuse.Flag} {
+		for _, f := range m.Abuse.Findings {
+			if f.Severity == string(sev) && f.SHA256 != "" && !reviewedAs(m, f.SHA256, sev) {
+				m.Abuse.Reviewed = append(m.Abuse.Reviewed, f.SHA256+reviewKeys[sev][0])
+			}
 		}
 	}
 	if len(m.Abuse.Reviewed) > maxReviewed {
@@ -384,16 +416,26 @@ const (
 )
 
 // scanContent scans the site's content files with rs, up to the given
-// bounds (0 = none), and returns the results that have hits. It reads
-// through the content root, like every other file surface.
+// bounds (0 = none), and returns the results that have hits.
 func (s *Store) scanContent(site *Site, rs *abuse.RuleSet, maxFiles int, maxBytes int64) ([]abuse.Result, error) {
+	var out []abuse.Result
+	err := s.walkContent(site, rs, maxFiles, maxBytes, func(r abuse.Result) bool {
+		out = append(out, r)
+		return true
+	})
+	return out, err
+}
+
+// walkContent is scanContent handing each result with hits to found, which
+// ends the walk by returning false. It reads through the content root, like
+// every other file surface.
+func (s *Store) walkContent(site *Site, rs *abuse.RuleSet, maxFiles int, maxBytes int64, found func(abuse.Result) bool) error {
 	dir := site.ContentDir()
 	root, err := openContent(site)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer root.Close()
-	var out []abuse.Result
 	files := 0
 	var total int64
 	errStop := errors.New("stop")
@@ -436,15 +478,15 @@ func (s *Store) scanContent(site *Site, rs *abuse.RuleSet, maxFiles int, maxByte
 		files++
 		n, _ := feed(sc, f)
 		total += n
-		if r := sc.Result(); len(r.Hits) > 0 {
-			out = append(out, r)
+		if r := sc.Result(); len(r.Hits) > 0 && !found(r) {
+			return errStop
 		}
 		return nil
 	})
 	if errors.Is(err, errStop) {
 		err = nil
 	}
-	return out, err
+	return err
 }
 
 // feed copies r into sc.
@@ -541,6 +583,39 @@ func (s *Store) ScanBeforeServing(site *Site) error {
 		return &HeldError{Lock: ev.Lock}
 	}
 	return nil
+}
+
+// RecheckWarning lifts the visitors' warning of a site that no longer holds
+// what it was set for — the page was deleted or replaced, by whatever way —
+// and reports whether it did. The cleanup sweep asks for every warned site,
+// so no write path has to. It reads up to the first file that still warns.
+func (s *Store) RecheckWarning(site *Site) (lifted bool, err error) {
+	l := s.lockSite(site.ViewID)
+	l.Lock()
+	defer l.Unlock()
+	meta, err := readMeta(site.dir)
+	if err != nil || meta.VisitorWarning == nil || meta.Locked != nil {
+		return false, err
+	}
+	if rs := s.rules(); rs != nil {
+		still := false
+		err := s.walkContent(site, rs, 0, 0, func(r abuse.Result) bool {
+			still = r.Warns() && !reviewedContent(&meta, r)
+			return !still
+		})
+		if err != nil || still {
+			return false, err
+		}
+	}
+	meta.VisitorWarning = nil
+	if meta.Abuse != nil {
+		meta.Abuse.Findings = slices.DeleteFunc(meta.Abuse.Findings, func(f Finding) bool { return f.Severity == string(abuse.Warn) })
+	}
+	if err := writeMeta(site.dir, meta); err != nil {
+		return false, err
+	}
+	site.Meta = meta
+	return true, nil
 }
 
 // CheckUnlocked answers ErrLocked for a site whose meta.json carries a lock

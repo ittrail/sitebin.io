@@ -547,7 +547,7 @@ type AbuseReport struct {
 // or a CSP report its files proved (Source "csp").
 type ScanFinding struct {
 	Rule     string
-	Severity string // "block" or "flag"
+	Severity string // "block", "warn" or "flag"
 	Path     string
 	Excerpt  string
 	Source   string // "upload", "csp" or "scan"

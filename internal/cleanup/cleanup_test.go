@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -826,5 +827,57 @@ func TestSweepMeasuresAccounts(t *testing.T) {
 	}
 	if _, others := st.AccountUsage(a1); others != 77 {
 		t.Fatalf("others %d after a sweep, want 77", others)
+	}
+}
+
+// A page that no longer asks for a password loses its visitors' warning,
+// however the file went away.
+func TestSweepLiftsTheVisitorWarning(t *testing.T) {
+	st, err := store.New(t.TempDir(), "sitebin.example", 1<<20, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gone, _, _ := st.Create()
+	still, _, _ := st.Create()
+	for _, site := range []*store.Site{gone, still} {
+		if err := st.SaveFile(site, "in.html", strings.NewReader(`<input type="password">`)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Remove(filepath.Join(gone.ContentDir(), "in.html")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Sweep(st, time.Now(), Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := st.ByViewID(gone.ViewID); s.Meta.VisitorWarning != nil {
+		t.Error("the page is gone, the warning is not")
+	}
+	if s, _ := st.ByViewID(still.ViewID); s.Meta.VisitorWarning == nil {
+		t.Error("the page is still there, the warning is not")
+	}
+}
+
+// Without an extension there are no accounts and no tiers: every site is
+// trusted from its creation on, the sweep must not take that away, and it
+// gives it back to a site an earlier version took it from.
+func TestSweepKeepsEverySiteTrustedWithoutAnExtension(t *testing.T) {
+	st, err := store.New(t.TempDir(), "sitebin.example", 1<<20, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	marked, _, _ := st.Create()
+	stripped, _, _ := st.Create()
+	if err := st.SetTrusted(marked, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Sweep(st, time.Now(), Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if !st.Trusted(marked) {
+		t.Error("the sweep took a community site's trust")
+	}
+	if !st.Trusted(stripped) {
+		t.Error("the sweep did not restore it")
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"hash"
 	"mime"
 	"path"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -78,6 +79,9 @@ func IsActive(p string) bool {
 type Hit struct {
 	Rule     string
 	Severity Severity
+	// UntrustedOnly is the rule's: the hit means nothing on a site the
+	// guard would not hold.
+	UntrustedOnly bool
 	// Excerpt is the matched text in context: one line, lowercased, at most
 	// excerptMax characters, and prefixed "decoded: " when the file only
 	// showed the match once decoded.
@@ -96,16 +100,13 @@ type Result struct {
 
 // Blocks reports whether the result holds a block hit in an active file —
 // the only kind that holds a site.
-func (r Result) Blocks() bool {
-	if !r.Active {
-		return false
-	}
-	for _, h := range r.Hits {
-		if h.Severity == Block {
-			return true
-		}
-	}
-	return false
+func (r Result) Blocks() bool { return r.has(Block) }
+
+// Warns reports whether the result holds a warn hit in an active file.
+func (r Result) Warns() bool { return r.has(Warn) }
+
+func (r Result) has(sev Severity) bool {
+	return r.Active && slices.ContainsFunc(r.Hits, func(h Hit) bool { return h.Severity == sev })
 }
 
 // Scan matches one file as it is written. It is an io.Writer that never
@@ -119,6 +120,9 @@ type Scan struct {
 	carry   []byte
 	found   []bool
 	excerpt []string
+	// page is the document read so far, for the page patterns: nil for a
+	// file they do not apply to. At most MaxScanBytes, like the matching.
+	page *bytes.Buffer
 }
 
 // NewScan starts a scan of the file at path (slash-separated, relative to
@@ -128,13 +132,17 @@ func (rs *RuleSet) NewScan(p string) *Scan {
 	if binaryExt[ext(p)] {
 		return nil
 	}
-	return &Scan{
+	s := &Scan{
 		rs:      rs,
 		path:    p,
 		h:       sha256.New(),
 		found:   make([]bool, len(rs.patterns)),
 		excerpt: make([]string, len(rs.patterns)),
 	}
+	if rs.pages && isPage(p) {
+		s.page = &bytes.Buffer{}
+	}
+	return s
 }
 
 // Write consumes the next bytes of the file.
@@ -156,6 +164,9 @@ func (s *Scan) Write(p []byte) (int, error) {
 	}
 	if int64(len(p)) > left {
 		p = p[:left]
+	}
+	if s.page != nil {
+		s.page.Write(p)
 	}
 	for len(p) > 0 {
 		take := min(chunkSize-len(s.buf), len(p))
@@ -184,7 +195,7 @@ func (s *Scan) flush() {
 		decoded = bytes.ToLower(d)
 	}
 	for i, p := range s.rs.patterns {
-		if s.found[i] {
+		if s.found[i] || p.page != "" {
 			continue
 		}
 		if at, end := p.find(lower); at >= 0 {
@@ -206,6 +217,15 @@ func (s *Scan) flush() {
 func (s *Scan) Result() Result {
 	r := Result{Path: s.path, Active: IsActive(s.path)}
 	s.flush()
+	if s.page != nil {
+		facts := readPage(s.page.Bytes())
+		s.page = nil
+		for i, p := range s.rs.patterns {
+			if p.page != "" {
+				s.excerpt[i], s.found[i] = facts.match(p.page)
+			}
+		}
+	}
 	r.SHA256 = hex.EncodeToString(s.h.Sum(nil))
 	e := ext(s.path)
 	for _, cr := range s.rs.rules {
@@ -237,7 +257,7 @@ func (s *Scan) Result() Result {
 		} else {
 			ex = s.excerpt[cr.all[0]]
 		}
-		r.Hits = append(r.Hits, Hit{Rule: cr.ID, Severity: cr.Severity, Excerpt: ex})
+		r.Hits = append(r.Hits, Hit{Rule: cr.ID, Severity: cr.Severity, UntrustedOnly: cr.UntrustedOnly, Excerpt: ex})
 	}
 	return r
 }

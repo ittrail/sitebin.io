@@ -13,7 +13,7 @@ import (
 
 // authz answers Caddy's forward_auth subrequest for every content request on
 // view subdomains, custom domains, and /v/<id> path views: 200 serve, 401 gate
-// (body relayed to the client), 410 expired or locked, 404 unknown, 503 a site
+// (body relayed to the client), 403 the warning page, 410 expired or locked, 404 unknown, 503 a site
 // that is attached but could not be read.
 func (a *API) authz(w http.ResponseWriter, r *http.Request) {
 	var site *store.Site
@@ -86,14 +86,19 @@ func (a *API) authz(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusPermanentRedirect)
 		return
 	}
-	if !site.Meta.ViewPasswordProtected || a.hasViewAccess(r, site) {
-		a.admit(w, r, site, pathMode, addr, mount)
-		return
-	}
-	// The gate form needs the site id in path mode (Host is the main domain).
+	// A form on Sitebin's own pages needs the site id in path mode (Host is
+	// the main domain).
 	gateSite := ""
 	if pathMode {
 		gateSite = site.ViewID
+	}
+	if !site.Meta.ViewPasswordProtected || a.hasViewAccess(r, site) {
+		if a.warnsFirst(r, site) {
+			a.warningPage(w, sanitizeRedirect(r.Header.Get("X-Forwarded-Uri")), gateSite, mount)
+			return
+		}
+		a.admit(w, r, site, pathMode, addr, mount)
+		return
 	}
 	a.gatePage(w, 401, sanitizeRedirect(r.Header.Get("X-Forwarded-Uri")), "", gateSite, mount)
 }
