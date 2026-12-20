@@ -80,6 +80,7 @@ var followerWrites = map[string]func(s *Store, site *Site) error{
 	},
 	"ScanBeforeServing": func(s *Store, site *Site) error { return s.ScanBeforeServing(site) },
 	"ApplyScan":         func(s *Store, site *Site) error { _, err := s.ApplyScan(site, nil); return err },
+	"RecheckWarning":    func(s *Store, site *Site) error { _, err := s.RecheckWarning(site); return err },
 	"ClearFindings":     func(s *Store, site *Site) error { _, err := s.ClearFindings(site); return err },
 	"SetLock":           func(s *Store, site *Site) error { _, err := s.SetLock(site, nil); return err },
 	"ReleaseLock":       func(s *Store, site *Site) error { _, err := s.ReleaseLock(site, "operator"); return err },
