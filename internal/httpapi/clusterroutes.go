@@ -68,6 +68,9 @@ var publicRoutes = map[string]routeClass{
 	// nothing.
 	"GET /_sitebin/analytics/opt-out":  routeLocal,
 	"POST /_sitebin/analytics/opt-out": routeLocal,
+	// Going on past the warning page sets a signed cookie of the visitor's,
+	// which every node verifies with the shared secret; it stores nothing.
+	"POST /_sitebin/continue": routeLocal,
 	// The catch-all 404 page.
 	"/": routeLocal,
 

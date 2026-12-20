@@ -36,6 +36,16 @@ func TestStrictestRules(t *testing.T) {
 				t.Fatal("lock lost")
 			}
 		}, false},
+		{"visitors' warning from new", Meta{}, Meta{VisitorWarning: tp(0)}, func(t *testing.T, o Meta) {
+			if o.VisitorWarning == nil || !o.VisitorWarning.Equal(t0) {
+				t.Fatalf("warning not taken: %v", o.VisitorWarning)
+			}
+		}, true},
+		{"visitors' warning kept when new has none", Meta{VisitorWarning: tp(0)}, Meta{}, func(t *testing.T, o Meta) {
+			if o.VisitorWarning == nil {
+				t.Fatal("warning lost")
+			}
+		}, false},
 		{"view password from new", Meta{}, Meta{ViewPasswordProtected: true, ViewPasswordHash: "n"}, func(t *testing.T, o Meta) {
 			if !o.ViewPasswordProtected || o.ViewPasswordHash != "n" {
 				t.Fatalf("got %v %q", o.ViewPasswordProtected, o.ViewPasswordHash)
@@ -210,6 +220,9 @@ func randMeta(r *rand.Rand) Meta {
 	if r.Intn(3) == 0 {
 		m.Locked = &SiteLock{At: t0, By: "op"}
 	}
+	if r.Intn(3) == 0 {
+		m.VisitorWarning = tp(time.Duration(r.Intn(3)) * time.Second)
+	}
 	if r.Intn(2) == 0 {
 		m.ViewPasswordProtected = true
 		m.ViewPasswordHash = []string{"h1", "h2", "h3"}[r.Intn(3)]
@@ -274,6 +287,9 @@ func TestStrictestNeverLooserThanEither(t *testing.T) {
 		// content protection: never looser than either side
 		if (old.Locked != nil || nw.Locked != nil) && out.Locked == nil {
 			fail("lock lost")
+		}
+		if (old.VisitorWarning != nil || nw.VisitorWarning != nil) && out.VisitorWarning == nil {
+			fail("visitors' warning lost")
 		}
 		if (old.ViewPasswordProtected || nw.ViewPasswordProtected) && !out.ViewPasswordProtected {
 			fail("view password lost")

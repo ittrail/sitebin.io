@@ -56,8 +56,8 @@ func DecodeMeta(b []byte) (Meta, error) {
 //     evaluated against NEW's domains, so the effective decision is never
 //     looser than new's. The address list itself is new's: an address the
 //     writer dropped is not served.
-//   - Content protection (Locked, view password, expiry, container mode) keeps
-//     the strictest of both. Container mode wins from either side because a
+//   - Content protection (Locked, view password, expiry, container mode, the
+//     visitors' warning) keeps the strictest of both. Container mode wins from either side because a
 //     container site's files hold database files and passwords; for that
 //     one transition the address and redirect decisions are those of a
 //     container site, which serves an upstream, never the files.
@@ -74,6 +74,7 @@ var tightened = map[string]string{
 	"ExpiresAt":             "the earlier of the two",
 	"ExpiryFromTier":        "from the side the expiry came from",
 	"Mode":                  "container if either is",
+	"VisitorWarning":        "the warning of either side",
 	"ViewAddress":           "the stricter stored rule",
 	"Addresses":             "new's list, each rule the stricter stored one",
 }
@@ -162,6 +163,11 @@ func Strictest(old, new Meta) (out Meta, tighter bool) {
 	// container mode
 	if new.Mode == ModeContainer {
 		out.Mode = ModeContainer
+	}
+
+	// the visitors' warning
+	if out.VisitorWarning == nil && new.VisitorWarning != nil {
+		out.VisitorWarning = deepCopyValue(new.VisitorWarning)
 	}
 
 	// routing: the writer's current truth
