@@ -100,7 +100,9 @@ Pebble's issuing root plus the cluster's local CA root.
    journals at most a minute late, so its whole folder is gone within 90 s.
 3. **A held file is never served.** A page the abuse rules block is uploaded
    to an untrusted site while the helper fetches it from f 200 times: no
-   answer carries it, and f ends at 410.
+   answer carries it, and f ends at 410. A page of an untrusted site that
+   asks for a password gets the warning page on w and f, and the cookie f
+   sets when the visitor goes on lets them through on both.
 4. **Statistics.** 20 page views through f and 5 through w count 25 views on
    the writer and 25 page views in the analytics day.
 5. **Certificates.** A handshake at f gets a custom domain's certificate

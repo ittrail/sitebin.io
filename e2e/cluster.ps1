@@ -758,6 +758,23 @@ function Step3 {
     Assert "a held file is never served by a follower (200 fetches raced against the upload)" ($done -and $lines.Count -eq 200 -and $hits.Count -eq 0) "lines $($lines.Count), hits $($hits.Count)"
     Measure-Note "held file: answers from f during the upload" ((($lines | Group-Object | ForEach-Object { "$($_.Name) x$($_.Count)" }) -join ", "))
     Assert "f ends at 410 for the held page" (WaitUntil 30 { (Req "GET" "$(View $U)/pay.html" @() "f" 10).code -eq 410 }) "got $(Got (Req 'GET' "$(View $U)/pay.html" @() 'f' 10))"
+
+    # A page of an untrusted site that asks for a password: both nodes in the
+    # rotation (t stays out of it until the switchover) show a visitor the
+    # warning first, and the choice to go on, made on the follower f, holds on
+    # the writer w too.
+    $InRotation = @("w", "f")
+    $P = NewSite "user" @{ "index.html" = "<h1>Members</h1><input type=`"password`">" }
+    Assert "an untrusted site with a page that asks for a password is created" $P.ok "got $(Got $P): $($P.body)"
+    $script:warned = @()
+    WaitUntil 30 { $script:warned = @($InRotation | Where-Object { $r = Req "GET" "$(View $P)/" $Browse $_ 10; $r.code -eq 403 -and $r.body.Contains("asks for a password") }); $script:warned.Count -eq 2 } | Out-Null
+    Assert "w and f answer a visitor's navigation with the warning page" ($script:warned.Count -eq 2) "warned on: $($script:warned -join ',')"
+    $go = Req "POST" "$(View $P)/_sitebin/continue" @("-H", "Sec-Fetch-Site: same-origin", "--data", "redirect=/") "f" 10
+    $cookie = ""
+    foreach ($line in ($go.headers -split "\r?\n")) { if ($line -match "^Set-Cookie:\s*([^;]+)") { $cookie = $Matches[1] } }
+    Assert "f answers the visitor's choice to go on with a cookie" ($go.code -eq 303 -and $cookie.Contains("sitebin-ok-$($P.id)=")) "got $(Got $go), cookie '$cookie'"
+    $through = @($InRotation | Where-Object { $r = Req "GET" "$(View $P)/" ($Browse + @("-H", "Cookie: $cookie")) $_ 10; $r.code -eq 200 -and $r.body.Contains("Members") })
+    Assert "the cookie f set lets the visitor through on w and f" ($through.Count -eq 2) "through on: $($through -join ',')"
     return $true
 }
 
