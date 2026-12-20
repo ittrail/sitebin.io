@@ -50,6 +50,7 @@ sitebin.example {
 				Permissions-Policy "geolocation=(), camera=(), microphone=(), payment=(), usb=(), midi=()"
 				Content-Security-Policy "object-src 'none'; base-uri 'self'; form-action 'none'; connect-src 'self'; frame-ancestors 'none'; frame-src 'none'; img-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://unpkg.com https://cdn.tailwindcss.com https://code.jquery.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://unpkg.com; font-src 'self' data: https://fonts.gstatic.com https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://unpkg.com; media-src 'self' data: blob:; worker-src 'self' blob:; manifest-src 'self'; report-uri /_sitebin/csp-report; report-to csp"
 				Reporting-Endpoints "csp=\"/_sitebin/csp-report\""
+				X-Robots-Tag "noindex, nofollow"
 			}
 			@trusted file /.sitebin-trusted
 			header @trusted {
@@ -153,6 +154,7 @@ sitebin.example {
 				Permissions-Policy "geolocation=(), camera=(), microphone=(), payment=(), usb=(), midi=()"
 				Content-Security-Policy "object-src 'none'; base-uri 'self'; form-action 'none'; connect-src 'self'; frame-ancestors 'none'; frame-src 'none'; img-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://unpkg.com https://cdn.tailwindcss.com https://code.jquery.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://unpkg.com; font-src 'self' data: https://fonts.gstatic.com https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://unpkg.com; media-src 'self' data: blob:; worker-src 'self' blob:; manifest-src 'self'; report-uri /_sitebin/csp-report; report-to csp"
 				Reporting-Endpoints "csp=\"/_sitebin/csp-report\""
+				X-Robots-Tag "noindex, nofollow"
 			}
 			@trusted {
 				file /.sitebin-trusted
@@ -397,6 +399,7 @@ http://sitebin.example:8480 {
 				Permissions-Policy "geolocation=(), camera=(), microphone=(), payment=(), usb=(), midi=()"
 				Content-Security-Policy "object-src 'none'; base-uri 'self'; form-action 'none'; connect-src 'self'; frame-ancestors 'none'; frame-src 'none'; img-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://unpkg.com https://cdn.tailwindcss.com https://code.jquery.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://unpkg.com; font-src 'self' data: https://fonts.gstatic.com https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://unpkg.com; media-src 'self' data: blob:; worker-src 'self' blob:; manifest-src 'self'; report-uri /_sitebin/csp-report; report-to csp"
 				Reporting-Endpoints "csp=\"/_sitebin/csp-report\""
+				X-Robots-Tag "noindex, nofollow"
 			}
 			@trusted file /.sitebin-trusted
 			header @trusted {
@@ -497,6 +500,7 @@ http://*.sitebin.example:8480 {
 				Permissions-Policy "geolocation=(), camera=(), microphone=(), payment=(), usb=(), midi=()"
 				Content-Security-Policy "object-src 'none'; base-uri 'self'; form-action 'none'; connect-src 'self'; frame-ancestors 'none'; frame-src 'none'; img-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://unpkg.com https://cdn.tailwindcss.com https://code.jquery.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://unpkg.com; font-src 'self' data: https://fonts.gstatic.com https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://unpkg.com; media-src 'self' data: blob:; worker-src 'self' blob:; manifest-src 'self'; report-uri /_sitebin/csp-report; report-to csp"
 				Reporting-Endpoints "csp=\"/_sitebin/csp-report\""
+				X-Robots-Tag "noindex, nofollow"
 			}
 			@trusted {
 				file /.sitebin-trusted
