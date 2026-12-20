@@ -29,7 +29,7 @@ node does to containers, networks or volumes reaches another project.
 
 | Parameter | Default | What it does |
 |---|---|---|
-| `-Build` | off | builds `-Image` as version 1.1.0 and `-OldImage` as 1.0.2 (`--build-arg EDITION=enterprise --build-arg VERSION=...`); the Dockerfile is the repository's |
+| `-Build` | off | builds `-Image` as version 1.2.0 and `-OldImage` as 1.1.0 (`--build-arg EDITION=enterprise --build-arg VERSION=...`); the Dockerfile is the repository's |
 | `-Image` | `sitebin:cluster-ee` | the image of every node |
 | `-OldImage` | `sitebin:cluster-ee-old` | the older version for the version rule (step 15) |
 | `-BaseDomain` | `sitebin.test` | the nodes' `SITEBIN_BASE_DOMAIN`; every name the script builds from it follows |

@@ -1472,7 +1472,7 @@ function Step14 {
 function Step15 {
     Out { docker rm -f $Nodes.t.c } | Out-Null
     Assert "t is re-created from the older image on its own data" (StartNode "t" $OldImage)
-    $why = "version 1.0.2 is older than the writer's 1.1.0"
+    $why = "version 1.1.0 is older than the writer's 1.2.0"
     $ok = WaitUntil 120 {
         $sx = Status "w"
         if (-not $sx) { return $false }
@@ -1558,10 +1558,10 @@ function Step16 {
 
 $t0 = Get-Date
 if ($Build) {
-    Write-Host "== building $Image (1.1.0) and $OldImage (1.0.2)" -ForegroundColor Cyan
-    docker build --build-arg EDITION=enterprise --build-arg VERSION=1.1.0 -t $Image $repo
+    Write-Host "== building $Image (1.2.0) and $OldImage (1.1.0)" -ForegroundColor Cyan
+    docker build --build-arg EDITION=enterprise --build-arg VERSION=1.2.0 -t $Image $repo
     if ($LASTEXITCODE -ne 0) { Write-Host "build of $Image failed" -ForegroundColor Red; exit 1 }
-    docker build --build-arg EDITION=enterprise --build-arg VERSION=1.0.2 -t $OldImage $repo
+    docker build --build-arg EDITION=enterprise --build-arg VERSION=1.1.0 -t $OldImage $repo
     if ($LASTEXITCODE -ne 0) { Write-Host "build of $OldImage failed" -ForegroundColor Red; exit 1 }
     $script:stepTimes["build"] = "{0:F0} s" -f ((Get-Date) - $t0).TotalSeconds
 }
