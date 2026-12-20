@@ -8,6 +8,49 @@ edition) and a GitHub release carrying this section as its notes.
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-20
+
+Phishing pages that copy a login had two ways past the abuse scanner: a brand
+or a language it did not know, and a page with nothing in it but the login.
+This release closes both on untrusted sites. Trusted tiers, container sites
+and the operator's own sites are not affected, and neither is an instance
+without accounts, where every site is trusted.
+
+### Added
+
+- **A warning page.** When a page of an untrusted site asks for a password,
+  its visitors first read that anyone can publish such a page and that no bank
+  or online service signs them in there, and go on only if they choose to. The
+  choice is kept for 12 hours, per site, in a cookie no other site can set.
+  Images, scripts and tools are served as before. The warning goes when the
+  page does (the cleanup sweep looks every `SITEBIN_CLEANUP_INTERVAL`), when
+  the site moves to a trusted tier, or when the operator dismisses the
+  finding. The operator hears of warned sites in the hourly digest.
+- **Pages that are only a login are held.** A page with a user name, a
+  password and next to nothing else to read, which belongs to no larger site,
+  is locked on arrival and held for the operator's review like any kit.
+- New built-in abuse rules: online banking in several languages, and brands
+  spelled with digits for letters ("0ffice"), next to a password field; a
+  password form that posts to another host; payment brands in the page title.
+- Rules files gain the severity `warn`, the patterns `page:login` and
+  `page:password-posts-away`, which judge an HTML page as a whole, and
+  `untrusted_only`.
+- `sitebin scan` reports which sites' visitors would be warned; with `--lock`
+  it sets the warning on sites uploaded before this version.
+
+### Changed
+
+- Untrusted sites carry `X-Robots-Tag: noindex, nofollow` on the addresses
+  Sitebin generates (view subdomains and `/v/` paths). Custom domains and
+  trusted sites stay open to search engines.
+
+### Fixed
+
+- Without accounts every site is trusted, but the cleanup sweep took that
+  away again minutes after creation, and the site was then served with the
+  strict content policy meant for untrusted sites (no forms, no requests to
+  other hosts). The sweep now leaves the trust in place, and restores it.
+
 ## [1.0.2] - 2026-12-03
 
 ### Security
