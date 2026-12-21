@@ -8,6 +8,8 @@ edition) and a GitHub release carrying this section as its notes.
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-22
+
 ### Added
 
 - [Cluster mode](https://sitebin.io/docs/cluster/) *(Enterprise)*: several
