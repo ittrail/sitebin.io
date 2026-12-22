@@ -755,6 +755,7 @@ func TestTargetLeavesTheRotationUntilItEnds(t *testing.T) {
 // it ends it at once.
 func TestNoticeTakesTheTargetOutOfRotationUntilItLapses(t *testing.T) {
 	t.Parallel()
+	clearOfMidnight(t)
 	var clk offsetClock
 	w, tn, _ := targetPair(t, func(o *Options) { o.Now = clk.Now })
 	serveOn(t, w, tn)
@@ -923,6 +924,7 @@ func TestTakeoverUndoneByANewerStateLiftsTheDrain(t *testing.T) {
 // ends promptly after the confirm.
 func TestTargetNoticedDrainLeadBeforeEndsPromptly(t *testing.T) {
 	t.Parallel()
+	clearOfMidnight(t)
 	var clk offsetClock
 	w, tn, _ := targetPair(t, func(o *Options) { o.Now = clk.Now })
 	serveOn(t, w, tn)
@@ -1097,6 +1099,7 @@ func TestDrainingTargetReportsItselfOutOfRotation(t *testing.T) {
 // serving switch in the state never changes.
 func TestTargetDrainEndsWithTheHandover(t *testing.T) {
 	t.Parallel()
+	clearOfMidnight(t)
 	var clk offsetClock
 	var deadline atomic.Int64
 	w, tn, _ := targetPair(t, func(o *Options) {
@@ -1274,6 +1277,7 @@ func TestConfirmPastTheEpochAnswersTheState(t *testing.T) {
 // pruned, nor taken by a new prepare), and the confirm commits.
 func TestConfirmClaimBeatsExpiry(t *testing.T) {
 	t.Parallel()
+	clearOfMidnight(t)
 	var clk offsetClock
 	claimed, hold := make(chan struct{}, 1), make(chan struct{})
 	release := sync.OnceFunc(func() { close(hold) })
@@ -1397,6 +1401,7 @@ func TestConcurrentConfirmsAnswerOneOutcome(t *testing.T) {
 // and turns the handover's record into an expired tombstone.
 func TestConfirmRefuses(t *testing.T) {
 	t.Parallel()
+	clearOfMidnight(t)
 	var clk offsetClock
 	w, tn, root := targetPair(t, func(o *Options) { o.Now = clk.Now })
 	prepare := func(t *testing.T) (string, HandoverRequest) {

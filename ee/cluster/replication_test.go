@@ -2408,6 +2408,20 @@ type offsetClock struct{ off atomic.Int64 }
 
 func (c *offsetClock) Now() time.Time { return time.Now().Add(time.Duration(c.off.Load())) }
 
+// clearOfMidnight is for a test that moves a node's clock ahead by up to a
+// minute: started in the last two minutes before 00:00 UTC, it waits until
+// that midnight is over before it builds its nodes. A node whose clock is
+// already in the next UTC day takes a salt the writer still keeps for
+// expired, so its reconciliation stays unclean and a prepare is refused.
+func clearOfMidnight(t *testing.T) {
+	t.Helper()
+	now := time.Now().UTC()
+	if left := now.Truncate(24 * time.Hour).Add(24 * time.Hour).Sub(now); left < 2*time.Minute {
+		t.Logf("waiting %v for 00:00 UTC to pass", left.Round(time.Second))
+		time.Sleep(left + time.Second)
+	}
+}
+
 // saltDates lists the salts in a data folder.
 func saltDates(t *testing.T, dir string) []string {
 	t.Helper()
