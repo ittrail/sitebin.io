@@ -1164,6 +1164,9 @@ func TestConfirmResentAfterCommitAnswersTheState(t *testing.T) {
 		t.Errorf("the resent confirm's state:\n%s\nwant\n%s", stateJSON(t, again), stateJSON(t, first))
 	}
 	tn.stop()
+	// W's client may still hold a kept-alive connection to the stopped T;
+	// a POST sent on it ends in EOF and is never sent again.
+	w.node.Client().CloseIdleConnections()
 	t2 := bootNode(t, tn.dir, tn.addr, tn.opts)
 	if t2.node.Follower() {
 		t.Fatal("T started again as a follower")
@@ -1209,6 +1212,7 @@ func TestConfirmPastTheEpochAnswersTheState(t *testing.T) {
 			t.Fatalf("T committed epoch %d, want %d", st.Epoch, req.Epoch+1)
 		}
 		tn.stop()
+		w.node.Client().CloseIdleConnections() // as above: no connection to the stopped T
 		if err := store.WriteClusterRestored(tn.dir, time.Now()); err != nil {
 			t.Fatal(err)
 		}
