@@ -215,7 +215,9 @@ and `latest-ee`; the `sha-<7>` tags stay as first published.
    `docker buildx build --platform linux/arm64 --build-arg EDITION=enterprise .`
    The release builds arm64 under QEMU, where the suite runs several times
    slower than natively, and every package must pass within the Dockerfile's
-   30-minute test timeout.
+   30-minute test timeout. Under emulation the build leaves out ee/cluster and
+   ee/cluster/repl, which run about ten times slower there; CI's test job runs
+   them natively before any image is built.
 4. Try the image the merge produced, `sha-<commit>`, in both editions.
 5. Tag `vX.Y.Z` on that commit and push the tag.
 6. If the tag's run fails after images were pushed (a smoke test, or the

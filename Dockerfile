@@ -32,14 +32,27 @@ ARG LICENSE_ROOTS=""
 # past 10 minutes on 2026-11-28 (enterprise, arm64) with no test hanging. The
 # enterprise edition's cluster replication tests take minutes even natively,
 # hence 30 rather than 20.
+# Built for another platform than the builder's (arm64 under QEMU on an amd64
+# runner), the build leaves out the tests of ee/cluster and ee/cluster/repl.
+# Each drives several nodes against wall-clock deadlines, and on GitHub's
+# runner they run about ten times slower under QEMU than natively: each ran
+# past 30 minutes there on 2026-12-22, where the other packages took about
+# 4 times their native time. CI's test job runs them natively before any image
+# is built, and every other package still runs here.
 # Any EDITION but the two fails the whole build: "FROM caddy-${EDITION}" below
 # would otherwise read another value as an image to pull and ship its caddy.
+ARG BUILDPLATFORM
+ARG TARGETPLATFORM
 RUN set -eux; \
     case "$EDITION" in community|enterprise) ;; *) echo "EDITION must be community or enterprise" >&2; exit 1;; esac; \
     if [ "$EDITION" = "enterprise" ]; then TAGS="-tags ee"; else TAGS=""; fi; \
     LDFLAGS="-s -w -X main.version=${VERSION}"; \
     if [ -n "$LICENSE_ROOTS" ]; then LDFLAGS="$LDFLAGS -X github.com/ittrail/sitebin.io/ee/licensing.trustedRootsB64=${LICENSE_ROOTS}"; fi; \
-    go vet $TAGS ./... && go test $TAGS -timeout 30m ./...; \
+    PKGS=./...; \
+    if [ "$TARGETPLATFORM" != "$BUILDPLATFORM" ]; then \
+      PKGS=$(go list $TAGS ./... | grep -v -x -e github.com/ittrail/sitebin.io/ee/cluster -e github.com/ittrail/sitebin.io/ee/cluster/repl); \
+    fi; \
+    go vet $TAGS ./... && go test $TAGS -timeout 30m $PKGS; \
     CGO_ENABLED=0 go build $TAGS -trimpath -ldflags "$LDFLAGS" -o /out/sitebin ./cmd/sitebin
 
 # ---- caddy with DNS modules for the wildcard certificate ----
