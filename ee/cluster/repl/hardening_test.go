@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -75,7 +77,7 @@ func TestDeltaRequestNameLossless(t *testing.T) {
 // A file whose name is not valid UTF-8 (a legacy zip's, an FTP
 // client's, a container's) replicates byte-exactly, whole and as a delta,
 // and the run ends clean: the digests of both sides agree. (Windows holds no
-// such name.)
+// such name, and neither does macOS's APFS.)
 func TestNameNotUTF8Replicates(t *testing.T) {
 	if isWindows() {
 		t.Skip("Windows file names are UTF-16")
@@ -85,7 +87,11 @@ func TestNameNotUTF8Replicates(t *testing.T) {
 	r.sync()
 	plain := r.site("plain")
 	small, large := "caf\xe9.html", "gro\xdf.bin"
-	mustDo(t, os.WriteFile(filepath.Join(plain.FilesDir(), small), []byte("<h1>caf\xe9</h1>"), 0o644))
+	err := os.WriteFile(filepath.Join(plain.FilesDir(), small), []byte("<h1>caf\xe9</h1>"), 0o644)
+	if errors.Is(err, syscall.EILSEQ) {
+		t.Skipf("this file system holds no such name: %v", err)
+	}
+	mustDo(t, err)
 	big := randBytes(31, 2<<20)
 	mustDo(t, os.WriteFile(filepath.Join(plain.FilesDir(), large), big, 0o644))
 	r.sync()
