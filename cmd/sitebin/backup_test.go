@@ -779,6 +779,8 @@ func treeEntries(t *testing.T, root string, skip func(rel string) bool) map[stri
 			out[rel] = "link:" + target
 		case d.IsDir():
 			out[rel] = "dir"
+		case !d.Type().IsRegular():
+			out[rel] = d.Type().String() // a pipe: reading it would wait
 		default:
 			b, err := os.ReadFile(p)
 			if err != nil {
@@ -1161,5 +1163,130 @@ func TestRestoreOntoAnEmptyFolderIsASingleInstance(t *testing.T) {
 	}
 	if b, err := os.ReadFile(filepath.Join(dst, "sites", "abc", "meta.json")); err != nil || string(b) != `{"id":"abc"}` {
 		t.Errorf("the site was not restored: %q %v", b, err)
+	}
+}
+
+// stderrOf is what fn writes to the standard error, where the commands tell
+// the operator what they did.
+func stderrOf(t *testing.T, fn func()) string {
+	t.Helper()
+	f, err := os.Create(filepath.Join(t.TempDir(), "stderr"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	old := os.Stderr
+	os.Stderr = f
+	defer func() { os.Stderr = old }()
+	fn()
+	b, err := os.ReadFile(f.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// A backup from before a site became a container site leaves its app's files,
+// a database and its passwords among them, in what is a file site again. The
+// operator learns which sites those are and that anybody can read the files;
+// of a site that stays as it was there is nothing to say.
+func TestRestoreNamesSitesWhoseAppFilesArePublicNow(t *testing.T) {
+	src := t.TempDir()
+	writeTree(t, src, map[string]string{
+		"sites/abc/meta.json":        `{"id":"abc","mode":"webserver"}`,
+		"sites/abc/files/index.html": "page",
+		"sites/app/meta.json":        `{"id":"app","mode":"container"}`,
+		"sites/app/files/x.js":       "x",
+		"sites/doc/meta.json":        `{"id":"doc","mode":"viewer"}`,
+		"sites/doc/files/a.md":       "a",
+		"sites/new/meta.json":        `{"id":"new","mode":"webserver"}`,
+		"sites/new/files/index.html": "new",
+	})
+	archive := filepath.Join(t.TempDir(), "backup.tar.gz")
+	if err := backupData(src, archive); err != nil {
+		t.Fatal(err)
+	}
+	dst := t.TempDir()
+	restore := func() string {
+		t.Helper()
+		return stderrOf(t, func() {
+			if err := restoreData(dst, archive); err != nil {
+				t.Errorf("restore: %v", err)
+			}
+		})
+	}
+	const warning = "were in container mode"
+	if said := restore(); strings.Contains(said, warning) {
+		t.Errorf("a restore into an empty folder warns:\n%s", said)
+	}
+	writeTree(t, dst, map[string]string{
+		"sites/abc/meta.json":       `{"id":"abc","mode":"container"}`,
+		"sites/abc/files/app/.env":  "PASSWORD=x",
+		"sites/abc/files/data/pg/f": "rows",
+		"sites/app/files/app/.env":  "PASSWORD=x",
+		"sites/doc/meta.json":       `{"id":"doc","mode":"container"}`,
+		"sites/other/meta.json":     `{"id":"other","mode":"container"}`,
+		"sites/other/files/x.js":    "x",
+	})
+	said := restore()
+	_, tail, ok := strings.Cut(said, warning)
+	if !ok {
+		t.Fatalf("nothing says that the apps' files are still there:\n%s", said)
+	}
+	for _, want := range []string{"sites/abc", "sites/doc", "publicly reachable", "not scanned"} {
+		if !strings.Contains(tail, want) {
+			t.Errorf("the warning lacks %q:\n%s", want, said)
+		}
+	}
+	for _, not := range []string{"sites/app", "sites/new", "sites/other"} {
+		if strings.Contains(said, not) {
+			t.Errorf("the warning names %s, which stayed as it was:\n%s", not, said)
+		}
+	}
+	if said := restore(); strings.Contains(said, warning) {
+		t.Errorf("restoring once more, over a file site, warns again:\n%s", said)
+	}
+}
+
+// A restore that stopped names those it already turned into file sites.
+func TestRestoreThatStopsNamesThemToo(t *testing.T) {
+	archive := filepath.Join(t.TempDir(), "a.tar.gz")
+	writeTarFiles(t, archive,
+		[]string{"sites/abc/files/index.html", "sites/abc/meta.json", "sites/xyz/files/index.html", "sites/xyz/files/app/", "sites/xyz/meta.json"},
+		map[string]string{"sites/abc/files/index.html": "page", "sites/abc/meta.json": `{"id":"abc","mode":"webserver"}`,
+			"sites/xyz/files/index.html": "page", "sites/xyz/meta.json": `{"id":"xyz","mode":"webserver"}`})
+	dst := t.TempDir()
+	writeTree(t, dst, map[string]string{
+		"sites/abc/meta.json": `{"id":"abc","mode":"container"}`, "sites/abc/files/app/.env": "PASSWORD=x",
+		"sites/xyz/meta.json": `{"id":"xyz","mode":"container"}`, "sites/xyz/files/app": "a file, not a folder"})
+	said := stderrOf(t, func() {
+		if err := restoreData(dst, archive); err == nil {
+			t.Error("the restore put a folder over a file")
+		}
+	})
+	if !strings.Contains(said, "publicly reachable") || !strings.Contains(said, "sites/abc") {
+		t.Errorf("nothing names the site that was restored:\n%s", said)
+	}
+	if strings.Contains(said, "sites/xyz") {
+		t.Errorf("a site that is in container mode still is named:\n%s", said)
+	}
+}
+
+// An entry that cannot be written ends the restore, and the error names the
+// site it is in: the operator has to clear the place by hand.
+func TestRestoreErrorNamesTheEntry(t *testing.T) {
+	archive := filepath.Join(t.TempDir(), "a.tar.gz")
+	for name, live := range map[string]string{
+		"sites/abc/files/app/":        "sites/abc/files/app",              // a file where a folder goes
+		"sites/abc/files/app/x.txt":   "sites/abc/files/app/x.txt/in.txt", // a folder where a file goes
+		"sites/abc/files/app/b/y.txt": "sites/abc/files/app",              // a file on the way
+		"sites/abc/meta.json":         "sites/abc/meta.json/in.txt",       // outside the content
+	} {
+		writeTarFiles(t, archive, []string{name}, map[string]string{name: "x"})
+		dst := t.TempDir()
+		writeTree(t, dst, map[string]string{live: "in the way"})
+		if err := restoreData(dst, archive); err == nil || !strings.Contains(err.Error(), `"`+name+`"`) {
+			t.Errorf("%s: the error is %v; want one that names the entry", name, err)
+		}
 	}
 }

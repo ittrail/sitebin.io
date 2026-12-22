@@ -1031,6 +1031,12 @@ func (a *API) downloadSite(w http.ResponseWriter, r *http.Request, site *store.S
 	if n := downloadName(r.URL.Query().Get("name")); n != "" {
 		name = n
 	}
+	// A folder that cannot be read would cut the archive off in the middle;
+	// said first, it has a name.
+	if _, _, err := a.st.Usage(site); errors.Is(err, store.ErrUnreadable) {
+		storeError(w, err)
+		return
+	}
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Content-Disposition", attachmentDisposition(name+".zip"))
 	w.Header().Set("Cache-Control", "no-store")
@@ -1097,6 +1103,7 @@ func (a *API) deleteSite(w http.ResponseWriter, r *http.Request, site *store.Sit
 func (a *API) uploadFiles(w http.ResponseWriter, r *http.Request, site *store.Site) {
 	r.Body = http.MaxBytesReader(w, r.Body, a.uploadBodyLimit(site))
 	note := noteOf(r)
+	fail := func(err error) { respondErr(w, errorFor(err, a.actorOf(r))) }
 	if r.URL.Query().Get("replace") == "true" {
 		note.action = provenance.ActionReplace
 		// The old files go only once the new ones are all in and within the
@@ -1104,19 +1111,19 @@ func (a *API) uploadFiles(w http.ResponseWriter, r *http.Request, site *store.Si
 		// site exactly as it was.
 		rep, err := a.st.BeginReplace(site)
 		if err != nil {
-			respondErr(w, err)
+			fail(err)
 			return
 		}
 		defer rep.Abort()
 		if _, err := a.consumeUploads(r, countingSink{rep, note}, a.st.EffMaxBytes(site)); err != nil {
-			respondErr(w, err)
+			fail(err)
 			return
 		}
 		if err := rep.Commit(); err != nil {
 			// A held replace is committed, as evidence: its files are the
 			// ones the trail names.
 			note.held = errors.Is(err, store.ErrHeld)
-			respondErr(w, err)
+			fail(err)
 			return
 		}
 	} else if r.URL.Query().Get("atomic") == "true" {
@@ -1125,29 +1132,31 @@ func (a *API) uploadFiles(w http.ResponseWriter, r *http.Request, site *store.Si
 		// and a failed or cut-off upload leaves the site exactly as it was.
 		m, err := a.st.BeginMerge(site)
 		if err != nil {
-			respondErr(w, err)
+			fail(err)
 			return
 		}
 		defer m.Abort()
 		if _, err := a.consumeUploads(r, countingSink{m, note}, a.st.EffMaxBytes(site)); err != nil {
-			respondErr(w, err)
+			fail(err)
 			return
 		}
 		if err := m.Commit(); err != nil {
 			note.held = errors.Is(err, store.ErrHeld)
-			respondErr(w, err)
+			fail(err)
 			return
 		}
 	} else if _, err := a.consumeUploads(r, countingSink{liveSink{st: a.st, site: site}, note}, a.st.EffMaxBytes(site)); err != nil {
-		respondErr(w, err)
+		fail(err)
 		return
 	}
 	if err := a.syncViewerLayout(site); err != nil {
-		respondErr(w, err)
+		fail(err)
 		return
 	}
 	resp := a.payloadFor(r, site)
-	if ws := a.startPageWarnings(site); len(ws) > 0 {
+	// The warning is about what the site holds, so not for a token that may
+	// not read it.
+	if ws := a.startPageWarnings(site); len(ws) > 0 && !a.actorOf(r).writeOnly {
 		resp["warnings"] = ws
 	}
 	writeJSON(w, 200, resp)

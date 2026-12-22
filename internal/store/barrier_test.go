@@ -40,17 +40,20 @@ import (
 var barrierWrites = map[string]bool{
 	"Remove": true, "RemoveAll": true, "Mkdir": true, "MkdirAll": true,
 	"provenance.Record": true, "provenance.Purge": true,
+	// opens closed folders and files for a while
+	"WalkUnlocked": true,
 	// the viewer layout moves a site's files and writes its wrapper
 	"viewer.Apply": true, "viewer.Remove": true,
 }
 
 // changeEntries run their function literal as a change: Type.method.
 var changeEntries = map[string]string{
-	"op.change":        "the store's own change",
-	"op.changeIf":      "the store's own change",
-	"fileGuard.commit": "a change on a live site (liveGuard); node-local staging below tmp/ for a replacement (stagedGuard)",
-	"siteFS.change":    "Store.ChangeContent, with the request's site lock lent when it holds one",
-	"quotaFs.change":   "Guard.Change = Store.ChangeContent; without a guard only in the quota unit tests (FTPAuth always sets one)",
+	"op.change":          "the store's own change",
+	"op.changeIf":        "the store's own change",
+	"fileGuard.commit":   "a change on a live site (liveGuard); node-local staging below tmp/ for a replacement (stagedGuard)",
+	"siteFS.change":      "Store.ChangeContent, with the request's site lock lent when it holds one",
+	"quotaFs.change":     "Guard.Change = Store.ChangeContent; without a guard only in the quota unit tests (FTPAuth always sets one)",
+	"quotaFs.makeFolder": "Guard.MakeFolder = Store.MakeFolder, a ChangeContent under the site lock; without a guard only in the quota unit tests",
 }
 
 // changeContent is the store's entry for the other packages' changes.
@@ -64,6 +67,8 @@ var barrierHelpers = map[string]string{
 	"writeStats":      "stats.json, under the stats lock",
 	"makeLink":        "an index link",
 	"clearContentDir": "empties a content root, under the site lock",
+	"removeUnlocked":  "removes a tree below a site's folder, for clearContentDir and the site's delete",
+	"purgeSpecials":   "removes links, pipes and sockets from a site's files, for PurgeSpecials, SweepSpecials and PurgeRestored",
 	"evictReports":    "removes the oldest reports, inside AddReport's change",
 }
 
@@ -71,7 +76,8 @@ var barrierHelpers = map[string]string{
 // file:function:call, the file prefixed with its package outside the store.
 var barrierExceptions = map[string]string{
 	// temps the unit names hide (units.IsTemp) and tmp/, which is node-local
-	"files.go:writeFileIn:OpenFile":              "the temp file of a guarded write; the rename is the change",
+	"files.go:createTemp:OpenFile":               "the temp file of a guarded write; the rename is the change",
+	"files.go:createTemp:Remove":                 "what lies at the guarded write's temp name, which units.IsTemp hides: a killed write's leftover, or something a container put there",
 	"files.go:writeFileIn:MkdirAll":              "the target's folders, made before the upload streams: a change there would make the whole stream wait for the freeze",
 	"files.go:writeFileIn:Remove":                "removes the guarded write's own temp file",
 	"staged.go:Store.OpenStaged:OpenFile":        "the temp file of a staged write; the commit is the change",
@@ -96,6 +102,7 @@ var barrierExceptions = map[string]string{
 	"cluster.go:WriteClusterRestored:OpenFile": "the node's restore marker below cluster/, written by a restore while no server runs on the folder: sitebin restore behind the CLI's gate, the agent into the tree it swaps in",
 	"cluster.go:WriteClusterRestored:Remove":   "an entry at the restore marker's name that is no regular file (a link), removed so that the marker is never written through it",
 	"cluster.go:WriteClusterRestored:Chmod":    "the restore marker's mode, written over in place: an earlier marker keeps owner-only",
+	"container.go:PurgeRestored:purgeSpecials": "links and special files in a site a restore wrote, while no server runs on the folder: sitebin restore behind the CLI's gate, the agent into the tree it swaps in",
 	"store.go:New:MkdirAll":                    "the store's folders, made when a writer's store opens, before any op",
 	"follower.go:Store.openContent:MkdirAll":   "a writer's missing content folder, made by the open every surface reads through; empty, and made again wherever it is missing",
 
@@ -107,7 +114,6 @@ var barrierExceptions = map[string]string{
 	"httpapi/apex.go:API.securityTxt:Truncate":       "time.Time.Truncate, not a file",
 	"httpapi/backups.go:API.restoreBackup:Mkdir":     "Replacement.Mkdir: into the staging folder below tmp/, node-local; the commit is the change",
 	"httpapi/backups.go:API.restoreBackup:Symlink":   "Replacement.Symlink: into the staging folder below tmp/, node-local; the commit is the change",
-	"httpapi/webdavfs.go:siteFS.OpenFile:OpenFile":   "read-only opens; writes go to Store.OpenStaged above it",
 
 	// the FTP server: the confinement layer under quotaFs, which reaches it
 	// only through quotaFs.change, Guard.Stage and Guard.Rename

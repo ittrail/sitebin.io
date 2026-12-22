@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/ittrail/sitebin.io/internal/ext"
+	"github.com/ittrail/sitebin.io/internal/fsx"
 	"github.com/ittrail/sitebin.io/internal/store"
 )
 
@@ -197,12 +198,19 @@ func (a *API) admit(w http.ResponseWriter, r *http.Request, site *store.Site, pa
 		a.msgPage(w, 404, "Page not found", "There is no page at this address. Check the link for typos.")
 		return
 	}
+	// Nor is a pipe or a socket a container left behind: the file server
+	// would open it, and the request would never end. For a path with no file
+	// the SPA fallback opens the start page.
+	file := a.servedFile(site, r.Header.Get("X-Forwarded-Uri"), prefix)
+	if leadsToSpecial(site, file.path) || site.Meta.SPAFallback && !file.isFile && leadsToSpecial(site, "/") {
+		a.msgPage(w, 404, "Page not found", "There is no page at this address. Check the link for typos.")
+		return
+	}
 	a.countView(r, site)
 	a.recordPageView(r, site, addr, mount, pathMode)
 	// A file site's Cache-Control, which Caddy sets on a 2xx or 304 only, and
 	// the Content-Type of a file the system's table cannot name, set on a 2xx
 	// only — both computed on the path the file server will see.
-	file := a.servedFile(site, r.Header.Get("X-Forwarded-Uri"), prefix)
 	if v := siteCacheControl(site.Meta, file); v != "" {
 		w.Header().Set(cacheHeader, v)
 	}
@@ -210,7 +218,7 @@ func (a *API) admit(w http.ResponseWriter, r *http.Request, site *store.Site, pa
 		w.Header().Set(typeHeader, t)
 	}
 	// The page Caddy shows for a 404 when the site has it.
-	if t := site.Meta.NotFoundTarget(); t != "" {
+	if t := site.Meta.NotFoundTarget(); t != "" && !leadsToSpecial(site, t) {
 		w.Header().Set(notFoundHeader, t)
 	}
 	// The folder Caddy serves on a custom domain, and the path it strips.
@@ -221,6 +229,37 @@ func (a *API) admit(w http.ResponseWriter, r *http.Request, site *store.Site, pa
 		w.Header().Set(stripHeader, mount)
 	}
 	w.WriteHeader(200)
+}
+
+// leadsToSpecial reports whether Caddy's file server would open a named pipe,
+// a socket or a device for p, a decoded path within the site: p itself, or
+// the index file of the folder p names. Only a container can have made one,
+// so a site that never was a container site costs no look at its files.
+// Leaving container mode removes them, and so does the sweep; this is for
+// a site that has not been through either yet, and for one whose files a
+// former writer of a cluster kept.
+func leadsToSpecial(site *store.Site, p string) bool {
+	if site.Meta.Container == nil {
+		return false
+	}
+	root, err := store.OpenServedRoot(site)
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	rel := path.Clean(strings.TrimPrefix(path.Clean("/"+p), "/"))
+	fi, err := root.Stat(rel)
+	if err != nil {
+		return false
+	}
+	if fi.IsDir() {
+		for _, name := range indexNames {
+			if index, err := root.Stat(path.Join(rel, name)); err == nil {
+				return fsx.Special(index.Mode())
+			}
+		}
+	}
+	return fsx.Special(fi.Mode())
 }
 
 // forwardListener answers authz for a path view (site nil) or a container

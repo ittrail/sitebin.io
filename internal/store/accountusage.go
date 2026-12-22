@@ -56,8 +56,10 @@ func (x *accountIndex) clock() time.Time {
 }
 
 // note records what a site holds. An anonymous or locked site counts for
-// nobody, and is dropped.
-func (x *accountIndex) note(site *Site, bytes int64) {
+// nobody, and is dropped. A count that is not whole (a folder that cannot be
+// read) never lowers the figure: a container could hide what it holds from
+// the account's cap that way.
+func (x *accountIndex) note(site *Site, bytes int64, whole bool) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	if site.Meta.OwnerAccountID == "" || site.Meta.IsLocked() {
@@ -66,6 +68,9 @@ func (x *accountIndex) note(site *Site, bytes int64) {
 	}
 	if x.sites == nil {
 		x.sites = map[string]indexedSite{}
+	}
+	if last, ok := x.sites[site.ViewID]; ok && !whole {
+		bytes = max(bytes, last.bytes)
 	}
 	x.sites[site.ViewID] = indexedSite{owner: site.Meta.OwnerAccountID, bytes: bytes, at: x.clock()}
 }

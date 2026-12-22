@@ -1,5 +1,14 @@
 {
 	admin off
+	log {
+		format filter {
+			request>uri regexp [?].* ?REDACTED
+			uri regexp [?].* ?REDACTED
+			request>headers delete
+			resp_headers delete
+			headers delete
+		}
+	}
 	storage file_system /data/caddy
 	on_demand_tls {
 		ask http://127.0.0.1:9000/internal/tls-check
@@ -12,6 +21,15 @@
 sitebin.example {
 	encode zstd gzip
 	header Strict-Transport-Security "max-age=31536000; includeSubDomains"
+	request_header -X-Sitebin-Upstream
+	request_header -X-Sitebin-Cache
+	request_header -X-Sitebin-Site
+	request_header -X-Sitebin-Strip
+	request_header -X-Sitebin-Mount
+	request_header -X-Sitebin-NotFound
+	request_header -X-Sitebin-Type
+	request_header -X-Forwarded-Prefix
+	request_header -X-Sitebin-View
 	reverse_proxy 127.0.0.1:8080
 }
 
@@ -23,7 +41,15 @@ sitebin.example {
 	encode zstd gzip
 	@backend path /_sitebin/*
 	handle @backend {
+		request_header -X-Sitebin-Upstream
+		request_header -X-Sitebin-Cache
+		request_header -X-Sitebin-Site
+		request_header -X-Sitebin-Strip
 		request_header -X-Sitebin-Mount
+		request_header -X-Sitebin-NotFound
+		request_header -X-Sitebin-Type
+		request_header -X-Forwarded-Prefix
+		request_header -X-Sitebin-View
 		reverse_proxy 127.0.0.1:8080
 	}
 	handle {
@@ -122,6 +148,11 @@ sitebin.example {
 			}
 		}
 		handle {
+			header {
+				X-Content-Type-Options nosniff
+				Referrer-Policy no-referrer
+				defer
+			}
 			rewrite * /_sitebin/not-found
 			reverse_proxy 127.0.0.1:8080
 		}
@@ -136,7 +167,15 @@ https:// {
 	encode zstd gzip
 	@backend path /_sitebin/*
 	handle @backend {
+		request_header -X-Sitebin-Upstream
+		request_header -X-Sitebin-Cache
+		request_header -X-Sitebin-Site
+		request_header -X-Sitebin-Strip
 		request_header -X-Sitebin-Mount
+		request_header -X-Sitebin-NotFound
+		request_header -X-Sitebin-Type
+		request_header -X-Forwarded-Prefix
+		request_header -X-Sitebin-View
 		reverse_proxy 127.0.0.1:8080
 	}
 	handle {
@@ -245,6 +284,11 @@ https:// {
 			}
 		}
 		handle {
+			header {
+				X-Content-Type-Options nosniff
+				Referrer-Policy no-referrer
+				defer
+			}
 			rewrite * /_sitebin/not-found
 			reverse_proxy 127.0.0.1:8080
 		}

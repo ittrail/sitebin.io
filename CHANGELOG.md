@@ -8,6 +8,121 @@ edition) and a GitHub release carrying this section as its notes.
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-23
+
+A security and hardening release. The problems under Security are in every
+version from 1.0.0 to 1.2.0. If several accounts run container projects on
+your instance, update soon. There is no new setting, the data needs no
+migration, and the update itself restarts no running container project. In a
+cluster, upgrade the followers first and the writer last; the container
+projects run on the writer.
+
+### Security
+
+- *(Enterprise)* **A container project can no longer change its site's
+  settings.** Whoever ran a project and could upload to its site was able to
+  replace the settings Sitebin keeps for that site, among them its owner, its
+  storage limits, the memory and CPU limits an operator gave it and where its
+  requests are sent. An upload now writes to the site's files and nowhere
+  else. After the update, check that the owner and the limits of your
+  container sites are what you expect.
+- *(Enterprise)* **A request to a container site reaches only that site's own
+  containers**, or gets an error page. Until now another project on the same
+  instance could, under certain conditions, answer in its place and see what
+  the visitor sent. Running projects are covered from the first request after
+  the update.
+- *(Enterprise)* **A container project can no longer hold up the instance or
+  get around its storage limit.** A named pipe in a project's folders kept
+  every request that read it waiting for ever, and a folder that cannot be
+  read counted as empty. The file list, downloads, WebDAV, FTP, backups and
+  the web server now treat a pipe, a socket or a device as if it were not
+  there. A project whose storage cannot be counted at two checks in a row,
+  five minutes apart, is stopped, and the edit page names the folder. Nothing
+  is deleted.
+- *(Enterprise)* **`sitebin restore` over an existing data folder keeps every
+  file in its own site.** A link that a container project had made could lead
+  restored files into another site or into the site's settings, or end the
+  restore. The restored files now take the link's place.
+- **Caddy's log no longer holds passwords.** When a client broke off before an
+  answer was complete, Caddy logged the whole request. An edit password sent
+  as `X-Edit-Password` then stood in the container's log in clear, and so did
+  the query, with a download link's ticket for example. Caddy now logs no
+  headers and no queries, in both editions; method, host, path, address,
+  upstream, status and error stay. Search the log for `X-Edit-Password`
+  **before** you update, since re-creating the container deletes the log
+  Docker keeps for it, and search the copies you keep elsewhere. Then delete
+  those logs. The owner of a site you find gives it a new edit password in
+  the account (**Reset edit password**). A site without an account cannot get
+  one: publish it again as a new site and delete the old one.
+- *(Enterprise)* **An MCP connection that was granted only the write
+  permission is not shown what a site holds.** With `sitebin:sites:write`
+  alone, the answers of the write tools, some refusals and an upload token
+  still showed the site's files and settings. Such a connection now gets the
+  outcome of its own call and what it sent, and an upload token it opens can
+  upload, create folders and delete, but not list, read, copy or move files.
+  The permission still changes the site, so a write can make something public,
+  for example by switching to the File viewer, whose page lists the files.
+  Connections with both permissions, account API tokens and edit passwords
+  work as before.
+
+### Fixed
+
+- After one upload that replaced a site's files, every later upload through
+  the API or the edit page was recorded as `replace` in the activity log, on
+  every site, until Sitebin restarted. Lines written before the update stay as
+  they are.
+- A folder that cannot be read no longer counts as empty, and no longer breaks
+  a download off in the middle. A container project can make such a folder,
+  and so can an FTP client. An upload or a ZIP download is refused with the
+  folder's name instead. Replacing all files or restoring an earlier version
+  now removes the folder, and it no longer keeps a site from switching to the
+  File viewer.
+- `sitebin scan` and the check after a visitor's browser reported a blocked
+  destination no longer stop at a folder that cannot be read. They read the
+  rest and say what they left out.
+- A site's storage no longer reads as 0 bytes when a file disappears while it
+  is being counted.
+- *(Enterprise)* Leaving container mode removes the links, named pipes and
+  sockets the project made. The cleanup sweep does the same for sites that
+  left it earlier, except locked ones.
+- *(Enterprise)* When a site cannot leave container mode, its project runs
+  again instead of staying stopped.
+- *(Enterprise)* A project that is stopped while Sitebin checks all projects is
+  no longer started again.
+- *(Enterprise)* After `sitebin restore`, a site that is not in container mode
+  holds no links, pipes or sockets, and the command says which sites it
+  removed or replaced some in. It also names each site that was in container
+  mode before the restore and is not any more: the files its app made
+  (databases, keys, `.env` files) are still in it, can be reached by everybody
+  and were not scanned. Remove what is not for everybody before you start
+  Sitebin.
+- A `sitebin restore` that stops names the entry of the archive it stopped at.
+- Sitebin's own not-found page sent `Referrer-Policy` twice, with two
+  different values, and `X-Content-Type-Options` twice. It now sends each
+  once, with `Referrer-Policy: no-referrer`.
+- Every route now removes the same internal headers from a visitor's request.
+  Paths below `/v/` removed only some of them. No request gained anything by
+  the difference.
+
+### Changed
+
+- *(Enterprise)* In a new or changed compose file, a service name can no longer
+  start with `sb-` or be a name the instance itself uses, such as its mail
+  server's. The message names the service to rename. The file a project last
+  ran with is never refused for this, also not after a restart of Sitebin or a
+  switch of the cluster's writer. The log names such a project once each time
+  Sitebin starts (`keeps a service name`).
+- Caddy's log lines hold no request or response headers any more, and
+  `?REDACTED` in place of a query. A tool that reads those fields needs a
+  change.
+- A site's folders can be nested at most 500 deep. An upload, a new folder, a
+  move, a copy or the restore of an earlier version that would go deeper is
+  refused, whichever way it comes in, and `sitebin restore` leaves such files
+  out and names one of them for each site. Deeper folders that a site already
+  has, or that a container project makes, stay where they are, but they can be
+  missing from backups, and one that lies more than 511 folders deep stops the
+  site's uploads and ZIP downloads until it is removed.
+
 ## [1.2.0] - 2026-12-22
 
 ### Added

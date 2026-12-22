@@ -57,8 +57,10 @@ func (a *API) FTPAuth(editID, password, clientIP string) (ftp.Session, error) {
 			// the session's files + UsedOutside <= MaxBytes the account's
 			// rule too.
 			UsedOutside: func() int64 {
+				// The repository's figure stands also when a folder of the
+				// site cannot be read; the session counts the files itself.
 				u, err := a.st.SiteUsage(site)
-				if err != nil {
+				if err != nil && !errors.Is(err, store.ErrUnreadable) {
 					return 0
 				}
 				maxBytes, _ := a.st.ByteCap(site)
@@ -119,6 +121,9 @@ func (g ftpGuard) Rename(oldRel, newRel string) error {
 func (g ftpGuard) Check() error { return g.st.CheckUnlocked(g.site) }
 
 // Change runs an FTP command that changes the tree but is not a transfer
-// (DELE, RMD, MKD, SITE CHMOD and CHOWN, MFMT) as the store's change of the
+// (DELE, RMD, SITE CHMOD and CHOWN, MFMT) as the store's change of the
 // site. FTP holds no site lock, so the change marks the site itself.
 func (g ftpGuard) Change(fn func() error) error { return g.st.ChangeContent(g.site, false, fn) }
+
+// MakeFolder is Change for MKD and SITE MKDIR, under the site lock.
+func (g ftpGuard) MakeFolder(fn func() error) error { return g.st.MakeFolder(g.site, fn) }

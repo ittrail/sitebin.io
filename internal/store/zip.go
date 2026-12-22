@@ -51,7 +51,7 @@ func (s *Store) ExtractZip(site *Site, r io.ReaderAt, size int64) error {
 	}
 	defer root.Close()
 	used, _, err := extractEntries(root, entries, u.Bytes(), u.Files, maxBytes, maxFiles, liveGuard{o: &o, s: s, site: site})
-	s.acct.note(site, used) // what is in place, a refused archive's first entries too
+	s.acct.note(site, used, true) // what is in place, a refused archive's first entries too
 	if err != nil {
 		return refusal(err, account)
 	}
@@ -84,6 +84,9 @@ func zipEntries(r io.ReaderAt, size int64, maxFiles int) ([]zipEntry, error) {
 			return nil, fmt.Errorf("%w: zip entry %q is a symlink", ErrBadPath, f.Name)
 		}
 		rel, err := CleanRelPath(name)
+		if err == nil {
+			err = CheckFileDepth(rel) // before anything is written
+		}
 		if err != nil {
 			return nil, fmt.Errorf("zip entry %q: %w", f.Name, err)
 		}

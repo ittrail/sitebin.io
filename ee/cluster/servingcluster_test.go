@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"log/slog"
@@ -174,16 +175,16 @@ func runApp(t *testing.T, w *testNode, root *featured.Root) (*store.Site, *echoA
 	c := root.Sites["container"]
 	if err := root.Store.Update(c, func(m *store.Meta) error {
 		m.Container.Services = []store.ContainerService{
-			{Name: "web", Host: "sb-" + c.ViewID + "-web", Ports: []int{8080}},
-			{Name: "admin", Host: "sb-" + c.ViewID + "-admin", Ports: []int{9090}},
+			{Name: "web", Host: "sb-" + c.ViewID + "-web.sb-" + c.ViewID, Ports: []int{8080}},
+			{Name: "admin", Host: "sb-" + c.ViewID + "-admin.sb-" + c.ViewID, Ports: []int{9090}},
 		}
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
 	app := &echoApp{}
-	w.apps["sb-"+c.ViewID+"-web:8080"] = app
-	w.apps["sb-"+c.ViewID+"-admin:9090"] = app
+	w.apps["sb-"+c.ViewID+"-web.sb-"+c.ViewID+":8080"] = app
+	w.apps["sb-"+c.ViewID+"-admin.sb-"+c.ViewID+":9090"] = app
 	return c, app
 }
 
@@ -225,10 +226,9 @@ var davHref = regexp.MustCompile(`<D:href>([^<]*)</D:href>`)
 // sameAnswer fails the test unless the follower answered as the writer did:
 // status, Location, Content-Type, the cookies' names, the body of a read,
 // and every security header with its values. A security header comes at
-// most once, unless the row names it in twice: an
-// answer Caddy merges with an upstream's own copy of it — an app's
-// X-Content-Type-Options, the backend's not-found page's — carries it twice
-// on the writer directly, and the follower must answer exactly that.
+// most once, unless the row names it in twice: an app's own
+// X-Content-Type-Options, which Caddy adds to the one it set, comes twice
+// from the writer directly, and the follower must answer exactly that.
 func sameAnswer(t *testing.T, r routeRow, wr, fr *httptest.ResponseRecorder) {
 	t.Helper()
 	if wr.Code != r.want {
@@ -329,8 +329,7 @@ func TestFollowerAnswersEveryRouteClassAsTheWriter(t *testing.T) {
 				{name: "a locked site", method: "GET", host: site("locked"), target: "/", want: 410, read: true},
 				{name: "an expired site", method: "GET", host: site("expired"), target: "/", want: 410, read: true},
 				{name: "the password gate", method: "GET", host: site("private"), target: "/", want: 401, read: true},
-				{name: "a missing file's not-found page", method: "GET", host: site("plain"), target: "/missing.html", want: 404, read: true,
-					twice: []string{"X-Content-Type-Options", "Referrer-Policy"}},
+				{name: "a missing file's not-found page", method: "GET", host: site("plain"), target: "/missing.html", want: 404, read: true},
 				// A site's /_sitebin/ routes, by the route table.
 				{name: "embed.js", method: "GET", host: site("plain"), target: "/_sitebin/embed.js", want: 200, read: true},
 				{name: "analytics.js", method: "GET", host: site("plain"), target: "/_sitebin/analytics.js", want: 200, read: true},
@@ -350,10 +349,8 @@ func TestFollowerAnswersEveryRouteClassAsTheWriter(t *testing.T) {
 			if w.cfg.PathViews() {
 				rows = append(rows,
 					routeRow{name: "a path view", method: "GET", host: base, target: "/v/" + id("plain") + "/", want: 200, fwd: true, read: true},
-					// The writer's own answer carries these two twice (its
-					// not-found page, as on main); a forward adds no third.
 					routeRow{name: "a path view's missing file", method: "GET", host: base, target: "/v/" + id("plain") + "/missing.html",
-						want: 404, fwd: true, read: true, twice: []string{"X-Content-Type-Options", "Referrer-Policy"}})
+						want: 404, fwd: true, read: true})
 			} else {
 				rows = append(rows, routeRow{name: "the view apex", method: "GET", host: rigView, target: "/", want: 200, read: true})
 			}
@@ -602,28 +599,71 @@ func TestForwardedUploadTimesOutAsTheWriterWould(t *testing.T) {
 
 // wireBatch is what of a hits batch these tests read.
 type wireBatch struct {
+	Boot  string         `json:"boot"`
+	Seq   uint64         `json:"seq"`
 	Views map[string]int `json:"views"`
 	Lines []struct {
 		ViewID string `json:"v"`
 	} `json:"lines"`
 }
 
-// tapped sums the views and lines of site id in the batches the tap holds.
-func tapped(t *testing.T, tap *hitsTap, id string) (views, lines int) {
+// tapped sums the views and lines of site id in the batches the tap holds,
+// and describes every batch, by counts only. A batch the follower sent again
+// counts once, as on the writer (AcceptHits): the follower does that when the
+// answer was lost or late, and then sends the same bytes, or the test fails.
+func tapped(t *testing.T, tap *hitsTap, id string) (views, lines int, seen string) {
 	t.Helper()
-	for _, b := range tap.recorded() {
+	type key struct {
+		peer, boot string
+		seq        uint64
+	}
+	first := map[key][]byte{}
+	var b strings.Builder
+	for i, tb := range tap.recorded() {
 		var wb wireBatch
-		if err := json.Unmarshal(b.body, &wb); err != nil {
+		if err := json.Unmarshal(tb.body, &wb); err != nil {
 			t.Fatalf("a batch is not JSON: %v", err)
 		}
-		views += wb.Views[id]
-		for _, l := range wb.Lines {
-			if l.ViewID == id {
-				lines++
+		v, l := wb.Views[id], 0
+		for _, line := range wb.Lines {
+			if line.ViewID == id {
+				l++
 			}
 		}
+		fmt.Fprintf(&b, "batch %d: boot %s, seq %d, %d views and %d lines of the site", i+1, wb.Boot, wb.Seq, v, l)
+		k := key{tb.peer, wb.Boot, wb.Seq}
+		if was, ok := first[k]; !ok {
+			first[k] = tb.body
+			views, lines = views+v, lines+l
+		} else if b.WriteString(", sent again"); !bytes.Equal(was, tb.body) {
+			t.Fatalf("a batch was sent again with other content:\n%s", b.String())
+		}
+		b.WriteString("\n")
 	}
-	return views, lines
+	if b.Len() == 0 {
+		return views, lines, "no batch\n"
+	}
+	return views, lines, b.String()
+}
+
+// waitTapped waits until the batches at the tap hold exactly this many views
+// and lines of site id. It fails at once when they hold more, which no later
+// batch puts right, and after a minute when they hold less, each time with
+// the batches and the follower's log.
+func waitTapped(t *testing.T, tap *hitsTap, id string, views, lines int, heard *syncBuf) {
+	t.Helper()
+	start := time.Now()
+	for {
+		v, l, seen := tapped(t, tap, id)
+		if v == views && l == lines {
+			return
+		}
+		if d := time.Since(start); v > views || l > lines || d > time.Minute {
+			t.Fatalf("after %v the writer was handed %d views and %d lines of site %s, want %d and %d\n%sthe follower's log:\n%s",
+				d.Round(time.Millisecond), v, l, id, views, lines, seen, tail(heard.String()))
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }
 
 // dayLines counts the records in site id's day files in dir.
@@ -726,10 +766,7 @@ func TestHitsCountedOnceWithoutIPOnTheWire(t *testing.T) {
 		map[string]string{"Content-Type": "text/plain", "User-Agent": browserUA, "Sec-Fetch-Site": "same-origin"}); rec.Code != http.StatusNoContent {
 		t.Fatalf("a beacon on A = %d", rec.Code)
 	}
-	waitFor(t, time.Minute, "the follower's view and two records of A at the writer", func() bool {
-		v, l := tapped(t, w.hits, a.ViewID)
-		return v == 1 && l == 2
-	})
+	waitTapped(t, w.hits, a.ViewID, 1, 2, fheard)
 	f.api.AnalyticsRecorder().Flush()
 	if s := fheard.String(); strings.Contains(s, "analytics: writing records") {
 		t.Errorf("the follower's own recorder had records to write:\n%s", s)
@@ -751,8 +788,10 @@ func TestHitsCountedOnceWithoutIPOnTheWire(t *testing.T) {
 		t.Fatalf("a navigation to A's path view = %d", rec.Code)
 	}
 
-	// 3. Applied: each counted once.
+	// 3. Applied: each counted once. The follower's queue ends first, which
+	// sends what it still holds: a hit queued beside a forward would show.
 	w.hits.release(t)
+	f.stopHits()
 	rec := w.api.AnalyticsRecorder()
 	rec.Flush()
 	check := func(when string) {

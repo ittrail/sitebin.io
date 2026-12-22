@@ -8,13 +8,16 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/ittrail/sitebin.io/internal/ext"
+	"github.com/ittrail/sitebin.io/internal/fsx"
 	"github.com/ittrail/sitebin.io/internal/store"
 )
 
@@ -219,7 +222,7 @@ func (a *archiver) skip(rel string, why any) {
 
 // addSiteContent archives a site's files/ — the directory rel of dataRoot —
 // through an os.Root of its own (see backupData). What a container did in it —
-// a folder swapped for a link, one it made unreadable — is reported and
+// a folder swapped for a link or a pipe, one it made unreadable — is reported and
 // skipped, so one site cannot stop the backup of every other. Any other error
 // still aborts: a backup that exits 0 must be complete, because the cron
 // recipe keeps the last good one only when a run fails.
@@ -238,34 +241,26 @@ func (a *archiver) addSiteContent(dataRoot *os.Root, rel string) error {
 		return fmt.Errorf("back up %s: %w", rel, err)
 	}
 	defer siteRoot.Close()
-	return fs.WalkDir(siteRoot.FS(), ".", func(p string, d fs.DirEntry, walkErr error) error {
-		name := rel
-		if p != "." {
-			name = rel + "/" + p
-		}
-		if walkErr != nil {
-			switch {
-			case errors.Is(walkErr, fs.ErrNotExist):
-				return nil // gone since it was listed
-			case p == ".":
-				return fmt.Errorf("back up %s: %w", name, walkErr)
-			case errors.Is(walkErr, fs.ErrPermission):
-				a.skip(name, walkErr)
-				return nil
-			}
-			// A folder a container swapped for a link or a file since it
-			// was checked: the root refused to follow it out, or it is no
-			// folder any more. Anything else is a real read error.
-			if fi, err := siteRoot.Lstat(p); err != nil || !fi.IsDir() {
-				a.skip(name, walkErr)
-				return nil
-			}
-			return fmt.Errorf("back up %s: %w", name, walkErr)
-		}
+	return fsx.WalkAll(siteRoot, func(p string, info fs.FileInfo, _ func() (string, error)) error {
+		return a.add(siteRoot, p, rel+"/"+p, info.IsDir())
+	}, func(p string, walkErr error) error {
 		if p == "." {
+			return fmt.Errorf("back up %s: %w", rel, walkErr)
+		}
+		name := rel + "/" + p
+		switch {
+		case errors.Is(walkErr, fs.ErrPermission), errors.Is(walkErr, fsx.ErrNotDir), errors.Is(walkErr, fsx.ErrTooDeep):
+			// One a container made unreadable, swapped for something else
+			// since it was checked, or nested without end.
+			a.skip(name, walkErr)
 			return nil
 		}
-		return a.add(siteRoot, p, name, d.IsDir())
+		// Elsewhere than on unix a swapped folder has no error of its own.
+		if fi, err := siteRoot.Lstat(p); err != nil || !fi.IsDir() {
+			a.skip(name, walkErr)
+			return nil
+		}
+		return fmt.Errorf("back up %s: %w", name, walkErr)
 	})
 }
 
@@ -520,7 +515,14 @@ func restoreData(root, inPath string) error {
 		return err
 	}
 	wrote := false
-	n, err := restoreFrom(root, f, restoreOpts{KeepCluster: member, Wrote: &wrote})
+	// Last, where they are seen, also when the restore stopped.
+	var warnings []string
+	defer func() {
+		for _, w := range warnings {
+			fmt.Fprintln(os.Stderr, w)
+		}
+	}()
+	n, err := restoreFrom(root, f, restoreOpts{KeepCluster: member, Wrote: &wrote, Warn: func(msg string) { warnings = append(warnings, msg) }})
 	marked := member && wrote
 	if marked {
 		if merr := markRestoredMember(root, time.Now()); merr != nil {
@@ -550,6 +552,9 @@ type restoreOpts struct {
 	// changes the tree: a restore that fails before that (an archive
 	// broken at its first read) changed nothing.
 	Wrote *bool
+	// Warn is told what the operator has to look at before the restored
+	// tree is served.
+	Warn func(msg string)
 }
 
 // skipsCluster reports whether the restore leaves the entry rel (slash
@@ -628,7 +633,16 @@ func dataDirFromEnv() string {
 // apart by the gzip magic — into root and answers how many entries it wrote.
 // A symlink pointing out of root is reported and skipped rather than failing
 // the whole restore: an hourly archive can hold one a container made, which
-// `sitebin backup` itself leaves out. Nothing is ever written through a link.
+// `sitebin backup` itself leaves out. No file is ever written through a link
+// under its own name, and in a site's content none is written through a link
+// anywhere on the way either: an entry takes the place of the link a container
+// put there since, and lands in the site it belongs to (restoreDests). A hard
+// link between two sites is left out. A site it wrote to that is not in
+// container mode afterwards holds no links, pipes or sockets
+// (store.PurgeRestored), also when the restore ended early. What was replaced
+// or removed is summed up at the end. o.Warn is told of a site that could not
+// be cleaned, and of each that was in container mode until now: what its app
+// made is not in the archive, so it is still among the site's files.
 //
 // Entries of a node's cluster folder (o.skipsCluster) are skipped, judged by
 // where they would land: whatever the spelling ("./cluster/…",
@@ -666,6 +680,7 @@ func restoreFrom(root string, r io.Reader, o restoreOpts) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	dests := &restoreDests{root: root}
 	// relOf is where an entry name lands, as a slash path below the root
 	// ("." for the root itself).
 	relOf := func(name string) string {
@@ -675,15 +690,51 @@ func restoreFrom(root string, r io.Reader, o restoreOpts) (int, error) {
 		}
 		return filepath.ToSlash(rel)
 	}
-	// wrote marks the first change to the tree, once its entry passed every
-	// check (restoreOpts.Wrote).
-	wrote := func() {
+	// wrote marks the first change to the tree, once its entry rel passed
+	// every check (restoreOpts.Wrote), and the site it is in with the mode it
+	// had before.
+	sites := map[string]string{}
+	wrote := func(rel string) {
 		if o.Wrote != nil {
 			*o.Wrote = true
 		}
+		if parts := strings.SplitN(rel, "/", 3); len(parts) > 1 && parts[0] == "sites" {
+			if _, seen := sites[parts[1]]; !seen {
+				sites[parts[1]], _ = store.SiteMode(filepath.Join(root, "sites", parts[1]))
+			}
+		}
 	}
 	count, clusterSkipped := 0, 0
+	var special, tooDeep, removed restoreTally
 	defer func() {
+		dests.Close()
+		warn := func(format string, args ...any) {
+			if o.Warn != nil {
+				o.Warn(fmt.Sprintf(format, args...))
+			}
+		}
+		var public []string
+		for _, id := range slices.Sorted(maps.Keys(sites)) {
+			site, dir := "sites/"+id, filepath.Join(root, "sites", id)
+			if err := store.PurgeRestored(dir, func(name string) {
+				removed.add(site + "/files/" + name)
+			}); err != nil {
+				// Quoted and cut: a container chose the names in it.
+				warn("%s may still hold links, pipes or sockets a container made, look at it before it is served: %.300q", site, err.Error())
+			}
+			if mode, err := store.SiteMode(dir); err == nil && mode != store.ModeContainer && sites[id] == store.ModeContainer {
+				public = append(public, "  "+site+"\n")
+			}
+		}
+		if len(public) > 0 {
+			warn("WARNING: sites that were in container mode and are not any more: %d\n%s"+
+				"The files their apps made (databases, keys, .env files) are still in them. They are publicly reachable at the sites' addresses and were not scanned. "+
+				"Remove what is not for everybody before you start Sitebin.", len(public), strings.Join(public, ""))
+		}
+		dests.replaced.print(os.Stderr, "links, pipes, sockets and devices replaced by what the archive has in their place")
+		special.print(os.Stderr, "pipes and devices in the archive, skipped")
+		tooDeep.print(os.Stderr, fmt.Sprintf("files and folders skipped, a site's folders can be nested at most %d deep", store.MaxFolderDepth))
+		removed.print(os.Stderr, "links, pipes, sockets and devices removed from sites that are not in container mode")
 		if clusterSkipped == 0 {
 			return
 		}
@@ -707,15 +758,19 @@ func restoreFrom(root string, r io.Reader, o restoreOpts) (int, error) {
 			filepath.Clean(target) != filepath.Clean(root) {
 			return count, fmt.Errorf("refusing unsafe path in archive: %q", hdr.Name)
 		}
-		skip := o.skipsCluster(relOf(hdr.Name))
+		rel := relOf(hdr.Name)
+		files, name := splitSiteContent(rel)
+		skip := o.skipsCluster(rel)
 		if !skip {
 			// Where it lands once the links already restored are followed: a
 			// link to cluster/ restored earlier must not carry an entry in.
+			// In a site's content none is followed, so one that leads nowhere
+			// is no reason to refuse.
 			at, err := landsAt(root, rootReal, target)
-			if err != nil {
+			if err != nil && files == "" {
 				return count, fmt.Errorf("refusing archive entry %q: %w", hdr.Name, err)
 			}
-			skip = o.skipsCluster(at)
+			skip = err == nil && o.skipsCluster(at)
 		}
 		if !skip && hdr.Typeflag == tar.TypeLink {
 			// A target that cannot be resolved is refused below.
@@ -727,68 +782,115 @@ func restoreFrom(root string, r io.Reader, o restoreOpts) (int, error) {
 			clusterSkipped++
 			continue
 		}
+		if files != "" && !depthOK(name, hdr.Typeflag == tar.TypeDir) {
+			tooDeep.add(rel)
+			continue
+		}
 		// The lexical guard sees a path under the root; the filesystem follows
 		// symlinks. An earlier symlink entry pointing outside, followed by a
 		// regular entry beneath it, would land outside — so the parent is
 		// resolved for real before anything is written, and no link pointing
-		// out of the root is ever created.
-		if hdr.Typeflag != tar.TypeDir {
+		// out of the root is ever created. Of a site's content that is the way
+		// to its files folder; dests sees to the rest.
+		if files != "" {
+			if err := parentStaysUnder(root, filepath.Join(root, filepath.FromSlash(files), "content")); err != nil {
+				return count, fmt.Errorf("refusing archive entry %q: %w", hdr.Name, err)
+			}
+		} else if hdr.Typeflag != tar.TypeDir {
 			if err := parentStaysUnder(root, target); err != nil {
 				return count, fmt.Errorf("refusing archive entry %q: %w", hdr.Name, err)
 			}
 		}
+		// The errors below name a path in the site's content at most.
+		stop := func(err error) (int, error) {
+			return count, fmt.Errorf("archive entry %q: %w", hdr.Name, err)
+		}
+		perm := os.FileMode(hdr.Mode).Perm()
 		switch hdr.Typeflag {
 		case tar.TypeDir:
-			wrote()
-			if err := os.MkdirAll(target, os.FileMode(hdr.Mode)); err != nil {
-				return count, err
+			wrote(rel)
+			dst, name, err := dests.to(rel, true)
+			if err != nil {
+				return stop(err)
+			}
+			if err := dst.MkdirAll(name, perm); err != nil {
+				return stop(err)
 			}
 		case tar.TypeSymlink:
 			if err := linkStaysUnder(root, target, hdr.Linkname); err != nil {
 				fmt.Fprintf(os.Stderr, "skipped %s: %v\n", hdr.Name, err)
 				continue
 			}
-			wrote()
-			os.MkdirAll(filepath.Dir(target), 0o755)
-			os.Remove(target)
-			if err := os.Symlink(hdr.Linkname, target); err != nil {
-				return count, err
+			wrote(rel)
+			dst, name, err := dests.to(rel, false)
+			if err != nil {
+				return stop(err)
+			}
+			dst.MkdirAll(path.Dir(name), 0o755)
+			// A link in place of a link is nothing to report.
+			if fi, err := dst.Lstat(name); err == nil && fsx.Special(fi.Mode()) {
+				dests.replaced.add(rel)
+			}
+			dst.Remove(name)
+			if err := dst.Symlink(hdr.Linkname, name); err != nil {
+				return stop(err)
 			}
 		case tar.TypeLink:
 			// A hard link names an earlier entry of the same archive.
 			src := filepath.Join(root, filepath.FromSlash(hdr.Linkname))
-			if !strings.HasPrefix(filepath.Clean(src)+string(os.PathSeparator), rootClean) || parentStaysUnder(root, src) != nil {
+			srcFiles, srcName := splitSiteContent(relOf(hdr.Linkname))
+			switch {
+			case srcFiles != files:
+				fmt.Fprintf(os.Stderr, "skipped %s: hard link target %q is not in the same site's content\n", hdr.Name, hdr.Linkname)
+				continue
+			case files == "" && (!strings.HasPrefix(filepath.Clean(src)+string(os.PathSeparator), rootClean) || parentStaysUnder(root, src) != nil):
 				fmt.Fprintf(os.Stderr, "skipped %s: hard link target %q leaves the data root\n", hdr.Name, hdr.Linkname)
 				continue
 			}
-			wrote()
-			os.MkdirAll(filepath.Dir(target), 0o755)
-			os.Remove(target)
-			if err := os.Link(src, target); err != nil {
+			wrote(rel)
+			dst, name, err := dests.to(rel, false)
+			if err != nil {
+				return stop(err)
+			}
+			dst.MkdirAll(path.Dir(name), 0o755)
+			if fi, err := dst.Lstat(name); err == nil && replacedByRestore(fi.Mode()) {
+				dests.replaced.add(rel)
+			}
+			dst.Remove(name)
+			if err := dst.Link(srcName, name); err != nil {
 				fmt.Fprintf(os.Stderr, "skipped %s: %v\n", hdr.Name, err)
 				continue
 			}
 		case tar.TypeReg:
-			wrote()
-			os.MkdirAll(filepath.Dir(target), 0o755)
-			// A link restored earlier under this name is replaced, never
-			// written through.
-			if fi, err := os.Lstat(target); err == nil && fi.Mode()&fs.ModeSymlink != 0 {
-				if err := os.Remove(target); err != nil {
-					return count, err
-				}
-			}
-			out, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, os.FileMode(hdr.Mode))
+			wrote(rel)
+			dst, name, err := dests.to(rel, false)
 			if err != nil {
-				return count, err
+				return stop(err)
+			}
+			dst.MkdirAll(path.Dir(name), 0o755)
+			// A link restored earlier under this name is replaced, never
+			// written through, and so is a pipe or a socket a container left
+			// there, which an open would wait for.
+			if fi, err := dst.Lstat(name); err == nil && replacedByRestore(fi.Mode()) {
+				if err := dst.Remove(name); err != nil {
+					return stop(err)
+				}
+				dests.replaced.add(rel)
+			}
+			out, err := dst.OpenFile(name, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, perm)
+			if err != nil {
+				return stop(err)
 			}
 			_, err = io.Copy(out, tr)
 			out.Close()
 			if err != nil {
-				return count, err
+				return stop(err)
 			}
+		case tar.TypeFifo, tar.TypeChar, tar.TypeBlock:
+			special.add(rel)
+			continue
 		default:
-			continue // devices, FIFOs: not content Sitebin manages
+			continue // not content Sitebin manages
 		}
 		count++
 	}

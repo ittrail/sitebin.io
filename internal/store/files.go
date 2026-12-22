@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/ittrail/sitebin.io/internal/abuse"
+	"github.com/ittrail/sitebin.io/internal/fsx"
 	"github.com/ittrail/sitebin.io/internal/zipstream"
 )
 
@@ -89,37 +90,81 @@ func HumanBytes(n int64) string {
 // must not bring the folder back. The caller closes it.
 func OpenServedRoot(site *Site) (*os.Root, error) { return os.OpenRoot(site.FilesDir()) }
 
+// walkedPast is the content walks' answer to a folder they cannot go
+// through (fsx.WalkAll's skip). One that a container swapped for something
+// else since it was listed is no folder of the content any more, and is left
+// out. One that cannot be read, or lies deeper than a walk goes, is
+// ErrUnreadable with its path. Any other error is the disk's.
+func walkedPast(p string, err error) error {
+	switch {
+	case errors.Is(err, fsx.ErrNotDir):
+		return nil
+	case errors.Is(err, fs.ErrPermission), errors.Is(err, fsx.ErrTooDeep):
+		return unreadable(p)
+	}
+	return err
+}
+
+// unreadable is ErrUnreadable with the path p, cut: a container may have
+// chosen it, and the text ends up in answers, in logs and in a project's
+// state, which every request reads.
+func unreadable(p string) error { return fmt.Errorf("%w: %s", ErrUnreadable, cutPath(p)) }
+
+// cutPath is p, cut after 200 characters.
+func cutPath(p string) string {
+	n := 0
+	for i := range p {
+		if n++; n > 200 {
+			return p[:i] + "…"
+		}
+	}
+	return p
+}
+
 // usage returns the current byte and file count under dir (0s if missing).
 // Only regular files count: a symlink or a socket a container left behind is
 // not content anyone uploaded, and nothing Sitebin serves.
+//
+// A container may be writing all the while. A file that vanishes during the
+// count is not counted, and nothing else is lost with it. Behind a folder
+// that cannot be read there may be any number of bytes: the count goes on
+// with the rest, and returns it with ErrUnreadable, never as if it were all.
 func usage(dir string) (bytes int64, files int, err error) {
-	err = filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, 0, nil
 		}
-		if !d.Type().IsRegular() {
-			return nil
-		}
+		return 0, 0, err
+	}
+	defer root.Close()
+	var unreadable error
+	err = fsx.WalkAll(root, func(_ string, fi fs.FileInfo, _ func() (string, error)) error {
 		// Sitebin's own markers are not the user's files and must not eat into
 		// the quota they paid for: a 200-file tier would otherwise allow 199.
-		if d.Name() == SPAMarker || d.Name() == TrustedMarker {
+		if !fi.Mode().IsRegular() || fi.Name() == SPAMarker || fi.Name() == TrustedMarker {
 			return nil
-		}
-		fi, err := d.Info()
-		if err != nil {
-			return err
 		}
 		bytes += fi.Size()
 		files++
 		return nil
+	}, func(p string, err error) error {
+		if err = walkedPast(p, err); errors.Is(err, ErrUnreadable) {
+			if unreadable == nil {
+				unreadable = err
+			}
+			return nil
+		}
+		return err
 	})
-	if os.IsNotExist(err) {
-		return 0, 0, nil
+	if err == nil {
+		err = unreadable
 	}
 	return bytes, files, err
 }
 
-// Usage reports the site's current content size and file count.
+// Usage reports the site's current content size and file count. With
+// ErrUnreadable the figures are those of the folders that can be read.
 func (s *Store) Usage(site *Site) (int64, int, error) {
 	return usage(site.ContentDir())
 }
@@ -182,7 +227,7 @@ func (s *Store) saveFileLocked(o *op, site *Site, rel string, r io.Reader) error
 	if err != nil {
 		return refusal(err, account)
 	}
-	s.acct.note(site, u.Bytes()-existing+written)
+	s.acct.note(site, u.Bytes()-existing+written, true)
 	return s.renewExpiryLocked(o, site)
 }
 
@@ -259,17 +304,21 @@ func (c *cutReader) Read(p []byte) (int, error) {
 // real name. The verdict and the rename are g's commit; a refused commit
 // removes the temp file and changes nothing.
 func writeFileIn(root *os.Root, rel string, r io.Reader, used int64, count int, maxBytes int64, maxFiles int, g fileGuard) (written, existing int64, err error) {
+	if err := CheckFileDepth(rel); err != nil {
+		return 0, 0, err
+	}
 	dst := filepath.FromSlash(rel)
-	if fi, err := root.Lstat(dst); err == nil {
-		if fi.IsDir() {
-			return 0, 0, ErrBadPath
-		}
-		existing = fi.Size()
-	} else if !os.IsNotExist(err) {
+	fi, err := root.Lstat(dst)
+	if err != nil && !os.IsNotExist(err) || err == nil && fi.IsDir() {
 		// Anything but "not there" — above all a parent that is a link out of
 		// the site — is a path this site may not write.
 		return 0, 0, ErrBadPath
+	}
+	if err == nil && fi.Mode().IsRegular() {
+		existing = fi.Size()
 	} else if count+1 > maxFiles {
+		// A link, a pipe or a socket in its place is replaced too, but it
+		// was never counted.
 		return 0, 0, ErrTooManyFiles
 	}
 	budget := maxBytes - (used - existing)
@@ -282,7 +331,7 @@ func writeFileIn(root *os.Root, rel string, r io.Reader, used int64, count int, 
 		}
 	}
 	tmp := dst + ".sbtmp"
-	f, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	f, err := createTemp(root, tmp)
 	if err != nil {
 		return 0, existing, fmt.Errorf("create file: %w", err)
 	}
@@ -324,6 +373,25 @@ func writeFileIn(root *os.Root, rel string, r io.Reader, used int64, count int, 
 		return 0, existing, err
 	}
 	return written, existing, held
+}
+
+// createTemp creates the file name, a write's temp file, new. Whatever holds
+// the name already goes first: a leftover of a crash, or what a container
+// planted there, and to open that instead would hang on a pipe or write
+// through a link.
+func createTemp(root *os.Root, name string) (*os.File, error) {
+	for try := 0; ; try++ {
+		f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		if err == nil || try == 3 || !errors.Is(err, fs.ErrExist) {
+			return f, err
+		}
+		if fi, lerr := root.Lstat(name); lerr == nil && fi.IsDir() {
+			return nil, err
+		}
+		if rerr := root.Remove(name); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+			return nil, err
+		}
+	}
 }
 
 // DeleteFile removes one file and prunes now-empty parent directories.
@@ -408,18 +476,35 @@ func clearContentDir(dir string) error {
 		if e.Name() == SPAMarker || e.Name() == TrustedMarker {
 			continue
 		}
-		if err := os.RemoveAll(filepath.Join(dir, e.Name())); err != nil {
+		if err := removeUnlocked(filepath.Join(dir, e.Name())); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+// removeUnlocked removes the tree at p. A folder in it that a container left
+// without permissions does not keep it (fsx.RemoveAll).
+func removeUnlocked(p string) error {
+	err := os.RemoveAll(p)
+	if !errors.Is(err, fs.ErrPermission) {
+		return err
+	}
+	root, oerr := os.OpenRoot(filepath.Dir(p))
+	if oerr != nil {
+		return err
+	}
+	defer root.Close()
+	return fsx.RemoveAll(root, filepath.Base(p))
+}
+
 // MaxEditableBytes caps files that can be read for in-browser editing.
 const MaxEditableBytes = 2 << 20
 
 // ReadContentFile returns the bytes of a content file (for the in-browser
-// editor). Files larger than MaxEditableBytes are refused.
+// editor). Files larger than MaxEditableBytes are refused, a folder or a link
+// is ErrBadPath, and a pipe, socket or device a container made is
+// ErrNotFound: it is no content.
 func (s *Store) ReadContentFile(site *Site, relPath string) ([]byte, error) {
 	rel, err := CleanRelPath(relPath)
 	if err != nil {
@@ -438,104 +523,101 @@ func (s *Store) ReadContentFile(site *Site, relPath string) ([]byte, error) {
 		}
 		return nil, ErrBadPath
 	}
+	if fsx.Special(fi.Mode()) {
+		return nil, ErrNotFound
+	}
 	if !fi.Mode().IsRegular() {
 		return nil, ErrBadPath
 	}
+	f, fi, err := fsx.OpenToRead(root, p)
+	if err != nil {
+		if os.IsNotExist(err) || errors.Is(err, fsx.ErrNotRegular) {
+			return nil, ErrNotFound // gone, or swapped, since the Lstat
+		}
+		return nil, err
+	}
+	defer f.Close()
 	if fi.Size() > MaxEditableBytes {
 		return nil, ErrTooLarge
 	}
-	return root.ReadFile(p)
+	b, err := io.ReadAll(io.LimitReader(f, MaxEditableBytes+1))
+	if err == nil && len(b) > MaxEditableBytes {
+		return nil, ErrTooLarge // it grew
+	}
+	return b, err
 }
 
 // ZipContent writes a zip archive of the site's content files to w as it
 // walks them (zipstream: media stored, the rest deflated fast, each file's
 // time kept). Nothing is spooled; a client that stops reading stops the walk.
+// A folder that cannot be read fails it (ErrUnreadable): an archive that
+// lacks some of the site must not look complete.
 func (s *Store) ZipContent(site *Site, w io.Writer) error {
-	dir := site.ContentDir()
 	root, err := s.openContent(site)
 	if err != nil {
 		return err
 	}
 	defer root.Close()
 	zw := zipstream.NewWriter(w)
-	walkErr := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			if os.IsNotExist(err) {
-				return nil
-			}
-			return err
-		}
+	walkErr := fsx.WalkAll(root, func(name string, fi fs.FileInfo, _ func() (string, error)) error {
 		// Regular files only: a symlink is never followed out of the site,
 		// and a socket or pipe has no bytes to archive.
-		if !d.Type().IsRegular() {
+		if !fi.Mode().IsRegular() {
 			return nil
-		}
-		rel, err := filepath.Rel(dir, p)
-		if err != nil {
-			return err
 		}
 		// Sitebin's own markers (and any top-level ".sitebin-" name, which
 		// CleanRelPath refuses) stay out: one of them in the archive failed
 		// the whole re-upload of a downloaded ZIP.
-		if !strings.ContainsRune(rel, filepath.Separator) && strings.HasPrefix(strings.ToLower(rel), ".sitebin-") {
+		if !strings.Contains(name, "/") && strings.HasPrefix(strings.ToLower(name), ".sitebin-") {
 			return nil
 		}
-		src, err := root.Open(rel)
+		src, fi, err := fsx.OpenRegular(root, name)
 		if err != nil {
 			return nil // vanished or swapped for something else since the walk saw it
 		}
 		defer src.Close()
-		fi, err := src.Stat()
-		if err != nil || !fi.Mode().IsRegular() {
-			return nil
-		}
-		name := filepath.ToSlash(rel)
 		zf, err := zw.CreateHeader(&zip.FileHeader{Name: name, Method: zipstream.Method(name), Modified: fi.ModTime()})
 		if err != nil {
 			return err
 		}
 		_, err = io.Copy(zf, src)
 		return err
-	})
+	}, walkedPast)
 	if closeErr := zw.Close(); walkErr == nil {
 		return closeErr
 	}
 	return walkErr
 }
 
-// ListFiles returns the site's user files sorted by path.
+// ListFiles returns the site's user files sorted by path. What lies in a
+// folder that cannot be read is left out; ListDir names such a folder.
 func (s *Store) ListFiles(site *Site) ([]FileInfo, error) {
-	root := site.ContentDir()
-	var out []FileInfo
-	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if !d.Type().IsRegular() {
-			return nil // directories, and links or sockets a container left
-		}
-		if d.Name() == SPAMarker || d.Name() == TrustedMarker {
-			return nil // internal marker, not a user file
-		}
-		fi, err := d.Info()
-		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(root, p)
-		if err != nil {
-			return err
-		}
-		out = append(out, FileInfo{Path: filepath.ToSlash(rel), Size: fi.Size()})
-		return nil
-	})
-	if os.IsNotExist(err) {
-		return []FileInfo{}, nil
-	}
+	out := []FileInfo{}
+	root, err := os.OpenRoot(site.ContentDir())
 	if err != nil {
+		if os.IsNotExist(err) {
+			return out, nil
+		}
 		return nil, err
 	}
-	if out == nil {
-		out = []FileInfo{}
+	defer root.Close()
+	err = fsx.WalkAll(root, func(p string, fi fs.FileInfo, _ func() (string, error)) error {
+		if !fi.Mode().IsRegular() {
+			return nil // directories, and links or sockets a container left
+		}
+		if fi.Name() == SPAMarker || fi.Name() == TrustedMarker {
+			return nil // internal marker, not a user file
+		}
+		out = append(out, FileInfo{Path: p, Size: fi.Size()})
+		return nil
+	}, func(p string, err error) error {
+		if err = walkedPast(p, err); errors.Is(err, ErrUnreadable) {
+			return nil
+		}
+		return err
+	})
+	if err != nil {
+		return nil, err
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
 	return out, nil

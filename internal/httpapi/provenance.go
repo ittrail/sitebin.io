@@ -35,12 +35,15 @@ import (
 // elsewhere: roleOwner or roleAdmin for an account (a token, a session, an
 // OAuth grant), rolePassword for the edit password. It is empty where no
 // site was opened (a creation, an anonymous caller). refuseUnlessOwner reads
-// it, and so does payloadFor.
+// it, and so does payloadFor. writeOnly is an OAuth grant without the read
+// scope, pushing over Git or through an upload token it opened: it is told
+// nothing about the site.
 type actor struct {
-	surface string
-	auth    string
-	account string
-	role    string
+	surface   string
+	auth      string
+	account   string
+	role      string
+	writeOnly bool
 }
 
 type actorKey struct{}
@@ -162,6 +165,7 @@ func (n *provNote) text() string {
 // takes the site's log with it, so it goes to the owner's account log.
 func (a *API) recorded(action string, next func(http.ResponseWriter, *http.Request, *store.Site)) func(http.ResponseWriter, *http.Request, *store.Site) {
 	return func(w http.ResponseWriter, r *http.Request, site *store.Site) {
+		action := action // this request's: the route's closure serves them all
 		note := &provNote{}
 		r = r.WithContext(context.WithValue(r.Context(), provNoteKey{}, note))
 		sw := &statusWriter{ResponseWriter: w, code: 200}
@@ -413,5 +417,6 @@ func (a *API) uploadActor(surface, secret string) actor {
 	if account, role := a.uploads.issuerRole(secret); account != "" {
 		act.account, act.role = account, role
 	}
+	act.writeOnly = a.uploads.writeOnly(secret)
 	return act
 }

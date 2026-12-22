@@ -1,7 +1,9 @@
 package store
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -9,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ittrail/sitebin.io/internal/fsx"
 )
 
 // ComposeFile is the file at a container site's root that declares what runs.
@@ -48,13 +52,17 @@ type ContainerMeta struct {
 	RestartSeq int                        `json:"restart_seq,omitempty"`
 	Limits     map[string]ContainerLimits `json:"limits,omitempty"`
 
-	Status      string             `json:"status,omitempty"`
-	Message     string             `json:"message,omitempty"`
-	AppliedHash string             `json:"applied_hash,omitempty"`
-	AppliedSeq  int                `json:"applied_seq,omitempty"`
-	AppliedAt   *time.Time         `json:"applied_at,omitempty"`
-	Services    []ContainerService `json:"services,omitempty"`
-	ObservedAt  *time.Time         `json:"observed_at,omitempty"`
+	Status      string     `json:"status,omitempty"`
+	Message     string     `json:"message,omitempty"`
+	AppliedHash string     `json:"applied_hash,omitempty"`
+	AppliedSeq  int        `json:"applied_seq,omitempty"`
+	AppliedAt   *time.Time `json:"applied_at,omitempty"`
+	// RanHash is the compose file the project last ran with, by its whole
+	// SHA-256. A later file that was refused or failed leaves it as it is,
+	// unlike AppliedHash. See RanWith.
+	RanHash    string             `json:"ran_hash,omitempty"`
+	Services   []ContainerService `json:"services,omitempty"`
+	ObservedAt *time.Time         `json:"observed_at,omitempty"`
 }
 
 // ContainerService is one service as it was last applied.
@@ -68,8 +76,10 @@ type ContainerService struct {
 	Ports []int `json:"ports,omitempty"`
 	// State is Docker's word for the container: running, restarting, exited…
 	State string `json:"state,omitempty"`
-	// Host is the name the service answers to on its project network, and
-	// what Caddy proxies to.
+	// Host is what Caddy proxies to: the service's container and, after a
+	// dot, the project network it is asked for on ("sb-<site>-<service>" and
+	// "sb-<site>"). A state recorded before the network was part of it has
+	// the container alone; see dialHost.
 	Host string `json:"host,omitempty"`
 	// Limits are what was last applied to its container; absent on one
 	// created before they were recorded.
@@ -83,6 +93,20 @@ type ContainerLimits struct {
 	MemoryMB int     `json:"memory_mb,omitempty"`
 	CPUs     float64 `json:"cpus,omitempty"`
 	Pids     int     `json:"pids,omitempty"`
+}
+
+// RanWith is the hash of the compose file the project last ran with, "" for
+// one that never ran. A state recorded before RanHash was kept answers its
+// applied hash, which is shorter, if anything ever ran: that is the file it
+// ran with, or, rarely and harmlessly, a later one that version refused.
+func (m *ContainerMeta) RanWith() string {
+	switch {
+	case m == nil:
+		return ""
+	case m.RanHash == "" && m.AppliedAt != nil:
+		return m.AppliedHash
+	}
+	return m.RanHash
 }
 
 // Upstream answers where a request for endpoint ("service:port") goes:
@@ -99,10 +123,21 @@ func (m *ContainerMeta) Upstream(endpoint string) (string, bool) {
 	}
 	for _, s := range m.Services {
 		if s.Name == name && s.Host != "" && slices.Contains(s.Ports, port) {
-			return s.Host + ":" + strconv.Itoa(port), true
+			return s.dialHost() + ":" + strconv.Itoa(port), true
 		}
 	}
 	return "", false
+}
+
+// dialHost is Host, always with the project's network: Docker then answers
+// the name from that network or not at all. A Host recorded without it gets
+// the site's own, which is what the container's name starts with; the
+// runtime records the full one when it next looks at the project.
+func (s ContainerService) dialHost() string {
+	if strings.Contains(s.Host, ".") {
+		return s.Host
+	}
+	return s.Host + "." + strings.TrimSuffix(s.Host, "-"+s.Name)
 }
 
 // SplitEndpoint splits "service:port".
@@ -130,20 +165,22 @@ func (s *Store) ReadCompose(site *Site) ([]byte, error) {
 		return nil, err
 	}
 	defer root.Close()
-	fi, err := root.Lstat(ComposeFile)
+	f, _, err := fsx.OpenRegular(root, ComposeFile)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, ErrNotFound
 		}
+		if errors.Is(err, fsx.ErrNotRegular) {
+			return nil, ErrBadPath
+		}
 		return nil, err
 	}
-	if !fi.Mode().IsRegular() {
-		return nil, ErrBadPath
-	}
-	if fi.Size() > MaxComposeBytes {
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, MaxComposeBytes+1))
+	if err == nil && len(b) > MaxComposeBytes {
 		return nil, ErrTooLarge
 	}
-	return root.ReadFile(ComposeFile)
+	return b, err
 }
 
 // ValidVolumeFolder reports whether name can be a volume: one path segment
@@ -206,11 +243,17 @@ func (s *Store) PrepareVolume(site *Site, name string) (string, error) {
 	return filepath.ToSlash(rel), nil
 }
 
-// PurgeSymlinks removes every symlink in the site's content tree and returns
-// how many it removed. Leaving container mode calls it after the containers
-// are gone: Caddy's file server follows links, and only containers can have
-// made one.
-func (s *Store) PurgeSymlinks(site *Site) (int, error) {
+// PurgeSpecials removes what only a container can have made and a file site
+// must not hold: every symlink, named pipe, socket and device in the site's
+// files. It returns how many it removed. Leaving container mode calls it
+// after the containers are gone, before the files are served: Caddy's file
+// server follows a link, and a request for a pipe never ends.
+//
+// A folder a container closed is opened while it looks inside, and has its
+// permissions back afterwards (fsx.WalkUnlocked): the web server would serve
+// what stays open. A folder it cannot go through all the same is
+// ErrUnreadable.
+func (s *Store) PurgeSpecials(site *Site) (int, error) {
 	o, err := s.begin()
 	if err != nil {
 		return 0, err
@@ -219,21 +262,135 @@ func (s *Store) PurgeSymlinks(site *Site) (int, error) {
 	n := 0
 	err = o.change(func() error {
 		defer o.mark(SiteUnit(site.ViewID), true)
-		return filepath.WalkDir(site.FilesDir(), func(p string, d fs.DirEntry, err error) error {
-			if err != nil {
-				if os.IsNotExist(err) {
-					return nil
-				}
-				return err
+		n, err = purgeSpecials(site, true, nil, func(err error) error { return err })
+		return err
+	})
+	return n, err
+}
+
+// SiteMode is the mode of the site in the folder siteDir. It is for a
+// restore, which has no store open.
+func SiteMode(siteDir string) (string, error) {
+	meta, err := readMeta(siteDir)
+	return meta.Mode, err
+}
+
+// PurgeRestored removes what PurgeSpecials does from the site in the folder
+// siteDir after a restore wrote it, and calls removed with the path below
+// files/ of each entry that went. An archive from before the site became a
+// container site gives it back its old settings, but leaves what its
+// containers made since among its files, and nothing else would look for it
+// there: no such site left container mode. A container site keeps its links,
+// and a folder without settings is no site, so both are left alone.
+//
+// The error is the first about what could not be looked at or removed. All the
+// rest went all the same.
+//
+// It is for a restore alone, which writes the data folder itself while no
+// server runs on it: it is no op of a store.
+func PurgeRestored(siteDir string, removed func(name string)) error {
+	meta, err := readMeta(siteDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil || meta.Mode == ModeContainer {
+		return err
+	}
+	var first error
+	_, err = purgeSpecials(&Site{Meta: meta, dir: siteDir}, true, removed, func(err error) error {
+		if first == nil {
+			first = err
+		}
+		return nil
+	})
+	return errors.Join(first, err)
+}
+
+// SweepSpecials removes what PurgeSpecials does from a file site that was a
+// container site: one that left container mode while only its links were
+// removed may still hold pipes. It answers how many entries it removed. A
+// container site, a locked one and one that never had a container are left
+// alone; it decides that under the site lock, so the site does not become a
+// container site meanwhile, whose links are its app's.
+//
+// Permissions stay as they are: what nobody can read is not served either,
+// and here no scan follows. A folder that cannot be read, or not changed, is
+// passed by.
+func (s *Store) SweepSpecials(site *Site) (int, error) {
+	o, err := s.begin()
+	if err != nil {
+		return 0, err
+	}
+	defer o.done()
+	l := o.lockSiteIfChanged(site.ViewID)
+	l.Lock()
+	defer l.Unlock()
+	meta, err := readMeta(site.dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, ErrNotFound
+		}
+		return 0, err
+	}
+	if !meta.LeftContainers() || meta.IsLocked() {
+		return 0, nil
+	}
+	n := 0
+	err = o.changeIf(func() (bool, error) {
+		n, err = purgeSpecials(site, false, nil, func(err error) error {
+			if errors.Is(err, fs.ErrPermission) || errors.Is(err, ErrUnreadable) || errors.Is(err, fsx.ErrNotDir) {
+				return nil
 			}
-			if d.Type()&fs.ModeSymlink != 0 {
-				if err := os.Remove(p); err != nil {
-					return err
-				}
-				n++
-			}
-			return nil
+			return err
 		})
+		return n > 0, err
+	})
+	return n, err
+}
+
+// LeftContainers reports whether the site was a container site and is a file
+// site now.
+func (m Meta) LeftContainers() bool { return m.Container != nil && m.Mode != ModeContainer }
+
+// purgeSpecials is the walk of all three. With unlock it opens the folders a
+// container closed for as long as it is in them. It calls removed, unless that
+// is nil, with each entry it removed. failed decides about what it cannot
+// remove or go through: nil passes it by, an error ends the walk.
+func purgeSpecials(site *Site, unlock bool, removed func(name string), failed func(err error) error) (n int, err error) {
+	root, err := OpenServedRoot(site)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	defer root.Close()
+	walk := fsx.WalkAll
+	if unlock {
+		walk = func(root *os.Root, fn fsx.WalkFunc, skip func(string, error) error) error {
+			return fsx.WalkUnlocked(root, false, fn, skip)
+		}
+	}
+	err = walk(root, func(p string, fi fs.FileInfo, _ func() (string, error)) error {
+		if fi.Mode()&fs.ModeSymlink == 0 && !fsx.Special(fi.Mode()) {
+			return nil
+		}
+		if err := root.Remove(filepath.FromSlash(p)); err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			return failed(err)
+		}
+		n++
+		if removed != nil {
+			removed(p)
+		}
+		return nil
+	}, func(p string, err error) error {
+		if werr := walkedPast(p, err); werr != nil {
+			err = werr
+		} // else what is there now has not been looked at
+		return failed(err)
 	})
 	return n, err
 }

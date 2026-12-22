@@ -6,6 +6,7 @@ import (
 	"path"
 	"strings"
 
+	"github.com/ittrail/sitebin.io/internal/fsx"
 	"github.com/ittrail/sitebin.io/internal/store"
 )
 
@@ -79,7 +80,7 @@ func (a *API) typeValue(site *store.Site, rel string, isFile bool) string {
 			return nil
 		}
 		defer root.Close()
-		f, err := root.Open(rel)
+		f, _, err := fsx.OpenToRead(root, rel)
 		if err != nil {
 			return nil
 		}

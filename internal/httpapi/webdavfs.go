@@ -12,6 +12,7 @@ import (
 
 	"golang.org/x/net/webdav"
 
+	"github.com/ittrail/sitebin.io/internal/fsx"
 	"github.com/ittrail/sitebin.io/internal/store"
 )
 
@@ -34,7 +35,9 @@ import (
 // And it resolves every name through an os.Root, never webdav.Dir, which
 // follows symlinks: a container site's folders are written by code Sitebin
 // does not control, and a link it plants (app/x -> /data) must not become a
-// WebDAV path into the instance secret or another customer's site.
+// WebDAV path into the instance secret or another customer's site. A named
+// pipe, a socket or a device it leaves there is not there for WebDAV: an open
+// of a pipe would never come back.
 //
 // Every write goes through a store.StagedFile and every rename through
 // store.RenameChecked, so the abuse guard settles its verdict before
@@ -55,6 +58,9 @@ type siteFS struct {
 	// (store.ErrFollower: the store turned cluster follower while the
 	// request ran), answered as the cluster gate's unavailable answer.
 	cut bool
+	// tooDeep says a folder of this request would have been nested too deep
+	// (store.ErrTooDeep), answered as the API answers it.
+	tooDeep bool
 }
 
 func newSiteFS(st *store.Store, site *store.Site, lockHeld bool) *siteFS {
@@ -73,8 +79,8 @@ func (f *siteFS) unlocked() error {
 }
 
 // note remembers, for the response, a refusal the DAV library cannot
-// answer: the abuse guard's hold, or the write barrier's (ErrFollower). It
-// answers err.
+// answer: the abuse guard's hold, the write barrier's (ErrFollower), or a
+// folder nested too deep. It answers err.
 func (f *siteFS) note(err error) error {
 	var h *store.HeldError
 	switch {
@@ -87,8 +93,19 @@ func (f *siteFS) note(err error) error {
 		f.mu.Lock()
 		f.cut = true
 		f.mu.Unlock()
+	case errors.Is(err, store.ErrTooDeep):
+		f.mu.Lock()
+		f.tooDeep = true
+		f.mu.Unlock()
 	}
 	return err
+}
+
+// tooDeepNoted reports whether note saw a folder nested too deep.
+func (f *siteFS) tooDeepNoted() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.tooDeep
 }
 
 // refusal is what note remembered.
@@ -140,6 +157,8 @@ func (f *siteFS) withRoot(fn func(*os.Root) error) error {
 type heldWriter struct {
 	http.ResponseWriter
 	fs *siteFS
+	// act is who is told (lockedMessage).
+	act actor
 	// unavailable is the gate's refusal (API.unavailable).
 	unavailable func(http.ResponseWriter)
 	wrote       bool
@@ -154,10 +173,13 @@ func (w *heldWriter) WriteHeader(code int) {
 	switch h, cut := w.fs.refusal(); {
 	case h != nil:
 		w.swallow = true
-		writeError(w.ResponseWriter, 403, h.Error())
+		writeError(w.ResponseWriter, 403, lockedMessage(h.Lock, w.act))
 	case cut:
 		w.swallow = true
 		w.unavailable(w.ResponseWriter)
+	case w.fs.tooDeepNoted():
+		w.swallow = true
+		storeError(w.ResponseWriter, store.ErrTooDeep)
 	default:
 		w.ResponseWriter.WriteHeader(code)
 	}
@@ -194,12 +216,29 @@ func (f *siteFS) Mkdir(ctx context.Context, name string, perm os.FileMode) error
 	if err := f.check(name); err != nil {
 		return err
 	}
+	if err := f.note(store.CheckFolderDepth(rootName(name))); err != nil {
+		return err
+	}
 	if err := f.unlocked(); err != nil {
 		return err
 	}
 	return f.change(func() error {
 		return f.withRoot(func(r *os.Root) error { return r.Mkdir(rootName(name), perm) })
 	})
+}
+
+// checkMove refuses a MOVE or a COPY whose result would be nested too deep.
+// The DAV library removes what is at the destination first, and copies file by
+// file, so this is asked before it begins. The handler holds the site lock.
+func (f *siteFS) checkMove(from, to string, copied bool) error {
+	if f.check(from) != nil || f.check(to) != nil {
+		return nil // refused by the request itself
+	}
+	o, n := rootName(from), rootName(to)
+	if o == "." || n == "." {
+		return nil
+	}
+	return f.st.CheckMove(f.site, o, n, copied)
 }
 
 // change runs a change the store does not make itself (a folder, a delete)
@@ -239,11 +278,16 @@ func (f *siteFS) OpenFile(ctx context.Context, name string, flag int, perm os.Fi
 		}
 		return stagedDAVFile{StagedFile: sf, fs: f}, nil
 	}
-	var file *os.File
+	var file webdav.File
 	err := f.withRoot(func(r *os.Root) error {
-		var err error
-		file, err = r.OpenFile(rootName(name), flag, perm)
-		return err
+		o, fi, err := fsx.OpenShown(r, rootName(name))
+		if err != nil {
+			return err
+		}
+		if file = o; fi.IsDir() {
+			file = fsx.Folder{File: o}
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, err
@@ -271,6 +315,10 @@ func (f *siteFS) OpenFile(ctx context.Context, name string, flag int, perm os.Fi
 // neither of which ever waits. Nor does it count twice: the op and the read
 // share are its own, balanced on return, and the request's later release
 // marks the same unit again, which only repeats a mark.
+//
+// A request without the site lock (LOCK) takes it for as long as this makes
+// folders: nobody may move one of them meanwhile, or they would continue at a
+// place nobody checked (store.CheckMove).
 func (f *siteFS) parentFolders(name string, flag int) error {
 	if flag&os.O_CREATE == 0 {
 		return nil
@@ -279,6 +327,16 @@ func (f *siteFS) parentFolders(name string, flag int) error {
 	if dir == "." {
 		return nil
 	}
+	if err := f.note(store.CheckFolderDepth(dir)); err != nil {
+		return err
+	}
+	if !f.lockHeld {
+		return f.note(f.st.WithLock(f.site.ViewID, func() error { return f.makeFolders(dir) }))
+	}
+	return f.makeFolders(dir)
+}
+
+func (f *siteFS) makeFolders(dir string) error {
 	if err := f.unlocked(); err != nil {
 		return err
 	}
@@ -317,7 +375,7 @@ func (f *siteFS) RemoveAll(ctx context.Context, name string) error {
 		return err
 	}
 	return f.change(func() error {
-		return f.withRoot(func(r *os.Root) error { return r.RemoveAll(n) })
+		return f.withRoot(func(r *os.Root) error { return fsx.RemoveAll(r, n) })
 	})
 }
 
@@ -342,7 +400,7 @@ func (f *siteFS) Stat(ctx context.Context, name string) (os.FileInfo, error) {
 	var fi os.FileInfo
 	err := f.withRoot(func(r *os.Root) error {
 		var err error
-		fi, err = r.Stat(rootName(name))
+		fi, err = fsx.StatShown(r, rootName(name))
 		return err
 	})
 	return fi, err

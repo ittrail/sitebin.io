@@ -115,7 +115,7 @@ var nestedFields = map[reflect.Type][]string{
 	reflect.TypeOf(SiteLock{}):      {"At", "Reason", "By", "Hold"},
 	reflect.TypeOf(Address{}):       {"Endpoint", "Label", "Rule"},
 	reflect.TypeOf(ViewAddress{}):   {"Mode", "To", "Code"},
-	reflect.TypeOf(ContainerMeta{}): {"Enabled", "RestartSeq", "Limits", "Status", "Message", "AppliedHash", "AppliedSeq", "AppliedAt", "Services", "ObservedAt"},
+	reflect.TypeOf(ContainerMeta{}): {"Enabled", "RestartSeq", "Limits", "Status", "Message", "AppliedHash", "AppliedSeq", "AppliedAt", "RanHash", "Services", "ObservedAt"},
 	reflect.TypeOf(Redirect{}):      {"To", "Code"},
 }
 

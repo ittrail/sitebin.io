@@ -1,31 +1,69 @@
 package httpapi
 
 import (
+	"errors"
 	"net/http"
 	"time"
 
+	"github.com/ittrail/sitebin.io/internal/mcp"
 	"github.com/ittrail/sitebin.io/internal/store"
 )
 
 // Locked sites: the operator's evidence hold (store.SiteLock). authz serves
 // them to nobody; every write surface refuses them after it has
 // authenticated the caller, so a stranger learns nothing about the site and
-// the owner learns why.
+// the owner learns why. The reason is part of what the site holds, though: the
+// abuse guard's names the file it matched ("held for review: <rule> in
+// <path>"). So a caller that may change the site and not read it (an OAuth
+// grant without the read scope, on every surface it writes through) is told
+// that the site is locked, and no more.
 
 const (
 	msgSuspendedTitle = "Site suspended"
 	msgSuspendedBody  = "This site has been suspended by the operator for violating the terms of use."
 )
 
-// refuseLocked answers a request for a locked site with 403 and the lock's
-// message, and reports whether it did. Every per-site gate calls it once the
-// caller is authenticated.
-func refuseLocked(w http.ResponseWriter, site *store.Site) bool {
+// lockedMessage is the lock as act is told it.
+func lockedMessage(l *store.SiteLock, act actor) string {
+	if act.writeOnly {
+		l = nil
+	}
+	return store.LockedMessage(l)
+}
+
+// lockedRefusal is the lock as an MCP tool answers it: the server picks the
+// form its caller may see.
+func lockedRefusal(l *store.SiteLock) error {
+	return &mcp.DetailError{Msg: store.LockedMessage(l), Brief: store.LockedMessage(nil)}
+}
+
+// refuseLocked answers act's request for a locked site with 403 and the
+// lock's message, and reports whether it did. Every per-site gate calls it
+// once the caller is authenticated.
+func refuseLocked(w http.ResponseWriter, site *store.Site, act actor) bool {
 	if !site.Meta.IsLocked() {
 		return false
 	}
-	writeError(w, 403, store.LockedMessage(site.Meta.Locked))
+	writeError(w, 403, lockedMessage(site.Meta.Locked, act))
 	return true
+}
+
+// msgFolderUnreadable is a store.ErrUnreadable without the folder's name, for
+// a caller that may not read the site.
+const msgFolderUnreadable = "a folder of this site cannot be read"
+
+// errorFor is err as act is told it: a hold the abuse guard placed on act's
+// own write loses its reason like any other lock, and a folder that cannot be
+// read its name.
+func errorFor(err error, act actor) error {
+	switch {
+	case !act.writeOnly:
+	case errors.Is(err, store.ErrHeld):
+		return store.ErrLocked
+	case errors.Is(err, store.ErrUnreadable):
+		return &apiError{403, msgFolderUnreadable}
+	}
+	return err
 }
 
 // lockPayload is the lock as the owner sees it: when, and why. Who placed it

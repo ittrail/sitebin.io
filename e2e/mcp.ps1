@@ -25,7 +25,7 @@ New-Item -ItemType Directory -Force $work | Out-Null
 # Every assertion in this script must run. If one is skipped -- a throw, an
 # early return -- the totals still look healthy, so the count is checked at the
 # end against this number. Update it when you add or remove an assertion.
-$ExpectedAssertions = 55
+$ExpectedAssertions = 60
 $script:pass = 0; $script:fail = 0
 # $c is deliberately untyped. With [bool], PowerShell throws on anything it
 # cannot coerce -- an array from a multi-line command substitution, say -- and a
@@ -219,6 +219,10 @@ $r = CallTool "write_files" @{
     files   = @(@{ path = "index.html"; text = "<h1>replaced</h1>" })
 }
 Assert "replace emptied the site first" (-not (ToolIsError $r) -and (ToolStruct $r).file_count -eq 1) (ToolText $r)
+# Only an OAuth connection without the read scope gets a shorter answer (the Go
+# suite covers it: OAuth needs accounts). The edit password sees the whole site.
+$ws = ToolStruct $r
+Assert "a write answers with the whole site" ($null -ne $ws -and $ws.mode -eq "webserver" -and (@($ws.tags) -join ",") -ceq "alpha,Beta") (ToolText $r)
 
 Write-Host "== large files through open_upload" -ForegroundColor Cyan
 $r = CallTool "open_upload" @{ edit_id = $editID; edit_password = $pw }
@@ -243,6 +247,15 @@ $small = Join-Path $work "dav.txt"
 $r2 = Req "PUT" "$origin/dav/$editID/dav.txt" @("-H", "Authorization: Bearer $tok", "--data-binary", "@$small")
 Assert "WebDAV PUT with the token and the toggle off" ($r2.code -eq 201) "$($r2.code) $($r2.body)"
 Assert "the WebDAV file serves" ((Req "GET" (($viewURL.TrimEnd("/")) + "/dav.txt")).body -match "dav-ok")
+
+# Opened with the edit password, the token reads what it uploads to.
+$r2 = Req "PROPFIND" "$origin/dav/$editID/" @("-H", "Authorization: Bearer $tok", "-H", "Depth: 1")
+Assert "WebDAV PROPFIND with the token lists the files" ($r2.code -eq 207 -and $r2.body -match "dav.txt") "$($r2.code) $($r2.body)"
+$r2 = Req "GET" "$origin/dav/$editID/dav.txt" @("-H", "Authorization: Bearer $tok")
+Assert "WebDAV GET with the token reads a file" ($r2.code -eq 200 -and $r2.body -match "dav-ok") "$($r2.code) $($r2.body)"
+$r2 = Req "MOVE" "$origin/dav/$editID/dav.txt" @("-H", "Authorization: Bearer $tok", "-H", "Destination: $origin/dav/$editID/moved.txt")
+Assert "WebDAV MOVE with the token renames it" ($r2.code -eq 201) "$($r2.code) $($r2.body)"
+Assert "the renamed file serves" ((Req "GET" (($viewURL.TrimEnd("/")) + "/moved.txt")).body -match "dav-ok")
 
 $r2 = Req "GET" "$origin/api/sites/$editID" @("-H", "Authorization: Bearer $tok")
 Assert "the token is refused on the settings route" ($r2.code -eq 403) "$($r2.code) $($r2.body)"

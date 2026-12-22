@@ -46,10 +46,13 @@ type uploadToken struct {
 	// pwHash is the edit-password hash a token opened with the edit password
 	// (no role) was authenticated against: the token holds only while the
 	// site's hash is still this one (uploadTokenStands).
-	pwHash   string
-	issuedAt time.Time
-	lastSeen time.Time
-	inflight int
+	pwHash string
+	// writeOnly: the connection that opened it may not read the site, so
+	// neither may the token (uploadTokens.writeOnly).
+	writeOnly bool
+	issuedAt  time.Time
+	lastSeen  time.Time
+	inflight  int
 	// seq orders tokens by minting, which issuedAt cannot: tokens minted
 	// within one clock tick share it (Windows' clock moves in steps of up to
 	// 15.6 ms).
@@ -97,7 +100,8 @@ func hashUploadToken(secret string) string {
 // the time the token dies however it is used. Every use re-checks what
 // opened it (uploadTokenStands), so a token minted in the moment after a
 // transfer or a rotate revoked the site's tokens is refused all the same.
-func (u *uploadTokens) issueAs(viewID, editID, account, role, pwHash string) (string, time.Time, error) {
+// writeOnly makes it a token that uploads and reads nothing back.
+func (u *uploadTokens) issueAs(viewID, editID, account, role, pwHash string, writeOnly bool) (string, time.Time, error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	now := u.now()
@@ -125,7 +129,7 @@ func (u *uploadTokens) issueAs(viewID, editID, account, role, pwHash string) (st
 		pwHash = "" // an account's token stands on the account, not a password
 	}
 	u.seq++
-	u.m[hashUploadToken(secret)] = &uploadToken{viewID: viewID, editID: editID, account: account, role: role, pwHash: pwHash, issuedAt: now, lastSeen: now, seq: u.seq}
+	u.m[hashUploadToken(secret)] = &uploadToken{viewID: viewID, editID: editID, account: account, role: role, pwHash: pwHash, writeOnly: writeOnly, issuedAt: now, lastSeen: now, seq: u.seq}
 	return secret, now.Add(uploadTokenMaxAge), nil
 }
 
@@ -188,6 +192,15 @@ func (u *uploadTokens) openedBy(secret string) (account, role, pwHash string) {
 		return t.account, t.role, t.pwHash
 	}
 	return "", "", ""
+}
+
+// writeOnly reports whether secret may upload to its site and not read it. A
+// token that is gone — evicted while its request runs — reads nothing either.
+func (u *uploadTokens) writeOnly(secret string) bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	t, ok := u.m[hashUploadToken(secret)]
+	return !ok || t.writeOnly
 }
 
 // revokeSite drops every token for the site viewID. A request already running

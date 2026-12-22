@@ -235,7 +235,7 @@ func TestAuthzNamesNoNotFoundPageForAContainer(t *testing.T) {
 	withContainers(t, &fakeRuntime{})
 	e := newEnv(t, nil)
 	c := e.createSite(t, map[string]string{"mode": "container"}, nil)
-	running(t, e, c.ID, ext.ContainerService{Name: "app", Host: "sb-" + c.ID + "-app", Ports: []int{3000}})
+	running(t, e, c.ID, ext.ContainerService{Name: "app", Host: serviceHost(c.ID, "app"), Ports: []int{3000}})
 	if err := e.api.SiteService().SyncContainerEndpoints(c.ID, []string{"app:3000"}); err != nil {
 		t.Fatal(err)
 	}

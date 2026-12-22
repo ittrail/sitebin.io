@@ -65,8 +65,10 @@ func (a *API) webdav(w http.ResponseWriter, r *http.Request) {
 
 	// An upload token opens the tree whatever the site's WebDAV toggle says:
 	// it is an agent's upload channel, not the site's network drive, and it
-	// grants nothing write_files does not. It is answered only as a token — a
-	// bad one is a 401, never a fall-through to the edit password.
+	// grants nothing the connection that opened it could not do itself: one
+	// that may not read the site gets a token that cannot (davWriteOnly). It
+	// is answered only as a token — a bad one is a 401, never a fall-through
+	// to the edit password.
 	if secret := uploadCredential(r); secret != "" {
 		act = a.uploadActor(provenance.SurfaceWebDAV, secret)
 		end, ok := a.uploads.begin(secret, editID)
@@ -82,6 +84,10 @@ func (a *API) webdav(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("WWW-Authenticate", `Basic realm="Sitebin WebDAV (password = edit password)"`)
 			}
 			respondErr(w, err)
+			return
+		}
+		if act.writeOnly && !davWriteOnly[r.Method] {
+			writeError(w, 403, msgUploadTokenWriteOnly)
 			return
 		}
 	} else {
@@ -115,7 +121,7 @@ func (a *API) webdav(w http.ResponseWriter, r *http.Request) {
 	}
 	// A locked site's tree is frozen, reads included: a lock holds the
 	// content as evidence and keeps it from everyone but the operator.
-	if refuseLocked(w, site) {
+	if refuseLocked(w, site, act) {
 		return
 	}
 
@@ -138,6 +144,12 @@ func (a *API) webdav(w http.ResponseWriter, r *http.Request) {
 		// Files and repository share the byte cap; the file count is the
 		// files'.
 		u, err := a.st.SiteUsage(site)
+		if errors.Is(err, store.ErrUnreadable) {
+			// What a container locked away counts too, but nobody knows how
+			// much it is.
+			respondErr(w, errorFor(err, act))
+			return
+		}
 		if err != nil {
 			writeError(w, 500, "internal error")
 			return
@@ -168,11 +180,21 @@ func (a *API) webdav(w http.ResponseWriter, r *http.Request) {
 		FileSystem: fsys,
 		LockSystem: a.davLockSystems.get(site.ViewID),
 	}
-	hw := &heldWriter{ResponseWriter: w, fs: fsys, unavailable: a.unavailable}
+	hw := &heldWriter{ResponseWriter: w, fs: fsys, act: act, unavailable: a.unavailable}
 	if davMutating[r.Method] {
 		// serialize with API writes / mode switches on the same site
 		sw := &statusWriter{ResponseWriter: hw, code: 200}
-		if err := a.st.WithLock(site.ViewID, func() error { h.ServeHTTP(sw, r); return nil }); err != nil {
+		if err := a.st.WithLock(site.ViewID, func() error {
+			// A COPY of depth 0 makes the folder alone, which Mkdir checks.
+			if r.Method == "MOVE" || r.Method == "COPY" && r.Header.Get("Depth") != "0" {
+				if err := fsys.checkMove(sub, davDestination(r, editID), r.Method == "COPY"); err != nil {
+					respondErr(sw, errorFor(err, act))
+					return nil
+				}
+			}
+			h.ServeHTTP(sw, r)
+			return nil
+		}); err != nil {
 			// fn never ran (a cluster follower, or a store turning into
 			// one): nothing was written, so there is nothing to record,
 			// renew or regenerate. The answer is the one heldWriter gives a
@@ -220,6 +242,16 @@ func (a *API) davExists(site *store.Site, sub string) bool {
 	defer root.Close()
 	fi, err := root.Lstat(filepath.FromSlash(rel))
 	return err == nil && fi.Mode().IsRegular()
+}
+
+// davDestination is the path a MOVE or COPY names in the site, or "".
+func davDestination(r *http.Request, editID string) string {
+	u, err := url.Parse(r.Header.Get("Destination"))
+	if err != nil {
+		return ""
+	}
+	rel, _ := strings.CutPrefix(u.Path, "/dav/"+editID+"/")
+	return rel
 }
 
 // davDestinationOK validates MOVE/COPY targets: same site, sane path.

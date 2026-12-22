@@ -23,6 +23,7 @@ type fakeRuntime struct {
 	mu       sync.Mutex
 	allowErr error
 	stopErr  error
+	onStop   func(id string)
 	kicked   []string
 	stopped  []string
 	logs     string
@@ -39,6 +40,9 @@ func (r *fakeRuntime) Stop(id string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.stopped = append(r.stopped, id)
+	if r.onStop != nil {
+		r.onStop(id)
+	}
 	return r.stopErr
 }
 func (r *fakeRuntime) Usage(viewID string) (ext.ContainerUsage, bool) {
@@ -214,6 +218,9 @@ func TestLeavingContainerModeWaitsForTheContainers(t *testing.T) {
 	if site.Meta.Mode != store.ModeContainer {
 		t.Error("the mode changed although the containers are still running")
 	}
+	if !site.Meta.Container.Enabled {
+		t.Error("the site no longer wants its containers although it stays in container mode")
+	}
 }
 
 // running marks a site's project as running with the given services, the
@@ -223,6 +230,12 @@ func running(t *testing.T, e *env, viewID string, services ...ext.ContainerServi
 	if err := e.api.SiteService().SetContainerState(viewID, ext.ContainerState{Status: store.ContainerRunning, Services: services}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// serviceHost is where the runtime records that a site's service answers: its
+// container's name on the project's network.
+func serviceHost(viewID, service string) string {
+	return "sb-" + viewID + "-" + service + ".sb-" + viewID
 }
 
 func authzFor(t *testing.T, e *env, host string, hdr map[string]string) *httptest.ResponseRecorder {
@@ -248,20 +261,20 @@ func TestAuthzRoutesContainerSites(t *testing.T) {
 	}
 
 	running(t, e, c.ID,
-		ext.ContainerService{Name: "app", Host: "sb-" + c.ID + "-app", Ports: []int{3000, 3001}},
-		ext.ContainerService{Name: "api", Host: "sb-" + c.ID + "-api", Ports: []int{8080}},
-		ext.ContainerService{Name: "db", Host: "sb-" + c.ID + "-db"},
+		ext.ContainerService{Name: "app", Host: serviceHost(c.ID, "app"), Ports: []int{3000, 3001}},
+		ext.ContainerService{Name: "api", Host: serviceHost(c.ID, "api"), Ports: []int{8080}},
+		ext.ContainerService{Name: "db", Host: serviceHost(c.ID, "db")},
 	)
 	if err := e.api.SiteService().SyncContainerEndpoints(c.ID, []string{"app:3000", "app:3001", "api:8080"}); err != nil {
 		t.Fatal(err)
 	}
 	w := authzFor(t, e, viewHost, nil)
-	if w.Code != 200 || w.Header().Get(upstreamHeader) != "sb-"+c.ID+"-app:3000" {
+	if w.Code != 200 || w.Header().Get(upstreamHeader) != serviceHost(c.ID, "app")+":3000" {
 		t.Fatalf("running: %d %q", w.Code, w.Header().Get(upstreamHeader))
 	}
 	// Every further port has a generated address of its own.
 	site, _ := e.st.ByViewID(c.ID)
-	for endpoint, want := range map[string]string{"app:3001": "sb-" + c.ID + "-app:3001", "api:8080": "sb-" + c.ID + "-api:8080"} {
+	for endpoint, want := range map[string]string{"app:3001": serviceHost(c.ID, "app") + ":3001", "api:8080": serviceHost(c.ID, "api") + ":8080"} {
 		var label string
 		for _, a := range site.Meta.Addresses {
 			if a.Endpoint == endpoint {
@@ -293,7 +306,7 @@ func TestAuthzContainerSiteWithNothingMappedIsNotServed(t *testing.T) {
 	withContainers(t, &fakeRuntime{})
 	e := newEnv(t, nil)
 	c := e.createSite(t, map[string]string{"mode": "container"}, nil)
-	running(t, e, c.ID, ext.ContainerService{Name: "db", Host: "sb-" + c.ID + "-db"})
+	running(t, e, c.ID, ext.ContainerService{Name: "db", Host: serviceHost(c.ID, "db")})
 	w := authzFor(t, e, c.ID+"."+e.cfg.ViewDomain, nil)
 	if w.Code != 404 || w.Header().Get(upstreamHeader) != "" {
 		t.Fatalf("unmapped: %d %q", w.Code, w.Header().Get(upstreamHeader))
@@ -371,8 +384,8 @@ func TestContainerSiteDomainsServePorts(t *testing.T) {
 	c := e.createSite(t, map[string]string{"mode": "container"}, nil)
 	edit := editIDFrom(t, c.EditURL)
 	running(t, e, c.ID,
-		ext.ContainerService{Name: "app", Host: "sb-app", Ports: []int{3000}},
-		ext.ContainerService{Name: "api", Host: "sb-api", Ports: []int{8080}},
+		ext.ContainerService{Name: "app", Host: serviceHost("x", "app"), Ports: []int{3000}},
+		ext.ContainerService{Name: "api", Host: serviceHost("x", "api"), Ports: []int{8080}},
 	)
 	ss := e.api.SiteService()
 	if err := ss.SyncContainerEndpoints(c.ID, []string{"app:3000", "api:8080"}); err != nil {
@@ -396,10 +409,10 @@ func TestContainerSiteDomainsServePorts(t *testing.T) {
 	if site, _ := e.st.ByViewID(c.ID); site.HasDomainClaim("c.example.com") {
 		t.Error("a refused target still claimed the domain")
 	}
-	if code, up := upstream("a.example.com"); code != 200 || up != "sb-app:3000" {
+	if code, up := upstream("a.example.com"); code != 200 || up != serviceHost("x", "app")+":3000" {
 		t.Errorf("a: %d %q", code, up)
 	}
-	if code, up := upstream("b.example.com"); code != 200 || up != "sb-api:8080" {
+	if code, up := upstream("b.example.com"); code != 200 || up != serviceHost("x", "api")+":8080" {
 		t.Errorf("b: %d %q", code, up)
 	}
 
@@ -407,7 +420,7 @@ func TestContainerSiteDomainsServePorts(t *testing.T) {
 	if w := e.call(t, "PUT", "/api/sites/"+edit+"/domains/b.example.com/target", c.EditPassword, map[string]string{"endpoint": "app:3000"}); w.Code != 200 {
 		t.Fatalf("target: %d %s", w.Code, w.Body)
 	}
-	if code, up := upstream("b.example.com"); code != 200 || up != "sb-app:3000" {
+	if code, up := upstream("b.example.com"); code != 200 || up != serviceHost("x", "app")+":3000" {
 		t.Errorf("b after the target change: %d %q", code, up)
 	}
 	if w := e.call(t, "PUT", "/api/sites/"+edit+"/domains/b.example.com/target", c.EditPassword, map[string]string{"endpoint": "nope:1"}); w.Code != 400 {
@@ -493,7 +506,7 @@ func TestContainerSiteDomainsServePorts(t *testing.T) {
 	if res := mcpCall(t, cs, "set_view_address", map[string]any{"edit_id": edit, "edit_password": c.EditPassword, "mode": "serve", "endpoint": "api:8080"}); res.IsError {
 		t.Errorf("MCP set_view_address with an endpoint: %s", mcpText(res))
 	}
-	if code, up := upstream("d.example.com"); code != 200 || up != "sb-app:3000" {
+	if code, up := upstream("d.example.com"); code != 200 || up != serviceHost("x", "app")+":3000" {
 		t.Errorf("d: %d %q", code, up)
 	}
 
@@ -622,6 +635,60 @@ func TestObservedContainerStateLeavesUpdatedAt(t *testing.T) {
 	}
 	if !after.Meta.UpdatedAt.Equal(before.Meta.UpdatedAt) {
 		t.Errorf("recording observed state moved updated_at: %v, was %v", after.Meta.UpdatedAt, before.Meta.UpdatedAt)
+	}
+}
+
+// The compose file a project last ran with is part of the site's record,
+// which is all a cluster's next writer has of it, and outlives the states
+// after it. A record from before it was kept answers it too.
+func TestTheFileAProjectRanWithIsRecorded(t *testing.T) {
+	withContainers(t, &fakeRuntime{})
+	e := newEnv(t, nil)
+	c := e.createSite(t, map[string]string{"mode": "container"}, map[string]string{store.ComposeFile: "services: {}\n"})
+	ss := e.api.SiteService()
+	ran := func(when, want string) ext.ContainerState {
+		t.Helper()
+		cs, err := ss.ContainerSite(c.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cs.Observed.RanHash != want {
+			t.Errorf("%s: ran with %q, want %q", when, cs.Observed.RanHash, want)
+		}
+		return cs.Observed
+	}
+	ran("a new project", "")
+
+	site, err := e.st.ByViewID(c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().UTC()
+	if err := e.st.UpdateObserved(site, func(m *store.Meta) error {
+		m.Container.Status, m.Container.AppliedHash, m.Container.AppliedAt = store.ContainerRunning, "f1", &at
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	st := ran("a record from before", "f1")
+
+	// Another file fails: what ran before stays known.
+	st.Status, st.AppliedHash = store.ContainerError, "f2"
+	if err := ss.SetContainerState(c.ID, st); err != nil {
+		t.Fatal(err)
+	}
+	ran("after another file failed", "f1")
+	raw, err := os.ReadFile(filepath.Join(site.Dir(), "meta.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m struct {
+		Container struct {
+			RanHash string `json:"ran_hash"`
+		} `json:"container"`
+	}
+	if err := json.Unmarshal(raw, &m); err != nil || m.Container.RanHash != "f1" {
+		t.Errorf("meta.json ran_hash = %q, %v", m.Container.RanHash, err)
 	}
 }
 

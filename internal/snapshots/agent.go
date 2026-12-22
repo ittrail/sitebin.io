@@ -32,8 +32,9 @@ type AgentConfig struct {
 	Container string // the Sitebin container
 	Docker    DockerAPI
 	// Extract restores a tar stream into dst: the core's restore, with the
-	// owner of the data directory.
-	Extract    func(dst string, r io.Reader) error
+	// owner of the data directory. The warnings are what the operator has to
+	// look at although it went well.
+	Extract    func(dst string, r io.Reader) (warnings []string, err error)
 	Now        func() time.Time
 	HealthWait time.Duration // how long a restored instance has to be healthy
 	Log        *slog.Logger

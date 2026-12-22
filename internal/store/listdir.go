@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/ittrail/sitebin.io/internal/fsx"
 )
 
 // ErrUnreadable is a folder the server may not read — one a container made
@@ -34,7 +36,7 @@ var maxDirEntries = 10000
 // directories and regular files are listed — links, sockets and pipes are not
 // content, just as ListFiles counts regular files only — and Sitebin's own
 // markers are left out. A bad path is ErrBadPath; a folder that does not
-// exist, or is a file, ErrNotFound.
+// exist, or is no folder, ErrNotFound.
 func (s *Store) ListDir(site *Site, relDir string) ([]DirEntry, bool, error) {
 	rel, err := CleanDirPath(relDir)
 	if err != nil {
@@ -49,10 +51,10 @@ func (s *Store) ListDir(site *Site, relDir string) ([]DirEntry, bool, error) {
 		return nil, false, err
 	}
 	defer root.Close()
-	f, err := root.Open(dir)
+	f, fi, err := fsx.Open(root, dir)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil, false, ErrNotFound
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fsx.ErrNotRegular) {
+			return nil, false, ErrNotFound // nothing, or a pipe or a socket
 		}
 		if fi, lerr := root.Lstat(dir); lerr == nil && fi.Mode()&fs.ModeSymlink != 0 {
 			return nil, false, ErrNotFound // a link, which the root refuses to follow out
@@ -63,9 +65,7 @@ func (s *Store) ListDir(site *Site, relDir string) ([]DirEntry, bool, error) {
 		return nil, false, err
 	}
 	defer f.Close()
-	if fi, err := f.Stat(); err != nil {
-		return nil, false, err
-	} else if !fi.IsDir() {
+	if !fi.IsDir() {
 		return nil, false, ErrNotFound // a file, not a folder
 	}
 	// ReadDir of a folder opened through the root gets each entry's type

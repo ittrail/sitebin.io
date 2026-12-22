@@ -32,7 +32,7 @@ $work = Join-Path $PSScriptRoot ".work"
 New-Item -ItemType Directory -Force $work | Out-Null
 
 # Every assertion must run; the count is checked at the end.
-$ExpectedAssertions = 21
+$ExpectedAssertions = 22
 
 $script:pass = 0; $script:fail = 0
 function Assert([string]$n, $c, [string]$d = "") {
@@ -62,6 +62,15 @@ function Header($r, [string]$h) {
         if ($line -match ("^" + [regex]::Escape($h) + ":\s*(.*)$")) { return $Matches[1].Trim() }
     }
     return ""
+}
+
+# Twice names the headers an answer carries more than once, "" for none.
+function Twice($r) {
+    $seen = @{}
+    foreach ($line in ($r.head -split "`r?`n")) {
+        if ($line -match "^([A-Za-z0-9-]+):") { $seen[$Matches[1].ToLower()] += 1 }
+    }
+    return (($seen.Keys | Where-Object { $seen[$_] -gt 1 } | Sort-Object) -join ",")
 }
 
 # NewSite creates a site from @{ path = content } and form fields, and returns
@@ -130,6 +139,7 @@ Assert "opening it shows the warning instead" ($r.code -eq 403 -and $r.body -mat
 Assert "the warning may post its form" ((Header $r "Content-Security-Policy") -notmatch "form-action") "got '$(Header $r 'Content-Security-Policy')'"
 Assert "no other page may frame it" ((Header $r "X-Frame-Options") -eq "DENY") "got '$(Header $r 'X-Frame-Options')'"
 Assert "it is never cached" ((Header $r "Cache-Control") -eq "no-store") "got '$(Header $r 'Cache-Control')'"
+Assert "it carries each header once" ((Twice $r) -eq "") "twice: $(Twice $r)"
 Assert "a style is served" ((Req "GET" "$($U.view)/a.css" @("-H", "Sec-Fetch-Dest: style")).code -eq 200)
 Assert "a tool gets the file" ((Req "GET" "$($U.view)/").code -eq 200)
 

@@ -7,13 +7,16 @@ package viewer
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
 
+	"github.com/ittrail/sitebin.io/internal/fsx"
 	"github.com/ittrail/sitebin.io/internal/store"
 )
 
@@ -127,6 +130,11 @@ func Apply(site *store.Site) (string, error) {
 		return "", fmt.Errorf("create _raw: %w", err)
 	}
 
+	files, err := os.OpenRoot(filesDir)
+	if err != nil {
+		return "", err
+	}
+	defer files.Close()
 	entries, err := os.ReadDir(filesDir)
 	if err != nil {
 		return "", err
@@ -142,15 +150,13 @@ func Apply(site *store.Site) (string, error) {
 		if e.Name() == store.TrustedMarker {
 			continue
 		}
-		src := filepath.Join(filesDir, e.Name())
-		if isGeneratedWrapper(src) {
-			if err := os.Remove(src); err != nil {
+		if isGeneratedWrapper(files, e.Name()) {
+			if err := os.Remove(filepath.Join(filesDir, e.Name())); err != nil {
 				return "", err
 			}
 			continue
 		}
-		dst := filepath.Join(rawDir, e.Name())
-		if err := os.Rename(src, dst); err != nil {
+		if err := fsx.RenameUnlocked(files, e.Name(), "_raw/"+e.Name()); err != nil {
 			return "", fmt.Errorf("move %s to _raw: %w", e.Name(), err)
 		}
 	}
@@ -218,6 +224,11 @@ func Remove(site *store.Site) error {
 	filesDir := site.FilesDir()
 	rawDir := filepath.Join(filesDir, "_raw")
 
+	files, err := os.OpenRoot(filesDir)
+	if err != nil {
+		return err
+	}
+	defer files.Close()
 	entries, err := os.ReadDir(filesDir)
 	if err != nil {
 		return err
@@ -226,9 +237,8 @@ func Remove(site *store.Site) error {
 		if e.Name() == "_raw" {
 			continue
 		}
-		p := filepath.Join(filesDir, e.Name())
-		if isGeneratedWrapper(p) {
-			if err := os.Remove(p); err != nil {
+		if isGeneratedWrapper(files, e.Name()) {
+			if err := os.Remove(filepath.Join(filesDir, e.Name())); err != nil {
 				return err
 			}
 		}
@@ -241,7 +251,7 @@ func Remove(site *store.Site) error {
 		return err
 	}
 	for _, e := range rawEntries {
-		if err := os.Rename(filepath.Join(rawDir, e.Name()), filepath.Join(filesDir, e.Name())); err != nil {
+		if err := fsx.RenameUnlocked(files, "_raw/"+e.Name(), e.Name()); err != nil {
 			return fmt.Errorf("restore %s: %w", e.Name(), err)
 		}
 	}
@@ -293,40 +303,41 @@ func isHiddenPath(rel string) bool {
 	return false
 }
 
-// listRaw lists files under _raw with slash paths relative to _raw.
+// listRaw lists the regular files under _raw with slash paths relative to
+// _raw. What else a container may have left there (a link, a pipe) is no
+// file to show, and nor is what lies in a folder that cannot be read: the web
+// server could not send it.
 func listRaw(site *store.Site) ([]wrapperFile, error) {
-	root := filepath.Join(site.FilesDir(), "_raw")
-	var out []wrapperFile
-	err := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return err
-		}
-		fi, err := d.Info()
-		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(root, p)
-		if err != nil {
-			return err
-		}
-		out = append(out, wrapperFile{Path: filepath.ToSlash(rel), Size: fi.Size(), Mtime: fi.ModTime().Unix()})
-		return nil
-	})
+	out := []wrapperFile{}
+	root, err := os.OpenRoot(filepath.Join(site.FilesDir(), "_raw"))
 	if os.IsNotExist(err) {
-		return []wrapperFile{}, nil
+		return out, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	if out == nil {
-		out = []wrapperFile{}
+	defer root.Close()
+	err = fsx.WalkAll(root, func(p string, fi fs.FileInfo, _ func() (string, error)) error {
+		if fi.Mode().IsRegular() {
+			out = append(out, wrapperFile{Path: p, Size: fi.Size(), Mtime: fi.ModTime().Unix()})
+		}
+		return nil
+	}, func(_ string, err error) error {
+		if errors.Is(err, fs.ErrPermission) {
+			return nil
+		}
+		return err
+	})
+	if err != nil {
+		return nil, err
 	}
 	return out, nil
 }
 
-// isGeneratedWrapper sniffs the first bytes of a file for our marker.
-func isGeneratedWrapper(p string) bool {
-	f, err := os.Open(p)
+// isGeneratedWrapper sniffs the first bytes of the file name of files for our
+// marker.
+func isGeneratedWrapper(files *os.Root, name string) bool {
+	f, _, err := fsx.OpenToRead(files, name)
 	if err != nil {
 		return false
 	}

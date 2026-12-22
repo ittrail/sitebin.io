@@ -183,6 +183,7 @@ type formsJSON struct {
 	MaxFiles int        `json:"max_files"`
 	Forms    []formJSON `json:"forms"`
 	Warnings []string   `json:"warnings,omitempty"`
+	added    string     // the key of the form an add created
 }
 
 // formsListing is the site's forms as the API, MCP and the edit page see
@@ -290,7 +291,17 @@ func confirmAddrKey(addr string) string {
 type formCaller struct {
 	ip    string
 	owner string // the owner's account id; "" for an admin, the edit password, anyone else
+	// writeOnly is a caller that may not see what the form holds, so nothing
+	// may tell it whether a value it names is the one that is there.
+	writeOnly bool
 }
+
+// paysFor reports whether by's request with a recipient spends a confirmation
+// mail from the throttles. One the owner's account vouches for (sc) needs no
+// mail and costs nothing. For a caller that may not read the site it costs the
+// same as any other: once the throttles are spent, the refusal of all but the
+// known addresses would name them.
+func (by formCaller) paysFor(sc *store.FormShortcut) bool { return sc == nil || by.writeOnly }
 
 // formCallerOf is the API request's formCaller, from the standing the gate
 // recorded (withEditAuth), never worked out again here.
@@ -400,7 +411,7 @@ func (a *API) addForm(ctx context.Context, site *store.Site, in formInput, by fo
 		return formsJSON{}, &apiError{403, tooManyFormsMsg(limit)}
 	}
 	sc := a.knownRecipient(site, by.owner, *p.Recipient)
-	if sc == nil && !a.allowConfirmation(site, *p.Recipient, by.ip) {
+	if by.paysFor(sc) && !a.allowConfirmation(site, *p.Recipient, by.ip) {
 		return formsJSON{}, errConfirmThrottled
 	}
 	spec := store.Form{Name: *p.Name, Recipient: *p.Recipient}
@@ -422,6 +433,7 @@ func (a *API) addForm(ctx context.Context, site *store.Site, in formInput, by fo
 	}
 	a.log.Info("form added", "id", site.ViewID, "form", f.Key)
 	out := a.formsListing(site)
+	out.added = f.Key
 	a.mailUnlessConfirmed(ctx, site, f, sc, by, &out)
 	return out, nil
 }
@@ -429,14 +441,14 @@ func (a *API) addForm(ctx context.Context, site *store.Site, in formInput, by fo
 // mailUnlessConfirmed sends f's confirmation after an add or a recipient
 // change, unless the owner's account confirmed it. A shortcut the store did
 // not apply (the owner changed under the lock) mails like any other form,
-// and spends the throttles it skipped; a refusal there, like a failed send,
-// is the "not sent" warning on out.
+// and spends the throttles it skipped, if it did; a refusal there, like a
+// failed send, is the "not sent" warning on out.
 func (a *API) mailUnlessConfirmed(ctx context.Context, site *store.Site, f store.Form, sc *store.FormShortcut, by formCaller, out *formsJSON) {
 	if f.Status == store.FormActive {
 		a.confirmedByAccount(site, f)
 		return
 	}
-	if sc != nil && !a.allowConfirmation(site, f.Recipient, by.ip) {
+	if !by.paysFor(sc) && !a.allowConfirmation(site, f.Recipient, by.ip) {
 		out.Warnings = append(out.Warnings, confirmNotSent)
 		return
 	}
@@ -457,7 +469,9 @@ func tooManyFormsMsg(limit int) string {
 
 // updateForm changes settings. A new recipient is throttled like a new form,
 // goes back to pending and gets its own confirmation mail — unless the
-// owner's account already holds it (knownRecipient).
+// owner's account already holds it (knownRecipient). The recipient the form
+// already has costs nothing, except for a caller that may not see it
+// (paysFor).
 func (a *API) updateForm(ctx context.Context, site *store.Site, key string, in formInput, by formCaller) (formsJSON, error) {
 	if a.forms == nil {
 		return formsJSON{}, errFormsOff
@@ -470,9 +484,9 @@ func (a *API) updateForm(ctx context.Context, site *store.Site, key string, in f
 	if !ok {
 		return formsJSON{}, store.ErrFormNotFound
 	}
-	if p.Recipient != nil && *p.Recipient != cur.Recipient {
+	if p.Recipient != nil && (by.writeOnly || *p.Recipient != cur.Recipient) {
 		p.Shortcut = a.knownRecipient(site, by.owner, *p.Recipient)
-		if p.Shortcut == nil && !a.allowConfirmation(site, *p.Recipient, by.ip) {
+		if by.paysFor(p.Shortcut) && !a.allowConfirmation(site, *p.Recipient, by.ip) {
 			return formsJSON{}, errConfirmThrottled
 		}
 	}
@@ -515,7 +529,7 @@ func (a *API) resendConfirmation(ctx context.Context, site *store.Site, key stri
 		return formsJSON{}, store.ErrFormActive
 	}
 	sc := a.knownRecipient(site, by.owner, cur.Recipient)
-	if sc == nil && !a.allowConfirmation(site, cur.Recipient, by.ip) {
+	if by.paysFor(sc) && !a.allowConfirmation(site, cur.Recipient, by.ip) {
 		return formsJSON{}, errConfirmThrottled
 	}
 	f, err := a.st.RequestConfirmationKnown(site, key, sc)
@@ -526,7 +540,7 @@ func (a *API) resendConfirmation(ctx context.Context, site *store.Site, key stri
 		a.confirmedByAccount(site, f)
 		return a.formsListing(site), nil
 	}
-	if sc != nil && !a.allowConfirmation(site, f.Recipient, by.ip) {
+	if !by.paysFor(sc) && !a.allowConfirmation(site, f.Recipient, by.ip) {
 		return formsJSON{}, errConfirmThrottled
 	}
 	if err := a.sendConfirmation(ctx, site, f); err != nil {

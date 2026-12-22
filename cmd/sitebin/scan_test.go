@@ -109,3 +109,22 @@ func TestCLIScanWarns(t *testing.T) {
 		t.Errorf("after --lock: warning %v, lock %+v", got.Meta.VisitorWarning, got.Meta.Locked)
 	}
 }
+
+// A site that cannot be scanned is not counted as one that was.
+func TestCLIScanCountsWhatItCouldNotScan(t *testing.T) {
+	st := cliStore(t)
+	_, _, clean := sitesFromBefore(t, st)
+	if err := os.RemoveAll(clean.ContentDir()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(clean.ContentDir(), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := scanSites(st, &out, "", true, false); err != nil {
+		t.Fatal(err)
+	}
+	if o := out.String(); !strings.Contains(o, "2 site(s) scanned") || !strings.Contains(o, "1 site(s) could not be scanned (errors above).") {
+		t.Errorf("report:\n%s", o)
+	}
+}

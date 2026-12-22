@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // escapeLink plants what a container can create in a volume folder: a link
@@ -112,14 +113,14 @@ func TestSymlinkConfinementZipAndList(t *testing.T) {
 	}
 }
 
-func TestPurgeSymlinks(t *testing.T) {
+func TestPurgeSpecials(t *testing.T) {
 	s := newTestStore(t)
 	site, _, _ := s.Create()
 	secret := escapeLink(t, site)
 
-	n, err := s.PurgeSymlinks(site)
+	n, err := s.PurgeSpecials(site)
 	if err != nil || n != 2 {
-		t.Fatalf("PurgeSymlinks = %d, %v; want 2", n, err)
+		t.Fatalf("PurgeSpecials = %d, %v; want 2", n, err)
 	}
 	if _, err := os.Stat(secret); err != nil {
 		t.Errorf("purging a link removed its target: %v", err)
@@ -197,8 +198,8 @@ func TestContainerUpstream(t *testing.T) {
 		Enabled: true,
 		Status:  ContainerRunning,
 		Services: []ContainerService{
-			{Name: "app", Host: "sb-x-app", Ports: []int{3000, 3001}},
-			{Name: "db", Host: "sb-x-db"},
+			{Name: "app", Host: "sb-x-app.sb-x", Ports: []int{3000, 3001}},
+			{Name: "db", Host: "sb-x-db.sb-x"},
 		},
 	}
 	cases := []struct {
@@ -206,8 +207,8 @@ func TestContainerUpstream(t *testing.T) {
 		want     string
 		ok       bool
 	}{
-		{"app:3000", "sb-x-app:3000", true},
-		{"app:3001", "sb-x-app:3001", true},
+		{"app:3000", "sb-x-app.sb-x:3000", true},
+		{"app:3001", "sb-x-app.sb-x:3001", true},
 		{"app:3002", "", false}, // not declared under http:
 		{"db:3306", "", false},  // a service without http: has no address
 		{"other:80", "", false},
@@ -231,6 +232,47 @@ func TestContainerUpstream(t *testing.T) {
 	var nilMeta *ContainerMeta
 	if _, ok := nilMeta.Upstream("app:3000"); ok {
 		t.Error("nil meta routed")
+	}
+}
+
+// A container's name alone is one any network Sitebin is on may answer, so a
+// state recorded without the network is never dialled as it stands: the
+// network is the project's own, which the name says.
+func TestContainerUpstreamAlwaysNamesTheNetwork(t *testing.T) {
+	cases := []struct{ service, host, want string }{
+		{"app", "sb-x-app", "sb-x-app.sb-x:3000"},
+		{"my-app", "sb-x-my-app", "sb-x-my-app.sb-x:3000"},
+		{"x", "sb-x-x", "sb-x-x.sb-x:3000"},
+		// Recorded with its network, also a cluster node's own: as it is.
+		{"app", "sb-x-app.sb-x", "sb-x-app.sb-x:3000"},
+		{"app", "sb-x-app.sb-x.node-a", "sb-x-app.sb-x.node-a:3000"},
+	}
+	for _, c := range cases {
+		m := &ContainerMeta{Enabled: true, Status: ContainerRunning,
+			Services: []ContainerService{{Name: c.service, Host: c.host, Ports: []int{3000}}}}
+		if got, ok := m.Upstream(c.service + ":3000"); got != c.want || !ok {
+			t.Errorf("host %q: Upstream = %q,%v want %q", c.host, got, ok, c.want)
+		}
+	}
+}
+
+// Which compose file a project last ran with. A state recorded before that
+// was kept has it in the applied hash, if the project ever ran.
+func TestContainerRanWith(t *testing.T) {
+	at := time.Now()
+	for name, c := range map[string]struct {
+		meta *ContainerMeta
+		want string
+	}{
+		"recorded":                 {&ContainerMeta{RanHash: "f1", AppliedHash: "f2", AppliedAt: &at}, "f1"},
+		"from before, ran":         {&ContainerMeta{AppliedHash: "f1", AppliedAt: &at}, "f1"},
+		"from before, never ran":   {&ContainerMeta{AppliedHash: "f1", Status: ContainerError}, ""},
+		"new":                      {&ContainerMeta{Enabled: true}, ""},
+		"a site without a project": {nil, ""},
+	} {
+		if got := c.meta.RanWith(); got != c.want {
+			t.Errorf("%s: %q, want %q", name, got, c.want)
+		}
 	}
 }
 

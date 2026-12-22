@@ -32,11 +32,12 @@ type fakeOps struct {
 	replace     bool
 	calls       []string
 
-	err  error
-	site *SiteResult
-	list []SiteSummary
-	zip  []byte
-	file File
+	err      error
+	site     *SiteResult
+	formsRes *FormsResult
+	list     []SiteSummary
+	zip      []byte
+	file     File
 }
 
 func (f *fakeOps) Authenticate(*http.Request) Auth { return f.auth }
@@ -144,6 +145,9 @@ func (f *fakeOps) DownloadSite(_ context.Context, a Auth, ref SiteRef) ([]byte, 
 }
 
 func (f *fakeOps) forms() *FormsResult {
+	if f.formsRes != nil {
+		return f.formsRes
+	}
 	return &FormsResult{Enabled: true, Limit: 1, Forms: []FormResult{}}
 }
 

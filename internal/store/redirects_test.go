@@ -2,6 +2,7 @@ package store
 
 import (
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -286,5 +287,35 @@ func TestAddressRulesInEffect(t *testing.T) {
 	m.DomainTargets = map[string]string{"a.example": "app:3000"}
 	if r, ok := m.DomainRedirect("b.example"); !ok || r.To != "a.example" {
 		t.Errorf("container DomainRedirect(b) = %+v %v, want → a.example", r, ok)
+	}
+}
+
+// A refusal that names another of the site's domains, or its app's ports, has
+// a brief form without them for a caller who may not look at the site. The
+// message itself keeps the name: it is what the owner needs.
+func TestBriefLeavesOutWhatTheCallerDidNotName(t *testing.T) {
+	s, site := redirectSite(t, "a.example", "b.example", "c.example")
+	if err := s.SetDomainRedirect(site, "a.example", "b.example", 301); err != nil {
+		t.Fatal(err)
+	}
+	app := Meta{Mode: ModeContainer, Addresses: []Address{{Endpoint: "secret-app:3000"}}}
+	for name, c := range map[string]struct {
+		err    error
+		secret string
+	}{
+		"to a domain that redirects":   {s.SetDomainRedirect(site, "c.example", "a.example", 301), "b.example"},
+		"from a domain redirected to":  {s.SetDomainRedirect(site, "b.example", "c.example", 301), "a.example"},
+		"a port the app does not have": {app.UnknownEndpoint("web:80"), "secret-app"},
+	} {
+		brief, ok := Brief(c.err)
+		if !ok || strings.Contains(brief, c.secret) {
+			t.Errorf("%s: brief = %q, %v", name, brief, ok)
+		}
+		if c.err == nil || !strings.Contains(c.err.Error(), c.secret) {
+			t.Errorf("%s: the whole refusal no longer names %s: %v", name, c.secret, c.err)
+		}
+	}
+	if brief, ok := Brief(s.SetDomainRedirect(site, "c.example", "nowhere.example", 301)); ok {
+		t.Errorf("a refusal that names nothing of the site has a brief form: %q", brief)
 	}
 }

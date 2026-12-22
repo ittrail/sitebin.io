@@ -385,6 +385,14 @@ type FormsMailHost interface {
 	FormsMailConfigured() bool
 }
 
+// OutboundHosts is optional on Host: the hosts the core reaches by the
+// instance's configuration (the forms mail server, a private ACME CA), as
+// host names or URLs. The container runtime keeps projects from naming a
+// service like one of them.
+type OutboundHosts interface {
+	OutboundHosts() []string
+}
+
 // SnapshotsHost is optional on Host: the unix socket of the snapshots agent
 // on the instance's host (SITEBIN_SNAPSHOTS_AGENT), "" when there is none.
 // The operator's Backups view asks it.
@@ -822,7 +830,12 @@ type ContainerState struct {
 	// AppliedAt is when the project was last started from its compose file.
 	// A downgrade stops the most recently started projects first.
 	AppliedAt time.Time
-	Services  []ContainerService
+	// RanHash is the compose file the project last ran with, by its whole
+	// SHA-256 ("" = none); a record from before it was kept answers the
+	// shorter AppliedHash. A refusal or a failed start leaves it alone, so
+	// the runtime carries it into every state it records.
+	RanHash  string
+	Services []ContainerService
 }
 
 // ContainerService is one service as last applied.
@@ -833,7 +846,7 @@ type ContainerService struct {
 	Volumes []string
 	Ports   []int  // the ports it speaks HTTP on (compose http:)
 	State   string // Docker's: running, restarting, exited…
-	Host    string // its name on the project network
+	Host    string // where Caddy reaches it: its container, a dot, the project network
 	// Limits are what was last applied to its container.
 	Limits ContainerLimits
 }
@@ -877,6 +890,10 @@ type SiteInfo struct {
 	Bytes    int64
 	GitBytes int64
 	Files    int
+	// Uncounted says why Bytes is not all the site holds, naming the folder
+	// that cannot be read; "" when everything was counted. A container can
+	// make a folder Sitebin cannot read, and so can an FTP client (SITE CHMOD).
+	Uncounted string
 	// Forms is how many email forms the site holds (pending ones count, as
 	// they do against the plan's cap).
 	Forms   int

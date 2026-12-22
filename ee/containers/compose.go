@@ -150,6 +150,27 @@ func Parse(b []byte) (*Spec, error) {
 	return spec, nil
 }
 
+// checkNames refuses a service name that Sitebin needs itself: one that
+// starts like its containers and networks, or one of taken, which this
+// instance uses (Manager.takenNames). A service's name is a DNS name on the
+// project's network, and Sitebin is on that network too.
+//
+// It is asked where a project starts, of a file that has not run yet, and
+// not by Parse: a project that keeps such a name must still be read, for its
+// images, its databases and the operator's console.
+func (s *Spec) checkNames(taken map[string]bool) error {
+	for _, sv := range s.Services {
+		at := "services." + sv.Name
+		if strings.HasPrefix(sv.Name, ownPrefix) {
+			return fieldErr(at, "a service name cannot start with %q, which Sitebin uses itself; rename the service", ownPrefix)
+		}
+		if taken[sv.Name] {
+			return fieldErr(at, "this name is reserved on this instance; rename the service")
+		}
+	}
+	return nil
+}
+
 func parseService(at, name string, n *yaml.Node) (Service, error) {
 	sv := Service{Name: name}
 	if n.Kind != yaml.MappingNode {

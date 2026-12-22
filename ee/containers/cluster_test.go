@@ -803,6 +803,52 @@ func TestUnsuspendAppliesAfterARestartSeqBump(t *testing.T) {
 	}
 }
 
+// A planned change of the writer starts every project again on the new one.
+// None is refused there for a service's name it already ran with; the
+// operator is told once. The new writer knows of it from the site's record,
+// the one thing it shares with the old one.
+func TestAChangeOfTheWriterKeepsARunningName(t *testing.T) {
+	var on atomic.Bool
+	rigFor := func(node string) *rig {
+		return newRigCfg(t, func(c *Config) { c.Node, c.Hosts = node, reservedMailer(&on) })
+	}
+	a := rigFor("node-a")
+	a.sites.add(siteA, "acct", mailerFile)
+	a.reconcile(t, siteA, true)
+	a.wantRunning(t, "on the first writer")
+	on.Store(true)
+	if err := a.m.Suspend(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if a.eng.has("sb-" + siteA + "-mailer") {
+		t.Fatal("the first writer still runs it")
+	}
+	// What the new writer's start does in the core (RestartContainers).
+	a.sites.update(siteA, func(cs *ext.ContainerSite) {
+		cs.RestartSeq++
+		cs.Observed.Status, cs.Observed.Message = store.ContainerStarting, ""
+	})
+	a.sites.add(siteB, "acct", mailerFile) // never ran anywhere
+
+	b := rigFor("node-b")
+	b.sites, b.m.sites = a.sites, a.sites
+	log := logged(func() {
+		b.runUntil(t, func() bool {
+			return b.sites.get(siteA).Observed.Status != store.ContainerStarting && b.sites.get(siteB).Observed.Status != ""
+		})
+	})
+	b.wantRunning(t, "on the new writer")
+	if w := warnings(log, siteA); len(w) != 1 || !strings.Contains(w[0], "services.mailer") {
+		t.Errorf("the operator is told: %q", w)
+	}
+	if obs := b.sites.get(siteB).Observed; obs.Status != store.ContainerError || !strings.Contains(obs.Message, "services.mailer: ") {
+		t.Errorf("a new project with the name: %+v", obs)
+	}
+	if w := warnings(log, siteB); len(w) != 0 {
+		t.Errorf("a refused project is said to keep its name: %q", w)
+	}
+}
+
 // The apply itself refuses while suspended, whoever calls it: a refresh or a
 // limits update re-applies without passing the loop's checks.
 func TestApplyRefusesWhileSuspended(t *testing.T) {
@@ -929,6 +975,11 @@ func TestClusterNodeNeverAdoptsAnotherNodesNetwork(t *testing.T) {
 	if got := r.eng.attached[networkName(siteA)]; !slices.Equal(got, []string{"node-b-sitebin"}) {
 		t.Errorf("node-b's network was joined: %v", got)
 	}
+	// Requests go to the service on the node's own network, not on the one
+	// of the site's name.
+	if h := r.sites.get(siteA).Observed.Services[0].Host; h != "sb-"+siteA+"-app."+net {
+		t.Errorf("the app is reached at %s", h)
+	}
 	if !sameLabels(r.eng.networks[networkName(siteA)], objLabels(siteA, "", "node-b")) {
 		t.Errorf("node-b's network changed: %v", r.eng.networks[networkName(siteA)])
 	}
@@ -937,7 +988,11 @@ func TestClusterNodeNeverAdoptsAnotherNodesNetwork(t *testing.T) {
 	r.eng.mu.Lock()
 	r.eng.attached[net] = slices.DeleteFunc(r.eng.attached[net], func(c string) bool { return c == "self-sitebin" })
 	r.eng.mu.Unlock()
+	r.sites.update(siteA, func(cs *ext.ContainerSite) { cs.Observed.Services[0].Host = "sb-" + siteA + "-app" })
 	r.m.fullScan(context.Background())
+	if h := r.sites.get(siteA).Observed.Services[0].Host; h != "sb-"+siteA+"-app."+net {
+		t.Errorf("after the scan the app is reached at %s", h)
+	}
 	if !slices.Contains(r.eng.attached[net], "self-sitebin") || slices.Contains(r.eng.attached[networkName(siteA)], "self-sitebin") {
 		t.Errorf("after the scan: own %v, node-b's %v", r.eng.attached[net], r.eng.attached[networkName(siteA)])
 	}

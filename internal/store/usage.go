@@ -33,18 +33,21 @@ func (u Usage) Bytes() int64 { return u.FileBytes + u.GitBytes }
 // download is of the files), and the container runtime's stop rule
 // (enforceStorage, through ext.SiteInfo.Bytes), which must never stop an app
 // for a push.
+//
+// With ErrUnreadable the figures are what could be counted: a report shows
+// them, and a write, whose cap nobody can check then, is refused.
 func (s *Store) SiteUsage(site *Site) (Usage, error) {
-	fb, n, err := usage(site.ContentDir())
-	if err != nil {
-		return Usage{}, err
+	fb, n, ferr := usage(site.ContentDir())
+	if ferr != nil && !errors.Is(ferr, ErrUnreadable) {
+		return Usage{}, ferr
 	}
 	gb, err := repoBytes(site.GitDir())
 	if err != nil {
 		return Usage{}, err
 	}
 	u := Usage{FileBytes: fb, GitBytes: gb, Files: n}
-	s.acct.note(site, u.Bytes()) // the account storage cap's figure
-	return u, nil
+	s.acct.note(site, u.Bytes(), ferr == nil) // the account storage cap's figure
+	return u, ferr
 }
 
 // repoBytes sums the regular files under a repository (0 if it is missing).

@@ -80,6 +80,9 @@ func (a *API) scanAlert(ev store.ScanEvent) alertEvent {
 	case ev.Source == store.FindingCSP && ev.Decision == store.DecisionUnverified:
 		subject = "CSP report, not verified: " + ev.ViewID
 		lede = "A CSP report says this site tried to reach a known exfiltration destination, but none of its files reference it. Nothing was recorded on the site; a forged report looks like this."
+		if ev.Unread != "" {
+			lede = "A CSP report says this site tried to reach a known exfiltration destination. None of the files that could be read reference it, but the site could not be read completely. Nothing was recorded on the site; have a look at it yourself."
+		}
 	case ev.Source == store.FindingCSP && ev.Held():
 		subject = "Site held by the CSP tripwire: " + ev.ViewID + " (" + what + ")"
 		lede = "A CSP report named a known exfiltration destination, the site's own files reference it, and the site is now locked and held for review."
@@ -104,6 +107,9 @@ func (a *API) scanAlert(ev store.ScanEvent) alertEvent {
 	if ev.Blocked != "" {
 		fmt.Fprintf(&b, "Blocked:   %s\n", defang(ev.Blocked))
 	}
+	if ev.Unread != "" {
+		fmt.Fprintf(&b, "Not read:  %q\n", defang(ev.Unread)) // quoted: an app chose the name in it
+	}
 	if len(ev.Findings) > 0 {
 		b.WriteString("\nFindings:\n")
 		for _, f := range ev.Findings {
@@ -125,6 +131,9 @@ func (a *API) scanAlert(ev store.ScanEvent) alertEvent {
 	line := fmt.Sprintf("%s  %s  %s  %s", ev.ViewID, ev.Decision, what, defang(strings.Join(ev.Paths, ",")))
 	if ev.Blocked != "" {
 		line += "  blocked " + defang(ev.Blocked)
+	}
+	if ev.Unread != "" {
+		line += "  (the site could not be read completely)"
 	}
 	return alertEvent{key: ev.ViewID, subject: subject, body: b.String(), line: line}
 }

@@ -173,22 +173,35 @@ func (a *API) changeDomainTarget(site *store.Site, domain, endpoint string) erro
 
 // addressError turns the store's refusals into answers that say why.
 func addressError(err error) error {
-	reason := func(sentinel error) string {
-		msg := strings.TrimPrefix(err.Error(), sentinel.Error()+": ")
-		return msg
+	answer := func(code int, sentinel error) error {
+		ae := &apiError{code, strings.TrimPrefix(err.Error(), sentinel.Error()+": ")}
+		if brief, ok := store.Brief(err); ok {
+			return &briefedError{ae, brief}
+		}
+		return ae
 	}
 	switch {
 	case err == nil:
 		return nil
 	case errors.Is(err, store.ErrBadRedirect):
-		return &apiError{400, reason(store.ErrBadRedirect)}
+		return answer(400, store.ErrBadRedirect)
 	case errors.Is(err, store.ErrBadTarget):
-		return &apiError{400, reason(store.ErrBadTarget)}
+		return answer(400, store.ErrBadTarget)
 	case errors.Is(err, store.ErrNotFound) && err != store.ErrNotFound:
-		return &apiError{404, reason(store.ErrNotFound)}
+		return answer(404, store.ErrNotFound)
 	}
 	return err
 }
+
+// briefedError is an apiError that also has the store's brief form
+// (store.Brief). Only mcpError reads it: every caller of the JSON API may see
+// the site it is refused on.
+type briefedError struct {
+	*apiError
+	brief string
+}
+
+func (e *briefedError) Unwrap() error { return e.apiError }
 
 // addressDetail is the provenance detail of an address change.
 func addressDetail(from, mode, to string, code int) string {

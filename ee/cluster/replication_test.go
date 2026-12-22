@@ -654,8 +654,8 @@ func setAPI(t *testing.T, n *testNode, st *store.Store, over map[string]string) 
 	}
 }
 
-// attachAPI is setAPI, answering its error; a follower's hits queue runs
-// until n.stopHits, which waits for it.
+// attachAPI is setAPI, answering its error; a follower's hits queue takes
+// hits once it returned, and runs until n.stopHits, which waits for it.
 func attachAPI(n *testNode, st *store.Store, over map[string]string) error {
 	api, cfg, err := buildAPI(n, st, over)
 	if err != nil {
@@ -677,15 +677,52 @@ func attachAPI(n *testNode, st *store.Store, over map[string]string) error {
 	}
 	n.stopHits = nil
 	if st.Follower() {
-		ctx, cancel := context.WithCancel(context.Background())
-		done := make(chan struct{})
-		go func() { defer close(done); api.RunHits(ctx) }()
-		n.stopHits = func() { cancel(); <-done }
+		if n.stopHits, err = runHits(api); err != nil {
+			return err
+		}
 	}
 	// Ready from here on: the intake port reaches the new Edge, as
 	// serve() says EdgeReady once its Caddy listens.
 	n.node.EdgeReady()
 	return nil
+}
+
+// hitsStartMax bounds the start of a follower's hits queue, generously.
+const hitsStartMax = 30 * time.Second
+
+// runHits runs a follower's hits queue until stop, which waits for it, and
+// returns once the queue takes hits. A hit that comes before that is dropped,
+// by design, and on a busy machine the queue's goroutine can start later
+// than a test's first visit.
+func runHits(api *httpapi.API) (stop func(), err error) {
+	ctx, cancel := context.WithCancel(context.Background())
+	waited := &waitedCtx{Context: ctx, asked: make(chan struct{})}
+	done := make(chan struct{})
+	go func() { defer close(done); api.RunHits(waited) }()
+	stop = func() { cancel(); <-done }
+	select {
+	case <-waited.asked:
+		return stop, nil
+	case <-done:
+		cancel()
+		return nil, errors.New("test: the follower's API has no hits queue to run")
+	case <-time.After(hitsStartMax):
+		stop()
+		return nil, fmt.Errorf("test: the follower's hits queue did not start within %v", hitsStartMax)
+	}
+}
+
+// waitedCtx says when its Done is first asked for: the hits queue takes hits
+// before it waits on its context (TestRunTakesHitsBeforeItWaits, in httpapi).
+type waitedCtx struct {
+	context.Context
+	once  sync.Once
+	asked chan struct{}
+}
+
+func (c *waitedCtx) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.asked) })
+	return c.Context.Done()
 }
 
 // rewire points the featured stores' observers at w's journal and hands w
@@ -1861,8 +1898,8 @@ func TestEveryContentRouteServesFromAReadOnlyFollower(t *testing.T) {
 	c := root.Sites["container"]
 	if err := root.Store.Update(c, func(m *store.Meta) error {
 		m.Container.Services = []store.ContainerService{
-			{Name: "web", Host: "sb-" + c.ViewID + "-web", Ports: []int{8080}},
-			{Name: "admin", Host: "sb-" + c.ViewID + "-admin", Ports: []int{9090}},
+			{Name: "web", Host: "sb-" + c.ViewID + "-web.sb-" + c.ViewID, Ports: []int{8080}},
+			{Name: "admin", Host: "sb-" + c.ViewID + "-admin.sb-" + c.ViewID, Ports: []int{9090}},
 		}
 		return nil
 	}); err != nil {
@@ -1912,7 +1949,7 @@ func TestEveryContentRouteServesFromAReadOnlyFollower(t *testing.T) {
 	// names its forward listener, with the site's folder for the
 	// security headers.
 	wa, fa := authzBoth(t, w, f, authzReq(site("container"), "/", nil))
-	if wa.Status != 200 || wa.Header["X-Sitebin-Upstream"] != "sb-"+c.ViewID+"-web:8080" {
+	if wa.Status != 200 || wa.Header["X-Sitebin-Upstream"] != "sb-"+c.ViewID+"-web.sb-"+c.ViewID+":8080" {
 		t.Errorf("a container on the writer: %+v", wa)
 	}
 	if fa.Status != 200 || fa.Header["X-Sitebin-Upstream"] != httpapi.ForwardBackend || fa.Header["X-Sitebin-Site"] != c.ViewID {

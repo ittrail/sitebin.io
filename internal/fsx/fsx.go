@@ -25,8 +25,11 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"path"
+	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"unicode/utf8"
 )
@@ -130,3 +133,230 @@ func absent(err error) error { return fmt.Errorf("%w: %w", ErrAbsent, err) }
 //     ever opened but folders.
 //
 // func Walk(root *os.Root, rel string, fn WalkFunc) error
+
+// WalkAll calls fn for everything below root, with paths relative to it, by
+// the same rules as Walk; root's own folder is not reported. Because root is
+// open, there is no absent start.
+//
+// skip decides about a folder the walk cannot go through: one that cannot be
+// read, one that turned into something else since it was listed (ErrNotDir),
+// one deeper than MaxDepth (ErrTooDeep). When it returns nil, the walk
+// leaves out what is below that folder and goes on; an error ends the walk
+// with that error. With a nil skip every such folder ends the walk, as in
+// Walk. fn's own errors never reach skip.
+//
+// func WalkAll(root *os.Root, fn WalkFunc, skip func(path string, err error) error) error
+
+// Special reports whether mode is a named pipe, a socket or a device: what a
+// container can make in a folder it mounts, beside files, folders and links,
+// and what no surface of Sitebin reads, serves or counts.
+func Special(mode fs.FileMode) bool {
+	return mode&(fs.ModeNamedPipe|fs.ModeSocket|fs.ModeDevice|fs.ModeCharDevice) != 0
+}
+
+// Open opens the regular file or the folder at name, a path as os.Root takes
+// it. Links are followed as os.Root follows them, as long as they stay
+// inside root; where none may be followed, use OpenRegular. On unix the open
+// cannot block, whatever name leads to by then: anything that is neither a
+// file nor a folder is ErrNotRegular. The FileInfo is the open file's own.
+func Open(root *os.Root, name string) (*os.File, fs.FileInfo, error) {
+	f, err := root.OpenFile(name, os.O_RDONLY|nonblock, 0)
+	if err != nil {
+		if noOpen(err) {
+			err = &fs.PathError{Op: "open", Path: name, Err: ErrNotRegular}
+		}
+		return nil, nil, err
+	}
+	fi, err := f.Stat()
+	if err == nil && !fi.IsDir() && !fi.Mode().IsRegular() {
+		err = &fs.PathError{Op: "open", Path: name, Err: ErrNotRegular}
+	}
+	if err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	return f, fi, nil
+}
+
+// OpenToRead is Open for a regular file alone: a folder is ErrNotRegular too.
+func OpenToRead(root *os.Root, name string) (*os.File, fs.FileInfo, error) {
+	f, fi, err := Open(root, name)
+	if err == nil && fi.IsDir() {
+		f.Close()
+		return nil, nil, &fs.PathError{Op: "open", Path: name, Err: ErrNotRegular}
+	}
+	return f, fi, err
+}
+
+// unlocked is an entry whose owner had locked itself out of it, opened for as
+// long as Sitebin needs it. A container and an FTP client act as Sitebin's
+// own user, so what they made unreadable is Sitebin's to open, and to close
+// again: the web server runs as that user too, and would serve what stays
+// open.
+type unlocked struct {
+	path string      // a slash path below the root
+	was  fs.FileMode // its permissions before
+	now  fs.FileInfo // the entry as it was opened
+}
+
+// permBits is what of a mode chmod sets.
+const permBits = fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky
+
+// unlock gives the owner of the entry at p, whose Lstat is info, what it lacks
+// of read, write and search on a folder, or of read on a regular file. nil:
+// there was nothing to change, or it cannot be changed.
+func unlock(root *os.Root, p string, info fs.FileInfo) *unlocked {
+	var need fs.FileMode
+	switch mode := info.Mode(); {
+	case mode.IsDir():
+		need = 0o700
+	case mode.IsRegular():
+		need = 0o400
+	}
+	if info.Mode()&need == need {
+		return nil
+	}
+	name, was := filepath.FromSlash(p), info.Mode()&permBits
+	if root.Chmod(name, was|need) != nil {
+		return nil
+	}
+	now, err := root.Lstat(name)
+	if err != nil {
+		return nil // gone meanwhile
+	}
+	return &unlocked{path: p, was: was, now: now}
+}
+
+// lock gives the entry its old permissions back. One that is gone, that
+// something else took the place of, or whose permissions somebody set since is
+// left alone.
+func (u *unlocked) lock(root *os.Root) error {
+	name := filepath.FromSlash(u.path)
+	fi, err := root.Lstat(name)
+	if err == nil {
+		if !os.SameFile(fi, u.now) || fi.Mode() != u.now.Mode() {
+			return nil
+		}
+		err = root.Chmod(name, u.was)
+	}
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+// WalkUnlocked is WalkAll for a tree with folders their owner is locked out
+// of: each has read, write and search for its owner while the walk is below
+// it, and with files a regular file has read while fn runs for it. fn is given
+// the info from before. However the walk ends, all have their old permissions
+// back when it returns; one that cannot get them back is an error. What cannot
+// be opened is left as it is, and skip decides about such a folder.
+func WalkUnlocked(root *os.Root, files bool, fn WalkFunc, skip func(path string, err error) error) (err error) {
+	var open []*unlocked // the folders the walk is in, the innermost last
+	var failed []error
+	lock := func(u *unlocked) {
+		if err := u.lock(root); err != nil {
+			failed = append(failed, err)
+		}
+	}
+	// leave closes the folders that p, where the walk is now, is not in.
+	leave := func(p string) {
+		for i := len(open) - 1; i >= 0 && !strings.HasPrefix(p, open[i].path+"/"); i-- {
+			lock(open[i])
+			open = open[:i]
+		}
+	}
+	defer func() {
+		leave("")
+		if failed != nil {
+			err = errors.Join(append(failed, err)...)
+		}
+	}()
+	return WalkAll(root, func(p string, info fs.FileInfo, readlink func() (string, error)) error {
+		leave(p)
+		if files && info.Mode().IsRegular() {
+			if u := unlock(root, p, info); u != nil {
+				defer lock(u)
+			}
+		}
+		if err := fn(p, info, readlink); err != nil || !info.IsDir() {
+			return err
+		}
+		if u := unlock(root, p, info); u != nil {
+			open = append(open, u)
+		}
+		return nil
+	}, skip)
+}
+
+// RemoveAll is root.RemoveAll for a tree a container may have written: a
+// folder in it that its owner is locked out of does not keep it. What stays
+// all the same has the permissions it had.
+func RemoveAll(root *os.Root, name string) error {
+	err := root.RemoveAll(name)
+	if !errors.Is(err, fs.ErrPermission) {
+		return err
+	}
+	info, lerr := root.Lstat(name)
+	if lerr != nil || !info.IsDir() {
+		return err
+	}
+	var open []*unlocked
+	look := func(p string, info fs.FileInfo) {
+		if !info.IsDir() {
+			return
+		}
+		if u := unlock(root, p, info); u != nil {
+			open = append(open, u)
+		}
+	}
+	top := filepath.ToSlash(name)
+	look(top, info)
+	if below, berr := root.OpenRoot(name); berr == nil {
+		WalkAll(below, func(p string, info fs.FileInfo, _ func() (string, error)) error {
+			look(top+"/"+p, info)
+			return nil
+		}, func(string, error) error { return nil })
+		below.Close()
+	}
+	err = root.RemoveAll(name)
+	for _, u := range slices.Backward(open) { // a folder closes after what is in it
+		if lerr := u.lock(root); lerr != nil {
+			err = errors.Join(err, lerr)
+		}
+	}
+	return err
+}
+
+// RenameUnlocked is root.Rename for a folder too that its owner may not write
+// to, which cannot change its parent folder: it may for the move alone. from
+// and to are slash paths.
+func RenameUnlocked(root *os.Root, from, to string) error {
+	rename := func() error { return root.Rename(filepath.FromSlash(from), filepath.FromSlash(to)) }
+	err := rename()
+	if !errors.Is(err, fs.ErrPermission) {
+		return err
+	}
+	info, lerr := root.Lstat(filepath.FromSlash(from))
+	if lerr != nil || !info.IsDir() {
+		return err
+	}
+	u := unlock(root, from, info)
+	if u == nil {
+		return err
+	}
+	if err = rename(); err == nil {
+		u.path = to
+	}
+	if lerr := u.lock(root); lerr != nil {
+		err = errors.Join(err, lerr)
+	}
+	return err
+}
+
+// Rename moves the file at from, below src, to the path to, below dst,
+// replacing a file, a link or a special file there. Links on the way are
+// followed only as long as they stay inside the path's own root, which one
+// os.Root above both could not promise. Both roots are on one file system.
+//
+// func Rename(src *os.Root, from string, dst *os.Root, to string) error

@@ -39,7 +39,8 @@ var followerWrites = map[string]func(s *Store, site *Site) error{
 		return err
 	},
 	"PrepareVolume": func(s *Store, site *Site) error { _, err := s.PrepareVolume(site, "data"); return err },
-	"PurgeSymlinks": func(s *Store, site *Site) error { _, err := s.PurgeSymlinks(site); return err },
+	"PurgeSpecials": func(s *Store, site *Site) error { _, err := s.PurgeSpecials(site); return err },
+	"SweepSpecials": func(s *Store, site *Site) error { _, err := s.SweepSpecials(site); return err },
 	"AddDomain":     func(s *Store, site *Site) error { return s.AddDomain(site, "new.example.org") },
 	"RemoveDomain":  func(s *Store, site *Site) error { return s.RemoveDomain(site, "client.example.org") },
 	"ReconcileDomains": func(s *Store, site *Site) error {
@@ -117,6 +118,9 @@ var followerWrites = map[string]func(s *Store, site *Site) error{
 	"WithLock": func(s *Store, site *Site) error {
 		return s.WithLock(site.ViewID, func() error { return errors.New("fn ran") })
 	},
+	"MakeFolder": func(s *Store, site *Site) error {
+		return s.MakeFolder(site, func() error { return os.Mkdir(filepath.Join(site.ContentDir(), "new"), 0o755) })
+	},
 	"ChangeContent": func(s *Store, site *Site) error {
 		return s.ChangeContent(site, false, func() error { return os.Remove(filepath.Join(site.ContentDir(), "index.html")) })
 	},
@@ -160,7 +164,7 @@ var followerSilent = map[string]func(s *Store, site *Site){
 // fails. The applier and the cluster tests reuse the list.
 var notWriting = []string{
 	"AbuseRules", "AccountBoundAddresses", "AccountUsage", "AllSites", "BasePathWarning", "ByAddress", "ByDomain",
-	"ByEditID", "ByteCap", "ByViewID", "CheckUnlocked", "CountDomains", "DanglingIndexLinks", "Dependents",
+	"ByEditID", "ByteCap", "ByViewID", "CheckMove", "CheckUnlocked", "CountDomains", "DanglingIndexLinks", "Dependents",
 	"EffMaxBytes", "EffMaxFiles", "Follower", "GitWriteRunning", "HostAddresses",
 	"HostAddressesStrict", "HostKnown", "InOperatorZone", "ListDir", "ListFiles", "ListReports",
 	"LockPurgeAt", "LockPurgeDue", "LockRetention", "LockRetentionEnds", "MarkChanged", "MeasureAccounts",

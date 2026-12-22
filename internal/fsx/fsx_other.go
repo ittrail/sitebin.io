@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -84,6 +85,30 @@ func OpenRegular(root *os.Root, rel string) (*os.File, fs.FileInfo, error) {
 	return f, st, nil
 }
 
+// nonblock is Open's flag on unix; here nothing blocks an open.
+const nonblock = 0
+
+// noOpen: see fsx_unix.go.
+func noOpen(error) bool { return false }
+
+// Rename: see fsx.go. The folders on both ways are looked up through their
+// own roots, which refuse a link that leaves them; the move itself is by name.
+func Rename(src *os.Root, from string, dst *os.Root, to string) error {
+	for _, e := range []struct {
+		root *os.Root
+		name string
+	}{{src, from}, {dst, to}} {
+		fi, err := e.root.Stat(filepath.Dir(e.name))
+		if err != nil {
+			return err
+		}
+		if !fi.IsDir() {
+			return &fs.PathError{Op: "rename", Path: e.name, Err: ErrNotDir}
+		}
+	}
+	return os.Rename(filepath.Join(src.Name(), from), filepath.Join(dst.Name(), to))
+}
+
 // Walk: see fsx.go. Every folder on the way to rel is checked by Lstat; the
 // tree is walked with fs.WalkDir over the root, which lists links without
 // following them.
@@ -112,30 +137,45 @@ func Walk(root *os.Root, rel string, fn WalkFunc) error {
 	if err != nil {
 		return err
 	}
-	readlink := func(p string) func() (string, error) {
-		return func() (string, error) { return root.Readlink(p) }
-	}
 	if !fi.IsDir() {
-		if err := fn(rel, fi, readlink(rel)); err != fs.SkipDir {
+		if err := fn(rel, fi, func() (string, error) { return root.Readlink(rel) }); err != fs.SkipDir {
 			return err
 		}
 		return nil
 	}
+	return walkDir(root, rel, fn, nil)
+}
+
+// WalkAll: see fsx.go.
+func WalkAll(root *os.Root, fn WalkFunc, skip func(path string, err error) error) error {
+	return walkDir(root, ".", func(p string, info fs.FileInfo, readlink func() (string, error)) error {
+		if p == "." {
+			return nil
+		}
+		return fn(p, info, readlink)
+	}, skip)
+}
+
+// walkDir is the walk itself, from the folder rel. skip is WalkAll's, or nil.
+func walkDir(root *os.Root, rel string, fn WalkFunc, skip func(path string, err error) error) error {
+	broken := func(p string, err error) error {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil // vanished: left out
+		}
+		if skip != nil {
+			return skip(p, err)
+		}
+		return err
+	}
 	return fs.WalkDir(root.FS(), rel, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				return nil // vanished: left out
-			}
-			return err
+			return broken(p, err)
 		}
 		info, err := d.Info()
 		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				return nil
-			}
-			return err
+			return broken(p, err)
 		}
-		err = fn(p, info, readlink(p))
+		err = fn(p, info, func() (string, error) { return root.Readlink(p) })
 		if err == fs.SkipDir && !d.IsDir() {
 			return nil // as on unix: SkipDir from a file skips nothing
 		}

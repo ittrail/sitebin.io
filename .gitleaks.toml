@@ -61,7 +61,11 @@ paths = [
   '''(^|/)ee/session/hint_test\.go$''',
 ]
 regexTarget = "match"
-regexes = ['''eyJhbGciOiJSUzI1NiJ9\.eyJzdWIiOiJsYXRlIn0\.sig-consent''', '''eyJhbGciOiJSUzI1NiIsImtpZCI6ImsxIn0\.eyJzdWIiOiJ1c2VyLTEi''']
+regexes = [
+  '''eyJhbGciOiJSUzI1NiJ9\.eyJzdWIiOiJsYXRlIn0\.sig-consent''',
+  '''eyJhbGciOiJSUzI1NiJ9\.eyJzY29wZSI6IndyaXRlIn0\.sig-write-only"''',
+  '''eyJhbGciOiJSUzI1NiIsImtpZCI6ImsxIn0\.eyJzdWIiOiJ1c2VyLTEi''',
+]
 
 # The FTP e2e script passes a throwaway site id with a wrong or generated
 # password to curl --user against a local test instance.

@@ -9,6 +9,7 @@ import (
 
 	"github.com/ittrail/sitebin.io/internal/auth"
 	"github.com/ittrail/sitebin.io/internal/ext"
+	"github.com/ittrail/sitebin.io/internal/gitrepo"
 	"github.com/ittrail/sitebin.io/internal/mcp"
 	"github.com/ittrail/sitebin.io/internal/provenance"
 	"github.com/ittrail/sitebin.io/internal/store"
@@ -27,6 +28,7 @@ import (
 const (
 	jwtRead    = "eyJhbGciOiJSUzI1NiJ9.eyJzY29wZSI6InJlYWQifQ.sig-read"
 	jwtWrite   = "eyJhbGciOiJSUzI1NiJ9.eyJzY29wZSI6IndyaXRlIn0.sig-write"
+	jwtNoRead  = "eyJhbGciOiJSUzI1NiJ9.eyJzY29wZSI6IndyaXRlIn0.sig-write-only"
 	jwtNone    = "eyJhbGciOiJSUzI1NiJ9.eyJzY29wZSI6IiJ9.sig-none"
 	jwtOther   = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJvdGhlciJ9.sig-other"
 	jwtConsent = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJsYXRlIn0.sig-consent"
@@ -93,18 +95,19 @@ func newGitFake(t *testing.T) *gitFake {
 				enabled: true, owner: "acct-1",
 				bearer: map[string]string{
 					"sbp_owner": "acct-1", "sbp_other": "acct-2", "sbp_oauthish": "acct-1",
-					jwtRead: "acct-1", jwtWrite: "acct-1", jwtNone: "acct-1", jwtOther: "acct-2", jwtConsent: "acct-1",
+					jwtRead: "acct-1", jwtWrite: "acct-1", jwtNoRead: "acct-1", jwtNone: "acct-1", jwtOther: "acct-2", jwtConsent: "acct-1",
 					jwtAcct: "acct-1", jwtDown: "acct-1",
 				},
 				scopes: map[string][]string{
 					jwtRead:    {mcp.ScopeRead},
 					jwtWrite:   {mcp.ScopeRead, mcp.ScopeWrite},
+					jwtNoRead:  {mcp.ScopeWrite},
 					jwtNone:    nil,
 					jwtOther:   {mcp.ScopeRead, mcp.ScopeWrite},
 					jwtConsent: {mcp.ScopeRead, mcp.ScopeWrite},
 					jwtDown:    {mcp.ScopeRead, mcp.ScopeWrite},
 				},
-				oauth: map[string]bool{jwtRead: true, jwtWrite: true, jwtNone: true, jwtOther: true, jwtConsent: true, jwtDown: true, "sbp_oauthish": true},
+				oauth: map[string]bool{jwtRead: true, jwtWrite: true, jwtNoRead: true, jwtNone: true, jwtOther: true, jwtConsent: true, jwtDown: true, "sbp_oauthish": true},
 			},
 			sessions: map[string]string{"owner-cookie": "acct-1"},
 		},
@@ -428,6 +431,16 @@ func TestGitAuthOAuthScopes(t *testing.T) {
 		wantActor(t, act, d, owner, "a read+write token")
 	}
 
+	// The write scope alone pushes and fetches nothing, and the actor says so.
+	pusher := owner
+	pusher.writeOnly = true
+	act, d = e.api.gitAuth(gitReq("OAUTH-USER", jwtNoRead), site, true)
+	wantActor(t, act, d, pusher, "a write-only token pushing")
+	_, d = e.api.gitAuth(gitReq("OAUTH-USER", jwtNoRead), site, false)
+	if d == nil || !d.refusal || d.challenge || d.msg != msgGitNoRead {
+		t.Fatalf("a write-only token fetching: %+v, want the refusal %q", d, msgGitNoRead)
+	}
+
 	// No scopes at all is no grant at all for an OAuth token.
 	_, d = e.api.gitAuth(gitReq("OAUTH-USER", jwtNone), site, false)
 	if d == nil || !d.refusal || d.challenge || d.msg != msgGitNoRead {
@@ -456,6 +469,47 @@ func TestGitAuthOAuthScopes(t *testing.T) {
 		if !git {
 			t.Errorf("OAuth lookup %d did not carry the Git marker", i)
 		}
+	}
+}
+
+// A lock's reason may name one of the site's files, so a push let in by the
+// write scope alone is refused without it; everyone who may read the site is
+// told why, on both requests of a push.
+func TestGitPushOnALockedSiteTellsTheReasonOnlyToAReader(t *testing.T) {
+	gitrepo.NeedGit(t)
+	e := newEnv(t, oauthEnv())
+	newGitFake(t)
+	edit, pw := ownedSiteWithPassword(t, e)
+	lockWithCanary(t, e, siteByEdit(t, e, edit))
+	repo := "/git/" + edit + ".git/"
+
+	for _, c := range []struct{ name, secret, want string }{
+		{"the write scope alone", jwtNoRead, lockedBriefly},
+		{"both scopes", jwtWrite, lockedInFull},
+		{"an account token", "sbp_owner", lockedInFull},
+		{"the edit password", pw, lockedInFull},
+	} {
+		info := httptest.NewRequest("GET", repo+"info/refs?service=git-receive-pack", nil)
+		push := httptest.NewRequest("POST", repo+"git-receive-pack", strings.NewReader("0000"))
+		push.Header.Set("Content-Type", "application/x-git-receive-pack-request")
+		for code, req := range map[int]*http.Request{http.StatusOK: info, http.StatusForbidden: push} {
+			req.SetBasicAuth("git", c.secret)
+			w := e.public(t, req)
+			got := strings.TrimSpace(w.Body.String())
+			if code == http.StatusOK { // an advertisement's error line
+				_, got, _ = strings.Cut(got, "ERR ")
+			}
+			if w.Code != code || got != c.want {
+				t.Errorf("%s: %s %s = %d %q, want %d %q", c.name, req.Method, req.URL.Path, w.Code, w.Body, code, c.want)
+			}
+		}
+	}
+
+	// A fetch needs the read scope, and is told why.
+	req := httptest.NewRequest("GET", repo+"info/refs?service=git-upload-pack", nil)
+	req.SetBasicAuth("git", jwtRead)
+	if w := e.public(t, req); !strings.Contains(w.Body.String(), "ERR "+lockedInFull) {
+		t.Errorf("a fetch with the read scope: %d %q", w.Code, w.Body)
 	}
 }
 

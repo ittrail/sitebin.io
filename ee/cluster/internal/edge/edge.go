@@ -36,6 +36,8 @@ import (
 // It is the cluster Caddyfile (caddygen.GenerateWith(Cfg, Extra{Cluster:
 // true})) reduced to what cluster serving changes, in the Caddyfile's order:
 //
+//   - every request loses the headers only authz may set first, whatever
+//     its route (caddygen.StrippedBeforeGate);
 //   - every answer gets the site block's Strict-Transport-Security (Set, as
 //     the site-level header does), and every hop the visitor's address as
 //     X-Forwarded-For (the host of RemoteAddr, the client's own copy
@@ -44,23 +46,24 @@ import (
 //     HTTPS mode, http on the intake, whose proxies to an app say https
 //     where the Caddyfile's header_up does;
 //   - the base domain: a bare path view 308s to its slash, a path view goes
-//     through authz (after the path-view route's own, shorter strip list),
-//     which refuses with its own answer, an upstream it names is proxied
-//     before any other header (without X-Sitebin-Peer), and otherwise the
-//     security headers are set by the trust marker (a trusted site's are
-//     the file site's) and the file is served below the stripped prefix;
-//     everything else is the backend's;
+//     through authz, which refuses with its own answer, an upstream it
+//     names is proxied before any other header (without X-Sitebin-Peer),
+//     and otherwise the security headers are set by the trust marker (a
+//     trusted site's are the file site's) and the file is served below the
+//     stripped prefix; everything else is the backend's;
 //   - the view apex and its www: the backend's;
 //   - a content host (a view subdomain, or the custom-domain catch-all):
-//     /_sitebin/* is the backend's (without X-Sitebin-Mount); everything else
-//     goes through authz; the forward listener's upstream is proxied before
-//     any security header (the @forward route); on the catch-all the strip
+//     /_sitebin/* is the backend's; everything else goes through authz;
+//     the forward listener's upstream is proxied before any security
+//     header (the @forward route); on the catch-all the strip
 //     and the backend's upstream come next; then the security headers (by
 //     the trust marker, and on a trusted site by whether authz named an
 //     app), the cache and type headers (deferred to a 2xx), an app's upstream
 //     (without X-Sitebin-Peer, with X-Forwarded-Prefix under a mount, its
 //     headers ADDED to those set, as Caddy's reverse_proxy adds them), and
-//     otherwise the file server, whose 404 is the block's handle_errors.
+//     otherwise the file server, whose 404 is the block's handle_errors:
+//     the site's own page, or the backend's, whose headers replace the ones
+//     the route set where the Caddyfile says so.
 //
 // A backend, an app and authz are called in process; an answer is merged
 // into the visitor's as Caddy merges it. The values (header lines, marker
@@ -113,6 +116,9 @@ func (e *Edge) init() {
 func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	e.init()
 	r = e.inbound(r)
+	for _, h := range caddygen.StrippedBeforeGate() {
+		r.Header.Del(h)
+	}
 	host := hostOf(r.Host)
 	switch {
 	case host == strings.ToLower(e.Cfg.BaseDomain):
@@ -208,7 +214,6 @@ func (e *Edge) base(w http.ResponseWriter, r *http.Request) {
 
 // pathView is the base domain's /v/<id>/ route.
 func (e *Edge) pathView(w http.ResponseWriter, r *http.Request, id string) {
-	stripGate(r, e.cf.pathStrip)
 	ah, ok := e.authz(w, r, map[string]string{viewHeader: id})
 	if !ok {
 		return
@@ -230,11 +235,9 @@ func (e *Edge) pathView(w http.ResponseWriter, r *http.Request, id string) {
 // label the site) or the custom-domain catch-all's.
 func (e *Edge) content(w http.ResponseWriter, r *http.Request, custom bool, label string) {
 	if strings.HasPrefix(r.URL.Path, "/_sitebin/") {
-		r.Header.Del(mountHeader)
 		e.proxy(w, r, e.public, r.RequestURI)
 		return
 	}
-	stripGate(r, caddygen.StrippedBeforeGate())
 	ah, ok := e.authz(w, r, nil)
 	if !ok {
 		return
@@ -270,16 +273,6 @@ func (e *Edge) content(w http.ResponseWriter, r *http.Request, custom bool, labe
 		return
 	}
 	e.files(dw, w, r, root, orig)
-}
-
-// stripGate removes a client's copies of the headers named, before the
-// gate: every content route's caddygen.StrippedBeforeGate, or the fewer the
-// path-view route strips (read from the Caddyfile), so the edge lets
-// through what real Caddy lets through.
-func stripGate(r *http.Request, names []string) {
-	for _, h := range names {
-		r.Header.Del(h)
-	}
 }
 
 // authz is forward_auth: authz is asked with the visitor's headers, the
@@ -463,7 +456,9 @@ func setType(h http.Header, name string) {
 // notFound is the site block's handle_errors 404: the site's own page authz
 // named, whole, with status 404 and no-store, when it is there (Caddy strips
 // the conditional and range headers first, so the page is always sent
-// whole); else Sitebin's page from the backend.
+// whole); else Sitebin's page from the backend, with the headers the
+// Caddyfile sets as that answer is written, in place of the route's and the
+// backend's copies.
 func (e *Edge) notFound(w http.ResponseWriter, r *http.Request, root string) {
 	if nf := r.Header.Get(notFoundHeader); strings.HasPrefix(nf, "/") {
 		full := filepath.Join(root, filepath.FromSlash(path.Clean(nf)))
@@ -478,7 +473,7 @@ func (e *Edge) notFound(w http.ResponseWriter, r *http.Request, root string) {
 			}
 		}
 	}
-	e.proxy(w, r, e.public, "/_sitebin/not-found")
+	e.proxy(&finalWriter{ResponseWriter: w, fields: e.cf.notFound}, r, e.public, "/_sitebin/not-found")
 }
 
 // proxy hands r to h under uri as Caddy's reverse_proxy does: from Caddy's
@@ -608,6 +603,22 @@ func (m *mergeWriter) Flush() {
 
 func (m *mergeWriter) Unwrap() http.ResponseWriter { return m.w }
 
+// finalWriter is a header block with defer: its fields are set when the
+// status is written, replacing whatever is there by then.
+type finalWriter struct {
+	http.ResponseWriter
+	fields []field
+}
+
+func (f *finalWriter) WriteHeader(code int) {
+	for _, h := range f.fields {
+		f.Header().Set(h.name, h.value)
+	}
+	f.ResponseWriter.WriteHeader(code)
+}
+
+func (f *finalWriter) Unwrap() http.ResponseWriter { return f.ResponseWriter }
+
 // deferredWriter applies a route's deferred header lines when the status is
 // written.
 type deferredWriter struct {
@@ -652,10 +663,10 @@ type caddyfile struct {
 	hstsOwn, hstsCustom    string  // the site-level HSTS of Sitebin's own blocks and of the catch-all; "" in HTTP-only mode
 	untrusted, trusted     []field // the untrusted and the trusted file site's header blocks
 	trustedApp             []field // a trusted app's header block (the content routes' @trustedapp)
+	notFound               []field // the deferred header block of Sitebin's not-found page
 	trustMarker, spaMarker string  // the @trusted and @spa file matchers' names
 	hidden                 []string
 	contentCopy, pathCopy  []string // forward_auth's copy_headers: the content routes', the path views'
-	pathStrip              []string // what the path-view route strips before its gate
 	backendUpstream        string   // @sitebinroute's upstream: the backend
 	intakeAppsHTTPS        bool     // the intake's proxies to an app state X-Forwarded-Proto https
 }
@@ -702,17 +713,12 @@ func parseCaddyfile(s string) (caddyfile, error) {
 			} else if c.contentCopy == nil {
 				c.contentCopy = names
 			}
-		case l == "handle @view {" && c.pathStrip == nil:
-			c.pathStrip = []string{}
-			for _, n := range lines[i+1:] {
-				if n == "route {" {
-					continue
-				}
-				h, ok := strings.CutPrefix(n, "request_header -")
-				if !ok {
-					break
-				}
-				c.pathStrip = append(c.pathStrip, h)
+		case l == "header {" && c.notFound == nil:
+			// The one header block without a matcher, before the rewrite to
+			// the backend's page; its last line is defer.
+			b := block(lines[i+1:])
+			if n := len(b); n > 0 && b[n-1].name == "defer" && i+n+2 < len(lines) && lines[i+n+2] == "rewrite * /_sitebin/not-found" {
+				c.notFound = b[:n-1]
 			}
 		case l == "header_up X-Forwarded-Proto https":
 			c.intakeAppsHTTPS = true
@@ -731,8 +737,8 @@ func parseCaddyfile(s string) (caddyfile, error) {
 		return c, fmt.Errorf("no trust marker, SPA marker or hidden names in the Caddyfile")
 	case len(c.contentCopy) == 0 || c.backendUpstream == "":
 		return c, fmt.Errorf("no copy_headers or backend route in the Caddyfile")
-	case c.pathCopy != nil && len(c.pathStrip) == 0:
-		return c, fmt.Errorf("a path-view route without its strip list in the Caddyfile")
+	case len(c.notFound) == 0:
+		return c, fmt.Errorf("no deferred headers for the not-found page in the Caddyfile")
 	}
 	return c, nil
 }

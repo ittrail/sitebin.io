@@ -338,7 +338,7 @@ func TestFollowerAuthzForwardsContainer(t *testing.T) {
 	withContainers(t, &fakeRuntime{})
 	e := newEnv(t, nil)
 	c := e.createSite(t, map[string]string{"mode": "container"}, nil)
-	running(t, e, c.ID, ext.ContainerService{Name: "app", Host: "sb-" + c.ID + "-app", Ports: []int{3000}})
+	running(t, e, c.ID, ext.ContainerService{Name: "app", Host: serviceHost(c.ID, "app"), Ports: []int{3000}})
 	if err := e.api.SiteService().SyncContainerEndpoints(c.ID, []string{"app:3000"}); err != nil {
 		t.Fatal(err)
 	}
@@ -353,7 +353,7 @@ func TestFollowerAuthzForwardsContainer(t *testing.T) {
 		t.Fatal(err)
 	}
 	host := c.ID + "." + e.cfg.ViewDomain
-	app := "sb-" + c.ID + "-app:3000"
+	app := serviceHost(c.ID, "app") + ":3000"
 	nav := func(host, uri string) *http.Request {
 		req := authzReq(host, uri, "")
 		req.Header.Set("Accept", "text/html")
@@ -1189,7 +1189,7 @@ func TestWriterGateAuthzContainer(t *testing.T) {
 	withContainers(t, &fakeRuntime{})
 	e := newEnv(t, nil)
 	c := e.createSite(t, map[string]string{"mode": "container"}, nil)
-	running(t, e, c.ID, ext.ContainerService{Name: "app", Host: "sb-" + c.ID + "-app", Ports: []int{3000}})
+	running(t, e, c.ID, ext.ContainerService{Name: "app", Host: serviceHost(c.ID, "app"), Ports: []int{3000}})
 	if err := e.api.SiteService().SyncContainerEndpoints(c.ID, []string{"app:3000"}); err != nil {
 		t.Fatal(err)
 	}
@@ -1209,7 +1209,7 @@ func TestWriterGateAuthzContainer(t *testing.T) {
 	}
 	collecting(t, e, site, store.Analytics{})
 	host := c.ID + "." + e.cfg.ViewDomain
-	app := "sb-" + c.ID + "-app:3000"
+	app := serviceHost(c.ID, "app") + ":3000"
 	noUpstream := func(what string, w *httptest.ResponseRecorder) {
 		t.Helper()
 		if v, ok := w.Header()[upstreamHeader]; ok {

@@ -41,6 +41,10 @@ func siteRoutes(editID string) []restCall {
 	return []restCall{
 		{"GET", base, "", jsonBody("")},
 		{"GET", base + "/download", "", jsonBody("")},
+		{"POST", base + "/download-link", "application/json", jsonBody(`{"path":"/download"}`)},
+		{"GET", base + "/content/index.html", "", jsonBody("")},
+		{"GET", base + "/dir", "", jsonBody("")},
+		{"GET", base + "/forms", "", jsonBody("")},
 		{"PUT", base, "application/json", jsonBody(`{"name":"taken over"}`)},
 		{"POST", base + "/files", ctype, upload},
 		{"DELETE", base + "/files/index.html", "", jsonBody("")},
@@ -69,18 +73,19 @@ func (c restCall) request(token string) *http.Request {
 func oauthRESTProvider() *fakeProvider {
 	return &fakeProvider{
 		enabled: true, owner: "acct-1", domainsOK: true,
-		bearer: map[string]string{"jwt-ro": "acct-1", "jwt-none": "acct-1", "jwt-rw": "acct-1", "sbp_tok": "acct-1"},
+		bearer: map[string]string{"jwt-ro": "acct-1", "jwt-none": "acct-1", "jwt-wo": "acct-1", "jwt-rw": "acct-1", "sbp_tok": "acct-1"},
 		scopes: map[string][]string{
 			"jwt-ro":   {mcp.ScopeRead},
+			"jwt-wo":   {mcp.ScopeWrite},
 			"jwt-none": nil,
 			"jwt-rw":   {mcp.ScopeRead, mcp.ScopeWrite},
 		},
-		oauth: map[string]bool{"jwt-ro": true, "jwt-none": true, "jwt-rw": true},
+		oauth: map[string]bool{"jwt-ro": true, "jwt-wo": true, "jwt-none": true, "jwt-rw": true},
 	}
 }
 
 func TestOAuthTokenIsRefusedByTheJSONAPI(t *testing.T) {
-	for _, tok := range []string{"jwt-ro", "jwt-none", "jwt-rw"} {
+	for _, tok := range []string{"jwt-ro", "jwt-wo", "jwt-none", "jwt-rw"} {
 		t.Run(tok, func(t *testing.T) {
 			e := newEnv(t, oauthEnv())
 			fp := oauthRESTProvider()

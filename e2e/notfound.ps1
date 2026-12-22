@@ -19,6 +19,8 @@
 #   path views behave the same; a viewer site's /_raw/ is a 404, its files
 #   are not; a password gate still answers first; SPA sites are unchanged
 #   a web server site without a start page says so through the API
+#   Sitebin's page, and every other answer Caddy relays or serves, carries
+#   each header once; Sitebin's page with Sitebin's own Referrer-Policy
 param(
     [string]$Image = "sitebin:dev",
     [int]$Port = 8196,
@@ -36,7 +38,7 @@ $work = Join-Path $PSScriptRoot ".work"
 New-Item -ItemType Directory -Force $work | Out-Null
 
 # Every assertion must run; the count is checked at the end.
-$ExpectedAssertions = 30
+$ExpectedAssertions = 43
 
 $script:pass = 0; $script:fail = 0
 function Assert([string]$n, $c, [string]$d = "") {
@@ -66,6 +68,15 @@ function Header($r, [string]$h) {
         if ($line -match ("^" + [regex]::Escape($h) + ":\s*(.*)$")) { return $Matches[1].Trim() }
     }
     return ""
+}
+
+# Twice names the headers an answer carries more than once, "" for none.
+function Twice($r) {
+    $seen = @{}
+    foreach ($line in ($r.head -split "`r?`n")) {
+        if ($line -match "^([A-Za-z0-9-]+):") { $seen[$Matches[1].ToLower()] += 1 }
+    }
+    return (($seen.Keys | Where-Object { $seen[$_] -gt 1 } | Sort-Object) -join ",")
 }
 
 # NewSite creates a site from @{ path = content } and form fields, and returns
@@ -190,6 +201,30 @@ $r = Req "GET" "$origin/v/$($A.id)/missing"
 Assert "a path view shows the site's 404.html" ($r.code -eq 404 -and $r.body -eq $own) "got $($r.code): $($r.body)"
 $r = Req "GET" "$origin/v/$($B.id)/assets/"
 Assert "a path view without one shows Sitebin's page" ($r.code -eq 404 -and $r.body -match "Page not found") "got $($r.code)"
+
+Write-Host "== each header once" -ForegroundColor Cyan
+# Caddy adds an upstream's headers to the ones a route has set, so a header
+# both set would arrive twice.
+foreach ($p in @(
+        @{ n = "Sitebin's page on an untrusted site"; u = "$($B.view)/missing" },
+        @{ n = "Sitebin's page on a trusted site"; u = "$($C.view)/missing" },
+        @{ n = "Sitebin's page on a path view"; u = "$origin/v/$($B.id)/missing" })) {
+    $r = Req "GET" $p.u
+    Assert "$($p.n) carries each header once" ($r.code -eq 404 -and $r.body -match "Page not found" -and (Header $r "X-Content-Type-Options") -eq "nosniff" -and (Twice $r) -eq "") "got $($r.code), twice: $(Twice $r)"
+    Assert "$($p.n) sends no referrer" ((Header $r "Referrer-Policy") -eq "no-referrer") "got '$(Header $r 'Referrer-Policy')'"
+}
+docker exec $name sitebin lock $D.id | Out-Null
+foreach ($p in @(
+        @{ n = "a site's own 404.html"; u = "$($A.view)/missing"; c = 404 },
+        @{ n = "a site's page"; u = "$($A.view)/"; c = 200 },
+        @{ n = "a path view's page"; u = "$origin/v/$($A.id)/"; c = 200 },
+        @{ n = "the password gate"; u = "$($F.view)/"; c = 401 },
+        @{ n = "a locked site's page"; u = "$($D.view)/"; c = 410 },
+        @{ n = "an address without a site"; u = "http://$('a' * 26).${base}:$Port/"; c = 404 },
+        @{ n = "Sitebin's front page"; u = "$origin/"; c = 200 })) {
+    $r = Req "GET" $p.u
+    Assert "$($p.n) carries each header once" ($r.code -eq $p.c -and (Twice $r) -eq "") "got $($r.code), twice: $(Twice $r)"
+}
 
 Write-Host "== the API" -ForegroundColor Cyan
 $r = Req "GET" "$origin/api/sites/$($A.edit)" @("-H", "X-Edit-Password: $($A.edit_password)")

@@ -6,13 +6,14 @@ import (
 	"io/fs"
 	"log/slog"
 	"os"
-	"path/filepath"
+	"path"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/ittrail/sitebin.io/internal/abuse"
+	"github.com/ittrail/sitebin.io/internal/fsx"
 )
 
 // The abuse guard: every file a site receives is scanned for kit signatures
@@ -116,6 +117,9 @@ type ScanEvent struct {
 	Decision string
 	// Lock is the lock on the site after the decision, if any.
 	Lock *SiteLock
+	// Unread says that not all of the site's files could be read for this
+	// decision, and why: the text of an ErrUnreadable. Empty when all were.
+	Unread string
 }
 
 // Held reports whether this decision locked the site.
@@ -303,7 +307,7 @@ func (s *Store) logDecision(ev ScanEvent) {
 	}
 	slog.Info("abuse guard", "site", ev.ViewID, "owner", ev.Owner, "source", ev.Source,
 		"paths", strings.Join(ev.Paths, ","), "rules", strings.Join(rules, ","),
-		"blocked", ev.Blocked, "decision", ev.Decision)
+		"blocked", ev.Blocked, "decision", ev.Decision, "unread", ev.Unread)
 }
 
 // mergeFindings adds found to have, one finding per rule and file (the newer
@@ -421,22 +425,43 @@ const (
 	exfilMaxBytes = 64 << 20
 )
 
+// Unread is what a scan of a site could not read: how many folders and files,
+// and the first of them by name (cut, see cutPath).
+type Unread struct {
+	Count int
+	First []string
+}
+
+func (u *Unread) add(rel string) {
+	if u.Count++; len(u.First) < 10 {
+		u.First = append(u.First, cutPath(rel))
+	}
+}
+
 // scanContent scans the site's content files with rs, up to the given
-// bounds (0 = none), and returns the results that have hits.
-func (s *Store) scanContent(site *Site, rs *abuse.RuleSet, maxFiles int, maxBytes int64) ([]abuse.Result, error) {
-	var out []abuse.Result
-	err := s.walkContent(site, rs, maxFiles, maxBytes, func(r abuse.Result) bool {
+// bounds (0 = none), and returns the results that have hits, and what it
+// could not read on the way.
+func (s *Store) scanContent(site *Site, rs *abuse.RuleSet, maxFiles int, maxBytes int64) (out []abuse.Result, unread Unread, err error) {
+	err = s.walkContent(site, rs, maxFiles, maxBytes, func(r abuse.Result) bool {
 		out = append(out, r)
 		return true
-	})
-	return out, err
+	}, unread.add)
+	if errors.Is(err, ErrUnreadable) {
+		err = nil
+	}
+	return out, unread, err
 }
 
 // walkContent is scanContent handing each result with hits to found, which
 // ends the walk by returning false. It reads through the content root, like
 // every other file surface.
-func (s *Store) walkContent(site *Site, rs *abuse.RuleSet, maxFiles int, maxBytes int64, found func(abuse.Result) bool) error {
-	dir := site.ContentDir()
+//
+// A folder it cannot go through, because it is closed or too deep, and a file
+// that may not be read never hide the rest of the site: each is handed to
+// unread, unless that is nil, and passed by. The walk then ends with
+// ErrUnreadable, which names the first, so nobody takes it for the whole
+// site. What found was given holds all the same.
+func (s *Store) walkContent(site *Site, rs *abuse.RuleSet, maxFiles int, maxBytes int64, found func(abuse.Result) bool, unread func(rel string)) error {
 	root, err := s.openContent(site)
 	if err != nil {
 		return err
@@ -444,38 +469,35 @@ func (s *Store) walkContent(site *Site, rs *abuse.RuleSet, maxFiles int, maxByte
 	defer root.Close()
 	files := 0
 	var total int64
-	errStop := errors.New("stop")
-	err = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			if os.IsNotExist(err) {
-				return nil
-			}
-			return err
+	var first error
+	pass := func(rel string) {
+		if first == nil {
+			first = unreadable(rel)
 		}
-		if !d.Type().IsRegular() || d.Name() == SPAMarker || d.Name() == TrustedMarker {
+		if unread != nil {
+			unread(rel)
+		}
+	}
+	errStop := errors.New("stop")
+	err = fsx.WalkAll(root, func(rel string, fi fs.FileInfo, _ func() (string, error)) error {
+		if !fi.Mode().IsRegular() || fi.Name() == SPAMarker || fi.Name() == TrustedMarker {
 			return nil
 		}
 		if maxFiles > 0 && files >= maxFiles || maxBytes > 0 && total >= maxBytes {
 			return errStop
 		}
-		rel, err := filepath.Rel(dir, p)
-		if err != nil {
-			return err
-		}
-		slash := filepath.ToSlash(rel)
-		sc := rs.NewScan(slash)
+		sc := rs.NewScan(rel)
 		if sc == nil {
 			return nil
 		}
-		f, err := root.Open(rel)
+		f, fi, err := fsx.OpenRegular(root, rel)
 		if err != nil {
-			return nil // vanished or swapped since the walk saw it
+			if errors.Is(err, fs.ErrPermission) {
+				pass(rel)
+			}
+			return nil // else vanished or swapped since the walk saw it
 		}
 		defer f.Close()
-		fi, err := f.Stat()
-		if err != nil || !fi.Mode().IsRegular() {
-			return nil
-		}
 		// The budget counts every byte read, hashing included: a file that
 		// would overrun it is not read at all.
 		if maxBytes > 0 && total+fi.Size() > maxBytes {
@@ -488,11 +510,75 @@ func (s *Store) walkContent(site *Site, rs *abuse.RuleSet, maxFiles int, maxByte
 			return errStop
 		}
 		return nil
+	}, func(p string, err error) error {
+		if err = walkedPast(p, err); errors.Is(err, ErrUnreadable) {
+			pass(p)
+			return nil
+		}
+		return err
 	})
-	if errors.Is(err, errStop) {
-		err = nil
+	if err == nil || errors.Is(err, errStop) {
+		err = first
 	}
 	return err
+}
+
+// scanAll is ScanSite for a site that containers wrote: it also reads what
+// they closed, which somebody could open later over FTP without another scan.
+// What it opens has its permissions back when it returns.
+//
+// That changes the site for a moment, so it is a change of o, and a freeze
+// waits for it. Only what is closed is read in it.
+func (s *Store) scanAll(o *op, site *Site) ([]abuse.Result, error) {
+	rs := s.rules()
+	if rs == nil {
+		return nil, nil
+	}
+	var out []abuse.Result
+	closed := map[string]bool{}
+	found := func(r abuse.Result) bool { out = append(out, r); return true }
+	err := s.walkContent(site, rs, 0, 0, found, func(rel string) { closed[rel] = true })
+	if err != nil && !errors.Is(err, ErrUnreadable) || len(closed) == 0 {
+		return out, err
+	}
+	// A folder too deep is among them, and ends the second walk.
+	// isClosed: the file or a folder it is in.
+	isClosed := func(rel string) bool {
+		for ; rel != "."; rel = path.Dir(rel) {
+			if closed[rel] {
+				return true
+			}
+		}
+		return false
+	}
+	root, err := s.openContent(site)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	err = o.change(func() error {
+		defer o.mark(SiteUnit(site.ViewID), true)
+		return fsx.WalkUnlocked(root, true, func(rel string, fi fs.FileInfo, _ func() (string, error)) error {
+			if !fi.Mode().IsRegular() || !isClosed(rel) {
+				return nil
+			}
+			sc := rs.NewScan(rel)
+			if sc == nil {
+				return nil
+			}
+			f, _, err := fsx.OpenRegular(root, rel)
+			if err != nil {
+				return nil // vanished, or not Sitebin's to open
+			}
+			defer f.Close()
+			feed(sc, f)
+			if r := sc.Result(); len(r.Hits) > 0 {
+				found(r)
+			}
+			return nil
+		}, walkedPast)
+	})
+	return out, err
 }
 
 // feed copies r into sc.
@@ -503,16 +589,21 @@ func feed(sc *abuse.Scan, r io.Reader) (int64, error) { return io.Copy(sc, r) }
 // only acted on when its own files reference the destination. Those files
 // become findings (source csp) and, when d's action is lock and the site is
 // lockable, the site is held. With no referencing file the event is
-// DecisionUnverified and nothing is recorded.
+// DecisionUnverified and nothing is recorded. A folder that cannot be read
+// changes neither, but the event says that there was one (Unread).
 func (s *Store) CheckExfil(site *Site, d abuse.Destination, blocked string) (ScanEvent, error) {
 	o, err := s.begin()
 	if err != nil {
 		return ScanEvent{}, err
 	}
 	defer o.done()
-	results, err := s.scanContent(site, abuse.DestinationRules(d), exfilMaxFiles, exfilMaxBytes)
+	results, unread, err := s.scanContent(site, abuse.DestinationRules(d), exfilMaxFiles, exfilMaxBytes)
 	if err != nil {
 		return ScanEvent{}, err
+	}
+	var why string
+	if unread.Count > 0 {
+		why = unreadable(unread.First[0]).Error()
 	}
 	l := o.lockSite(site.ViewID)
 	l.Lock()
@@ -523,7 +614,7 @@ func (s *Store) CheckExfil(site *Site, d abuse.Destination, blocked string) (Sca
 			return ScanEvent{}, err
 		}
 		ev := ScanEvent{ViewID: site.ViewID, Owner: meta.OwnerAccountID, Source: FindingCSP, Blocked: blocked,
-			Decision: DecisionUnverified, Lock: meta.Locked}
+			Decision: DecisionUnverified, Lock: meta.Locked, Unread: why}
 		s.logDecision(ev)
 		s.emit(ev)
 		return ev, nil
@@ -532,16 +623,17 @@ func (s *Store) CheckExfil(site *Site, d abuse.Destination, blocked string) (Sca
 	if err != nil && !errors.Is(err, ErrHeld) {
 		return ScanEvent{}, err
 	}
+	ev.Unread = why
 	s.emit(ev)
 	return ev, nil
 }
 
 // ScanSite scans every file of the site with the current rules and returns
-// the results that have hits. It writes nothing.
-func (s *Store) ScanSite(site *Site) ([]abuse.Result, error) {
+// the results that have hits, and what it could not read. It writes nothing.
+func (s *Store) ScanSite(site *Site) (results []abuse.Result, unread Unread, err error) {
 	rs := s.rules()
 	if rs == nil {
-		return nil, nil
+		return nil, unread, nil
 	}
 	return s.scanContent(site, rs, 0, 0)
 }
@@ -583,16 +675,17 @@ func (s *Store) applyScan(site *Site, results []abuse.Result, asServed bool) (Sc
 // ScanBeforeServing scans a container site that is about to leave container
 // mode: its tree holds what the containers wrote, which no upload scan ever
 // saw, and from the mode switch on it is served as files. The verdict is
-// the upload guard's, without the container exemption. It returns a
-// *HeldError when the site is now held; the caller must not switch the mode
-// then (the site is locked either way).
+// the upload guard's, without the container exemption. What the containers
+// closed is read as well (scanAll). It returns a *HeldError when the site is
+// now held; the caller must not switch the mode then (the site is locked
+// either way).
 func (s *Store) ScanBeforeServing(site *Site) error {
 	o, err := s.begin()
 	if err != nil {
 		return err
 	}
 	defer o.done()
-	results, err := s.ScanSite(site)
+	results, err := s.scanAll(&o, site)
 	if err != nil || len(results) == 0 {
 		return err
 	}
@@ -610,6 +703,8 @@ func (s *Store) ScanBeforeServing(site *Site) error {
 // what it was set for — the page was deleted or replaced, by whatever way —
 // and reports whether it did. The cleanup sweep asks for every warned site,
 // so no write path has to. It reads up to the first file that still warns.
+// With none in what it can read, and something it cannot, the warning stays
+// and the answer is ErrUnreadable: the page may be in there.
 func (s *Store) RecheckWarning(site *Site) (lifted bool, err error) {
 	o, err := s.begin()
 	if err != nil {
@@ -628,8 +723,11 @@ func (s *Store) RecheckWarning(site *Site) (lifted bool, err error) {
 		err := s.walkContent(site, rs, 0, 0, func(r abuse.Result) bool {
 			still = r.Warns() && !reviewedContent(&meta, r)
 			return !still
-		})
-		if err != nil || still {
+		}, nil)
+		if still {
+			return false, nil
+		}
+		if err != nil {
 			return false, err
 		}
 	}

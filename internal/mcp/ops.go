@@ -199,6 +199,21 @@ type SiteResult struct {
 	// the same reason.
 	Addresses     []Address      `json:"addresses,omitempty" jsonschema:"container sites only: the generated address of each HTTP port the compose file declares under http:"`
 	DomainTargets []DomainTarget `json:"domain_targets,omitempty" jsonschema:"container sites only: the HTTP port each custom domain serves"`
+	Own           Own            `json:"-"`
+}
+
+// Own says which part of a write tool's result the call itself brought about,
+// where its arguments cannot tell. It is never sent: a connection that may
+// not read is shown this part and not the rest (writeonly.go).
+type Own struct {
+	// Warnings are the ones of the result's warnings that are about the call
+	// — a domain not verified yet, a mail not sent — rather than about what
+	// the site holds.
+	Warnings []string
+	// Domain is the custom domain the call acted on, as the site holds it.
+	Domain string
+	// Form is the key of the form the call added.
+	Form string
 }
 
 // Address is a container site's generated address for one HTTP port.
@@ -318,6 +333,7 @@ type FormsResult struct {
 	Used     int          `json:"used"`
 	Forms    []FormResult `json:"forms"`
 	Warnings []string     `json:"warnings,omitempty"`
+	Own      Own          `json:"-"`
 }
 
 // UploadResult is what open_upload returns: a short-lived credential for one
@@ -338,8 +354,12 @@ type UploadResult struct {
 // implemented by internal/httpapi, which reuses the JSON API's own helpers so
 // no rule is stated twice.
 //
+// A write returns the whole site, whoever asks, and Own beside it: what a
+// connection without the read scope is shown of it is decided here, once.
+//
 // Error contract: a returned error is shown to the agent verbatim, as an MCP
-// tool error. Implementations must therefore return messages that are safe to
+// tool error — or, for a DetailError and a connection that may not read, as
+// its Brief. Implementations must therefore return messages that are safe to
 // show and that say what to do next — the agent reads nothing else at the
 // moment it is stuck. Anything internal must be logged and replaced with a
 // generic message by the implementation, not passed through.

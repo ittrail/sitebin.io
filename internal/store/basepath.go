@@ -4,6 +4,8 @@ import (
 	"io"
 	"regexp"
 	"strings"
+
+	"github.com/ittrail/sitebin.io/internal/fsx"
 )
 
 // A site served under a path works only if it was built for that path: a
@@ -38,7 +40,7 @@ func (s *Store) BasePathWarning(site *Site, addr string) string {
 		return ""
 	}
 	defer root.Close()
-	f, err := root.Open("index.html")
+	f, _, err := fsx.OpenToRead(root, "index.html")
 	if err != nil {
 		return ""
 	}

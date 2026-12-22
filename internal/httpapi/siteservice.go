@@ -28,7 +28,7 @@ func (s siteService) Info(viewID string) (ext.SiteInfo, bool) {
 // the admin console and the account dashboard can never disagree about what a
 // site looks like.
 func (s siteService) infoOf(site *store.Site) ext.SiteInfo {
-	u, _ := s.a.st.SiteUsage(site)
+	u, uerr := s.a.st.SiteUsage(site)
 	st := s.a.st.Stats(site)
 	view := site.Meta.ViewRule()
 	info := ext.SiteInfo{
@@ -60,6 +60,9 @@ func (s siteService) infoOf(site *store.Site) ext.SiteInfo {
 		Locked:         s.a.extLock(site.Meta.Locked),
 		Findings:       extFindings(site.Meta.Abuse),
 		UpdatedAt:      site.Meta.UpdatedAt,
+	}
+	if errors.Is(uerr, store.ErrUnreadable) {
+		info.Uncounted = uerr.Error()
 	}
 	if c := site.Meta.Container; c != nil {
 		info.ContainerEnabled, info.ContainerStatus = c.Enabled, c.Status

@@ -50,6 +50,8 @@ func (g storeGuard) Check() error { return g.st.CheckUnlocked(g.site) }
 
 func (g storeGuard) Change(fn func() error) error { return g.st.ChangeContent(g.site, false, fn) }
 
+func (g storeGuard) MakeFolder(fn func() error) error { return g.st.MakeFolder(g.site, fn) }
+
 // marks records the units the store marks.
 type marks struct {
 	mu    sync.Mutex

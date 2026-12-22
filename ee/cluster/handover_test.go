@@ -1120,6 +1120,10 @@ func TestAdmitWriteRaceWithHolding(t *testing.T) {
 			}
 			launched <- n
 		}()
+		// The switch turns to holding within a millisecond or so. Without this
+		// wait a busy machine launches its first request only after that, and
+		// nothing races.
+		waitFor(t, handoverBound, "a request admitted before the switch", func() bool { return here.Load() > 0 })
 		id := s.startID(t, SwitchOptions{Force: true})
 		var total int
 		select {

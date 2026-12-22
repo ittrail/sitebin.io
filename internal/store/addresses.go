@@ -287,7 +287,10 @@ func (s *Store) SetAddressRule(site *Site, endpoint, mode, to string, code int) 
 		switch mode {
 		case ViewOff:
 			if !m.servesEndpoint(a.Endpoint) {
-				return fmt.Errorf("%w: no custom domain serves %s yet — switching its generated address off would take it offline", ErrBadRedirect, a.Endpoint)
+				return &briefed{
+					fmt.Errorf("%w: no custom domain serves %s yet — switching its generated address off would take it offline", ErrBadRedirect, a.Endpoint),
+					"no custom domain serves what this address does yet — switching it off would take that offline",
+				}
 			}
 			a.Rule = &ViewAddress{Mode: ViewOff}
 		case ViewRedirect:
@@ -304,10 +307,11 @@ func (s *Store) SetAddressRule(site *Site, endpoint, mode, to string, code int) 
 
 // UnknownEndpoint is the refusal of a port the compose file does not declare.
 func (m Meta) UnknownEndpoint(endpoint string) error {
+	err := fmt.Errorf("%w: %q is not one of this app's HTTP ports (%s)", ErrBadTarget, endpoint, strings.Join(m.Endpoints(), ", "))
 	if len(m.Addresses) == 0 {
-		return fmt.Errorf("%w: %q is not one of this app's HTTP ports — it declares none yet (http: in %s)", ErrBadTarget, endpoint, ComposeFile)
+		err = fmt.Errorf("%w: %q is not one of this app's HTTP ports — it declares none yet (http: in %s)", ErrBadTarget, endpoint, ComposeFile)
 	}
-	return fmt.Errorf("%w: %q is not one of this app's HTTP ports (%s)", ErrBadTarget, endpoint, strings.Join(m.Endpoints(), ", "))
+	return &briefed{err, fmt.Sprintf("%q is not one of this app's HTTP ports — they are what its %s lists under http:", endpoint, ComposeFile)}
 }
 
 // Endpoints are the container site's HTTP ports, in its compose file's order.

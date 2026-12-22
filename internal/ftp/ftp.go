@@ -54,12 +54,16 @@ type Guard interface {
 	Stage(rel string, flag int, perm os.FileMode) (File, error)
 	// Rename renames within the site, checking a file whose kind changes.
 	Rename(oldRel, newRel string) error
-	// Check refuses a delete or a new folder once the site is locked: FTP
-	// asks about the lock only at login, and the evidence must not change
-	// under a session that began before it.
+	// Check refuses a delete once the site is locked: FTP asks about the
+	// lock only at login, and the evidence must not change under a session
+	// that began before it.
 	Check() error
+	// MakeFolder is Check and Change for fn, which makes folders, with no
+	// rename in between: one that moved a folder fn is in would take the
+	// rest to a depth nobody checked (store.CheckMove).
+	MakeFolder(fn func() error) error
 	// Change runs fn, a change to the tree that is not a transfer (a
-	// delete, a folder, a mode or a time), as the store's change of the
+	// delete, a mode or a time), as the store's change of the
 	// site: refused once the store is a cluster follower, or turning into
 	// one, with nothing changed; marked for the cluster when it ran.
 	Change(fn func() error) error

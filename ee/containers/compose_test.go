@@ -271,3 +271,66 @@ func TestPostgresRefusesTheOldDataPath(t *testing.T) {
 		}
 	}
 }
+
+// Names Sitebin needs itself are refused where a project starts, and say
+// which service to rename. A name only near one is anybody's.
+func TestCheckNames(t *testing.T) {
+	taken := map[string]bool{"mailer": true, "docker-proxy": true}
+	for name, want := range map[string]string{
+		"sb-web":              `services.sb-web: a service name cannot start with "sb-"`,
+		"sb-" + siteA + "-d":  "cannot start with",
+		"sb-" + siteA + "-db": "cannot start with",
+		"sb-" + siteA:         "cannot start with",
+		"mailer":              "services.mailer: this name is reserved on this instance",
+		"docker-proxy":        "services.docker-proxy: this name is reserved",
+		"sb":                  "",
+		"sbx":                 "",
+		"my-sb-app":           "",
+		"mailer-2":            "",
+		"egress":              "",
+		"app":                 "",
+	} {
+		file := []byte("services:\n  first:\n    image: alpine-node-22\n  " + name + ":\n    image: mysql-8.4\n")
+		spec, err := Parse(file)
+		if err != nil {
+			// Reading a file stays as it was: what already runs is still
+			// listed, and its databases are still known.
+			t.Errorf("%s: Parse: %v", name, err)
+			continue
+		}
+		if !UsesDatabase(file) {
+			t.Errorf("%s: its database is not seen", name)
+		}
+		err = spec.checkNames(taken)
+		if want == "" {
+			if err != nil {
+				t.Errorf("%s refused: %v", name, err)
+			}
+			continue
+		}
+		if err == nil || !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), "rename the service") {
+			t.Errorf("%s: %v, want %q", name, err, want)
+		}
+	}
+}
+
+func TestHostOf(t *testing.T) {
+	for in, want := range map[string]string{
+		"unix:///var/run/docker.sock": "",
+		"tcp://docker-proxy:2375":     "docker-proxy",
+		"https://Billing:8443/api":    "billing",
+		"http://user:pw@mailer/x":     "mailer",
+		"mailer":                      "mailer",
+		"mailer.":                     "mailer",
+		"node-b:8443":                 "node-b",
+		"smtp.example.com:587":        "smtp.example.com",
+		"[2001:db8::1]:8443":          "2001:db8::1",
+		"192.0.2.7":                   "192.0.2.7",
+		"":                            "",
+		"http://bad host/":            "",
+	} {
+		if got := hostOf(in); got != want {
+			t.Errorf("hostOf(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

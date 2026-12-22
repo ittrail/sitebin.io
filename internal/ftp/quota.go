@@ -10,6 +10,7 @@ import (
 
 	"github.com/spf13/afero"
 
+	"github.com/ittrail/sitebin.io/internal/fsx"
 	"github.com/ittrail/sitebin.io/internal/provenance"
 	"github.com/ittrail/sitebin.io/internal/store"
 )
@@ -61,19 +62,28 @@ func cleanName(name string) (string, error) {
 	return rel, nil
 }
 
-// usage returns the current byte and file totals under root.
-func (q *quotaFs) usage() (bytes int64, files int) {
-	filepath.WalkDir(q.root, func(_ string, d fs.DirEntry, err error) error {
-		if err != nil || !d.Type().IsRegular() {
-			return nil
-		}
-		if info, e := d.Info(); e == nil {
+// usage returns the current byte and file totals under root. Bytes in a
+// folder that cannot be read are an error: a session could never be held to
+// its cap with them.
+func (q *quotaFs) usage() (bytes int64, files int, err error) {
+	root, err := os.OpenRoot(q.root)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer root.Close()
+	err = fsx.WalkAll(root, func(_ string, info fs.FileInfo, _ func() (string, error)) error {
+		if info.Mode().IsRegular() {
 			bytes += info.Size()
 			files++
 		}
 		return nil
+	}, func(_ string, err error) error {
+		if errors.Is(err, fsx.ErrNotDir) {
+			return nil // no folder any more: a container swapped it
+		}
+		return err
 	})
-	return
+	return bytes, files, err
 }
 
 func (q *quotaFs) Create(name string) (afero.File, error) {
@@ -89,15 +99,19 @@ func (q *quotaFs) OpenFile(name string, flag int, perm os.FileMode) (afero.File,
 	if err != nil || rel == "" {
 		return nil, errQuota // reject writes to the root / invalid names
 	}
-	used, count := q.usage()
+	used, count, err := q.usage()
+	if err != nil {
+		return nil, err
+	}
 	if q.usedOutside != nil {
 		used += q.usedOutside()
 	}
 	var existing int64
 	if fi, err := q.Fs.Stat(name); err == nil {
 		// Only a truncating open replaces the file; an append keeps every
-		// byte, so nothing comes back to the budget.
-		if flag&os.O_TRUNC != 0 {
+		// byte, so nothing comes back to the budget. (A folder has no bytes
+		// of its own to give back.)
+		if flag&os.O_TRUNC != 0 && fi.Mode().IsRegular() {
 			existing = fi.Size()
 		}
 	} else if count+1 > q.maxFiles {
@@ -117,23 +131,25 @@ func (q *quotaFs) OpenFile(name string, flag int, perm os.FileMode) (afero.File,
 }
 
 func (q *quotaFs) Mkdir(name string, perm os.FileMode) error {
-	if _, err := cleanName(name); err != nil {
+	rel, err := cleanName(name)
+	if err == nil {
+		err = store.CheckFolderDepth(rel)
+	}
+	if err != nil {
 		return err
 	}
-	if err := q.check(); err != nil {
-		return err
-	}
-	return q.done(provenance.ActionMkdir, name, q.change(func() error { return q.Fs.Mkdir(name, perm) }))
+	return q.done(provenance.ActionMkdir, name, q.makeFolder(func() error { return q.Fs.Mkdir(name, perm) }))
 }
 
 func (q *quotaFs) MkdirAll(path string, perm os.FileMode) error {
-	if _, err := cleanName(path); err != nil {
+	rel, err := cleanName(path)
+	if err == nil {
+		err = store.CheckFolderDepth(rel)
+	}
+	if err != nil {
 		return err
 	}
-	if err := q.check(); err != nil {
-		return err
-	}
-	return q.done(provenance.ActionMkdir, path, q.change(func() error { return q.Fs.MkdirAll(path, perm) }))
+	return q.done(provenance.ActionMkdir, path, q.makeFolder(func() error { return q.Fs.MkdirAll(path, perm) }))
 }
 
 // check asks the guard, when there is one, whether the site may still change.
@@ -151,6 +167,15 @@ func (q *quotaFs) change(fn func() error) error {
 		return fn()
 	}
 	return q.guard.Change(fn)
+}
+
+// makeFolder is check and change for a command that makes folders
+// (Guard.MakeFolder).
+func (q *quotaFs) makeFolder(fn func() error) error {
+	if q.guard == nil {
+		return fn()
+	}
+	return q.guard.MakeFolder(fn)
 }
 
 func (q *quotaFs) Rename(oldname, newname string) error {

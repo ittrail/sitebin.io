@@ -236,6 +236,12 @@ Assert "duplicate email rejected" ($r.body -match "already registered")
 $r = Req "POST" "$origin/account/login" @("--data-urlencode", "email=e2e@example.com", "--data-urlencode", "password=wrongpass")
 Assert "wrong login rejected" ($r.body -match "Incorrect email or password")
 
+# the sign-in page carries each header once
+$r = Req "GET" "$origin/account/login"
+$twice = @($r.headers -split "`r?`n" | Where-Object { $_ -match "^[A-Za-z0-9-]+:" } | ForEach-Object { ($_ -split ":")[0].ToLower() } |
+    Group-Object | Where-Object { $_.Count -gt 1 } | ForEach-Object { $_.Name })
+Assert "the sign-in page carries each header once" ($r.code -eq 200 -and $twice.Count -eq 0) "got $($r.code), twice: $($twice -join ',')"
+
 # session persists across container restart (filesystem accounts)
 docker restart $name | Out-Null
 $up2 = $false

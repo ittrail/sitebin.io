@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -61,15 +62,15 @@ func fakeBackup(dir string) int {
 }
 
 // extractForTest is a minimal Extract: regular files and folders.
-func extractForTest(dst string, r io.Reader) error {
+func extractForTest(dst string, r io.Reader) ([]string, error) {
 	tr := tar.NewReader(r)
 	for {
 		h, err := tr.Next()
 		if err == io.EOF {
-			return nil
+			return nil, nil
 		}
 		if err != nil {
-			return err
+			return nil, err
 		}
 		p := filepath.Join(dst, filepath.FromSlash(entryName(h)))
 		switch h.Typeflag {
@@ -79,7 +80,7 @@ func extractForTest(dst string, r io.Reader) error {
 			os.MkdirAll(filepath.Dir(p), 0o755)
 			b, _ := io.ReadAll(tr)
 			if err := os.WriteFile(p, b, 0o644); err != nil {
-				return err
+				return nil, err
 			}
 		}
 	}
@@ -318,6 +319,37 @@ func TestInstanceRestoreSwapsTheDataAndKeepsTheOldAsACopy(t *testing.T) {
 	f.get(t, "/v1/instance/copies", &copies)
 	if len(copies) != 0 {
 		t.Errorf("copies after delete = %+v", copies)
+	}
+}
+
+// What the operator has to look at after a restore is in its result, which
+// the admin console shows: nobody reads the agent's log after a restore that
+// went well.
+func TestInstanceRestoreShowsTheWarnings(t *testing.T) {
+	f := newAgentFixture(t, "healthy")
+	warnings := []string{"sites/abc may still hold links."}
+	f.a.cfg.Extract = func(dst string, r io.Reader) ([]string, error) {
+		_, err := extractForTest(dst, r)
+		return warnings, err
+	}
+	restore := func() RestoreState {
+		t.Helper()
+		if code, m := f.post(t, "/v1/instance/restore", `{"snapshot":"sitebin-2026-11-06"}`); code != 202 {
+			t.Fatalf("restore %d %v", code, m)
+		}
+		st := waitRestore(t, f.a)
+		if st.State != "done" {
+			t.Fatalf("state = %+v", st)
+		}
+		return st
+	}
+	if st := restore(); !strings.HasSuffix(st.Message, " for 30 days. "+warnings[0]) {
+		t.Errorf("the result is %q, want the warning at its end", st.Message)
+	}
+	// A great many are not all written out.
+	warnings = slices.Repeat(warnings, 1000)
+	if st := restore(); len(st.Message) > 1000 || !strings.Contains(st.Message, "agent's log") {
+		t.Errorf("the result has %d bytes: %.1000q", len(st.Message), st.Message)
 	}
 }
 
@@ -824,14 +856,14 @@ func TestInstanceRestoreCarryFailureRunsAgain(t *testing.T) {
 	memberCluster(t, f.data)
 	// An incoming tree nothing can be written into, for root too: the
 	// extraction leaves a file where the tree's folder should be.
-	f.a.cfg.Extract = func(dst string, r io.Reader) error {
-		if err := extractForTest(dst, r); err != nil {
-			return err
+	f.a.cfg.Extract = func(dst string, r io.Reader) ([]string, error) {
+		if _, err := extractForTest(dst, r); err != nil {
+			return nil, err
 		}
 		if err := os.RemoveAll(dst); err != nil {
-			return err
+			return nil, err
 		}
-		return os.WriteFile(dst, []byte("not a folder"), 0o644)
+		return nil, os.WriteFile(dst, []byte("not a folder"), 0o644)
 	}
 	before := storetest.Take(t, f.data, storetest.Options{})
 	f.post(t, "/v1/instance/restore", `{"snapshot":"sitebin-2026-11-06"}`)
@@ -867,10 +899,10 @@ func TestInstanceRestoreOfASingleInstanceKeepsOnlyTheID(t *testing.T) {
 	os.WriteFile(filepath.Join(f.data, "cluster", "lock"), nil, 0o600)
 	f.memberSnapshot(t)
 	var extracted storetest.Snapshot
-	f.a.cfg.Extract = func(dst string, r io.Reader) error {
-		err := extractForTest(dst, r)
+	f.a.cfg.Extract = func(dst string, r io.Reader) ([]string, error) {
+		warnings, err := extractForTest(dst, r)
 		extracted = storetest.Take(t, dst, storetest.Options{})
-		return err
+		return warnings, err
 	}
 	f.post(t, "/v1/instance/restore", `{"snapshot":"sitebin-2026-11-08"}`)
 	if st := waitRestore(t, f.a); st.State != "done" {

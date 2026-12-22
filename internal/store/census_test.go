@@ -27,25 +27,24 @@ import (
 //     a locked site, after the running push stopped.
 var writeCensus = map[string]string{
 	// the guarded paths themselves
-	"internal/store/files.go:writeFileIn:OpenFile":                   "the temp file of every guarded write",
+	"internal/store/files.go:createTemp:OpenFile":                    "the temp file of every guarded write",
 	"internal/store/files.go:writeFileIn:Rename":                     "the rename after the verdict is settled",
 	"internal/store/staged.go:Store.OpenStaged:OpenFile":             "the temp file of a staged (WebDAV, FTP) write",
 	"internal/store/staged.go:Store.commitStagedLocked:Rename":       "the rename after the verdict is settled",
 	"internal/store/staged.go:Store.RenameChecked:Rename":            "the rename after the verdict is settled",
 	"internal/store/replace.go:Replacement.Commit:commitRename":      "moves staged files whose verdict Commit settled first",
 	"internal/store/replace.go:Replacement.commitMerge:commitRename": "moves an atomic upload's staging directory into the site folder, after commitMerge settled its verdict",
-	"internal/store/replace.go:Replacement.commitMerge:Rename":       "moves each staged file of an atomic upload into place through the site folder's os.Root, after the verdict",
+	"internal/store/replace.go:Replacement.commitMerge:Rename":       "moves each staged file of an atomic upload into place in the content's os.Root, after the verdict",
 	"internal/store/replace.go:Replacement.Symlink:Symlink":          "a link a container site's restore keeps inside its tree: no bytes to scan, never followed out",
 	"internal/httpapi/backups.go:API.restoreBackup:Symlink":          "Replacement.Symlink above, from a container site's restore",
 	// surfaces that reach site content only through the guarded paths
-	"internal/httpapi/webdavfs.go:siteFS.OpenFile:OpenFile": "read-only opens; writes go to Store.OpenStaged above it",
-	"internal/ftp/quota.go:quotaFs.Create:OpenFile":         "goes through quotaFs.OpenFile",
-	"internal/ftp/quota.go:quotaFs.OpenFile:OpenFile":       "reads, and the guard-less fallback of the quota unit tests; FTPAuth always sets the guard",
-	"internal/ftp/quota.go:quotaFs.Rename:Rename":           "Guard.Rename, and the guard-less fallback of the quota unit tests",
-	"internal/ftp/rootfs.go:rootFs.Create:OpenFile":         "the confinement layer under quotaFs, reached only through it",
-	"internal/ftp/rootfs.go:rootFs.Open:OpenFile":           "read-only",
-	"internal/ftp/rootfs.go:rootFs.OpenFile:OpenFile":       "the confinement layer under quotaFs, reached only through it",
-	"internal/ftp/rootfs.go:rootFs.Rename:Rename":           "the confinement layer under quotaFs, reached only through it",
+	"internal/ftp/quota.go:quotaFs.Create:OpenFile":   "goes through quotaFs.OpenFile",
+	"internal/ftp/quota.go:quotaFs.OpenFile:OpenFile": "reads, and the guard-less fallback of the quota unit tests; FTPAuth always sets the guard",
+	"internal/ftp/quota.go:quotaFs.Rename:Rename":     "Guard.Rename, and the guard-less fallback of the quota unit tests",
+	"internal/ftp/rootfs.go:rootFs.Create:OpenFile":   "the confinement layer under quotaFs, reached only through it",
+	"internal/ftp/rootfs.go:rootFs.Open:OpenFile":     "read-only",
+	"internal/ftp/rootfs.go:rootFs.OpenFile:OpenFile": "the confinement layer under quotaFs, reached only through it",
+	"internal/ftp/rootfs.go:rootFs.Rename:Rename":     "the confinement layer under quotaFs, reached only through it",
 	// a mode, an owner or a time: no bytes to scan
 	"internal/ftp/quota.go:quotaFs.Chmod:Chmod":               noBytes,
 	"internal/ftp/quota.go:quotaFs.Chown:Chown":               noBytes,
@@ -77,8 +76,8 @@ var writeCensus = map[string]string{
 	"internal/store/cluster.go:WriteClusterRestored:OpenFile": "the node's restore marker below cluster/",
 	"internal/store/cluster.go:WriteClusterRestored:Chmod":    "the node's restore marker below cluster/, kept owner-only",
 	"internal/viewer/viewer.go:generate:WriteFile":            "the viewer's own wrapper page",
-	"internal/viewer/viewer.go:Apply:Rename":                  "a mode switch moving files into _raw/ under their own names; scanned when written",
-	"internal/viewer/viewer.go:Remove:Rename":                 "a mode switch moving files out of _raw/ under their own names; scanned when written",
+	"internal/viewer/viewer.go:Apply:RenameUnlocked":          "a mode switch moving files into _raw/ under their own names; scanned when written",
+	"internal/viewer/viewer.go:Remove:RenameUnlocked":         "a mode switch moving files out of _raw/ under their own names; scanned when written",
 	// the replication applier, the only writer on a cluster follower
 	"internal/store/apply.go:Staged.File:OpenFile":         applierWrite,
 	"internal/store/apply.go:Staged.Adopt:applyRename":     applierWrite,
@@ -112,7 +111,7 @@ var writeCalls = map[string]bool{
 	"OpenFile": true, "Create": true, "WriteFile": true, "Rename": true,
 	"Symlink": true, "Link": true, "CreateTemp": true, "commitRename": true,
 	"applyRename": true, "Chmod": true, "Chown": true, "Chtimes": true,
-	"Truncate": true,
+	"Truncate": true, "RenameUnlocked": true,
 }
 
 func TestWritePathCensus(t *testing.T) {

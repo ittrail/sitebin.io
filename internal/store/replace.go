@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ittrail/sitebin.io/internal/abuse"
+	"github.com/ittrail/sitebin.io/internal/fsx"
 )
 
 // A replace upload stages under the store's tmp/ directory — the one the zip
@@ -174,9 +175,11 @@ func (s *Store) beginStaged(site *Site, merge bool) (*Replacement, error) {
 	// The content being replaced counts for nothing; the repository stays and
 	// shares the byte cap, so the budget is the cap minus its bytes now.
 	// Commit checks no bytes: a push that lands while this upload streams can
-	// leave the site over its cap, which then refuses the next write.
+	// leave the site over its cap, which then refuses the next write. So a
+	// folder nobody can read in it is no reason to refuse a replace, which
+	// removes it; a merge, which keeps it, needs the whole figure.
 	u, err := s.SiteUsage(site)
-	if err != nil {
+	if err != nil && (merge || !errors.Is(err, ErrUnreadable)) {
 		return nil, err
 	}
 	tmp := s.tmpDir()
@@ -304,6 +307,9 @@ func (r *Replacement) Symlink(relPath, target string) error {
 		return errReplaceFinished
 	}
 	rel, err := CleanRelPath(relPath)
+	if err == nil {
+		err = CheckFileDepth(rel)
+	}
 	if err != nil {
 		return err
 	}
@@ -328,6 +334,9 @@ func (r *Replacement) Mkdir(relPath string) error {
 		return errReplaceFinished
 	}
 	rel, err := CleanRelPath(relPath)
+	if err == nil {
+		err = CheckFolderDepth(rel)
+	}
 	if err != nil {
 		return err
 	}
@@ -481,7 +490,7 @@ func (r *Replacement) Commit() error {
 	if err != nil {
 		return err
 	}
-	r.s.acct.note(r.site, r.used+r.gitBytes)
+	r.s.acct.note(r.site, r.used+r.gitBytes, true)
 	if held != nil {
 		return held
 	}
@@ -495,18 +504,22 @@ var mergeMoved func(rel string)
 // commitMerge is Commit for an atomic upload, under the site lock, with
 // meta.json read: nothing is moved unless everything can be.
 //
-//  1. Every staged path is looked up in the live content, through the site
-//     folder's os.Root: a folder or a link where a file goes, or a path
-//     through something that is not a folder, refuses the whole upload.
+//  1. Every staged path is looked up in the live content, through the
+//     content's os.Root: a folder or a link where a file goes, a path
+//     through something that is not a folder, or one that leaves the content
+//     (a link a container planted could lead to the site's meta.json)
+//     refuses the whole upload.
 //  2. The caps are checked against the site as it is now: the bytes of the
 //     files the upload overwrites leave, the staged bytes arrive, and only
 //     new paths count as files.
 //  3. The abuse guard's verdict is settled in meta.json (a held upload is
 //     committed as evidence, as a replace is).
 //  4. The staging directory moves into the site folder as one unit, then
-//     each file is renamed into place in the order it came. Should a rename
-//     fail, the rest stays in the site's .replace-commit-* directory (the
-//     next staged upload removes it), as a replace's does.
+//     each file is renamed into place in the order it came, by fsx.Rename:
+//     out of that directory into the content, each path held to its own
+//     root. Should a rename fail, the rest stays in the site's
+//     .replace-commit-* directory (the next staged upload removes it), as a
+//     replace's does.
 func (r *Replacement) commitMerge(o *op) error {
 	dst := r.site.ContentDir()
 	if err := o.changeIf(func() (bool, error) {
@@ -522,15 +535,11 @@ func (r *Replacement) commitMerge(o *op) error {
 	}); err != nil {
 		return err
 	}
-	root, err := os.OpenRoot(r.site.dir)
+	root, err := r.s.openContent(r.site)
 	if err != nil {
 		return err
 	}
 	defer root.Close()
-	content, err := filepath.Rel(r.site.dir, dst)
-	if err != nil {
-		return err
-	}
 
 	u, err := r.s.SiteUsage(r.site)
 	if err != nil {
@@ -539,10 +548,12 @@ func (r *Replacement) commitMerge(o *op) error {
 	var leaving int64
 	adding := 0
 	for _, rel := range r.order {
-		fi, err := root.Lstat(filepath.Join(content, filepath.FromSlash(rel)))
+		fi, err := root.Lstat(filepath.FromSlash(rel))
 		switch {
 		case err == nil && fi.Mode().IsRegular():
 			leaving += fi.Size()
+		case err == nil && fsx.Special(fi.Mode()):
+			adding++ // no file of the site; the rename replaces it
 		case err == nil:
 			return fmt.Errorf("%w: %s is a folder or a link on the site", ErrBadPath, rel)
 		case errors.Is(err, fs.ErrNotExist):
@@ -582,15 +593,20 @@ func (r *Replacement) commitMerge(o *op) error {
 				os.RemoveAll(filepath.Join(r.site.dir, moved))
 			}
 		}()
+		staged, err := os.OpenRoot(filepath.Join(r.site.dir, moved))
+		if err != nil {
+			return fmt.Errorf("commit upload: %w", err)
+		}
+		defer staged.Close()
 		keep = true
 		for _, rel := range r.order {
-			target := filepath.Join(content, filepath.FromSlash(rel))
-			if d := filepath.Dir(target); d != content {
+			p := filepath.FromSlash(rel)
+			if d := filepath.Dir(p); d != "." {
 				if err := root.MkdirAll(d, 0o755); err != nil {
 					return fmt.Errorf("commit upload: %w (the rest of the upload is kept in %s)", err, moved)
 				}
 			}
-			if err := root.Rename(filepath.Join(moved, filepath.FromSlash(rel)), target); err != nil {
+			if err := fsx.Rename(staged, p, root, p); err != nil {
 				return fmt.Errorf("commit upload: %w (the rest of the upload is kept in %s)", err, moved)
 			}
 			if mergeMoved != nil {
@@ -603,7 +619,7 @@ func (r *Replacement) commitMerge(o *op) error {
 	if err != nil {
 		return err
 	}
-	r.s.acct.note(r.site, after)
+	r.s.acct.note(r.site, after, true)
 	if held != nil {
 		return held
 	}

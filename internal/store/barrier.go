@@ -566,6 +566,12 @@ func (o *op) lockSite(viewID string) *markedLock {
 	return &markedLock{o: o, id: viewID, fast: true}
 }
 
+// lockSiteIfChanged is lockSite for a write that is often a no-op (the
+// sweep's look for pipes): its release marks only after a change.
+func (o *op) lockSiteIfChanged(viewID string) *markedLock {
+	return &markedLock{o: o, id: viewID, fast: true, quiet: true}
+}
+
 // lockStats is the stats lock; its release marks site/<id>/stats, not fast
 // (a page view must not queue a fetch of its own).
 func (o *op) lockStats(viewID string) *markedLock {

@@ -3,12 +3,19 @@
 package containers
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
+	"maps"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -48,8 +55,11 @@ type fakeEngine struct {
 	stats      map[string]Stats  // by container name
 	statsErr   map[string]error
 	selfNets   map[string]Endpoint // what an inspection names as networks
+	selfName   string              // what an inspection names as the container
 	removeErr  map[string]error    // by container name: ContainerRemove fails
 	listErr    error               // ContainerList fails
+	// listHook runs before ContainerList answers, outside the lock.
+	listHook func()
 	// lists records every listing's filter ("containers <labels>" or
 	// "networks <labels>"). The fake answers EVERY object whatever the
 	// filter, so the code under test is what drops another site's, another
@@ -71,6 +81,12 @@ func (f *fakeEngine) listedSite(site string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return slices.ContainsFunc(f.lists, func(l string) bool { return strings.Contains(l, labelSite+"="+site) })
+}
+
+func (f *fakeEngine) setState(name, state string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.containers[name].state = state
 }
 
 func (f *fakeEngine) resetLists() {
@@ -127,6 +143,12 @@ func (f *fakeEngine) Pull(ctx context.Context, repo, digest string) error {
 
 // ContainerList answers every container, whatever the filter (see lists).
 func (f *fakeEngine) ContainerList(_ context.Context, labels ...string) ([]ContainerSummary, error) {
+	f.mu.Lock()
+	hook := f.listHook
+	f.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.lists = append(f.lists, "containers "+strings.Join(labels, " "))
@@ -231,7 +253,7 @@ func (f *fakeEngine) ContainerRemove(ctx context.Context, id string) error {
 	return nil
 }
 func (f *fakeEngine) ContainerInspect(_ context.Context, id string) (Inspect, error) {
-	in := Inspect{ID: "self-" + id}
+	in := Inspect{ID: "self-" + id, Name: f.selfName}
 	in.NetworkSettings.Networks = f.selfNets
 	for _, m := range f.mounts {
 		in.Mounts = append(in.Mounts, struct {
@@ -321,6 +343,7 @@ type fakeSites struct {
 	sites     map[string]*ext.ContainerSite
 	bytes     map[string]int64
 	gitBytes  map[string]int64
+	uncounted map[string]string // why Info's bytes are not all, by site
 	endpoints map[string][]string
 	listErr   error                                  // ContainerSites fails
 	onSet     func(id string, st ext.ContainerState) // after each recorded state, outside the lock
@@ -329,7 +352,7 @@ type fakeSites struct {
 }
 
 func newFakeSites() *fakeSites {
-	return &fakeSites{sites: map[string]*ext.ContainerSite{}, bytes: map[string]int64{}, gitBytes: map[string]int64{}, endpoints: map[string][]string{}}
+	return &fakeSites{sites: map[string]*ext.ContainerSite{}, bytes: map[string]int64{}, gitBytes: map[string]int64{}, uncounted: map[string]string{}, endpoints: map[string][]string{}}
 }
 
 func (s *fakeSites) synced(id string) ([]string, bool) {
@@ -354,7 +377,14 @@ func (s *fakeSites) update(id string, fn func(*ext.ContainerSite)) {
 func (s *fakeSites) get(id string) ext.ContainerSite {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return *s.sites[id]
+	return asStored(*s.sites[id])
+}
+
+// asStored is cs with a list of services of its own: the core reads a site's
+// record from its file for every answer, so nobody shares one.
+func asStored(cs ext.ContainerSite) ext.ContainerSite {
+	cs.Observed.Services = slices.Clone(cs.Observed.Services)
+	return cs
 }
 
 // ContainerSites answers every site, also one not in container mode, which
@@ -367,9 +397,18 @@ func (s *fakeSites) ContainerSites() ([]ext.ContainerSite, error) {
 	}
 	var out []ext.ContainerSite
 	for _, cs := range s.sites {
-		out = append(out, *cs)
+		out = append(out, asRead(*cs))
 	}
 	return out, nil
+}
+
+// asRead is a site as the core answers it: a record without RanHash has the
+// applied hash for it, if anything ever ran (store.ContainerMeta.RanWith).
+func asRead(cs ext.ContainerSite) ext.ContainerSite {
+	if cs.Observed.RanHash == "" && !cs.Observed.AppliedAt.IsZero() {
+		cs.Observed.RanHash = cs.Observed.AppliedHash
+	}
+	return asStored(cs)
 }
 func (s *fakeSites) remove(id string) {
 	s.mu.Lock()
@@ -389,7 +428,7 @@ func (s *fakeSites) ContainerSite(id string) (ext.ContainerSite, error) {
 	if !ok {
 		return ext.ContainerSite{}, fmt.Errorf("%w: %s", ext.ErrSiteGone, id)
 	}
-	return *cs, nil
+	return asRead(*cs), nil
 }
 func (s *fakeSites) PrepareVolume(id, folder string) (string, error) {
 	if !store.ValidVolumeFolder(folder) {
@@ -405,6 +444,7 @@ func (s *fakeSites) SetContainerState(id string, st ext.ContainerState) error {
 		return ext.ErrSiteGone
 	}
 	cs.Observed = st
+	*cs = asStored(*cs)
 	onSet := s.onSet
 	s.mu.Unlock()
 	if onSet != nil {
@@ -467,7 +507,7 @@ func (s *fakeSites) Info(id string) (ext.SiteInfo, bool) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return ext.SiteInfo{ViewID: id, Bytes: s.bytes[id], GitBytes: s.gitBytes[id]}, true
+	return ext.SiteInfo{ViewID: id, Bytes: s.bytes[id], GitBytes: s.gitBytes[id], Uncounted: s.uncounted[id]}, true
 }
 func (s *fakeSites) All() ([]ext.SiteInfo, error)              { return nil, nil }
 func (s *fakeSites) SetExpiry(string, *time.Time) error        { return nil }
@@ -544,7 +584,7 @@ func TestApplyTheExample(t *testing.T) {
 	if cs.Observed.Status != store.ContainerRunning || cs.Observed.Message != "" {
 		t.Fatalf("state = %+v", cs.Observed)
 	}
-	if len(cs.Observed.Services) != 2 || cs.Observed.Services[0].Host != "sb-"+siteA+"-app" {
+	if len(cs.Observed.Services) != 2 || cs.Observed.Services[0].Host != "sb-"+siteA+"-app.sb-"+siteA {
 		t.Fatalf("services = %+v", cs.Observed.Services)
 	}
 	if cs.Observed.AppliedHash == "" || cs.Observed.AppliedAt.IsZero() {
@@ -607,6 +647,404 @@ func TestApplyTheExample(t *testing.T) {
 	}
 	if !slices.Contains(r.eng.attached[egress], app.id) || slices.Contains(r.eng.attached[egress], db.id) {
 		t.Errorf("egress attachments = %v", r.eng.attached[egress])
+	}
+}
+
+// containerIDs are the fake's containers, name to id: the same after a step
+// that must not touch a running app.
+func (f *fakeEngine) containerIDs() map[string]string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := map[string]string{}
+	for n, c := range f.containers {
+		out[n] = c.id
+	}
+	return out
+}
+
+// A project recorded before its services' addresses named the network keeps
+// running; the first scan records the full ones.
+func TestAScanRecordsTheNetworkOfARunningProject(t *testing.T) {
+	r := newRig(t)
+	r.sites.add(siteA, "acct", example)
+	r.reconcile(t, siteA, true)
+	r.sites.update(siteA, func(cs *ext.ContainerSite) {
+		cs.Observed.Services[0].Host = "sb-" + siteA + "-app"
+		cs.Observed.Services[1].Host = "sb-" + siteA + "-db"
+	})
+	before, was := r.sites.get(siteA).Observed, r.eng.containerIDs()
+	reports := 0
+	r.sites.onSet = func(string, ext.ContainerState) { reports++ }
+
+	r.m.fullScan(context.Background())
+	after := r.sites.get(siteA).Observed
+	if after.Services[0].Host != "sb-"+siteA+"-app.sb-"+siteA || after.Services[1].Host != "sb-"+siteA+"-db.sb-"+siteA {
+		t.Errorf("services after the scan = %+v", after.Services)
+	}
+	if !maps.Equal(was, r.eng.containerIDs()) || after.Status != store.ContainerRunning || !after.AppliedAt.Equal(before.AppliedAt) {
+		t.Errorf("the scan touched the running app: %v, then %v; %+v", was, r.eng.containerIDs(), after)
+	}
+	if reports != 1 {
+		t.Errorf("%d reports, want 1", reports)
+	}
+	r.m.fullScan(context.Background())
+	if reports != 1 {
+		t.Errorf("a second scan reported again (%d)", reports)
+	}
+}
+
+// A project whose service has a name Sitebin needs does not start: the file
+// is refused like any other the owner must fix, and its addresses stay.
+func TestAReservedServiceNameIsRefused(t *testing.T) {
+	r := newRigCfg(t, func(c *Config) {
+		c.DockerHost = "tcp://docker-proxy:2375"
+		c.Hosts = func() []string { return []string{"mailer", "https://billing:8443", "smtp.example.com", ""} }
+	})
+	r.eng.selfName = "/sitebin-1"
+	if !r.m.setup(context.Background()) {
+		t.Fatal(r.m.setupErr)
+	}
+	file := func(name string) []byte {
+		return []byte("services:\n  " + name + ":\n    image: alpine-node-22\n    http: 3000\n")
+	}
+	r.sites.add(siteA, "acct", string(file("smtp")))
+	r.reconcile(t, siteA, true)
+	if obs := r.sites.get(siteA).Observed; obs.Status != store.ContainerRunning {
+		t.Fatalf("an ordinary name: %+v", obs)
+	}
+	for _, name := range []string{"sb-" + siteB + "-a", "sb-web", "docker-proxy", "mailer", "billing", "sitebin-1"} {
+		r.sites.update(siteA, func(cs *ext.ContainerSite) { cs.Compose = file(name) })
+		r.reconcile(t, siteA, false)
+		obs := r.sites.get(siteA).Observed
+		if obs.Status != store.ContainerError || !strings.Contains(obs.Message, "services."+name+": ") || !strings.Contains(obs.Message, "rename the service") {
+			t.Errorf("%s: %s %q", name, obs.Status, obs.Message)
+		}
+		if obs.AppliedHash != composeHash(r.sites.get(siteA)) {
+			t.Errorf("%s: not recorded against the file, so it would be tried again", name)
+		}
+		if n := len(r.eng.containerIDs()); n != 0 {
+			t.Errorf("%s: %d container(s) run", name, n)
+		}
+		if got, _ := r.sites.synced(siteA); strings.Join(got, ",") != "smtp:3000" {
+			t.Errorf("%s: addresses = %v", name, got)
+		}
+	}
+	r.sites.update(siteA, func(cs *ext.ContainerSite) { cs.Compose = file("web") })
+	r.reconcile(t, siteA, false)
+	if obs := r.sites.get(siteA).Observed; obs.Status != store.ContainerRunning {
+		t.Errorf("renamed: %+v", obs)
+	}
+}
+
+// logBuffer is a log's text: goroutines write it while a test runs.
+type logBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *logBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *logBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// logged is what fn logs.
+func logged(fn func()) string {
+	var b logBuffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&b, nil)))
+	defer slog.SetDefault(old)
+	fn()
+	return b.String()
+}
+
+// warnings are a log's WARN lines that name site.
+func warnings(log, site string) []string {
+	var out []string
+	for _, l := range strings.Split(log, "\n") {
+		if strings.Contains(l, "level=WARN") && strings.Contains(l, "site="+site) {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// runUntil runs the manager's loop until ok, then ends it.
+func (r *rig) runUntil(t *testing.T, ok func() bool) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); r.m.Run(ctx) }()
+	defer func() { cancel(); <-done }()
+	for deadline := time.Now().Add(waitFor); !ok(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Error("Run did not get there")
+			return
+		}
+	}
+}
+
+const mailerFile = "services:\n  mailer:\n    image: alpine-node-22\n    http: 3000\n"
+
+// newMailerRig is a rig whose instance has no host called mailer until
+// reserve is called, with one running project whose service is.
+func newMailerRig(t *testing.T) (r *rig, reserve func()) {
+	t.Helper()
+	var reserved atomic.Bool
+	r = newRigCfg(t, func(c *Config) { c.Hosts = reservedMailer(&reserved) })
+	r.sites.add(siteA, "acct", mailerFile)
+	r.reconcile(t, siteA, true)
+	r.wantRunning(t, "before the name was reserved")
+	return r, func() { reserved.Store(true) }
+}
+
+func reservedMailer(on *atomic.Bool) func() []string {
+	return func() []string {
+		if on.Load() {
+			return []string{"mailer"}
+		}
+		return nil
+	}
+}
+
+func (r *rig) wantRunning(t *testing.T, when string) {
+	t.Helper()
+	if obs := r.sites.get(siteA).Observed; obs.Status != store.ContainerRunning || !r.eng.has("sb-"+siteA+"-mailer") {
+		t.Errorf("%s: %s %q", when, obs.Status, obs.Message)
+	}
+}
+
+func (r *rig) wantRefused(t *testing.T, when string) {
+	t.Helper()
+	obs := r.sites.get(siteA).Observed
+	if obs.Status != store.ContainerError || !strings.Contains(obs.Message, "services.mailer: ") || r.eng.has("sb-"+siteA+"-mailer") {
+		t.Errorf("%s: %s %q", when, obs.Status, obs.Message)
+	}
+}
+
+// start is Start, as the core writes it.
+func (r *rig) start(t *testing.T) {
+	t.Helper()
+	r.sites.update(siteA, func(cs *ext.ContainerSite) {
+		cs.Enabled = true
+		cs.RestartSeq++
+		cs.Observed.Status, cs.Observed.Message = store.ContainerStarting, ""
+	})
+	r.reconcile(t, siteA, true)
+}
+
+func (r *rig) stop(t *testing.T) {
+	t.Helper()
+	r.sites.update(siteA, func(cs *ext.ContainerSite) { cs.Enabled = false })
+	r.reconcile(t, siteA, true)
+}
+
+// A compose file that has run is never refused for a name, whatever stopped
+// the project since: a name reserved later is the operator's doing.
+func TestAFileThatRanIsNotRefusedForAName(t *testing.T) {
+	r, reserve := newMailerRig(t)
+	reserve()
+	// Every state says what ran: Sitebin may end, or hand over, at any.
+	ran := r.sites.get(siteA).Observed.RanHash
+	r.sites.onSet = func(_ string, st ext.ContainerState) {
+		if ran == "" || st.RanHash != ran {
+			t.Errorf("recorded as %s %q: ran with %q, want %q", st.Status, st.Message, st.RanHash, ran)
+		}
+	}
+
+	r.start(t)
+	r.wantRunning(t, "started again")
+
+	r.stop(t)
+	r.start(t)
+	r.wantRunning(t, "stopped and started")
+
+	r.eng.mu.Lock()
+	r.eng.createErr = errors.New("no space left on device")
+	r.eng.mu.Unlock()
+	r.start(t)
+	if obs := r.sites.get(siteA).Observed; obs.Status != store.ContainerError || !strings.Contains(obs.Message, "no space left") {
+		t.Fatalf("a failing Engine: %+v", obs)
+	}
+	r.eng.mu.Lock()
+	r.eng.createErr = nil
+	r.eng.mu.Unlock()
+	r.start(t)
+	r.wantRunning(t, "after a start that failed")
+
+	r.mu.Lock()
+	r.caps["acct"] = 0
+	r.mu.Unlock()
+	r.start(t)
+	if obs := r.sites.get(siteA).Observed; !strings.Contains(obs.Message, "plan") {
+		t.Fatalf("a plan without containers: %+v", obs)
+	}
+	r.mu.Lock()
+	r.caps["acct"] = 20
+	r.mu.Unlock()
+	r.start(t)
+	r.wantRunning(t, "after a plan that refused it")
+
+	if err := r.m.teardown(context.Background(), siteA); err != nil {
+		t.Fatal(err)
+	}
+	r.m.fullScan(context.Background())
+	r.wantRunning(t, "after its containers were gone")
+}
+
+// A changed file is a new one: its names are checked, and no Stop or Start
+// gets it past that. The file that ran before still may.
+func TestAChangedFileIsRefusedForAName(t *testing.T) {
+	r, reserve := newMailerRig(t)
+	reserve()
+
+	r.sites.update(siteA, func(cs *ext.ContainerSite) {
+		cs.Compose = []byte(mailerFile + "    environment:\n      GREETING: hello\n")
+	})
+	r.reconcile(t, siteA, false)
+	r.wantRefused(t, "changed")
+	r.start(t)
+	r.wantRefused(t, "started again")
+	r.stop(t)
+	r.start(t)
+	r.wantRefused(t, "stopped and started")
+
+	r.sites.update(siteA, func(cs *ext.ContainerSite) { cs.Compose = []byte(mailerFile) })
+	r.reconcile(t, siteA, false)
+	r.wantRunning(t, "with the file that ran")
+}
+
+// fullHash is a compose file's whole SHA-256, as RanHash has it.
+func fullHash(file string) string {
+	sum := sha256.Sum256([]byte(file))
+	return hex.EncodeToString(sum[:])
+}
+
+// Whether a file ran is decided by its whole hash: two files can be made to
+// agree in the short one, which only says when to apply again.
+func TestTheWholeHashSaysWhichFileRan(t *testing.T) {
+	r, reserve := newMailerRig(t)
+	obs := r.sites.get(siteA).Observed
+	if obs.RanHash != fullHash(mailerFile) {
+		t.Errorf("ran with %q, want the whole hash %q", obs.RanHash, fullHash(mailerFile))
+	}
+	// The applied hash is what older versions recorded: any other, and the
+	// update would restart every project.
+	if obs.AppliedHash != fullHash(mailerFile)[:16] {
+		t.Errorf("applied %q, want %q", obs.AppliedHash, fullHash(mailerFile)[:16])
+	}
+	reserve()
+
+	// Another file ran, whose hash begins like this one's.
+	other := obs.AppliedHash + strings.Repeat("0", 48)
+	r.sites.update(siteA, func(cs *ext.ContainerSite) { cs.Observed.RanHash = other })
+	r.reconcile(t, siteA, false)
+	r.wantRunning(t, "running on")
+	if got := r.sites.get(siteA).Observed.RanHash; got != other {
+		t.Errorf("a tick made %q of the file that ran", got)
+	}
+	if log := logged(r.m.warnNames); len(warnings(log, siteA)) != 0 {
+		t.Errorf("said to keep the name of a file that did not run: %s", log)
+	}
+	r.start(t)
+	r.wantRefused(t, "another file with the same short hash")
+}
+
+// A record from before the whole hash was kept has the short one. It counts,
+// and the first tick that finds the project running unchanged, or its next
+// start, puts the whole one in its place.
+func TestAnOlderRecordGetsTheWholeHash(t *testing.T) {
+	old := func(cs *ext.ContainerSite) { cs.Observed.RanHash = "" }
+	t.Run("running", func(t *testing.T) {
+		r, reserve := newMailerRig(t)
+		reserve()
+		r.sites.update(siteA, old)
+		was, before := r.eng.containerIDs(), r.sites.get(siteA).Observed
+		writes := 0
+		r.sites.onSet = func(string, ext.ContainerState) { writes++ }
+		for range 3 {
+			r.reconcile(t, siteA, false)
+		}
+		after := r.sites.get(siteA).Observed
+		if after.RanHash != fullHash(mailerFile) || writes != 1 {
+			t.Errorf("after the ticks: ran with %q, %d writes", after.RanHash, writes)
+		}
+		after.RanHash = before.RanHash
+		if !reflect.DeepEqual(after, before) || !maps.Equal(was, r.eng.containerIDs()) {
+			t.Errorf("more changed: %+v, was %+v", after, before)
+		}
+	})
+	t.Run("stopped", func(t *testing.T) {
+		r, reserve := newMailerRig(t)
+		reserve()
+		r.stop(t)
+		r.sites.update(siteA, old)
+		r.start(t)
+		r.wantRunning(t, "started")
+		if got := r.sites.get(siteA).Observed.RanHash; got != fullHash(mailerFile) {
+			t.Errorf("ran with %q", got)
+		}
+	})
+}
+
+// An older version could leave a record that says a project ran, but not
+// with which file. A file refused then is not taken for that one later.
+func TestARefusedFileNeverCountsAsOneThatRan(t *testing.T) {
+	for name, hold := range map[string]func(r *rig){
+		"refused": func(r *rig) { r.m.reconcileID(context.Background(), siteA, true) },
+		"held for its storage": func(r *rig) {
+			r.m.holdOff(context.Background(), asRead(r.sites.get(siteA)), "full")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRigCfg(t, func(c *Config) { c.Hosts = func() []string { return []string{"mailer"} } })
+			r.sites.add(siteA, "acct", mailerFile)
+			r.sites.update(siteA, func(cs *ext.ContainerSite) {
+				cs.Observed = ext.ContainerState{Status: store.ContainerError, Message: "could not start", AppliedAt: time.Now()}
+			})
+			hold(r)
+			r.start(t)
+			r.wantRefused(t, "started")
+			r.start(t)
+			r.wantRefused(t, "started again")
+		})
+	}
+}
+
+// A restart of Sitebin touches no app for a service's name, and tells the
+// operator once which projects keep one.
+func TestARestartOfSitebinKeepsARunningName(t *testing.T) {
+	r, reserve := newMailerRig(t)
+	r.sites.add(siteB, "acct", example)
+	r.reconcile(t, siteB, true)
+	reserve()
+	was := r.eng.containerIDs()
+
+	var on atomic.Bool
+	on.Store(true)
+	again := newRigCfg(t, func(c *Config) { c.Hosts = reservedMailer(&on) })
+	again.eng, again.sites = r.eng, r.sites
+	again.m.eng, again.m.sites = r.eng, r.sites
+	// The first scan is done with the project once it has seen this.
+	r.eng.setState("sb-"+siteA+"-mailer", "restarting")
+	log := logged(func() {
+		again.runUntil(t, func() bool { return r.sites.get(siteA).Observed.Services[0].State == "restarting" })
+	})
+	again.wantRunning(t, "after the restart")
+	if !maps.Equal(was, r.eng.containerIDs()) {
+		t.Errorf("containers were %v, are %v", was, r.eng.containerIDs())
+	}
+	if w := warnings(log, siteA); len(w) != 1 || !strings.Contains(w[0], "services.mailer") || !strings.Contains(w[0], "owner=acct") {
+		t.Errorf("the operator is told: %q", w)
+	}
+	if w := warnings(log, siteB); len(w) != 0 {
+		t.Errorf("an ordinary project: %q", w)
 	}
 }
 
@@ -1027,6 +1465,96 @@ func TestEnforceStorageIgnoresRepository(t *testing.T) {
 	r.m.enforceStorage(context.Background())
 	if st := r.sites.get(siteA).Observed; st.Status != store.ContainerRunning || len(r.eng.containers) == 0 {
 		t.Errorf("a repository stopped a project under its cap by files: %+v, %d containers", st, len(r.eng.containers))
+	}
+}
+
+// A project whose storage cannot be counted twice in a row is stopped: a
+// folder nobody can read would otherwise hide any number of bytes from the
+// cap. Once is not enough, since an app may be at work on its permissions.
+func TestEnforceStorageStopsAProjectNobodyCanMeasure(t *testing.T) {
+	r := newRig(t)
+	r.sites.add(siteA, "acct", example)
+	r.reconcile(t, siteA, true)
+	const why = "this folder cannot be read: app/secret"
+	measure := func(what, reason, wantStatus string) ext.ContainerState {
+		t.Helper()
+		r.sites.uncounted[siteA] = reason
+		r.m.enforceStorage(context.Background())
+		st := r.sites.get(siteA).Observed
+		if st.Status != wantStatus {
+			t.Fatalf("%s: %+v, want %s", what, st, wantStatus)
+		}
+		return st
+	}
+	measure("the first time", why, store.ContainerRunning)
+	measure("readable again", "", store.ContainerRunning)
+	measure("the first time again", why, store.ContainerRunning)
+	st := measure("twice in a row", why, store.ContainerStopped)
+	if !strings.Contains(st.Message, "app/secret") || len(r.eng.containers) != 0 {
+		t.Errorf("stopped with %q, %d containers", st.Message, len(r.eng.containers))
+	}
+
+	// Started again, it gets its two measurements again.
+	r.sites.update(siteA, func(cs *ext.ContainerSite) { cs.RestartSeq++ })
+	r.reconcile(t, siteA, true)
+	measure("after a start", why, store.ContainerRunning)
+
+	// Without a cap there is nothing to enforce.
+	r.sites.update(siteA, func(cs *ext.ContainerSite) { cs.MaxBytes = 0 })
+	measure("no cap", why, store.ContainerRunning)
+	measure("no cap, again", why, store.ContainerRunning)
+}
+
+// A scan's list of sites is old by the time it reaches one. A project its
+// owner stopped meanwhile must not come back because its containers are gone:
+// the site may be serving its files by now.
+func TestFullScanStartsNothingThatWasStoppedMeanwhile(t *testing.T) {
+	for _, leaves := range []bool{false, true} {
+		r := newRig(t)
+		r.sites.add(siteA, "acct", example)
+		r.reconcile(t, siteA, true)
+		created := r.eng.created
+		r.eng.listHook = func() {
+			r.eng.mu.Lock()
+			r.eng.listHook = nil
+			r.eng.mu.Unlock()
+			r.sites.update(siteA, func(cs *ext.ContainerSite) { cs.Enabled, cs.Container = false, !leaves })
+			if err := r.m.Stop(siteA); err != nil {
+				t.Error(err)
+			}
+		}
+		r.m.fullScan(context.Background())
+		if r.eng.created != created || len(r.eng.containers) != 0 {
+			t.Errorf("left container mode %v: the scan started it again (%d containers)", leaves, len(r.eng.containers))
+		}
+		if st := r.sites.get(siteA).Observed.Status; st != store.ContainerStopped {
+			t.Errorf("left container mode %v: status %s", leaves, st)
+		}
+	}
+}
+
+// The same for a project started since: the scan's empty list of its
+// containers is older than they are.
+func TestFullScanLeavesAProjectRestartedMeanwhile(t *testing.T) {
+	r := newRig(t)
+	r.sites.add(siteA, "acct", example)
+	r.reconcile(t, siteA, true)
+	r.sites.onGet = func(string) {
+		r.sites.mu.Lock()
+		r.sites.onGet = nil
+		r.sites.mu.Unlock()
+		r.sites.update(siteA, func(cs *ext.ContainerSite) { cs.RestartSeq++; cs.Observed.AppliedSeq++ })
+	}
+	created := r.eng.created
+	r.eng.listHook = func() {
+		r.eng.mu.Lock()
+		defer r.eng.mu.Unlock()
+		r.eng.listHook = nil
+		r.eng.containers = map[string]*fakeContainer{}
+	}
+	r.m.fullScan(context.Background())
+	if r.eng.created != created {
+		t.Error("the scan started the project again on a list older than it")
 	}
 }
 

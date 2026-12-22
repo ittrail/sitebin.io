@@ -18,12 +18,12 @@ func (c *uploadClock) advance(d time.Duration) { c.t = c.t.Add(d) }
 // "test-hash": enough for the registry's own tests. A request through the
 // API needs the site's real hash (env.uploadToken).
 func (u *uploadTokens) issue(viewID, editID string) (string, time.Time, error) {
-	return u.issueAs(viewID, editID, "", "", "test-hash")
+	return u.issueAs(viewID, editID, "", "", "test-hash", false)
 }
 
 // issueFor mints a token opened by account as the site's owner.
 func (u *uploadTokens) issueFor(viewID, editID, account string) (string, time.Time, error) {
-	return u.issueAs(viewID, editID, account, roleOwner, "")
+	return u.issueAs(viewID, editID, account, roleOwner, "", false)
 }
 
 // uploadToken issues a token for the site the way open_upload does for its
@@ -34,7 +34,7 @@ func (e *env) uploadToken(t *testing.T, viewID string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	secret, _, err := e.api.uploads.issueAs(site.ViewID, site.EditID, "", "", site.Meta.EditPasswordHash)
+	secret, _, err := e.api.uploads.issueAs(site.ViewID, site.EditID, "", "", site.Meta.EditPasswordHash, false)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ittrail/sitebin.io/internal/fsx"
 	"github.com/ittrail/sitebin.io/internal/provenance"
 	"github.com/ittrail/sitebin.io/internal/snapshots"
 	"github.com/ittrail/sitebin.io/internal/store"
@@ -116,20 +117,12 @@ func liveFingerprint(site *store.Site) (string, error) {
 		return "", err
 	}
 	defer root.Close()
-	err = fs.WalkDir(root.FS(), ".", func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
+	err = fsx.WalkAll(root, func(p string, fi fs.FileInfo, _ func() (string, error)) error {
+		if fi.Mode().IsRegular() && !snapshots.IsMarker(p) {
+			f.Add(p, fi.Size(), fi.ModTime())
 		}
-		if !d.Type().IsRegular() || snapshots.IsMarker(p) {
-			return nil
-		}
-		fi, err := d.Info()
-		if err != nil {
-			return err
-		}
-		f.Add(p, fi.Size(), fi.ModTime())
 		return nil
-	})
+	}, nil)
 	return f.Sum(), err
 }
 
@@ -355,7 +348,7 @@ func (a *API) restoreBackup(w http.ResponseWriter, r *http.Request, site *store.
 			if !keepAll {
 				return nil
 			}
-			if err := rep.Symlink(rel, h.Linkname); errors.Is(err, store.ErrBadPath) {
+			if err := rep.Symlink(rel, h.Linkname); errors.Is(err, store.ErrBadPath) && !errors.Is(err, store.ErrTooDeep) {
 				a.log.Warn("backups: restore skipped a link out of the site", "id", site.ViewID, "path", rel)
 			} else if err != nil {
 				return err

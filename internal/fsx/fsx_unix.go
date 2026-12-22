@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -139,19 +140,83 @@ func openRegularAt(base int, rel string) (int, error) {
 	return fd, nil
 }
 
+// nonblock is Open's flag: an open of a named pipe then returns at once.
+const nonblock = unix.O_NONBLOCK
+
+// noOpen reports an open of something that cannot be opened at all: a
+// socket, or a device with no driver.
+func noOpen(err error) bool {
+	return errors.Is(err, unix.ENXIO) || errors.Is(err, unix.EOPNOTSUPP)
+}
+
+// Rename: see fsx.go. Both parent folders are opened through their own
+// roots, and the rename is relative to the open folders.
+func Rename(src *os.Root, from string, dst *os.Root, to string) error {
+	open := func(root *os.Root, name string) (*os.File, error) {
+		d, fi, err := Open(root, filepath.Dir(name))
+		if err == nil && !fi.IsDir() {
+			d.Close()
+			return nil, &fs.PathError{Op: "rename", Path: name, Err: ErrNotDir}
+		}
+		return d, err
+	}
+	sd, err := open(src, from)
+	if err != nil {
+		return err
+	}
+	defer sd.Close()
+	dd, err := open(dst, to)
+	if err != nil {
+		return err
+	}
+	defer dd.Close()
+	err = ignoringEINTR(func() error {
+		return unix.Renameat(int(sd.Fd()), filepath.Base(from), int(dd.Fd()), filepath.Base(to))
+	})
+	if err != nil {
+		return &os.LinkError{Op: "rename", Old: from, New: to, Err: err}
+	}
+	return nil
+}
+
 // Walk: see fsx.go.
 func Walk(root *os.Root, rel string, fn WalkFunc) error {
 	if !validRel(rel) {
 		return invalid("walk", rel)
 	}
 	var werr error
-	if err := withRootFD(root, func(base int) { werr = walkFrom(base, rel, fn) }); err != nil {
+	if err := withRootFD(root, func(base int) { werr = walker{fn: fn}.from(base, rel) }); err != nil {
 		return err
 	}
 	return werr
 }
 
-func walkFrom(base int, rel string, fn WalkFunc) error {
+// WalkAll: see fsx.go.
+func WalkAll(root *os.Root, fn WalkFunc, skip func(path string, err error) error) error {
+	var werr error
+	if err := withRootFD(root, func(base int) { werr = walker{fn: fn, skip: skip}.below(base, ".", ".", 0) }); err != nil {
+		return err
+	}
+	return werr
+}
+
+// walker is one walk: Walk's, whose every error ends it, or WalkAll's.
+type walker struct {
+	fn   WalkFunc
+	skip func(path string, err error) error
+}
+
+// broken is the walk's answer to a path it cannot go through.
+func (w walker) broken(op, p string, err error) error {
+	perr := &fs.PathError{Op: op, Path: p, Err: err}
+	if w.skip == nil {
+		return perr
+	}
+	return w.skip(p, perr)
+}
+
+// from walks the start rel below the open folder base.
+func (w walker) from(base int, rel string) error {
 	dir, leaf, err := openParents(base, rel, ErrNotDir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return absent(err)
@@ -169,13 +234,13 @@ func walkFrom(base int, rel string, fn WalkFunc) error {
 	if err != nil {
 		return &fs.PathError{Op: "lstat", Path: rel, Err: err}
 	}
-	return visit(dir, leaf, rel, info, fn, 0)
+	return w.visit(dir, leaf, rel, info, 0)
 }
 
 // visit calls fn for p (the entry name in the open folder parent) and walks
 // below it when it is a folder. depth is p's depth below the walk's start.
-func visit(parent int, name, p string, info fs.FileInfo, fn WalkFunc, depth int) error {
-	err := fn(p, info, func() (string, error) { return readlinkAt(parent, name) })
+func (w walker) visit(parent int, name, p string, info fs.FileInfo, depth int) error {
+	err := w.fn(p, info, func() (string, error) { return readlinkAt(parent, name) })
 	if err == fs.SkipDir {
 		return nil
 	}
@@ -183,20 +248,26 @@ func visit(parent int, name, p string, info fs.FileInfo, fn WalkFunc, depth int)
 		return err
 	}
 	if depth >= MaxDepth {
-		return &fs.PathError{Op: "walk", Path: p, Err: ErrTooDeep}
+		return w.broken("walk", p, ErrTooDeep)
 	}
+	return w.below(parent, name, p, depth)
+}
+
+// below walks everything in the folder name of the open folder parent, whose
+// path is p ("." for the walk's own root, which no path names).
+func (w walker) below(parent int, name, p string, depth int) error {
 	fd, err := openat(parent, name, dirFlags)
 	switch {
 	case err == unix.ENOENT:
 		return nil // vanished since it was listed
 	case refused(err):
-		return &fs.PathError{Op: "open", Path: p, Err: ErrNotDir} // no folder any more
+		return w.broken("open", p, ErrNotDir) // no folder any more
 	case err != nil:
-		return &fs.PathError{Op: "open", Path: p, Err: err}
+		return w.broken("open", p, err)
 	}
 	if err := unix.SetNonblock(fd, false); err != nil {
 		unix.Close(fd)
-		return &fs.PathError{Op: "open", Path: p, Err: err}
+		return w.broken("open", p, err)
 	}
 	d := os.NewFile(uintptr(fd), p)
 	defer d.Close()
@@ -212,20 +283,27 @@ func visit(parent int, name, p string, info fs.FileInfo, fn WalkFunc, depth int)
 		return nil
 	}
 	if err != nil {
-		return &fs.PathError{Op: "readdir", Path: p, Err: err}
+		return w.broken("readdir", p, err)
 	}
 	sort.Strings(names)
+	prefix := p + "/"
+	if p == "." {
+		prefix = ""
+	}
 	dfd := int(d.Fd())
 	for _, n := range names {
-		child := p + "/" + n
+		child := prefix + n
 		ci, err := lstatAt(dfd, n)
 		if errors.Is(err, unix.ENOENT) {
 			continue // vanished
 		}
 		if err != nil {
-			return &fs.PathError{Op: "lstat", Path: child, Err: err}
+			if err := w.broken("lstat", child, err); err != nil {
+				return err
+			}
+			continue
 		}
-		if err := visit(dfd, n, child, ci, fn, depth+1); err != nil {
+		if err := w.visit(dfd, n, child, ci, depth+1); err != nil {
 			return err
 		}
 	}

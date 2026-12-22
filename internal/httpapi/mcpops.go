@@ -72,6 +72,10 @@ func (o mcpOps) Authenticate(r *http.Request) mcp.Auth {
 func (o mcpOps) mcpError(err error) error {
 	var ae *apiError
 	if asAPIError(err, &ae) {
+		var be *briefedError
+		if errors.As(err, &be) {
+			return &mcp.DetailError{Msg: ae.msg, Brief: be.brief}
+		}
 		return errors.New(ae.msg)
 	}
 	switch {
@@ -87,8 +91,12 @@ func (o mcpOps) mcpError(err error) error {
 		return errors.New("the site's file-count limit would be exceeded")
 	case errors.Is(err, store.ErrTooManyDomain), errors.Is(err, store.ErrBadDomain):
 		return errors.New(err.Error())
+	case errors.Is(err, store.ErrTooDeep): // before ErrBadPath, which it also is
+		return errors.New(store.ErrTooDeep.Error())
 	case errors.Is(err, store.ErrBadPath):
 		return errors.New("invalid file path: use a relative path with forward slashes, e.g. assets/app.js")
+	case errors.Is(err, store.ErrUnreadable):
+		return &mcp.DetailError{Msg: err.Error() + " - " + unreadableMCP, Brief: unreadableMCP}
 	case errors.Is(err, store.ErrFormNotFound):
 		return errors.New("no form with that key on this site — list_forms shows the keys")
 	case errors.Is(err, store.ErrFormActive):
@@ -98,7 +106,7 @@ func (o mcpOps) mcpError(err error) error {
 	case errors.As(err, new(*store.HeldError)):
 		var held *store.HeldError
 		errors.As(err, &held)
-		return errors.New(held.Error())
+		return lockedRefusal(held.Lock)
 	case errors.Is(err, store.ErrLocked):
 		return errors.New(store.LockedMessage(nil))
 	case errors.Is(err, store.ErrFollower):
@@ -112,6 +120,13 @@ func (o mcpOps) mcpError(err error) error {
 		return errors.New("internal error")
 	}
 }
+
+// unreadableMCP is a store.ErrUnreadable for an agent, without the folder's
+// name.
+const unreadableMCP = "a folder of this site cannot be read, so the site cannot be counted or checked and this was refused. " +
+	"Ways out: write_files with replace set and every file the site should have, which removes the folder; " +
+	"restoring an earlier version on the edit page, if the instance keeps backups; " +
+	"or, if the site's app made the folder, starting its project (in container mode, if the site has left it) so that the app can repair it"
 
 // ---- site addressing ----
 
@@ -140,7 +155,7 @@ func (o mcpOps) openSiteAs(auth mcp.Auth, ref mcp.SiteRef) (*store.Site, standin
 		return nil, standNone, err
 	}
 	if site.Meta.IsLocked() {
-		return nil, standNone, errors.New(store.LockedMessage(site.Meta.Locked))
+		return nil, standNone, lockedRefusal(site.Meta.Locked)
 	}
 	return site, st, nil
 }
@@ -581,22 +596,30 @@ func (o mcpOps) AddDomain(_ context.Context, auth mcp.Auth, ref mcp.SiteRef, dom
 		detail += " (pending)"
 	}
 	o.a.recordMCP(auth, site, st, provenance.ActionDomainAdd, 0, detail)
-	res := o.siteResult(site, auth, st)
-	// A site under a path that is not built for it: in warnings too.
-	if addr, err := store.NormalizeAddress(domain); err == nil {
-		if w := o.a.st.BasePathWarning(site, addr); w != "" {
-			res.Warnings = append(res.Warnings, w)
-		}
+	res := o.domainResult(site, auth, st, domain)
+	// A site under a path that is not built for it: in warnings too. It
+	// quotes the site's start page, so it is not one of the call's own.
+	if w := o.a.st.BasePathWarning(site, res.Own.Domain); w != "" {
+		res.Warnings = append(res.Warnings, w)
 	}
 	if pending != "" {
 		// In warnings, an existing field: a client that cached the output
 		// schema rejects a result carrying a field it has not seen.
-		res.Warnings = append(res.Warnings, fmt.Sprintf("%s is not verified yet: %s. "+
+		res.Own.Warnings = []string{fmt.Sprintf("%s is not verified yet: %s. "+
 			"Create the record listed under pending_domains, then call add_domain again; "+
 			"the instance also checks by itself every %d minutes.",
-			strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), ".")), pending, o.a.recheckMinutes()))
+			strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), ".")), pending, o.a.recheckMinutes())}
+		res.Warnings = append(res.Warnings, res.Own.Warnings...)
 	}
 	return res, nil
+}
+
+// domainResult is siteResult for a call that acted on one custom domain, as
+// the caller wrote it: the result names the address the site holds it under.
+func (o mcpOps) domainResult(site *store.Site, auth mcp.Auth, st standing, domain string) *mcp.SiteResult {
+	res := o.siteResult(site, auth, st)
+	res.Own.Domain, _ = store.NormalizeAddress(domain)
+	return res
 }
 
 func (o mcpOps) RemoveDomain(_ context.Context, auth mcp.Auth, ref mcp.SiteRef, domain string) (*mcp.SiteResult, error) {
@@ -622,7 +645,7 @@ func (o mcpOps) SetDomainRedirect(_ context.Context, auth mcp.Auth, ref mcp.Site
 	}
 	d := strings.ToLower(strings.TrimSpace(domain))
 	o.a.recordMCP(auth, site, st, provenance.ActionDomainRedirect, 0, addressDetail(d, "", to, site.Meta.DomainRedirects[d].Code))
-	return o.siteResult(site, auth, st), nil
+	return o.domainResult(site, auth, st, domain), nil
 }
 
 // SetDomainTarget goes through changeDomainTarget, the API's own path.
@@ -635,7 +658,7 @@ func (o mcpOps) SetDomainTarget(_ context.Context, auth mcp.Auth, ref mcp.SiteRe
 		return nil, o.mcpError(err)
 	}
 	o.a.recordMCP(auth, site, st, provenance.ActionDomainTarget, 0, strings.ToLower(strings.TrimSpace(domain))+" → "+strings.TrimSpace(target))
-	return o.siteResult(site, auth, st), nil
+	return o.domainResult(site, auth, st, domain), nil
 }
 
 // SetViewAddress goes through changeViewAddress, the API's own path.
@@ -688,7 +711,9 @@ func (o mcpOps) OpenUpload(_ context.Context, auth mcp.Auth, ref mcp.SiteRef) (*
 	if act := mcpActor(auth, site, st); act.auth != provenance.AuthPassword {
 		issuer, role = act.account, act.role
 	}
-	secret, expires, err := o.a.uploads.issueAs(site.ViewID, site.EditID, issuer, role, site.Meta.EditPasswordHash)
+	// It carries the connection's limits too: opened by one that may not read
+	// the site, it uploads and reads nothing back.
+	secret, expires, err := o.a.uploads.issueAs(site.ViewID, site.EditID, issuer, role, site.Meta.EditPasswordHash, !auth.CanRead())
 	if err != nil {
 		return nil, err // errTooManyUploads says what to do
 	}
@@ -706,8 +731,10 @@ func (o mcpOps) OpenUpload(_ context.Context, auth mcp.Auth, ref mcp.SiteRef) (*
 	h := "-H 'Authorization: Bearer " + secret + "'"
 	// A container site's volumes are root folders of its files (db:/var/lib/mysql
 	// is files/db), and a replace clears every one of them, so its first
-	// suggestion is never the command that would wipe its database.
-	if site.Meta.Mode != store.ModeContainer {
+	// suggestion is never the command that would wipe its database. Nor is it
+	// for a connection that may not read, which cannot know: leaving it out
+	// only for a container site would say what the site is.
+	if auth.CanRead() && site.Meta.Mode != store.ModeContainer {
 		res.Examples = append(res.Examples, "curl "+h+" -F 'zip=@dist.zip' '"+res.UploadURL+"?replace=true'")
 	}
 	res.Examples = append(res.Examples, "curl "+h+" -F 'files=@video.mp4;filename=media/video.mp4' '"+res.UploadURL+"'")
@@ -730,6 +757,8 @@ func toFormInput(in mcp.FormInput) formInput {
 
 func toFormsResult(v formsJSON) *mcp.FormsResult {
 	out := &mcp.FormsResult{Enabled: v.Enabled, Limit: v.Limit, Used: v.Used, Forms: make([]mcp.FormResult, 0, len(v.Forms)), Warnings: v.Warnings}
+	// A listing never warns: what is there is about this call's own mail.
+	out.Own = mcp.Own{Warnings: v.Warnings, Form: v.added}
 	for _, f := range v.Forms {
 		out.Forms = append(out.Forms, mcp.FormResult{
 			Key: f.Key, Name: f.Name, Recipient: f.Recipient, Captcha: f.Captcha, Files: f.Files,
@@ -752,7 +781,7 @@ func (o mcpOps) ListForms(_ context.Context, auth mcp.Auth, ref mcp.SiteRef) (*m
 // account when openSiteAs let it in as the site's owner. An admin and the
 // edit password never vouch for a recipient (knownRecipient).
 func mcpFormCaller(auth mcp.Auth, st standing) formCaller {
-	c := formCaller{ip: auth.ClientIP}
+	c := formCaller{ip: auth.ClientIP, writeOnly: !mcp.Allows(auth.Scopes, auth.OAuth, mcp.ScopeRead)}
 	if st == standOwner {
 		c.owner = auth.AccountID
 	}

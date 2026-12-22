@@ -21,6 +21,28 @@ import (
 // surface can show it to the owner as it is.
 var ErrBadRedirect = errors.New("invalid redirect")
 
+// briefed is a refusal whose message names something of the site the caller
+// did not name itself: another of its domains, the ports of its app. That is
+// what the site's owner needs, and more than a caller who may change the
+// site but not look at it is to be told.
+type briefed struct {
+	error
+	brief string
+}
+
+func (e *briefed) Unwrap() error { return e.error }
+
+// Brief is err without what it names of the site beyond the caller's own
+// words. ok is false for a refusal that names nothing: it can be shown as it
+// is.
+func Brief(err error) (brief string, ok bool) {
+	var b *briefed
+	if errors.As(err, &b) {
+		return b.brief, true
+	}
+	return "", false
+}
+
 // The generated address's modes. ViewServe is never stored: a nil
 // Meta.ViewAddress is "serve", which is what every site written before
 // redirects existed has.
@@ -212,7 +234,10 @@ func checkTarget(m *Meta, t string) error {
 		return fmt.Errorf("%w: %s is not an attached custom domain of this site", ErrBadRedirect, t)
 	}
 	if _, ok := m.DomainRedirects[t]; ok {
-		return fmt.Errorf("%w: %s redirects to %s itself — point at %[3]s instead", ErrBadRedirect, t, m.DomainRedirects[t].To)
+		return &briefed{
+			fmt.Errorf("%w: %s redirects to %s itself — point at %[3]s instead", ErrBadRedirect, t, m.DomainRedirects[t].To),
+			t + " redirects itself — point at a domain that serves the site",
+		}
 	}
 	if m.Mode == ModeContainer && !m.HasEndpoint(m.DomainTargets[t]) {
 		return fmt.Errorf("%w: %s serves none of this app's HTTP ports — point it at one first", ErrBadRedirect, t)
@@ -276,7 +301,10 @@ func (s *Store) SetDomainRedirect(site *Site, domain, to string, code int) error
 			return err
 		}
 		if src := m.redirectSource(d); src != "" {
-			return fmt.Errorf("%w: %s is where %s redirects to — change that first, or it would redirect twice", ErrBadRedirect, d, src)
+			return &briefed{
+				fmt.Errorf("%w: %s is where %s redirects to — change that first, or it would redirect twice", ErrBadRedirect, d, src),
+				d + " is where another address of this site redirects to — change that first, or it would redirect twice",
+			}
 		}
 		if m.DomainRedirects == nil {
 			m.DomainRedirects = map[string]Redirect{}

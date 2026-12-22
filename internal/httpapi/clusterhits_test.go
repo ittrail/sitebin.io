@@ -1616,6 +1616,38 @@ func TestHitsShutdownDropsWhatWaits(t *testing.T) {
 	noTraces(t, "the log", []byte(log.String()))
 }
 
+// askedCtx calls asked whenever its Done is asked for.
+type askedCtx struct {
+	context.Context
+	asked func()
+}
+
+func (c askedCtx) Done() <-chan struct{} {
+	c.asked()
+	return c.Context.Done()
+}
+
+// Run takes hits before it first waits on its context. The cluster tests
+// start a follower's queue with a context that tells them when it is waited
+// on, and send their first hit only then.
+func TestRunTakesHitsBeforeItWaits(t *testing.T) {
+	q, _ := unitQueueAt(t, &fakeHitsNode{salt: salt32}, time.Now)
+	ctx, cancel := context.WithCancel(context.Background())
+	asks, early := 0, 0
+	q.Run(askedCtx{ctx, func() {
+		q.mu.Lock()
+		running := q.running
+		q.mu.Unlock()
+		if asks++; !running && ctx.Err() == nil {
+			early++
+		}
+		cancel() // Run ends at its first wait
+	}})
+	if asks == 0 || early != 0 {
+		t.Errorf("Run asked for its context's end %d times, %d of them before it took hits", asks, early)
+	}
+}
+
 // A hit that comes just as Run ends is sent in the last round or
 // dropped and counted, never stranded: every hit is accounted for, and
 // nothing is left in memory.

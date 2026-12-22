@@ -365,7 +365,8 @@ func (a *Agent) runRestore(ctx context.Context, src Snapshot, cp Copy) {
 		a.step("failed", "The node's cluster folder could not be read: "+err.Error()+". Nothing was changed.")
 		return
 	}
-	var incoming string // the tree that becomes the data directory
+	var incoming string   // the tree that becomes the data directory
+	var warnings []string // of its extraction
 	origin := src.At
 	if cp.Name != "" {
 		incoming = filepath.Join(dir, cp.Name)
@@ -400,7 +401,7 @@ func (a *Agent) runRestore(ctx context.Context, src Snapshot, cp Copy) {
 		incoming = filepath.Join(dir, freeName(dir, base, "restore", now))
 		a.update(func(s *RestoreState) { s.Incoming = filepath.Base(incoming) })
 		a.step("extracting", "")
-		if err := a.extract(ctx, src.ID, incoming); err != nil {
+		if warnings, err = a.extract(ctx, src.ID, incoming); err != nil {
 			os.RemoveAll(incoming)
 			a.cfg.Log.Error("instance restore: extract", "err", err)
 			a.step("failed", "The snapshot could not be read: "+err.Error()+". Nothing was changed.")
@@ -498,7 +499,7 @@ func (a *Agent) runRestore(ctx context.Context, src Snapshot, cp Copy) {
 		}
 		c.done()
 		a.update(func(s *RestoreState) { s.LiveOrigin = origin })
-		a.step("done", "The instance runs on "+what+". The data from before is kept as "+previous+" for 30 days.")
+		a.step("done", "The instance runs on "+what+". The data from before is kept as "+previous+" for 30 days."+shown(warnings))
 		return
 	} else {
 		a.cfg.Log.Error("instance restore: not healthy, switching back", "err", err)
@@ -1092,8 +1093,21 @@ func keepAttributes(p string, fi fs.FileInfo) error {
 	return os.Chtimes(p, fi.ModTime(), fi.ModTime())
 }
 
+// shown is an extraction's warnings as the end of the restore's result. The
+// agent's log has them all.
+func shown(warnings []string) (s string) {
+	const most = 5
+	for i, w := range warnings {
+		if i == most {
+			return s + fmt.Sprintf(" %d more are in the agent's log.", len(warnings)-most)
+		}
+		s += " " + w
+	}
+	return s
+}
+
 // extract writes snapshot id's whole tree into dst.
-func (a *Agent) extract(ctx context.Context, id, dst string) error {
+func (a *Agent) extract(ctx context.Context, id, dst string) (warnings []string, err error) {
 	pr, pw := io.Pipe()
 	errc := make(chan error, 1)
 	go func() {
@@ -1101,7 +1115,7 @@ func (a *Agent) extract(ctx context.Context, id, dst string) error {
 		pw.CloseWithError(err)
 		errc <- err
 	}()
-	exErr := a.cfg.Extract(dst, pr)
+	warnings, exErr := a.cfg.Extract(dst, pr)
 	if exErr == nil {
 		// A tar reader stops at the end-of-archive marker; Borg's export-tar
 		// (Python's tarfile) pads the stream after it to a full record. The
@@ -1112,9 +1126,9 @@ func (a *Agent) extract(ctx context.Context, id, dst string) error {
 	pr.CloseWithError(errors.New("extraction ended"))
 	tarErr := <-errc
 	if exErr != nil {
-		return exErr // the cause; the tar side then only saw the pipe close
+		return nil, exErr // the cause; the tar side then only saw the pipe close
 	}
-	return tarErr
+	return warnings, tarErr
 }
 
 // startHealthy starts the instance and waits for Docker to call it healthy.

@@ -27,8 +27,8 @@ type goldenRow struct {
 }
 
 // goldenRows are the configurations a Caddyfile is generated for. The first
-// six are the ones that existed before cluster mode: their files must never
-// change while SITEBIN_PROXY_FROM and SITEBIN_HTTP3 are unset.
+// six are the ones that existed before cluster mode: nothing cluster mode,
+// SITEBIN_PROXY_FROM or SITEBIN_HTTP3 adds may show in their files.
 //
 // The rows after them carry no DNS module, only a TLS snippet with an issuer
 // (internal, or acme in "cluster-acme") or HTTP-only, so Caddy's own adapter

@@ -5,6 +5,8 @@ import (
 	"io/fs"
 	"path"
 	"strings"
+
+	"github.com/ittrail/sitebin.io/internal/fsx"
 )
 
 // A web server site answers an address that does not exist — a missing file,
@@ -100,16 +102,13 @@ func MissingStartPage(site *Site) bool {
 	defer root.Close()
 	found := false
 	errStop := errors.New("stop")
-	err = fs.WalkDir(root.FS(), ".", func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.Type().IsRegular() && !strings.HasPrefix(d.Name(), ".sitebin-") {
+	err = fsx.WalkAll(root, func(_ string, fi fs.FileInfo, _ func() (string, error)) error {
+		if fi.Mode().IsRegular() && !strings.HasPrefix(fi.Name(), ".sitebin-") {
 			found = true
 			return errStop
 		}
 		return nil
-	})
+	}, nil)
 	if err != nil && !errors.Is(err, errStop) {
 		return false
 	}

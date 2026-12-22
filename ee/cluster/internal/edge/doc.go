@@ -13,7 +13,7 @@
 //
 // Its values are read from caddygen's output, never restated: the header
 // lines, the HSTS values, the marker names, the hidden names, the headers
-// each route strips before its gate and copies from authz, the backend's
+// every route strips first and those each copies from authz, the backend's
 // upstream, and whether the intake tells an app https. Its structure is
 // hand-coded: the route order (@forward before the security headers, the
 // strip and the backend route on the catch-all), which header each proxy

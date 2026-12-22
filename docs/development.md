@@ -79,7 +79,7 @@ like product bugs, because a community binary has no accounts at all.
 
 | Script | Covers | Edition | Default `-Image` | Builds it itself? |
 |---|---|---|---|---|
-| `e2e.ps1` | core HTTP: create, view, edit, quotas, rate limits | community | `sitebin:dev` | no |
+| `e2e.ps1` | core HTTP: create, view, edit, quotas, rate limits, no password in the log | community | `sitebin:dev` | no |
 | `spa.ps1` | per-site `index.html` fallback | community | `sitebin:dev` | no |
 | `paths.ps1` | `SITEBIN_VIEW_ACCESS=path` | community | `sitebin:dev` | no |
 | `ftp.ps1` | FTP/FTPS access | community | `sitebin:dev` | no |
@@ -87,7 +87,7 @@ like product bugs, because a community binary has no accounts at all.
 | `git.ps1` | a Git repository per site | community | `sitebin:dev` | no |
 | `analytics.ps1` | site analytics through Caddy: server-mode counts, the script, send, opt-out, funnels | community | `sitebin:dev` | no |
 | `forms.ps1` | site forms by mail; pulls `axllent/mailpit` as its SMTP server | community | `sitebin:dev` | no |
-| `notfound.ps1` | not-found pages | community | `sitebin:dev` | yes |
+| `notfound.ps1` | not-found pages, each header once on every kind of page | community | `sitebin:dev` | yes |
 | `warning.ps1` | the warning page before an untrusted page with a password field, the login-page hold, `X-Robots-Tag` | community | `sitebin:dev` | yes |
 | `caching.ps1` | the `Cache-Control` a visitor receives, per policy, through Caddy | community | `sitebin:e2e-caching` | yes |
 | `accounts.ps1` | accounts mode | enterprise | `sitebin:dev-ee` | no |
@@ -175,6 +175,39 @@ In practice:
   cross into the extension.
 - Run both suites after any change there; the community suite alone cannot see
   the `ee` side.
+
+## Secrets and the logs
+
+Caddy logs a whole request, headers and all, when something goes wrong with
+it, for example a warning for every answer a visitor gives up on. By itself it
+hides `Cookie`, `Set-Cookie`, `Authorization` and `Proxy-Authorization` only.
+The generated Caddyfile therefore gives Caddy's one log a filter (`writeLog`
+in `internal/caddygen`): no header is ever written, neither the visitor's nor
+an upstream's, and a query is replaced by `?REDACTED`. Method, host, path,
+address, upstream, status and error stay. Sitebin's own request log holds the
+method, host, path, status, duration and address.
+
+For a change this means:
+
+- A new header may carry a secret; nothing has to be added to a list.
+- **A secret never goes into a path**, because both logs keep paths. Use a
+  header or the query. A test in `internal/httpapi` and one in `ee` ask about
+  every new wildcard in a route.
+- That rule can only bind Sitebin's own routes. The path of a request to a
+  container site stays in Caddy's log as the visitor sent it, and an app may
+  put a token there, a password reset link for example.
+- A new Caddy version may log a request in a new field. The tests in
+  `caddy/sitebinstorage` send real requests through Caddy running a generated
+  Caddyfile and read its log, and fail when Caddy's source logs a request in a
+  place they do not know.
+
+## Headers a client may not send
+
+authz tells Caddy where a request goes in headers of its own
+(`X-Sitebin-Upstream` and others). A client's copies are removed on every
+route, before the gate and before the backend, from one list:
+`strippedBeforeGate` in `internal/caddygen`. A new header that authz answers
+with goes on that list too.
 
 ## A different billing processor
 

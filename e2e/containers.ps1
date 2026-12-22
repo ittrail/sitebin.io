@@ -9,7 +9,7 @@ param([string]$Image = "sitebin:dev-ee", [int]$Port = 8097)
 
 $ErrorActionPreference = "Continue"
 $base = "sitebin.localtest.me"; $origin = "http://${base}:$Port"
-$name = "sitebin-containers-e2e"; $vol = "sitebin-containers-e2e-data"
+$name = "sitebin-containers-e2e"; $vol = "sitebin-containers-e2e-data"; $other = "sitebin-containers-e2e-other"
 $work = Join-Path $PSScriptRoot ".work"; New-Item -ItemType Directory -Force $work | Out-Null
 $fx = Join-Path $PSScriptRoot "fixtures\containers"
 
@@ -29,7 +29,8 @@ function JsonBodyT([string]$json) {
     $p = Join-Path $work ("ct" + (Get-Random) + ".json"); [IO.File]::WriteAllText($p, $json); return "@$p"
 }
 function Cleanup {
-    docker rm -f $name 2>$null | Out-Null
+    docker rm -f $name $other 2>$null | Out-Null
+    docker network rm $other 2>$null | Out-Null
     $ids = docker ps -aq --filter "label=io.sitebin.managed=true"
     if ($ids) { docker rm -f $ids 2>$null | Out-Null }
     $nets = docker network ls -q --filter "label=io.sitebin.managed=true"
@@ -166,6 +167,28 @@ Assert "the domain still serves the port" ($r.body -eq "egress blocked") "got $(
 $r = Req "GET" "$origin/api/sites/$edit/containers/app/logs?tail=50" @("-H", "X-Edit-Password: $pw")
 Assert "service logs are readable" ($r.code -eq 200) "got $($r.code)"
 
+# ---- a request stays in its own project, whatever another network answers ----
+# A container on a further network of Sitebin's has the app's own name there.
+$appHost = "sb-$($site.id)-app"
+$nodeImage = "$(docker inspect -f '{{.Config.Image}}' $appHost 2>&1)".Trim()
+docker network create $other | Out-Null
+docker run -d --name $other --network $other --network-alias $appHost $nodeImage node -e "require('http').createServer((q,s)=>s.end('other-network')).listen(3000)" | Out-Null
+docker network connect $other $name
+$bare = ""; $deadline = (Get-Date).AddSeconds(30)
+while ((Get-Date) -lt $deadline) { $bare = "$(docker exec $name wget -T 5 -qO- "http://${appHost}:3000/" 2>&1)"; if ($bare -match "other-network") { break }; Start-Sleep -Seconds 1 }
+Assert "the test's own premise: the bare name is answered by the other network" ($bare -match "other-network") "got $bare"
+$r = WaitHost $view "mysql=8.4.11" 30
+Assert "the site's address still reaches its own app" ($r.code -eq 200 -and $r.body.Contains("mysql=8.4.11")) "got $($r.code): $($r.body)"
+docker stop -t 5 $appHost | Out-Null
+$r = Req "GET" $view
+Assert "with its app down it answers an error, never another container" ($r.code -ge 500 -and -not $r.body.Contains("other-network")) "got $($r.code): $($r.body)"
+docker start $appHost | Out-Null
+$r = WaitHost $view "mysql=8.4.11" 180
+Assert "and reaches it again once it is back" ($r.code -eq 200 -and $r.body.Contains("mysql=8.4.11")) "got $($r.code): $($r.body)"
+docker rm -f $other | Out-Null
+docker network disconnect -f $other $name 2>$null | Out-Null
+docker network rm $other | Out-Null
+
 # ---- the admin changes container limits; running containers follow in place ----
 function Inspect([string]$c, [string]$f) { return "$(docker inspect -f $f $c 2>&1)".Trim() }
 function WaitInspect([string]$c, [string]$f, [string]$want, [int]$seconds) {
@@ -237,6 +260,23 @@ Assert "the app really planted a link out of its volume (/data)" ($planted -eq "
 Assert "the link the app planted is not listed" (-not ($paths -contains "app/leak"))
 $r = Req "GET" "$origin/api/sites/$edit/content/app/leak/sites/$($site.id)/meta.json" @("-H", "X-Edit-Password: $pw")
 Assert "the API does not follow a container's link out of the site" ($r.code -ne 200) "got $($r.code): $($r.body)"
+
+# ---- a named pipe the app makes keeps nobody waiting ----
+# Every request here has a time limit (Req): one that opened a pipe would run into it.
+docker exec $appC sh -c "mkdir -p /usr/src/app/wait && mkfifo /usr/src/app/pipe /usr/src/app/wait/index.html" | Out-Null
+$pipes = (docker exec $appC sh -c "test -p /usr/src/app/pipe && test -p /usr/src/app/wait/index.html && echo made" 2>&1 | Out-String).Trim()
+Assert "the app really made two pipes" ($pipes -eq "made") "got $pipes"
+$r = Req "GET" "$origin/api/sites/$edit" @("-H", "X-Edit-Password: $pw")
+$paths = @(($r.body | ConvertFrom-Json).files | ForEach-Object { $_.path })
+Assert "the site answers, and its list leaves the pipes out" ($r.code -eq 200 -and $paths.Count -gt 10 -and -not ($paths -contains "app/pipe")) "got $($r.code), $($paths.Count) files"
+$r = Req "GET" "$origin/api/sites/$edit/content/app/pipe" @("-H", "X-Edit-Password: $pw")
+Assert "the API answers a pipe like a missing file" ($r.code -eq 404) "got $($r.code): $($r.body)"
+$r = Req "GET" "$origin/dav/$edit/app/pipe" @("-u", "x:$pw")
+Assert "so does WebDAV" ($r.code -eq 404) "got $($r.code): $($r.body)"
+$r = Req "PROPFIND" "$origin/dav/$edit/app/" @("-u", "x:$pw", "-H", "Depth: 1")
+Assert "a WebDAV listing leaves it out" ($r.code -eq 207 -and $r.body.Contains("server.js") -and -not $r.body.Contains("/pipe")) "got $($r.code)"
+$r = Req "GET" "$origin/api/sites/$edit/download" @("-H", "X-Edit-Password: $pw")
+Assert "the site downloads with the pipes left out" ($r.code -eq 200) "got $($r.code)"
 # ---- a change to the compose file restarts the project ----
 $compose = [IO.File]::ReadAllText("$fx\sitebin-container-compose.yaml").Replace("GREETING: hello", "GREETING: changed").Replace("http: [3000, 3001]", "http: [3000]")
 $c2 = Join-Path $work "ct-compose.yaml"; [IO.File]::WriteAllText($c2, $compose)
@@ -258,6 +298,15 @@ $old = $r.body | ConvertFrom-Json
 $sOld = WaitSite (($old.edit_url -split "/e/")[1]) $old.edit_password { param($s) $s.container.status -eq "error" } 60
 Assert "a compose file with domains: is refused, saying what replaced it" ($sOld -and $sOld.container.message.Contains("http:")) "got $($sOld.container.message)"
 $r = Req "DELETE" "$origin/api/sites/$(($old.edit_url -split '/e/')[1])" @("-H", "X-Edit-Password: $($old.edit_password)")
+
+foreach ($svc in @("sb-web", $name)) {
+    $bad = Join-Path $work "ct-name.yaml"; [IO.File]::WriteAllText($bad, "services:`n  ${svc}:`n    image: alpine-node-22`n")
+    $r = Req "POST" "$origin/api/sites" @("-b", $jar, "-F", "mode=container", "-F", "files=@$bad;filename=sitebin-container-compose.yaml")
+    $n = $r.body | ConvertFrom-Json; $en = ($n.edit_url -split "/e/")[1]
+    $sn = WaitSite $en $n.edit_password { param($s) $s.container.status -eq "error" } 60
+    Assert "a service named $svc is refused, saying to rename it" ($sn -and $sn.container.message.Contains("services.${svc}:") -and $sn.container.message.Contains("rename the service")) "got $($sn.container.message)"
+    Req "DELETE" "$origin/api/sites/$en" @("-H", "X-Edit-Password: $($n.edit_password)") | Out-Null
+}
 
 # ---- the plan's cap spans every project ----
 $one = Join-Path $work "ct-one.yaml"; [IO.File]::WriteAllText($one, "services:`n  web:`n    image: alpine-node-22`n")
@@ -281,10 +330,23 @@ Assert "started again, with its data" ($r.code -eq 200) "got $($r.code): $($r.bo
 $r = Req "PUT" "$origin/api/sites/$edit" @("-H", "X-Edit-Password: $pw", "-H", "Content-Type: application/json", "--data", (JsonBodyT '{"mode":"webserver"}'))
 Assert "switch back to web server" ($r.code -eq 200) "got $($r.code): $($r.body)"
 $left = docker ps -aq --filter "label=io.sitebin.site=$($site.id)"
-Assert "the purge removed the planted link" ((docker logs $name 2>&1 | Out-String) -match "removed links left by containers")
+Assert "the purge removed the planted link" ((docker logs $name 2>&1 | Out-String) -match "removed links, pipes and sockets left by containers")
 Assert "its containers are gone" (-not $left)
 $r = Req "GET" "${view}app/leak/"
 Assert "the container's link was purged before files were served" ($r.code -eq 404) "got $($r.code)"
+foreach ($p in @("app/pipe", "app/wait/")) {
+    $r = Req "GET" "${view}$p"
+    Assert "nor does a request for its pipe wait ($p)" ($r.code -eq 404) "got $($r.code)"
+}
+# A site that left container mode before pipes were purged may still hold one:
+# the web server must not be asked for it.
+docker exec $name sh -c "mkfifo /data/sites/$($site.id)/files/app/pipe /data/sites/$($site.id)/files/app/wait/index.html" | Out-Null
+$pipes = (docker exec $name sh -c "test -p /data/sites/$($site.id)/files/app/pipe && echo made" 2>&1 | Out-String).Trim()
+Assert "the pipes are there again" ($pipes -eq "made") "got $pipes"
+foreach ($p in @("app/pipe", "app/wait/", "app/wait/index.html")) {
+    $r = Req "GET" "${view}$p"
+    Assert "a pipe left in a file site is not found ($p)" ($r.code -eq 404) "got $($r.code)"
+}
 $r = Req "GET" "${view}app/server.js"
 Assert "the files are served as a web site again" ($r.code -eq 200 -and $r.body.Contains("createServer"))
 

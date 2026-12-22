@@ -492,6 +492,8 @@ func storeError(w http.ResponseWriter, err error) {
 		writeError(w, 413, "file count limit exceeded")
 	case errors.Is(err, store.ErrTooManyDomain):
 		writeError(w, 409, err.Error())
+	case errors.Is(err, store.ErrTooDeep): // before ErrBadPath, which it also is
+		writeError(w, 400, store.ErrTooDeep.Error())
 	case errors.Is(err, store.ErrBadPath):
 		writeError(w, 400, "invalid file path")
 	case errors.Is(err, store.ErrUnreadable):
@@ -798,7 +800,7 @@ func (a *API) editAuth(next func(http.ResponseWriter, *http.Request, *store.Site
 	if !showLocked {
 		handler := next
 		next = func(w http.ResponseWriter, r *http.Request, site *store.Site) {
-			if refuseLocked(w, site) {
+			if refuseLocked(w, site, a.actorOf(r)) {
 				return
 			}
 			handler(w, r, site)

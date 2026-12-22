@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/spf13/afero"
+
+	"github.com/ittrail/sitebin.io/internal/fsx"
 )
 
 // rootFs is an afero.Fs confined to one directory by os.Root. It replaces
@@ -16,7 +18,9 @@ import (
 // written by code Sitebin does not control, so a link planted there
 // (app/x -> /data) would otherwise be an FTP path into the instance secret or
 // another customer's site. os.Root resolves every component with openat and
-// refuses one that leaves the directory.
+// refuses one that leaves the directory. A named pipe, a socket or a device
+// left there is not there for a session: an open of a pipe would never come
+// back.
 //
 // The root is opened per call; files opened through it stay valid after it
 // is closed, so there is no session lifetime to manage.
@@ -50,11 +54,21 @@ func (f rootFs) Open(name string) (afero.File, error) {
 }
 
 func (f rootFs) OpenFile(name string, flag int, perm os.FileMode) (afero.File, error) {
-	var file *os.File
+	var file afero.File
 	err := f.with(func(r *os.Root) error {
-		var err error
-		file, err = r.OpenFile(f.name(name), flag, perm)
-		return err
+		if flag != os.O_RDONLY {
+			o, err := r.OpenFile(f.name(name), flag, perm)
+			file = o
+			return err
+		}
+		o, fi, err := fsx.OpenShown(r, f.name(name))
+		if err != nil {
+			return err
+		}
+		if file = o; fi.IsDir() {
+			file = fsx.Folder{File: o}
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, err
@@ -83,7 +97,7 @@ func (f rootFs) RemoveAll(name string) error {
 	if n == "." {
 		return os.ErrInvalid
 	}
-	return f.with(func(r *os.Root) error { return r.RemoveAll(n) })
+	return f.with(func(r *os.Root) error { return fsx.RemoveAll(r, n) })
 }
 
 func (f rootFs) Rename(oldname, newname string) error {
@@ -94,7 +108,7 @@ func (f rootFs) Stat(name string) (os.FileInfo, error) {
 	var fi os.FileInfo
 	err := f.with(func(r *os.Root) error {
 		var err error
-		fi, err = r.Stat(f.name(name))
+		fi, err = fsx.StatShown(r, f.name(name))
 		return err
 	})
 	return fi, err

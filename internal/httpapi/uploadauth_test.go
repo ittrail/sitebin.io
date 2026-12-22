@@ -428,14 +428,14 @@ func TestOwnerUploadTokenStandsOnlyWhileTheAccountOwns(t *testing.T) {
 	if _, err := e.own(t).TransferSite(c.ID, "acct-1", "acct-2", ext.CreateGrant{}, ext.ChangeBy{Account: "acct-2"}); err != nil {
 		t.Fatal(err)
 	}
-	stale, _, err := e.api.uploads.issueAs(c.ID, edit, "acct-1", roleOwner, "")
+	stale, _, err := e.api.uploads.issueAs(c.ID, edit, "acct-1", roleOwner, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if post, put := tokenWrites(t, e, edit, stale); post != 401 || put != 401 {
 		t.Errorf("the former owner's token = POST %d, PUT %d; want 401", post, put)
 	}
-	fresh, _, err := e.api.uploads.issueAs(c.ID, edit, "acct-2", roleOwner, "")
+	fresh, _, err := e.api.uploads.issueAs(c.ID, edit, "acct-2", roleOwner, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -455,14 +455,14 @@ func TestPasswordUploadTokenIsBoundToTheHash(t *testing.T) {
 	if _, err := (siteService{a: e.api}).RotateEditPassword(c.ID); err != nil {
 		t.Fatal(err)
 	}
-	stale, _, err := e.api.uploads.issueAs(c.ID, edit, "", "", old)
+	stale, _, err := e.api.uploads.issueAs(c.ID, edit, "", "", old, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if post, put := tokenWrites(t, e, edit, stale); post != 401 || put != 401 {
 		t.Errorf("a token on the old password = POST %d, PUT %d; want 401", post, put)
 	}
-	unbound, _, err := e.api.uploads.issueAs(c.ID, edit, "", "", "")
+	unbound, _, err := e.api.uploads.issueAs(c.ID, edit, "", "", "", false)
 	if err != nil {
 		t.Fatal(err)
 	}

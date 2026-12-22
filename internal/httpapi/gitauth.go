@@ -144,7 +144,8 @@ func (a *API) gitAuth(r *http.Request, site *store.Site, write bool) (actor, *gi
 		if !mcp.Allows(cred.Scopes, cred.OAuth, scope) {
 			return actor{}, gitRefusal(missing)
 		}
-		return actor{surface: provenance.SurfaceGit, auth: provenance.AuthOAuth, account: cred.AccountID, role: st.role()}, nil
+		return actor{surface: provenance.SurfaceGit, auth: provenance.AuthOAuth, account: cred.AccountID, role: st.role(),
+			writeOnly: !mcp.Allows(cred.Scopes, cred.OAuth, mcp.ScopeRead)}, nil
 	}
 
 	switch a.verifyEdit(r, site, pw) {

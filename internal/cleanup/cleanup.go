@@ -218,6 +218,15 @@ func Sweep(st *store.Store, now time.Time, opts Options) (int, error) {
 				slog.Info("cleanup: lifted the visitors' warning, the site no longer asks for a password", "id", site.ViewID)
 			}
 		}
+		// A site that left container mode is served as files: what only its
+		// containers can have made has no place there.
+		if site.Meta.LeftContainers() {
+			if n, err := st.SweepSpecials(site); err != nil {
+				slog.Error("cleanup: remove links and pipes left by containers", "id", site.ViewID, "err", err)
+			} else if n > 0 {
+				slog.Info("cleanup: removed links, pipes and sockets left by containers", "id", site.ViewID, "count", n)
+			}
+		}
 		reconcileGit(st, site)
 		reconcileAccountBytes(st, site)
 		reconcileAnalytics(st, site)

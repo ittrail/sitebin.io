@@ -46,12 +46,13 @@ func Generate(cfg config.Config) string { return GenerateWith(cfg, Extra{}) }
 
 // GenerateWith renders the complete Caddyfile for cfg and x. With x empty,
 // SITEBIN_PROXY_FROM and SITEBIN_ACME_CA unset and HTTP/3 on, it is the
-// Caddyfile of a single instance as it has always been.
+// Caddyfile of a single instance, without a trace of the others.
 func GenerateWith(cfg config.Config, x Extra) string {
 	var b strings.Builder
 
 	// ---- global options ----
 	b.WriteString("{\n\tadmin off\n")
+	writeLog(&b)
 	if cfg.ACMEEmail != "" {
 		fmt.Fprintf(&b, "\temail %s\n", cfg.ACMEEmail)
 	}
@@ -111,6 +112,35 @@ func GenerateWith(cfg config.Config, x Extra) string {
 		writeSites(&b, cfg, x, intake)
 	}
 	return b.String()
+}
+
+// writeLog emits Caddy's one log, the default one every logger of Caddy
+// writes to: errors, and access and debug lines if anyone turns them on.
+//
+// Caddy logs a request with all its headers when something goes wrong with
+// it — a warning for every answer a visitor aborts — and hides four of them
+// only (Cookie, Set-Cookie, Authorization, Proxy-Authorization). The edit
+// password travels in X-Edit-Password, a payment webhook's signature and a
+// container app's own API key in headers of their own, and a query carries
+// download tickets, confirmation links and sign-in codes. Which header holds
+// a secret is not Caddy's to know, nor for a container's app Sitebin's, so
+// none is logged: every object of headers goes, the visitor's, the
+// upstream's and the answer's, and every query is replaced. What stays tells
+// a request apart: method, host, path, address, upstream, status, duration
+// and error. The path holds a site's edit id, as Sitebin's own request log
+// does; it opens nothing without the password.
+//
+// Not covered, because a filter reads fields and never the message: Go's own
+// line about bytes an upstream sends on an idle connection.
+func writeLog(b *strings.Builder) {
+	b.WriteString("\tlog {\n\t\tformat filter {\n")
+	for _, uri := range []string{"request>uri", "uri"} {
+		fmt.Fprintf(b, "\t\t\t%s regexp [?].* ?REDACTED\n", uri)
+	}
+	for _, headers := range []string{"request>headers", "resp_headers", "headers"} {
+		fmt.Fprintf(b, "\t\t\t%s delete\n", headers)
+	}
+	b.WriteString("\t\t}\n\t}\n")
 }
 
 // backend is the address of one of the backend's listeners. Caddy and the
@@ -212,12 +242,14 @@ func writeSites(b *strings.Builder, cfg config.Config, x Extra, a siteAddrs) {
 	writeHSTS(b, cfg, true)
 	if cfg.PathViews() {
 		writePathViewRoutes(b, cfg.DataDir, untrusted, o)
-		fmt.Fprintf(b, "\thandle {\n\t\treverse_proxy %s\n\t}\n", backend("8080"))
+		b.WriteString("\thandle {\n")
+		writeBackendProxy(b, "\t\t")
+		b.WriteString("\t}\n")
 		// Only the path views raise a 404 error here: the backend's own 404s
 		// are answers, which handle_errors never sees.
 		writeNotFound(b)
 	} else {
-		fmt.Fprintf(b, "\treverse_proxy %s\n", backend("8080"))
+		writeBackendProxy(b, "\t")
 	}
 	b.WriteString("}\n\n")
 
@@ -247,7 +279,7 @@ func writeSites(b *strings.Builder, cfg config.Config, x Extra, a siteAddrs) {
 		viewTLS()
 		b.WriteString("\tencode zstd gzip\n")
 		writeHSTS(b, cfg, true)
-		fmt.Fprintf(b, "\treverse_proxy %s\n", backend("8080"))
+		writeBackendProxy(b, "\t")
 		b.WriteString("}\n\n")
 	}
 
@@ -337,8 +369,7 @@ func writeHSTS(b *strings.Builder, cfg config.Config, subdomains bool) {
 //
 // In a cluster, authz may name an upstream for a path view too (a follower
 // forwards what only the writer can answer): the request goes there with
-// its full URI, before the prefix is stripped, and a client's copy of the
-// upstream is removed before the gate.
+// its full URI, before the prefix is stripped.
 func writePathViewRoutes(b *strings.Builder, dataDir, untrusted string, o routeOpts) {
 	b.WriteString("\t# --- path-served sites: /v/<view-id>/ (SITEBIN_VIEW_ACCESS=path|both) ---\n")
 	b.WriteString("\t@viewbare path_regexp vb ^/v/([a-z2-7]{26})$\n")
@@ -347,13 +378,10 @@ func writePathViewRoutes(b *strings.Builder, dataDir, untrusted string, o routeO
 	b.WriteString("\thandle @view {\n")
 	b.WriteString("\t\troute {\n")
 	copied := []string{"Set-Cookie", cacheHeader, notFoundHeader, typeHeader}
-	fmt.Fprintf(b, "\t\t\trequest_header -%s\n", cacheHeader)
-	fmt.Fprintf(b, "\t\t\trequest_header -%s\n", notFoundHeader)
-	fmt.Fprintf(b, "\t\t\trequest_header -%s\n", typeHeader)
 	if o.cluster {
-		fmt.Fprintf(b, "\t\t\trequest_header -%s\n", upstreamHeader)
 		copied = append(copied, upstreamHeader)
 	}
+	writeStrip(b, "\t\t\t")
 	fmt.Fprintf(b, "\t\t\tforward_auth %s {\n\t\t\t\turi /internal/authz\n\t\t\t\theader_up X-Sitebin-View {re.view.1}\n\t\t\t\tcopy_headers %s\n\t\t\t}\n", backend("9000"), strings.Join(copied, " "))
 	if o.cluster {
 		fmt.Fprintf(b, "\t\t\t@proxied header %s *\n", upstreamHeader)
@@ -396,15 +424,11 @@ func writePathViewRoutes(b *strings.Builder, dataDir, untrusted string, o routeO
 // once.
 func writeContentRoutes(b *strings.Builder, root, untrusted string, mounts bool, o routeOpts) {
 	b.WriteString("\tencode zstd gzip\n")
-	b.WriteString("\t@backend path /_sitebin/*\n")
-	// The backend resolves Sitebin's own routes under a path from the mount
-	// authz names; on a route that never passes authz a client's copy goes.
-	fmt.Fprintf(b, "\thandle @backend {\n\t\trequest_header -%s\n\t\treverse_proxy %s\n\t}\n", mountHeader, backend("8080"))
+	b.WriteString("\t@backend path /_sitebin/*\n\thandle @backend {\n")
+	writeBackendProxy(b, "\t\t")
+	b.WriteString("\t}\n")
 	b.WriteString("\thandle {\n\t\troute {\n")
-	// What only authz may tell Caddy goes before the gate (strippedBeforeGate).
-	for _, h := range strippedBeforeGate {
-		fmt.Fprintf(b, "\t\t\trequest_header -%s\n", h)
-	}
+	writeStrip(b, "\t\t\t")
 	// Pin X-Forwarded-Host to Caddy's own {host} placeholder so authz resolves
 	// the SAME site that file_server will serve. Without this, a client-supplied
 	// X-Forwarded-Host could make the gate evaluate a different (open) site than
@@ -440,8 +464,9 @@ func writeContentRoutes(b *strings.Builder, root, untrusted string, mounts bool,
 	b.WriteString("\t\t}\n\t}\n")
 }
 
-// strippedBeforeGate are the headers every content route removes from a
-// client's request before the gate. The upstream of a container site is
+// strippedBeforeGate are the headers Caddy removes from a client's request
+// before the gate, or before it hands one to the backend directly: the one
+// list of every route (writeStrip). The upstream of a container site is
 // authz's answer and nobody else's: a client sending the header itself
 // would choose where Caddy proxies — any host the instance can reach. So
 // are the folder, the prefix and the mount, and a client's
@@ -451,15 +476,31 @@ func writeContentRoutes(b *strings.Builder, root, untrusted string, mounts bool,
 // served comes from the label — a client sending it would have another,
 // open site checked and the protected one served. So is the not-found page,
 // which names a file the 404 handler serves, and the type, which names a
-// file's Content-Type. The path views and the backend route strip some of
-// these too, never another header (TestStrippedHeadersAreClassified).
+// file's Content-Type. On a route that never passes authz the backend reads
+// the mount itself (httpapi/redirects.go), so a client's copy goes there too.
 var strippedBeforeGate = []string{upstreamHeader, cacheHeader, siteHeader, stripHeader, mountHeader, notFoundHeader, typeHeader, "X-Forwarded-Prefix", "X-Sitebin-View"}
 
-// StrippedBeforeGate returns the headers every content route removes from a
-// client's request before the authz gate, in the Caddyfile's order. A
-// cluster follower's forward removes each of them too, before a visitor's
-// request reaches the writer (ee/cluster/forward, whose test reads this).
+// StrippedBeforeGate returns the headers every route removes from a client's
+// request first, in the Caddyfile's order. A cluster follower's forward
+// removes each of them too, before a visitor's request reaches the writer
+// (ee/cluster/forward, whose test reads this).
 func StrippedBeforeGate() []string { return slices.Clone(strippedBeforeGate) }
+
+// writeStrip emits the removal of a client's copies of strippedBeforeGate.
+// Every route that asks the gate or proxies a visitor's request to the
+// backend starts with it (TestEveryRouteStripsTheSameHeaders).
+func writeStrip(b *strings.Builder, ind string) {
+	for _, h := range strippedBeforeGate {
+		fmt.Fprintf(b, "%srequest_header -%s\n", ind, h)
+	}
+}
+
+// writeBackendProxy hands a visitor's request to the backend's public
+// listener, without passing the gate: Sitebin's own pages and routes.
+func writeBackendProxy(b *strings.Builder, ind string) {
+	writeStrip(b, ind)
+	fmt.Fprintf(b, "%sreverse_proxy %s\n", ind, backend("8080"))
+}
 
 // writeUpstreamProxy proxies a request matched by matcher to the upstream
 // authz named, inside a route, with the app headers of writeAppHeaders.
@@ -514,7 +555,9 @@ func writeFileServing(b *strings.Builder, ind string) {
 // The response headers the content route set before the error — the security
 // headers by trust marker — stay on the 404, so a site's own 404.html carries
 // the same policy as any of its pages (verified against Caddy v2.11.4 and
-// v2.11.9).
+// v2.11.9). Sitebin's own page keeps the site's policies too, but it brings
+// headers the route has set already, and Caddy adds an upstream's to those
+// that are there: writeNotFoundHeaders makes them one again.
 // Conditional and range headers are dropped before the page is served:
 // file_server with a status override answered If-None-Match with an empty
 // 404, and Range with part of the page.
@@ -529,8 +572,23 @@ func writeNotFound(b *strings.Builder) {
 	fmt.Fprintf(b, "\t\t\trewrite * {http.request.header.%s}\n", notFoundHeader)
 	fmt.Fprintf(b, "\t\t\tfile_server {\n\t\t\t\tstatus 404\n\t\t\t\thide %s %s\n\t\t\t}\n", spaMarkerName, trustedMarkerName)
 	b.WriteString("\t\t}\n")
-	fmt.Fprintf(b, "\t\thandle {\n\t\t\trewrite * /_sitebin/not-found\n\t\t\treverse_proxy %s\n\t\t}\n", backend("8080"))
+	b.WriteString("\t\thandle {\n")
+	writeNotFoundHeaders(b, "\t\t\t")
+	fmt.Fprintf(b, "\t\t\trewrite * /_sitebin/not-found\n\t\t\treverse_proxy %s\n\t\t}\n", backend("8080"))
 	b.WriteString("\t}\n")
+}
+
+// writeNotFoundHeaders sets the headers that both the content route and
+// Sitebin's not-found page set, with the page's values. defer sets them when
+// the answer is written, after the backend's have been added to the route's,
+// so each replaces both copies. The page is Sitebin's, so its Referrer-Policy
+// is the one of every page of Sitebin's, not the trusted site's
+// (TestNotFoundPageSendsEachHeaderOnce compares them with the backend's).
+func writeNotFoundHeaders(b *strings.Builder, ind string) {
+	fmt.Fprintf(b, "%sheader {\n", ind)
+	fmt.Fprintf(b, "%s\tX-Content-Type-Options nosniff\n", ind)
+	fmt.Fprintf(b, "%s\tReferrer-Policy no-referrer\n", ind)
+	fmt.Fprintf(b, "%s\tdefer\n%s}\n", ind, ind)
 }
 
 // notFoundDropped are the conditional and range headers writeNotFound drops

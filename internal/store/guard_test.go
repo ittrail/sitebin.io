@@ -537,7 +537,7 @@ func TestScanSiteAndApply(t *testing.T) {
 	s.SaveFile(site, "index.html", strings.NewReader(kit))
 	s.SaveFile(site, "img/logo.png", bytes.NewReader([]byte("\x89PNG\x00\x00")))
 	s.SetScanner(abuse.NewLoader(""))
-	results, err := s.ScanSite(site)
+	results, _, err := s.ScanSite(site)
 	if err != nil || len(results) != 1 || results[0].Path != "index.html" {
 		t.Fatalf("ScanSite = %+v, %v", results, err)
 	}
@@ -610,7 +610,7 @@ func TestFindingsOnALockedSiteKeepItsLock(t *testing.T) {
 	s.SaveFile(site, "index.html", strings.NewReader(kit))
 	s.SetScanner(abuse.NewLoader(""))
 	s.SetLock(site, &SiteLock{By: LockByAdmin, Reason: "mine"})
-	results, _ := s.ScanSite(site)
+	results, _, _ := s.ScanSite(site)
 	if _, err := s.ApplyScan(site, results); err != nil {
 		t.Fatal(err)
 	}
@@ -656,7 +656,7 @@ func TestUnsuspensionKeepsAKitFoundMeanwhile(t *testing.T) {
 	s.SaveFile(site, "index.html", strings.NewReader(kit))
 	s.SetScanner(abuse.NewLoader(""))
 	s.SetLock(site, &SiteLock{By: LockByAccount, Reason: "suspended"})
-	results, _ := s.ScanSite(site)
+	results, _, _ := s.ScanSite(site)
 	s.ApplyScan(site, results) // "already locked": recorded
 	released, err := s.ReleaseLock(site, LockByAccount)
 	if err != nil || released {
@@ -701,7 +701,7 @@ func TestExfilBudgetSkipsAnOversizedFile(t *testing.T) {
 	s.SaveFile(site, "bot.js", strings.NewReader(`fetch("https://api.telegram.org/bot"+t)`))
 	s.SetScanner(abuse.NewLoader(""))
 	d, _ := abuse.Defaults().Destination("https://api.telegram.org/bot1")
-	results, err := s.scanContent(site, abuse.DestinationRules(d), 10, 1024)
+	results, _, err := s.scanContent(site, abuse.DestinationRules(d), 10, 1024)
 	if err != nil || len(results) != 1 || results[0].Path != "bot.js" {
 		t.Fatalf("results %+v %v", results, err)
 	}

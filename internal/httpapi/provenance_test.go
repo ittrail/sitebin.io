@@ -204,6 +204,39 @@ func TestProvenanceUploadReplaceAndZip(t *testing.T) {
 	}
 }
 
+// The server builds its handler once and answers every request with it, unlike
+// env.public. What one request did must not name what the next ones do, on
+// whichever site.
+func TestProvenanceActionIsTheRequestsOwn(t *testing.T) {
+	e := newEnv(t, nil)
+	h := e.api.Public()
+	mine := e.createSite(t, nil, map[string]string{"index.html": "x"})
+	other := e.createSite(t, nil, map[string]string{"index.html": "x"})
+	for i, step := range []struct {
+		site  createResp
+		query string
+		want  string
+	}{
+		{other, "", provenance.ActionUpload},
+		{mine, "?replace=true", provenance.ActionReplace},
+		{other, "", provenance.ActionUpload},
+		{mine, "", provenance.ActionUpload},
+	} {
+		body, ct := provBody(t, map[string]string{"index.html": "new"}, nil)
+		req := authed(httptest.NewRequest("POST", "/api/sites/"+editIDFrom(t, step.site.EditURL)+"/files"+step.query, body), step.site.EditPassword)
+		req.Host = "sitebin.example"
+		req.Header.Set("Content-Type", ct)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != 200 {
+			t.Fatalf("request %d: %d %s", i+1, w.Code, w.Body)
+		}
+		if got := lastEntry(t, e.trail(t, step.site.ID)); got.Action != step.want {
+			t.Errorf("request %d is recorded as %q, want %q", i+1, got.Action, step.want)
+		}
+	}
+}
+
 // Only what happened is recorded: a refused request leaves no line.
 func TestProvenanceSkipsFailures(t *testing.T) {
 	e := newEnv(t, map[string]string{"SITEBIN_MAX_FILES": "2"})

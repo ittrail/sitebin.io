@@ -279,7 +279,7 @@ func TestAuthzRecordsContainerSite(t *testing.T) {
 	withContainers(t, &fakeRuntime{})
 	e := newEnv(t, nil)
 	c := e.createSite(t, map[string]string{"mode": "container"}, nil)
-	running(t, e, c.ID, ext.ContainerService{Name: "app", Host: "sb-" + c.ID + "-app", Ports: []int{3000}})
+	running(t, e, c.ID, ext.ContainerService{Name: "app", Host: serviceHost(c.ID, "app"), Ports: []int{3000}})
 	if err := e.api.SiteService().SyncContainerEndpoints(c.ID, []string{"app:3000"}); err != nil {
 		t.Fatal(err)
 	}
@@ -294,7 +294,7 @@ func TestAuthzRecordsContainerSite(t *testing.T) {
 	collecting(t, e, site, store.Analytics{})
 	host := c.ID + "." + e.cfg.ViewDomain
 	w := e.internal(t, navReq(host, "/app/route?utm_medium=email"))
-	if w.Code != 200 || w.Header().Get(upstreamHeader) != "sb-"+c.ID+"-app:3000" {
+	if w.Code != 200 || w.Header().Get(upstreamHeader) != serviceHost(c.ID, "app")+":3000" {
 		t.Fatalf("authz = %d %q", w.Code, w.Header().Get(upstreamHeader))
 	}
 	recs := analyticsRecords(t, e, site, since)

@@ -441,6 +441,32 @@ if ($tsite) {
     Assert "cleared tags read back as []" ($r.body -match '"tags":\s*\[\s*\]') "got $($r.body)"
 }
 
+# ---------- the log holds no password ----------
+
+# Caddy writes a warning with the whole request when a visitor gives up on an
+# answer: a download needs the edit password, and more bytes than a slow
+# client reads in two seconds.
+$bigPath = Join-Path $work "log-big.bin"
+$buf = New-Object byte[] (40MB)
+(New-Object Random 7).NextBytes($buf)
+[IO.File]::WriteAllBytes($bigPath, $buf)
+$lsite = CreateSite @("-F", "files=@$fixtures\site\index.html;filename=index.html", "-F", "files=@${bigPath};filename=big.bin")
+Assert "create site for the log" ($null -ne $lsite)
+if ($lsite) {
+    & curl.exe -s -o NUL --limit-rate 200k --max-time 2 -H "X-Edit-Password: $($lsite.edit_password)" "$origin/api/sites/$(EditId $lsite)/download?query-in-the-log=1"
+    Assert "the download is given up half way" ($LASTEXITCODE -eq 28) "curl exit $LASTEXITCODE"
+    $log = ""
+    for ($i = 0; $i -lt 30; $i++) {
+        $log = (& cmd.exe /c "docker logs $name 2>&1") -join "`n"
+        if ($log.Contains("aborting with incomplete response")) { break }
+        Start-Sleep -Milliseconds 500
+    }
+    Assert "Caddy logs that, with the request's path" ($log -match 'aborting with incomplete response.*"uri":"/api/sites/[a-z2-7]+/download\?REDACTED"') "no such line"
+    Assert "the log holds no edit password" (-not $log.Contains($lsite.edit_password))
+    Assert "the log holds no query" (-not $log.Contains("query-in-the-log"))
+}
+Remove-Item $bigPath -ErrorAction SilentlyContinue
+
 # ---------- graceful shutdown ----------
 
 docker stop -t 20 $name | Out-Null

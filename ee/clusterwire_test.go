@@ -1208,6 +1208,14 @@ func TestDemoteRemovesContainers(t *testing.T) {
 	if cfg := p.containerConfig(); cfg.Node != node || cfg.Writer == nil || !cfg.Writer() {
 		t.Fatalf("the runtime's node %q, gate %v", cfg.Node, cfg.Writer != nil)
 	}
+	// The cluster's nodes are among the hosts no service may be named like.
+	st, err := p.cluster.State()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e, ok := st.Node(node); !ok || e.Address == "" || !slices.Contains(p.containerConfig().Hosts(), e.Address) {
+		t.Errorf("this node's address %q is not among %v", e.Address, p.containerConfig().Hosts())
+	}
 	if s := d.seen(); len(s.removed) != 0 || len(s.netRemoved) != 0 {
 		t.Fatalf("the writer's start removed %v and %v", s.removed, s.netRemoved)
 	}

@@ -217,7 +217,7 @@ func (a *API) withDownloadAuth(next func(http.ResponseWriter, *http.Request, *st
 			storeError(w, err)
 			return
 		}
-		if refuseLocked(w, site) {
+		if refuseLocked(w, site, link.act) {
 			return
 		}
 		v, err := a.openerStands(site, link.act.account, link.act.role, link.pwHash)

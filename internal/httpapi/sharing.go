@@ -152,9 +152,21 @@ func ownerEmail(site *store.Site) (string, bool) {
 // "shared_by" (the owner's address) and the admin's own tags in place of the
 // owner's. Every per-site handler answers with it; sitePayload stays the
 // site's own document. Older clients ignore the new keys.
+//
+// An upload token that may not read the site gets none of that document: the
+// addresses it was opened with, and how many files the request carried.
 func (a *API) payloadFor(r *http.Request, site *store.Site) map[string]any {
-	p := a.sitePayload(site)
 	act := a.actorOf(r)
+	if act.writeOnly {
+		return map[string]any{
+			"id":       site.Meta.ID,
+			"view_url": a.cfg.ViewURL(site.Meta.ID),
+			"edit_url": a.cfg.EditURL(site.Meta.EditID),
+			"uploaded": noteOf(r).files,
+			"warnings": []string{noteUploadWriteOnly},
+		}
+	}
+	p := a.sitePayload(site)
 	if act.role == "" {
 		return p
 	}

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"strings"
 	"time"
 
@@ -68,11 +69,44 @@ func (p *provider) containerConfig() containers.Config {
 		DockerHost: c.DockerHost, DataDir: p.host.DataDir(), DataMount: c.DataMount, Self: c.Self,
 		Runtime: c.Runtime, MemoryMB: c.MemoryMB, CPUs: c.CPUs, Pids: c.Pids,
 	}
+	cfg.Hosts = p.configuredHosts
 	if p.cluster != nil {
 		cfg.Node = p.cluster.Self().NodeID
 		cfg.Writer = p.writer
 	}
 	return cfg
+}
+
+// configuredHosts are the hosts Sitebin reaches by its configuration, the
+// core's (ext.OutboundHosts), an outgoing proxy and in a cluster its nodes
+// included, as URLs, host:port or host names. No project's service may have the name of one
+// (containers.Config.Hosts), so a new setting that names a host belongs here.
+func (p *provider) configuredHosts() []string {
+	out := []string{p.host.MCPOAuthIssuer(), os.Getenv("SITEBIN_LICENSE_URL"),
+		os.Getenv("HTTP_PROXY"), os.Getenv("HTTPS_PROXY"), os.Getenv("http_proxy"), os.Getenv("https_proxy")}
+	if h, ok := p.host.(ext.OutboundHosts); ok {
+		out = append(out, h.OutboundHosts()...)
+	}
+	if c := p.cfg.SMTP; c != nil {
+		out = append(out, c.Host)
+	}
+	if c := p.cfg.PayGate; c != nil {
+		out = append(out, c.URL)
+	}
+	if c := p.cfg.StackRegistration; c != nil {
+		out = append(out, c.URL)
+	}
+	if c := p.cfg.OIDC; c != nil {
+		out = append(out, c.Issuer, c.DiscoveryURL)
+	}
+	if p.cluster != nil {
+		if st, err := p.cluster.State(); err == nil {
+			for _, n := range st.Nodes {
+				out = append(out, n.Address)
+			}
+		}
+	}
+	return out
 }
 
 // removeMax bounds the removal of this node's containers on a demotion and

@@ -102,8 +102,8 @@ func TestAgentExtractSkipsTheClusterFiles(t *testing.T) {
 	}
 	defer f.Close()
 	dst := filepath.Join(t.TempDir(), "incoming")
-	if err := s.cfg.Extract(dst, f); err != nil {
-		t.Fatal(err)
+	if warnings, err := s.cfg.Extract(dst, f); err != nil || len(warnings) != 0 {
+		t.Fatalf("Extract = %q, %v", warnings, err)
 	}
 	if got := treeEntries(t, filepath.Join(dst, "cluster"), func(string) bool { return false }); len(got) != 1 || got["id"] != "file:member-id\n" {
 		t.Fatalf("cluster/ holds %v, want only id", got)

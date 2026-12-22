@@ -73,36 +73,71 @@ func (a *API) enterContainerMode(site *store.Site) error {
 }
 
 // leaveContainerMode is the side effect of switching a site OUT of container
-// mode, and runs before the mode is written. The containers are removed
-// synchronously first, then every symlink in the tree: Caddy's file server
-// follows links, only a container can have made one, and a container still
-// running could make another after the purge.
-func (a *API) leaveContainerMode(site *store.Site) error {
+// mode, and runs before the mode is written. The site first stops wanting its
+// containers, so that the runtime starts none again; then they are removed,
+// synchronously; then everything only a container can have made goes from the
+// tree: Caddy's file server follows links and would hang on a pipe, and a
+// container still running could make another after the purge.
+//
+// When one of these steps fails the site stays in container mode, and a
+// project that was wanted before is wanted again.
+func (a *API) leaveContainerMode(site *store.Site) (err error) {
+	was := site.Meta.Container != nil && site.Meta.Container.Enabled
+	if err := a.st.Update(site, func(m *store.Meta) error {
+		if m.Container != nil {
+			m.Container.Enabled = false
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil && was {
+			a.wantContainersAgain(site)
+		}
+	}()
 	if rt, ok := containerRuntime(); ok {
 		if err := rt.Stop(site.ViewID); err != nil {
 			a.log.Error("stop containers on mode change", "id", site.ViewID, "err", err)
 			return &apiError{503, "the site's containers could not be stopped, so its mode was not changed; try again in a moment"}
 		}
 	}
-	if n, err := a.st.PurgeSymlinks(site); err != nil {
+	if n, err := a.st.PurgeSpecials(site); err != nil {
 		return err
 	} else if n > 0 {
-		a.log.Info("removed links left by containers", "id", site.ViewID, "count", n)
+		a.log.Info("removed links, pipes and sockets left by containers", "id", site.ViewID, "count", n)
 	}
-	err := a.st.Update(site, func(m *store.Meta) error {
+	if err := a.st.Update(site, func(m *store.Meta) error {
 		if m.Container != nil {
 			m.Container.Enabled = false
 			m.Container.Status = store.ContainerStopped
 			m.Container.Services = nil
 		}
 		return nil
-	})
-	if err != nil {
+	}); err != nil {
 		return err
 	}
 	// The ports' generated addresses go with the containers; the custom
 	// domains stay, and serve the files.
 	return a.st.ClearAddresses(site)
+}
+
+// wantContainersAgain is the way back from a mode change that failed. Some or
+// all of the project has stopped by then, so it starts afresh.
+func (a *API) wantContainersAgain(site *store.Site) {
+	if err := a.st.Update(site, func(m *store.Meta) error {
+		if m.Container != nil {
+			m.Container.Enabled = true
+			m.Container.RestartSeq++
+		}
+		return nil
+	}); err != nil {
+		a.log.Error("want the containers again after a failed mode change", "id", site.ViewID, "err", err)
+		return
+	}
+	if rt, ok := containerRuntime(); ok {
+		rt.Kick(site.ViewID)
+	}
 }
 
 // stopContainersBeforeDelete removes a container site's containers before its
@@ -375,6 +410,7 @@ func (s siteService) SetContainerState(viewID string, st ext.ContainerState) err
 			at := st.AppliedAt.UTC()
 			c.AppliedAt = &at
 		}
+		c.RanHash = st.RanHash
 		c.Services = make([]store.ContainerService, 0, len(st.Services))
 		for _, sv := range st.Services {
 			c.Services = append(c.Services, store.ContainerService{
@@ -397,7 +433,7 @@ func (s siteService) SyncContainerEndpoints(viewID string, endpoints []string) e
 }
 
 func observedOf(c *store.ContainerMeta) ext.ContainerState {
-	st := ext.ContainerState{Status: c.Status, Message: c.Message, AppliedHash: c.AppliedHash, AppliedSeq: c.AppliedSeq}
+	st := ext.ContainerState{Status: c.Status, Message: c.Message, AppliedHash: c.AppliedHash, AppliedSeq: c.AppliedSeq, RanHash: c.RanWith()}
 	if c.AppliedAt != nil {
 		st.AppliedAt = *c.AppliedAt
 	}

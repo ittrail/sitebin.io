@@ -62,6 +62,7 @@ const (
 	msgGitStopped         = "the push was stopped: the site was locked or deleted"
 	msgGitRepoBusy        = "the repository is busy, try again in a moment"
 	msgGitTooLarge        = "request too large"
+	msgGitUnreadable      = "a folder of this site cannot be read, so its storage cannot be counted; restore the folder's permissions or delete it, then push again"
 	msgGitBadRequest      = "bad git request"
 	msgGitContentType     = "not a git request"
 	// msgGitStandingGone: the credential's standing on the site ended
@@ -132,7 +133,7 @@ func (a *API) serveGit(w http.ResponseWriter, r *http.Request) {
 	}
 
 	st := a.gitStateOf(site)
-	if msg := a.gitStateRefusal(site, st, write); msg != "" {
+	if msg := a.gitStateRefusal(site, st, write, act); msg != "" {
 		gitRefuse(w, svc, info, http.StatusForbidden, msg)
 		return
 	}
@@ -227,10 +228,10 @@ func (a *API) gitStandingHolds(site *store.Site, act actor) error {
 	return nil
 }
 
-// gitStateRefusal is why st does not allow the request, or "". A plan
+// gitStateRefusal is why st does not allow act's request, or "". A plan
 // without Git still reads an existing repository; it never pushes or
 // creates one.
-func (a *API) gitStateRefusal(site *store.Site, st gitState, write bool) string {
+func (a *API) gitStateRefusal(site *store.Site, st gitState, write bool, act actor) string {
 	if st.Writable || (st.Available && !write) {
 		return ""
 	}
@@ -241,7 +242,7 @@ func (a *API) gitStateRefusal(site *store.Site, st gitState, write bool) string 
 	case gitReasonAnonymous:
 		return fmt.Sprintf(msgGitAnonymous, hint)
 	case gitReasonLocked:
-		return store.LockedMessage(site.Meta.Locked)
+		return lockedMessage(site.Meta.Locked, act)
 	case gitReasonPlan:
 		if st.Available {
 			return fmt.Sprintf(msgGitReadOnly, hint)
@@ -256,6 +257,9 @@ func (a *API) gitStateRefusal(site *store.Site, st gitState, write bool) string 
 // push ceiling. refusal is set when nothing is left: git never runs for it.
 func (a *API) gitAllowance(site *store.Site) (allowance int64, refusal string, err error) {
 	u, err := a.st.SiteUsage(site)
+	if errors.Is(err, store.ErrUnreadable) {
+		return 0, msgGitUnreadable, nil
+	}
 	if err != nil {
 		return 0, "", err
 	}

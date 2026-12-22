@@ -3,11 +3,13 @@ package store
 import (
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
 
 	"github.com/ittrail/sitebin.io/internal/abuse"
+	"github.com/ittrail/sitebin.io/internal/fsx"
 )
 
 // StagedFile is a write into one of a site's files that becomes visible
@@ -44,6 +46,9 @@ type StagedFile struct {
 // site lock (the WebDAV handler does for its mutating methods), so Close
 // must not take it again.
 func (s *Store) OpenStaged(site *Site, rel string, flag int, perm os.FileMode, lockHeld bool) (*StagedFile, error) {
+	if err := CheckFileDepth(rel); err != nil {
+		return nil, err
+	}
 	o, err := s.begin()
 	if err != nil {
 		return nil, err
@@ -55,19 +60,19 @@ func (s *Store) OpenStaged(site *Site, rel string, flag int, perm os.FileMode, l
 	}
 	defer root.Close()
 	exists := false
-	if fi, err := root.Lstat(rel); err == nil {
-		if !fi.Mode().IsRegular() {
-			return nil, ErrBadPath
-		}
+	switch fi, err := root.Lstat(rel); {
+	case err == nil && fi.Mode().IsRegular():
 		exists = true
 		if flag&os.O_EXCL != 0 && flag&os.O_CREATE != 0 {
 			return nil, os.ErrExist
 		}
-	} else if !os.IsNotExist(err) {
+	case err == nil && !fsx.Special(fi.Mode()), err != nil && !os.IsNotExist(err):
 		return nil, ErrBadPath
-	} else if flag&os.O_CREATE == 0 {
+	case flag&os.O_CREATE == 0:
 		return nil, os.ErrNotExist
 	}
+	// A pipe, socket or device a container made is no file of the site: it
+	// reads as missing, and the commit's rename replaces it.
 	if dir := filepath.Dir(rel); dir != "." {
 		// The target's folder must exist, as for a plain open.
 		if fi, err := root.Stat(dir); err != nil || !fi.IsDir() {
@@ -103,7 +108,7 @@ func (f *StagedFile) fill() error {
 	root, err := f.s.openContent(f.site)
 	if err == nil {
 		var src *os.File
-		if src, err = root.Open(f.rel); err == nil {
+		if src, _, err = fsx.OpenToRead(root, f.rel); err == nil {
 			_, err = io.Copy(f.File, src)
 			src.Close()
 		}
@@ -268,7 +273,7 @@ func (s *Store) checkLocked(o *op, site *Site, root *os.Root, src, dst string) (
 	if sc == nil {
 		return nil, nil
 	}
-	in, err := root.Open(src)
+	in, _, err := fsx.OpenToRead(root, src)
 	if err != nil {
 		return nil, err
 	}
@@ -296,7 +301,8 @@ func (s *Store) checkLocked(o *op, site *Site, root *os.Root, src, dst string) (
 // first — kit.txt renamed to kit.html becomes active — and the verdict is
 // settled before the rename. Directories, and files keeping their
 // extension, are renamed as they are: their content was scanned under a
-// name of the same kind when it was written.
+// name of the same kind when it was written. What would be nested too deep at
+// its new place, or in a folder moved there, is refused (CheckMove).
 func (s *Store) RenameChecked(site *Site, oldRel, newRel string, lockHeld bool) error {
 	o, err := s.begin()
 	if err != nil {
@@ -321,8 +327,13 @@ func (s *Store) RenameChecked(site *Site, oldRel, newRel string, lockHeld bool) 
 		return err
 	}
 	defer root.Close()
+	if err := checkMove(root, oldRel, newRel, false); err != nil {
+		return err
+	}
 	var held *HeldError
-	if fi, err := root.Lstat(oldRel); err == nil && fi.Mode().IsRegular() &&
+	if fi, err := root.Lstat(oldRel); err == nil && fsx.Special(fi.Mode()) {
+		return &fs.PathError{Op: "rename", Path: oldRel, Err: fs.ErrNotExist} // no file of the site, as everywhere
+	} else if err == nil && fi.Mode().IsRegular() &&
 		path.Ext(filepath.ToSlash(oldRel)) != path.Ext(filepath.ToSlash(newRel)) {
 		if held, err = s.checkLocked(&o, site, root, oldRel, newRel); err != nil {
 			return err

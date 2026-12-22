@@ -15,7 +15,18 @@ const (
 	// msgUploadTokenShareEnded: an admin's token on a site the admin no
 	// longer manages (the share ended, or a plan no longer shares).
 	msgUploadTokenShareEnded = "this upload token was opened by an admin of the site who no longer manages it"
+	// msgUploadTokenWriteOnly and noteUploadWriteOnly: a token opened by a
+	// connection that was granted the write scope and not the read scope.
+	msgUploadTokenWriteOnly = "this upload token was opened by a connection that may change sites but not read them: over WebDAV it can PUT, MKCOL and DELETE, and nothing that lists, reads, copies or moves files — for files that must go live together, upload with ?atomic=true"
+	noteUploadWriteOnly     = "this upload token was opened by a connection that may change sites but not read them, so the site itself is left out of this answer"
 )
+
+// davWriteOnly lists the WebDAV methods of a token that may not read the
+// site. It names what is allowed: GET, HEAD, POST and PROPFIND read; OPTIONS
+// and LOCK tell whether a file exists; COPY and MOVE would put a file that is
+// never served, such as a container's compose file, where every visitor can
+// read it.
+var davWriteOnly = map[string]bool{"PUT": true, "MKCOL": true, "DELETE": true}
 
 // errUploadShareEnded is uploadTokenStands' refusal of an ex-admin's token.
 var errUploadShareEnded = &apiError{http.StatusForbidden, msgUploadTokenShareEnded}
@@ -144,13 +155,14 @@ func (a *API) withUploadAuth(next func(http.ResponseWriter, *http.Request, *stor
 		// Locking revokes a site's tokens, but a lock the CLI wrote from
 		// another process cannot reach this process's memory: the meta the
 		// token's request just read is the check that always holds.
-		if refuseLocked(w, site) {
+		act := a.uploadActor(provenance.SurfaceUploadToken, secret)
+		if refuseLocked(w, site, act) {
 			return
 		}
 		if err := a.uploadTokenStands(site, secret); err != nil {
 			respondErr(w, err)
 			return
 		}
-		next(w, withActor(r, a.uploadActor(provenance.SurfaceUploadToken, secret)), site)
+		next(w, withActor(r, act), site)
 	}
 }

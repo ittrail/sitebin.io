@@ -8,6 +8,7 @@ import (
 	"net/textproto"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/ittrail/sitebin.io/internal/analytics"
+	"github.com/ittrail/sitebin.io/internal/config"
 	"github.com/ittrail/sitebin.io/internal/ext"
 	"github.com/ittrail/sitebin.io/internal/httpapi"
 	"github.com/ittrail/sitebin.io/internal/store"
@@ -223,5 +225,17 @@ func TestExtHostMailsOperator(t *testing.T) {
 	if len(msgs) != 1 || !strings.Contains(msgs[0], "Subject: [sitebin cluster] node-f is more than 5 minutes behind the writer") ||
 		!strings.Contains(msgs[0], "office@operator.example") {
 		t.Errorf("the server took %d mail(s):\n%s", len(msgs), strings.Join(msgs, "\n----\n"))
+	}
+}
+
+// The hosts the core reaches by its configuration (ext.OutboundHosts).
+func TestExtHostNamesOutboundHosts(t *testing.T) {
+	var none ext.OutboundHosts = extHost{}
+	if got := none.OutboundHosts(); len(got) != 0 {
+		t.Errorf("nothing configured: %v", got)
+	}
+	h := extHost{cfg: config.Config{ACMECA: "https://ca:9000/acme", FormsSMTP: &config.FormsSMTP{Host: "form-mailer"}}}
+	if got := h.OutboundHosts(); !slices.Equal(got, []string{"https://ca:9000/acme", "form-mailer"}) {
+		t.Errorf("hosts = %v", got)
 	}
 }

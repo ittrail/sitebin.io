@@ -127,9 +127,12 @@ func parseAgent(args []string) (agentSetup, error) {
 		Source: src, SourceID: *source, StateDir: *state, DataDir: dataDir,
 		BackupNow: strings.Fields(*backupNow), BackupLock: *backupLock, StatusDir: *statusDir,
 		Container: *container, Docker: snapshots.NewDockerClient(*docker),
-		Extract: func(dst string, r io.Reader) error {
-			_, err := restoreFrom(dst, r, restoreOpts{Owner: owner})
-			return err
+		Extract: func(dst string, r io.Reader) (warnings []string, err error) {
+			_, err = restoreFrom(dst, r, restoreOpts{Owner: owner, Warn: func(msg string) {
+				fmt.Fprintln(os.Stderr, msg)
+				warnings = append(warnings, msg)
+			}})
+			return warnings, err
 		},
 		Writer: agentWriter(dataDir, owner),
 	}

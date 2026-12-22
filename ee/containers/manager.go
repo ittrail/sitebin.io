@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"maps"
 	"math"
+	"net/url"
 	"os"
 	"path"
 	"regexp"
@@ -44,6 +45,10 @@ type Config struct {
 	// carries it (labelNode), and the manager acts only on its own objects
 	// and on those no node labelled.
 	Node string
+	// Hosts are the hosts this instance reaches by its configuration (the
+	// mail server, the payment service, the cluster's nodes), as host names,
+	// host:port or URLs; nil for none. No service may have the name of one.
+	Hosts func() []string
 	// Writer reports whether this node is the cluster's writer now; nil on a
 	// single instance, which always is. Only the writer runs projects: Run
 	// waits for it, and every apply asks first.
@@ -162,9 +167,20 @@ var (
 	maxLogTailSize = 1000
 )
 
-func containerName(site, service string) string { return "sb-" + site + "-" + service }
-func networkName(site string) string            { return "sb-" + site }
-func egressName(site string) string             { return "sb-" + site + "-egress" }
+// ownPrefix starts the name of every container and network the manager
+// makes. No service name may start with it (Spec.checkNames).
+const ownPrefix = "sb-"
+
+func containerName(site, service string) string { return ownPrefix + site + "-" + service }
+func networkName(site string) string            { return ownPrefix + site }
+func egressName(site string) string             { return ownPrefix + site + "-egress" }
+
+// serviceHost is where Caddy reaches a service: its container on the
+// project's network net, as "container.network". Sitebin is on every
+// project's network, and Docker answers a name with a network from that one
+// or not at all. It is looked up at every new connection, so a container
+// that comes back with another address is found again.
+func serviceHost(site, service, net string) string { return containerName(site, service) + "." + net }
 
 // egressBridge is the host interface of a project's egress network. Every
 // one starts with "sbe", so an operator can hold ALL customer egress to a
@@ -221,6 +237,7 @@ type Manager struct {
 	mu        sync.Mutex
 	setupErr  error // nil once Sitebin's own container and data mount are known
 	self      string
+	selfName  string // Sitebin's own container by name
 	mount     dataMount
 	known     map[string]bool
 	busy      map[string]bool
@@ -229,6 +246,7 @@ type Manager struct {
 	cancels   map[string]context.CancelFunc // the running applies, by site
 	updateErr map[string]string             // the last failed limits update, by site
 	lastQuota time.Time
+	uncounted map[string]bool // projects the last storage measurement could not count
 	kick      chan string
 	suspended bool            // Suspend's: nothing applies until Unsuspend
 	stopped   map[string]bool // the projects Suspend stopped, until Unsuspend
@@ -558,6 +576,7 @@ func (m *Manager) Run(ctx context.Context) {
 	if !m.awaitWriter(ctx) {
 		return
 	}
+	m.warnNames()
 	m.fullScan(ctx)
 	go m.sampleLoop(ctx)
 	tick := time.NewTicker(tickEvery)
@@ -649,6 +668,63 @@ func (m *Manager) spawn(ctx context.Context, id string, kicked bool) {
 	}()
 }
 
+// takenNames are the names a service cannot have on this instance, beside
+// Sitebin's own prefix: the Docker Engine's host, the hosts the instance is
+// configured with, and Sitebin's own container, for whose name Docker would
+// give the project two addresses.
+func (m *Manager) takenNames() map[string]bool {
+	hosts := []string{m.cfg.DockerHost}
+	if m.cfg.Hosts != nil {
+		hosts = append(hosts, m.cfg.Hosts()...)
+	}
+	out := map[string]bool{}
+	for _, h := range hosts {
+		out[hostOf(h)] = true
+	}
+	m.mu.Lock()
+	out[m.selfName] = true
+	m.mu.Unlock()
+	delete(out, "")
+	return out
+}
+
+// hostOf is the host of a URL, a host:port or a host, in lower case; ""
+// when there is none.
+func hostOf(s string) string {
+	if !strings.Contains(s, "://") {
+		s = "//" + s
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+}
+
+// warnNames tells the operator which projects keep a service name that a new
+// file would be refused for: those that should run, with the file they ran
+// with before (see apply). Run asks it once, at the start of this process,
+// which in a cluster is also a change of the writer.
+func (m *Manager) warnNames() {
+	all, err := m.sites.ContainerSites()
+	if err != nil {
+		return // the full scan reports it
+	}
+	taken := m.takenNames()
+	for _, cs := range all {
+		if !wanted(cs) || !ranBefore(cs) {
+			continue
+		}
+		spec, err := Parse(cs.Compose)
+		if err != nil {
+			continue
+		}
+		if err := spec.checkNames(taken); err != nil {
+			slog.Warn("containers: a project keeps a service name that is refused in a new or changed compose file", "site", cs.ViewID, "owner", cs.Owner, "reason", err)
+		}
+	}
+}
+
 // setup finds Sitebin's own container and where its data directory lives on
 // the Docker host. Neither failing stops Sitebin: the mode reports it.
 func (m *Manager) setup(ctx context.Context) bool {
@@ -705,7 +781,7 @@ func (m *Manager) resolveSetup(ctx context.Context) error {
 		return fmt.Errorf("%s is not a bind mount or a named volume of Sitebin's container (set SITEBIN_CONTAINERS_DATA_MOUNT)", m.cfg.DataDir)
 	}
 	m.mu.Lock()
-	m.self, m.mount = in.ID, mount
+	m.self, m.selfName, m.mount = in.ID, strings.TrimPrefix(in.Name, "/"), mount
 	m.mu.Unlock()
 	return nil
 }
@@ -802,13 +878,28 @@ func (m *Manager) siteLock(id string) siteMutex {
 
 // ---- reconciling one site ----
 
-func composeHash(cs ext.ContainerSite) string {
+// composeHash is what a compose file is recorded by as applied: the start of
+// its fileHash. It only says when to apply again, and it stays as short as it
+// is: with any other, an update would restart every project.
+func composeHash(cs ext.ContainerSite) string { return fileHash(cs)[:16] }
+
+// fileHash is a compose file's whole SHA-256.
+func fileHash(cs ext.ContainerSite) string {
 	src := cs.Compose
 	if cs.ComposeErr != "" {
 		src = []byte("error:" + cs.ComposeErr)
 	}
 	sum := sha256.Sum256(src)
-	return hex.EncodeToString(sum[:8])
+	return hex.EncodeToString(sum[:])
+}
+
+// ranBefore reports whether the compose file is the one the project last ran
+// with. The whole hash decides, since the file's owner writes it and the
+// answer lets it past checkNames. A record from before the whole one was kept
+// has the applied hash instead, until the project's next tick or start.
+func ranBefore(cs ext.ContainerSite) bool {
+	ran := cs.Observed.RanHash
+	return ran != "" && (ran == fileHash(cs) || ran == composeHash(cs))
 }
 
 func (m *Manager) reconcileID(ctx context.Context, id string, kicked bool) {
@@ -879,6 +970,10 @@ func (m *Manager) reconcile(ctx context.Context, cs ext.ContainerSite, kicked bo
 		case obs.Status != store.ContainerRunning:
 		case present != nil:
 			m.refresh(ctx, cs, present)
+		case obs.RanHash == hash:
+			// An older record: it runs unchanged, so this is the file.
+			obs.RanHash = fileHash(cs)
+			m.report(id, obs)
 		case m.limitsStale(cs):
 			// Limits are not part of what a project is re-applied on: a
 			// running one is updated in place, on the tick.
@@ -933,7 +1028,15 @@ func (m *Manager) forget(id string) {
 	m.mu.Unlock()
 }
 
+// report records a site's observed state.
 func (m *Manager) report(id string, st ext.ContainerState) {
+	if st.RanHash == "" {
+		// A record that says a project ran, but not with which file, is an
+		// older one, and the core takes its applied hash for that file
+		// (store.ContainerMeta.RanWith). Nothing recorded now may be read so:
+		// the applied hash is also a refused file's.
+		st.AppliedAt = time.Time{}
+	}
 	if err := m.sites.SetContainerState(id, st); err != nil && !errors.Is(err, ext.ErrSiteGone) {
 		slog.Error("containers: record state", "site", id, "err", err)
 	}
@@ -966,7 +1069,7 @@ func (m *Manager) apply(ctx context.Context, cs ext.ContainerSite, hash string) 
 	id := cs.ViewID
 	obs := cs.Observed
 	fail := func(msg string, permanent bool) {
-		st := ext.ContainerState{Status: store.ContainerError, Message: msg, AppliedHash: obs.AppliedHash, AppliedSeq: obs.AppliedSeq, AppliedAt: obs.AppliedAt}
+		st := ext.ContainerState{Status: store.ContainerError, Message: msg, AppliedHash: obs.AppliedHash, AppliedSeq: obs.AppliedSeq, AppliedAt: obs.AppliedAt, RanHash: obs.RanHash}
 		if permanent {
 			st.AppliedHash, st.AppliedSeq = hash, cs.RestartSeq
 		} else {
@@ -990,6 +1093,12 @@ func (m *Manager) apply(ctx context.Context, cs ext.ContainerSite, hash string) 
 		return
 	}
 	spec, err := Parse(cs.Compose)
+	if err == nil && !ranBefore(cs) {
+		// Only a new or changed file is asked for its names. One that has run
+		// starts again whatever is reserved since: its owner changed nothing,
+		// and a change of the cluster's writer starts every project.
+		err = spec.checkNames(m.takenNames())
+	}
 	if err != nil {
 		m.teardownLogged(ctx, id)
 		fail(err.Error(), true)
@@ -1021,9 +1130,9 @@ func (m *Manager) apply(ctx context.Context, cs ext.ContainerSite, hash string) 
 	for _, sv := range spec.Services {
 		limits[sv.Name] = m.limits.For(cs.Limits, sv.Name)
 	}
-	services := describe(id, spec, limits)
-	m.report(id, ext.ContainerState{Status: store.ContainerStarting, AppliedHash: obs.AppliedHash, AppliedSeq: obs.AppliedSeq, AppliedAt: obs.AppliedAt, Services: stateless(services, "created")})
-	if err := m.deploy(ctx, id, spec, limits); err != nil {
+	services := describe(spec, limits)
+	m.report(id, ext.ContainerState{Status: store.ContainerStarting, AppliedHash: obs.AppliedHash, AppliedSeq: obs.AppliedSeq, AppliedAt: obs.AppliedAt, RanHash: obs.RanHash, Services: stateless(services, "created")})
+	if err := m.deploy(ctx, id, spec, limits, services); err != nil {
 		m.teardownLogged(context.Background(), id)
 		if ctx.Err() != nil {
 			return // stopped or superseded while starting; Stop records the state
@@ -1034,7 +1143,7 @@ func (m *Manager) apply(ctx context.Context, cs ext.ContainerSite, hash string) 
 	}
 	m.report(id, ext.ContainerState{
 		Status:      store.ContainerRunning,
-		AppliedHash: hash, AppliedSeq: cs.RestartSeq, AppliedAt: m.now().UTC(),
+		AppliedHash: hash, AppliedSeq: cs.RestartSeq, AppliedAt: m.now().UTC(), RanHash: fileHash(cs),
 		Services: stateless(services, "running"),
 	})
 	m.mu.Lock()
@@ -1091,11 +1200,12 @@ func counts(s ext.ContainerSite) bool { return wanted(s) && runs(s.Observed) }
 func Counts(s ext.ContainerSite) bool { return counts(s) }
 
 // describe is the spec as the core records it, with the limits each
-// service's container is created with.
-func describe(id string, spec *Spec, limits map[string]ext.ContainerLimits) []ext.ContainerService {
+// service's container is created with. Where each is reached (Host) is
+// deploy's to say, which chooses the project's network.
+func describe(spec *Spec, limits map[string]ext.ContainerLimits) []ext.ContainerService {
 	out := make([]ext.ContainerService, 0, len(spec.Services))
 	for _, sv := range spec.Services {
-		d := ext.ContainerService{Name: sv.Name, Image: sv.Image.Name, Egress: sv.Egress, Host: containerName(id, sv.Name), Ports: sv.Ports, Limits: limits[sv.Name]}
+		d := ext.ContainerService{Name: sv.Name, Image: sv.Image.Name, Egress: sv.Egress, Ports: sv.Ports, Limits: limits[sv.Name]}
 		for _, v := range sv.Volumes {
 			d.Volumes = append(d.Volumes, v.String())
 		}
@@ -1105,8 +1215,8 @@ func describe(id string, spec *Spec, limits map[string]ext.ContainerLimits) []ex
 }
 
 // deploy replaces the project's containers with ones built from spec, each
-// with its service's limits.
-func (m *Manager) deploy(ctx context.Context, id string, spec *Spec, limits map[string]ext.ContainerLimits) error {
+// with its service's limits, and writes into services where each is reached.
+func (m *Manager) deploy(ctx context.Context, id string, spec *Spec, limits map[string]ext.ContainerLimits, services []ext.ContainerService) error {
 	for _, img := range uniqueImages(spec) {
 		ok, err := m.eng.ImageExists(ctx, img.Ref())
 		if err != nil {
@@ -1126,6 +1236,9 @@ func (m *Manager) deploy(ctx context.Context, id string, spec *Spec, limits map[
 	net, err := m.siteNetName(ctx, id, networkName(id))
 	if err != nil {
 		return err
+	}
+	for i, sv := range services {
+		services[i].Host = serviceHost(id, sv.Name, net)
 	}
 	if err := m.ensureNetwork(ctx, id, net, true, labels, nil); err != nil {
 		return err
@@ -1433,7 +1546,8 @@ func (m *Manager) teardownLogged(ctx context.Context, id string) {
 
 // refresh keeps a running project honest: Sitebin attached to its network
 // (a redeploy creates a Sitebin container that is on none), each service's
-// Docker state recorded, and a project whose containers vanished re-applied.
+// address and Docker state recorded, and a project whose containers vanished
+// re-applied.
 func (m *Manager) refresh(ctx context.Context, cs ext.ContainerSite, present []ContainerSummary) {
 	id := cs.ViewID
 	state := map[string]string{}
@@ -1453,14 +1567,22 @@ func (m *Manager) refresh(ctx context.Context, cs ext.ContainerSite, present []C
 	m.mu.Lock()
 	self := m.self
 	m.mu.Unlock()
+	changed := false
 	net, err := m.siteNetName(ctx, id, networkName(id))
 	if err == nil {
+		// A project from before a service's address named its network gets
+		// it here, without a restart.
+		for i, sv := range obs.Services {
+			if h := serviceHost(id, sv.Name, net); h != sv.Host {
+				obs.Services[i].Host = h
+				changed = true
+			}
+		}
 		err = m.eng.NetworkConnect(ctx, net, self, "")
 	}
 	if err != nil {
 		slog.Error("containers: re-attach Sitebin", "site", id, "err", err)
 	}
-	changed := false
 	for i, sv := range obs.Services {
 		if s := state[sv.Name]; s != sv.State {
 			obs.Services[i].State = s
@@ -1598,10 +1720,7 @@ func (m *Manager) fullScan(ctx context.Context) {
 		if busy {
 			continue
 		}
-		l := m.siteLock(cs.ViewID)
-		l.Lock()
-		m.reconcile(ctx, cs, false, nonNil(bySite[cs.ViewID]))
-		l.Unlock()
+		m.scanSite(ctx, cs, nonNil(bySite[cs.ViewID]))
 		m.mu.Lock()
 		delete(m.busy, cs.ViewID)
 		m.mu.Unlock()
@@ -1617,6 +1736,34 @@ func (m *Manager) fullScan(ctx context.Context) {
 	if measure {
 		m.enforceStorage(ctx)
 	}
+}
+
+// scanSite is the full scan's turn at one site, listed as it was in cs with
+// the containers present. Both can be old by now: other sites come first,
+// and someone may have held this one's lock. So the site is read again under
+// the lock, and one that moved on since it was listed is taken as the tick
+// takes it, without the list: a project stopped meanwhile has no containers
+// any more, and starting it again for that would run it beside the files of
+// a site that may have left container mode.
+func (m *Manager) scanSite(ctx context.Context, cs ext.ContainerSite, present []ContainerSummary) {
+	l := m.siteLock(cs.ViewID)
+	l.Lock()
+	defer l.Unlock()
+	now, err := m.sites.ContainerSite(cs.ViewID)
+	if errors.Is(err, ext.ErrSiteGone) {
+		m.forget(cs.ViewID)
+		m.teardownLogged(ctx, cs.ViewID)
+		return
+	}
+	if err != nil {
+		slog.Error("containers: read site", "site", cs.ViewID, "err", err)
+		return
+	}
+	if now.Container != cs.Container || now.Enabled != cs.Enabled || now.RestartSeq != cs.RestartSeq ||
+		now.Observed.Status != cs.Observed.Status || !now.Observed.AppliedAt.Equal(cs.Observed.AppliedAt) {
+		present = nil
+	}
+	m.reconcile(ctx, now, false, present)
 }
 
 func nonNil(s []ContainerSummary) []ContainerSummary {
@@ -1690,6 +1837,11 @@ func (m *Manager) enforcePlans(ctx context.Context) {
 // (ContainerSite.AccountCap). A container cannot be refused mid-write the way
 // an upload is; this is the bound. Nothing is deleted.
 //
+// A project under a cap whose files cannot all be counted, because it made a
+// folder nobody can read, is stopped too, or the cap would bound nothing
+// there. Only the second measurement in a row does that (quotaEvery apart):
+// an app may be at work on its permissions.
+//
 // This is the ONE place that counts a site's FILES ALONE (info.Bytes, not
 // Bytes+GitBytes): a push must never stop a running app. Everywhere else the
 // repository shares the byte cap. Pinned by TestEnforceStorageIgnoresRepository.
@@ -1698,6 +1850,10 @@ func (m *Manager) enforceStorage(ctx context.Context) {
 	if err != nil {
 		return
 	}
+	m.mu.Lock()
+	before, uncounted := m.uncounted, map[string]bool{}
+	m.uncounted = uncounted
+	m.mu.Unlock()
 	for _, cs := range all {
 		if !counts(cs) || (cs.MaxBytes <= 0 && cs.AccountCap <= 0) {
 			continue
@@ -1713,6 +1869,11 @@ func (m *Manager) enforceStorage(ctx context.Context) {
 		case cs.AccountCap > 0 && info.Bytes+cs.AccountOthers > cs.AccountCap:
 			m.holdOff(ctx, cs, fmt.Sprintf("your sites use %s of the %s storage your plan allows in total, so this project was stopped; free some space and press Start",
 				store.HumanBytes(info.Bytes+cs.AccountOthers), store.HumanBytes(cs.AccountCap)))
+		case info.Uncounted != "" && before[cs.ViewID]:
+			m.holdOff(ctx, cs, fmt.Sprintf("the project's storage cannot be counted, so it was stopped (%s); restore the folder's permissions or delete it, and press Start", info.Uncounted))
+		case info.Uncounted != "":
+			uncounted[cs.ViewID] = true
+			slog.Warn("containers: a project's storage cannot be counted; it is stopped if that is so at the next measurement", "site", cs.ViewID, "owner", cs.Owner, "reason", info.Uncounted)
 		}
 	}
 }

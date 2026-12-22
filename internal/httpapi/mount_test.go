@@ -90,7 +90,7 @@ func TestAuthzMountedContainer(t *testing.T) {
 	withContainers(t, rt)
 	e := newEnv(t, nil)
 	c := e.createSite(t, map[string]string{"mode": "container"}, nil)
-	running(t, e, c.ID, ext.ContainerService{Name: "web", Host: "sb-" + c.ID + "-web", Ports: []int{3000, 4000}})
+	running(t, e, c.ID, ext.ContainerService{Name: "web", Host: serviceHost(c.ID, "web"), Ports: []int{3000, 4000}})
 	if err := e.api.SiteService().SyncContainerEndpoints(c.ID, []string{"web:3000", "web:4000"}); err != nil {
 		t.Fatal(err)
 	}
@@ -107,18 +107,18 @@ func TestAuthzMountedContainer(t *testing.T) {
 		t.Fatal(err)
 	}
 	w := e.internal(t, authzReq("c.at", "/api/login", ""))
-	if w.Code != 200 || hdr(w, upstreamHeader) != "sb-"+c.ID+"-web:4000" || hdr(w, mountHeader) != "/api" || hdr(w, stripHeader) != "" {
+	if w.Code != 200 || hdr(w, upstreamHeader) != serviceHost(c.ID, "web")+":4000" || hdr(w, mountHeader) != "/api" || hdr(w, stripHeader) != "" {
 		t.Fatalf("mounted port: %d upstream=%q mount=%q strip=%q", w.Code, hdr(w, upstreamHeader), hdr(w, mountHeader), hdr(w, stripHeader))
 	}
 	if w := e.internal(t, authzReq("c.at", "/api", "")); w.Code != 200 || hdr(w, upstreamHeader) == "" {
 		t.Fatalf("a container's bare prefix is passed through, not redirected: %d", w.Code)
 	}
 	w = e.internal(t, authzReq("c.at", "/x", ""))
-	if w.Code != 200 || hdr(w, upstreamHeader) != "sb-"+c.ID+"-web:3000" || hdr(w, mountHeader) != "" {
+	if w.Code != 200 || hdr(w, upstreamHeader) != serviceHost(c.ID, "web")+":3000" || hdr(w, mountHeader) != "" {
 		t.Fatalf("root port: %d upstream=%q mount=%q", w.Code, hdr(w, upstreamHeader), hdr(w, mountHeader))
 	}
 	// A path containing /_sitebin/ at the root of a container host is the app's.
-	if w := e.internal(t, authzReq("c.at", "/foo/_sitebin/x", "")); hdr(w, upstreamHeader) != "sb-"+c.ID+"-web:3000" {
+	if w := e.internal(t, authzReq("c.at", "/foo/_sitebin/x", "")); hdr(w, upstreamHeader) != serviceHost(c.ID, "web")+":3000" {
 		t.Fatalf("root container's own /foo/_sitebin/x: upstream=%q", hdr(w, upstreamHeader))
 	}
 	// Sitebin's own routes under the container's path.
@@ -250,7 +250,7 @@ func TestAuthzContainerNamesItsFolder(t *testing.T) {
 	withContainers(t, rt)
 	e := newEnv(t, nil)
 	c := e.createSite(t, map[string]string{"mode": "container"}, nil)
-	running(t, e, c.ID, ext.ContainerService{Name: "web", Host: "sb-" + c.ID + "-web", Ports: []int{3000}})
+	running(t, e, c.ID, ext.ContainerService{Name: "web", Host: serviceHost(c.ID, "web"), Ports: []int{3000}})
 	if err := e.api.SiteService().SyncContainerEndpoints(c.ID, []string{"web:3000"}); err != nil {
 		t.Fatal(err)
 	}

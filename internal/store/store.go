@@ -332,6 +332,19 @@ func (s *Store) ChangeContent(site *Site, lockHeld bool, fn func() error) error 
 	})
 }
 
+// MakeFolder is ChangeContent for fn, which makes folders in the site's
+// content and whose caller does not hold the site lock: it runs under it, and
+// not on a locked site (ErrLocked). So no folder fn is in is moved meanwhile,
+// which would take the rest to a depth nobody checked (CheckMove).
+func (s *Store) MakeFolder(site *Site, fn func() error) error {
+	return s.WithLock(site.ViewID, func() error {
+		if err := s.CheckUnlocked(site); err != nil {
+			return err
+		}
+		return s.ChangeContent(site, true, fn)
+	})
+}
+
 // Create makes a new empty site and returns it with the plaintext edit
 // password — the only time it is ever available.
 func (s *Store) Create() (*Site, string, error) {
@@ -633,7 +646,7 @@ func (s *Store) deleteChecked(site *Site, check func(*Meta) error) error {
 			o.unlinkAddresses(meta)
 		}
 		o.unlink(editIndexName + "/" + site.EditID)
-		rmErr = os.RemoveAll(site.dir)
+		rmErr = removeUnlocked(site.dir)
 		// The repository goes with the folder, and nothing else marks its unit.
 		o.mark(SiteGitUnit(site.ViewID), true)
 		return nil

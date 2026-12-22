@@ -1,5 +1,14 @@
 {
 	admin off
+	log {
+		format filter {
+			request>uri regexp [?].* ?REDACTED
+			uri regexp [?].* ?REDACTED
+			request>headers delete
+			resp_headers delete
+			headers delete
+		}
+	}
 	storage sitebin {
 		root /data/caddy
 		backend http://127.0.0.1:9000
@@ -25,10 +34,15 @@ http://sitebin.example {
 	@view path_regexp view ^/v/([a-z2-7]{26})/.*$
 	handle @view {
 		route {
+			request_header -X-Sitebin-Upstream
 			request_header -X-Sitebin-Cache
+			request_header -X-Sitebin-Site
+			request_header -X-Sitebin-Strip
+			request_header -X-Sitebin-Mount
 			request_header -X-Sitebin-NotFound
 			request_header -X-Sitebin-Type
-			request_header -X-Sitebin-Upstream
+			request_header -X-Forwarded-Prefix
+			request_header -X-Sitebin-View
 			forward_auth 127.0.0.1:9000 {
 				uri /internal/authz
 				header_up X-Sitebin-View {re.view.1}
@@ -85,6 +99,15 @@ http://sitebin.example {
 		}
 	}
 	handle {
+		request_header -X-Sitebin-Upstream
+		request_header -X-Sitebin-Cache
+		request_header -X-Sitebin-Site
+		request_header -X-Sitebin-Strip
+		request_header -X-Sitebin-Mount
+		request_header -X-Sitebin-NotFound
+		request_header -X-Sitebin-Type
+		request_header -X-Forwarded-Prefix
+		request_header -X-Sitebin-View
 		reverse_proxy 127.0.0.1:8080
 	}
 	handle_errors 404 {
@@ -107,6 +130,11 @@ http://sitebin.example {
 			}
 		}
 		handle {
+			header {
+				X-Content-Type-Options nosniff
+				Referrer-Policy no-referrer
+				defer
+			}
 			rewrite * /_sitebin/not-found
 			reverse_proxy 127.0.0.1:8080
 		}
@@ -117,7 +145,15 @@ http://*.sitebin.example {
 	encode zstd gzip
 	@backend path /_sitebin/*
 	handle @backend {
+		request_header -X-Sitebin-Upstream
+		request_header -X-Sitebin-Cache
+		request_header -X-Sitebin-Site
+		request_header -X-Sitebin-Strip
 		request_header -X-Sitebin-Mount
+		request_header -X-Sitebin-NotFound
+		request_header -X-Sitebin-Type
+		request_header -X-Forwarded-Prefix
+		request_header -X-Sitebin-View
 		reverse_proxy 127.0.0.1:8080
 	}
 	handle {
@@ -220,6 +256,11 @@ http://*.sitebin.example {
 			}
 		}
 		handle {
+			header {
+				X-Content-Type-Options nosniff
+				Referrer-Policy no-referrer
+				defer
+			}
 			rewrite * /_sitebin/not-found
 			reverse_proxy 127.0.0.1:8080
 		}
@@ -230,7 +271,15 @@ http://:80 {
 	encode zstd gzip
 	@backend path /_sitebin/*
 	handle @backend {
+		request_header -X-Sitebin-Upstream
+		request_header -X-Sitebin-Cache
+		request_header -X-Sitebin-Site
+		request_header -X-Sitebin-Strip
 		request_header -X-Sitebin-Mount
+		request_header -X-Sitebin-NotFound
+		request_header -X-Sitebin-Type
+		request_header -X-Forwarded-Prefix
+		request_header -X-Sitebin-View
 		reverse_proxy 127.0.0.1:8080
 	}
 	handle {
@@ -344,6 +393,11 @@ http://:80 {
 			}
 		}
 		handle {
+			header {
+				X-Content-Type-Options nosniff
+				Referrer-Policy no-referrer
+				defer
+			}
 			rewrite * /_sitebin/not-found
 			reverse_proxy 127.0.0.1:8080
 		}
@@ -359,10 +413,15 @@ http://sitebin.example:8480 {
 	@view path_regexp view ^/v/([a-z2-7]{26})/.*$
 	handle @view {
 		route {
+			request_header -X-Sitebin-Upstream
 			request_header -X-Sitebin-Cache
+			request_header -X-Sitebin-Site
+			request_header -X-Sitebin-Strip
+			request_header -X-Sitebin-Mount
 			request_header -X-Sitebin-NotFound
 			request_header -X-Sitebin-Type
-			request_header -X-Sitebin-Upstream
+			request_header -X-Forwarded-Prefix
+			request_header -X-Sitebin-View
 			forward_auth 127.0.0.1:9000 {
 				uri /internal/authz
 				header_up X-Sitebin-View {re.view.1}
@@ -419,6 +478,15 @@ http://sitebin.example:8480 {
 		}
 	}
 	handle {
+		request_header -X-Sitebin-Upstream
+		request_header -X-Sitebin-Cache
+		request_header -X-Sitebin-Site
+		request_header -X-Sitebin-Strip
+		request_header -X-Sitebin-Mount
+		request_header -X-Sitebin-NotFound
+		request_header -X-Sitebin-Type
+		request_header -X-Forwarded-Prefix
+		request_header -X-Sitebin-View
 		reverse_proxy 127.0.0.1:8080
 	}
 	handle_errors 404 {
@@ -441,6 +509,11 @@ http://sitebin.example:8480 {
 			}
 		}
 		handle {
+			header {
+				X-Content-Type-Options nosniff
+				Referrer-Policy no-referrer
+				defer
+			}
 			rewrite * /_sitebin/not-found
 			reverse_proxy 127.0.0.1:8080
 		}
@@ -452,7 +525,15 @@ http://*.sitebin.example:8480 {
 	encode zstd gzip
 	@backend path /_sitebin/*
 	handle @backend {
+		request_header -X-Sitebin-Upstream
+		request_header -X-Sitebin-Cache
+		request_header -X-Sitebin-Site
+		request_header -X-Sitebin-Strip
 		request_header -X-Sitebin-Mount
+		request_header -X-Sitebin-NotFound
+		request_header -X-Sitebin-Type
+		request_header -X-Forwarded-Prefix
+		request_header -X-Sitebin-View
 		reverse_proxy 127.0.0.1:8080
 	}
 	handle {
@@ -555,6 +636,11 @@ http://*.sitebin.example:8480 {
 			}
 		}
 		handle {
+			header {
+				X-Content-Type-Options nosniff
+				Referrer-Policy no-referrer
+				defer
+			}
 			rewrite * /_sitebin/not-found
 			reverse_proxy 127.0.0.1:8080
 		}
@@ -566,7 +652,15 @@ http://:8480 {
 	encode zstd gzip
 	@backend path /_sitebin/*
 	handle @backend {
+		request_header -X-Sitebin-Upstream
+		request_header -X-Sitebin-Cache
+		request_header -X-Sitebin-Site
+		request_header -X-Sitebin-Strip
 		request_header -X-Sitebin-Mount
+		request_header -X-Sitebin-NotFound
+		request_header -X-Sitebin-Type
+		request_header -X-Forwarded-Prefix
+		request_header -X-Sitebin-View
 		reverse_proxy 127.0.0.1:8080
 	}
 	handle {
@@ -680,6 +774,11 @@ http://:8480 {
 			}
 		}
 		handle {
+			header {
+				X-Content-Type-Options nosniff
+				Referrer-Policy no-referrer
+				defer
+			}
 			rewrite * /_sitebin/not-found
 			reverse_proxy 127.0.0.1:8080
 		}

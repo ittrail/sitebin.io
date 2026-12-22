@@ -108,8 +108,12 @@ func NewHandler(ops Ops, info Info) http.Handler {
 // a missing scope with a 403, because that answer depends on parsing the
 // request and this one does not.
 //
-// A tool with no row is a programming error, and panicking makes the first
-// test that builds a server say so.
+// What a write tool hands back to a connection that may not read is cut down
+// here too, result and refusal alike, so no tool can forget it (writeonly.go).
+//
+// A tool with no row, or a write tool whose result cannot be cut down, is a
+// programming error, and panicking makes the first test that builds a server
+// say so.
 func addTool[In, Out any](s *sdk.Server, auth Auth, t *sdk.Tool, h sdk.ToolHandlerFor[In, Out]) {
 	spec, ok := catalog[t.Name]
 	if !ok {
@@ -125,12 +129,22 @@ func addTool[In, Out any](s *sdk.Server, auth Auth, t *sdk.Tool, h sdk.ToolHandl
 			t.OutputSchema = schema
 		}
 	}
+	var none Out
+	if _, ok := any(none).(writerResult); !ok && spec.scope != ScopeRead {
+		panic("mcp: write tool " + t.Name + " returns a result that does not say what a connection without the read scope is shown")
+	}
 	sdk.AddTool(s, t, func(ctx context.Context, req *sdk.CallToolRequest, in In) (*sdk.CallToolResult, Out, error) {
 		if err := authorize(auth, spec.scope); err != nil {
-			var none Out
 			return nil, none, err
 		}
-		return h(ctx, req, in)
+		if auth.CanRead() {
+			return h(ctx, req, in)
+		}
+		_, res, err := h(ctx, req, in)
+		if err != nil {
+			return nil, none, refusalForWriter(err)
+		}
+		return nil, any(res).(writerResult).forWriter(in).(Out), nil
 	})
 }
 

@@ -117,7 +117,7 @@ func (a *API) gitInfo(w http.ResponseWriter, r *http.Request, site *store.Site) 
 	dir := site.GitDir()
 	if a.git != nil && gitrepo.Exists(dir) {
 		out.Exists = true
-		if u, err := a.st.SiteUsage(site); err == nil {
+		if u, err := a.st.SiteUsage(site); err == nil || errors.Is(err, store.ErrUnreadable) {
 			out.Bytes = u.GitBytes
 		} else {
 			a.log.Warn("git: could not measure the repository", "id", site.ViewID, "err", err)

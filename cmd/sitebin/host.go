@@ -63,6 +63,20 @@ var _ ext.FormsMailHost = extHost{}
 
 func (h extHost) FormsMailConfigured() bool { return h.cfg.FormsSMTP != nil }
 
+// OutboundHosts implements ext.OutboundHosts.
+var _ ext.OutboundHosts = extHost{}
+
+func (h extHost) OutboundHosts() []string {
+	var out []string
+	if h.cfg.ACMECA != "" {
+		out = append(out, h.cfg.ACMECA)
+	}
+	if h.cfg.FormsSMTP != nil {
+		out = append(out, h.cfg.FormsSMTP.Host)
+	}
+	return out
+}
+
 // SnapshotsAgent implements ext.SnapshotsHost.
 var _ ext.SnapshotsHost = extHost{}
 
