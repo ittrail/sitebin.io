@@ -306,9 +306,11 @@ func TestStartRetriesBusyPort(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
 	start := time.Now()
 	n.Start(ctx)
+	// The node's loops write into dir until they end, so the temp dir's
+	// removal waits for them.
+	t.Cleanup(func() { cancel(); <-n.Done() })
 	if time.Since(start) > time.Second {
 		t.Fatal("Start blocked")
 	}
