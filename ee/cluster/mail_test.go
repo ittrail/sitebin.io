@@ -491,9 +491,17 @@ func TestMailLoopRunsOnEveryNodeUntilItsRunEnds(t *testing.T) {
 	stopWithin(t, w, 30*time.Second)
 	fm := &fakeMailer{}
 	f.node.SetMailer(fm.send)
-	fclk.off.Add(int64(6 * time.Minute))
+	// An answer the writer gave before it stopped is a contact when the
+	// follower takes it, by the clock of that moment. So the clock moves on
+	// whenever the last contact is fresh, not once.
 	waitWithin(t, 30*time.Second, "the follower's mail of its lost writer", func() bool {
-		return len(fm.keyed(f.node.Self().NodeID+":writer-contact")) == 1
+		if len(fm.keyed(f.node.Self().NodeID+":writer-contact")) > 0 {
+			return true
+		}
+		if fclk.Now().Sub(f.node.Currency().LastContact) < mailWriterContact {
+			fclk.off.Add(int64(6 * time.Minute))
+		}
+		return false
 	})
 	stopWithin(t, f, 30*time.Second)
 }
