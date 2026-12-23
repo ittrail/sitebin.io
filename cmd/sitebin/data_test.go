@@ -24,6 +24,7 @@ import (
 	"github.com/ittrail/sitebin.io/internal/config"
 	"github.com/ittrail/sitebin.io/internal/ext"
 	"github.com/ittrail/sitebin.io/internal/httpapi"
+	"github.com/ittrail/sitebin.io/internal/porttest"
 	"github.com/ittrail/sitebin.io/internal/store"
 	"github.com/ittrail/sitebin.io/internal/storetest"
 	"github.com/ittrail/sitebin.io/web"
@@ -554,17 +555,6 @@ func (f *fakeForwarding) EnableForwarding() {
 	}
 }
 
-// freeLoopbackAddr is a loopback address no listener holds right now.
-func freeLoopbackAddr(t *testing.T) string {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-	return ln.Addr().String()
-}
-
 // askForward is a GET to the forward listener at addr, bounded.
 func askForward(addr string) (*http.Response, error) {
 	c := &http.Client{Timeout: 5 * time.Second}
@@ -584,7 +574,8 @@ func TestClusteredServeEnablesForwardingAfterTheCaddyfile(t *testing.T) {
 	t.Run("cluster node", func(t *testing.T) {
 		dir := t.TempDir()
 		cfg := dataConfig(t, dir, nil)
-		addr := freeLoopbackAddr(t)
+		port := porttest.Hold(t)
+		addr := port.Addr()
 		path := filepath.Join(dir, "caddy", "Caddyfile")
 		want := caddygen.GenerateWith(cfg, caddygen.Extra{Cluster: true})
 		if want == caddygen.Generate(cfg) {
@@ -605,6 +596,7 @@ func TestClusteredServeEnablesForwardingAfterTheCaddyfile(t *testing.T) {
 			}
 		}
 		errs := make(chan error, 1)
+		port.Release()
 		caddyfile, fwd, err := openEdge(cfg, true, addr, fw, errs)
 		if err != nil {
 			t.Fatal(err)
@@ -681,9 +673,10 @@ func TestClusteredServeEnablesForwardingAfterTheCaddyfile(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "caddy"), nil, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		addr := freeLoopbackAddr(t)
+		port := porttest.Hold(t)
+		port.Release()
 		fw := &fakeForwarding{}
-		_, fwd, err := openEdge(dataConfig(t, dir, nil), true, addr, fw, make(chan error, 1))
+		_, fwd, err := openEdge(dataConfig(t, dir, nil), true, port.Addr(), fw, make(chan error, 1))
 		if err == nil {
 			t.Error("openEdge wrote no Caddyfile and returned no error")
 		}
@@ -691,7 +684,7 @@ func TestClusteredServeEnablesForwardingAfterTheCaddyfile(t *testing.T) {
 			t.Errorf("without a Caddyfile: server %v, EnableForwarding ran %d times", fwd, fw.enabled)
 		}
 		// Nothing was opened: the address is still free.
-		ln, err := net.Listen("tcp", addr)
+		ln, err := net.Listen("tcp", port.Addr())
 		if err != nil {
 			t.Fatalf("the forward address is held after a failed openEdge: %v", err)
 		}
@@ -705,8 +698,13 @@ func TestClusteredServeEnablesForwardingAfterTheCaddyfile(t *testing.T) {
 // a mismatch is a wiring mistake, never a guess. A refusal writes no
 // Caddyfile, opens nothing and never turns forwarding on.
 func TestOpenEdgeRefusesAForwardAddress(t *testing.T) {
+	free := func(t *testing.T) string {
+		p := porttest.Hold(t)
+		p.Release()
+		return p.Addr()
+	}
 	port := func(t *testing.T) string {
-		_, p, err := net.SplitHostPort(freeLoopbackAddr(t))
+		_, p, err := net.SplitHostPort(free(t))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -718,7 +716,7 @@ func TestOpenEdgeRefusesAForwardAddress(t *testing.T) {
 		addr      func(t *testing.T) string
 	}{
 		{"a cluster node without a forward address", true, func(*testing.T) string { return "" }},
-		{"a single instance with a forward address", false, func(t *testing.T) string { return freeLoopbackAddr(t) }},
+		{"a single instance with a forward address", false, free},
 		{"every interface", true, func(t *testing.T) string { return ":" + port(t) }},
 		{"every IPv4 interface", true, func(t *testing.T) string { return "0.0.0.0:" + port(t) }},
 		{"every IPv6 interface", true, func(t *testing.T) string { return "[::]:" + port(t) }},
@@ -818,9 +816,9 @@ func TestAwaitEdge(t *testing.T) {
 	}
 
 	t.Run("a cluster node, once Caddy listens", func(t *testing.T) {
-		addr := freeLoopbackAddr(t)
+		port := porttest.Hold(t)
 		n := &edgeNode{ready: make(chan struct{}, 4)}
-		done, logs := run(context.Background(), n, addr, 30*time.Second)
+		done, logs := run(context.Background(), n, port.Addr(), 30*time.Second)
 		select {
 		case <-n.ready:
 			t.Fatal("the node was told its edge runs before anything listened")
@@ -828,11 +826,7 @@ func TestAwaitEdge(t *testing.T) {
 			t.Fatal("the wait ended before anything listened")
 		case <-time.After(10 * every):
 		}
-		ln, err := net.Listen("tcp", addr)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer ln.Close()
+		port.Listen(t)
 		select {
 		case <-n.ready:
 		case <-time.After(10 * time.Second):
@@ -867,7 +861,7 @@ func TestAwaitEdge(t *testing.T) {
 	}
 
 	t.Run("Caddy never listens", func(t *testing.T) {
-		addr := freeLoopbackAddr(t)
+		addr := porttest.Hold(t).Addr()
 		n := &edgeNode{ready: make(chan struct{}, 4)}
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -882,7 +876,7 @@ func TestAwaitEdge(t *testing.T) {
 		time.Sleep(20 * slow) // the slow pace dials on, and says nothing more
 		select {
 		case <-done:
-			t.Fatal("the wait ended at its bound")
+			t.Fatalf("the wait ended at its bound:\n%s", logs)
 		default:
 		}
 		cancel()
@@ -897,7 +891,7 @@ func TestAwaitEdge(t *testing.T) {
 	})
 
 	t.Run("the run ends first", func(t *testing.T) {
-		addr := freeLoopbackAddr(t)
+		addr := porttest.Hold(t).Addr()
 		n := &edgeNode{ready: make(chan struct{}, 4)}
 		ctx, cancel := context.WithCancel(context.Background())
 		done, logs := run(ctx, n, addr, 30*time.Second)
@@ -916,7 +910,8 @@ func TestAwaitEdge(t *testing.T) {
 // shorter than its sleep.
 func TestAwaitEdgeKeepsTheSlowPace(t *testing.T) {
 	const every, max, slow = 10 * time.Millisecond, 100 * time.Millisecond, 2 * time.Second
-	addr := freeLoopbackAddr(t)
+	port := porttest.Hold(t)
+	addr := port.Addr()
 	n := &edgeNode{ready: make(chan struct{}, 4)}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -933,11 +928,7 @@ func TestAwaitEdgeKeepsTheSlowPace(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	logged := time.Now()
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
+	port.Listen(t)
 	select {
 	case <-n.ready:
 	case <-time.After(30 * time.Second):
@@ -958,7 +949,8 @@ func TestAwaitEdgeKeepsTheSlowPace(t *testing.T) {
 // when the port answers it says so at INFO and tells the node its edge runs.
 func TestAwaitEdgeKeepsDialling(t *testing.T) {
 	const every, max, slow = 10 * time.Millisecond, 100 * time.Millisecond, 50 * time.Millisecond
-	addr := freeLoopbackAddr(t)
+	port := porttest.Hold(t)
+	addr := port.Addr()
 	n := &edgeNode{ready: make(chan struct{}, 4)}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -971,7 +963,7 @@ func TestAwaitEdgeKeepsDialling(t *testing.T) {
 	time.Sleep(time.Until(start.Add(max + 3*time.Second)))
 	select {
 	case <-done:
-		t.Fatal("the wait ended at its bound")
+		t.Fatalf("the wait ended at its bound:\n%s", logs)
 	default:
 	}
 	if len(n.ready) != 0 {
@@ -987,11 +979,7 @@ func TestAwaitEdgeKeepsDialling(t *testing.T) {
 		t.Errorf("the ERROR does not say the node keeps checking every %v and recovers by itself:\n%s", slow, s)
 	}
 
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
+	port.Listen(t)
 	select {
 	case <-n.ready:
 	case <-time.After(30 * time.Second):
