@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -191,6 +192,37 @@ func TestBackupObservesTheMark(t *testing.T) {
 	}
 	if got := gate.heard(); len(got) != 1 || gate.finished != 2 {
 		t.Fatalf("restore observed %v (finished %d), want nothing new", got, gate.finished)
+	}
+}
+
+// A backup that lacks a site's files is one all the same: its note is there
+// and handed over, and only the exit code tells it from a whole one.
+func TestABackupWithoutASitesFilesHandsItsNoteOver(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("permission bits do not bind here")
+	}
+	dir := t.TempDir()
+	files := filepath.Join(dir, "sites", "abc", "files")
+	if err := os.MkdirAll(files, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(files, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(files, 0o755) })
+	t.Setenv("SITEBIN_DATA_DIR", dir)
+	gate := &fakeGate{}
+	withProvider(t, gate)
+	if err := backup(filepath.Join(t.TempDir(), "out.tar.gz")); !errors.Is(err, errWithoutFiles) {
+		t.Fatalf("backup = %v", err)
+	}
+	if got := gate.heard(); !slices.Equal(got, []string{store.UnitBackupMark}) || gate.finished != 1 {
+		t.Fatalf("observed %v, finished %d; want [%s] once", got, gate.finished, store.UnitBackupMark)
+	}
+	for err, want := range map[error]int{nil: 0, errors.New("no space left"): 1, errWithoutFiles: 3} {
+		if got := backupExit(err); got != want {
+			t.Errorf("exit code %d for %v, want %d", got, err, want)
+		}
 	}
 }
 

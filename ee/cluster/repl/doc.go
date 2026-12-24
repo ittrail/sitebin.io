@@ -47,8 +47,10 @@
 //     Retry-After: 1, refused before any body is read. A follower asks it
 //     again after its Retry-After and never counts it as a failure.
 //     Writes have a rolling deadline (2 min per write) and an
-//     absolute one (StreamMax per answer); a manifest is encoded into a
-//     buffer that refuses to grow past MaxManifest. Routes that run long
+//     absolute one (StreamMax per answer). A unit that lists more than
+//     MaxManifest cannot be listed: its walk ends there, for the digests too,
+//     which keep no unit's list. Of the manifests over smallManifest one at a
+//     time is answered. Routes that run long
 //     lift the read deadline, and a GET that carries a body is refused, so
 //     nothing is ever drained without one.
 //   - The journal answer's cursor is next (the last record answered), never

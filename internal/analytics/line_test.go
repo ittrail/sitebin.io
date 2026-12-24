@@ -148,7 +148,7 @@ func TestEncodeThenAddLineEqualsAdd(t *testing.T) {
 	newRec := func(e *recorderEnv) *Recorder {
 		return NewRecorder(RecorderConfig{
 			DailyCap: 100, Salts: NewSalts(e.data), Geo: g, WithSite: e.withSite,
-			Log: slog.New(slog.DiscardHandler),
+			Now: onTestDay, Log: slog.New(slog.DiscardHandler),
 		})
 	}
 	dates := []string{"2026-11-04", "2026-11-05"}
@@ -400,7 +400,7 @@ func TestAddLineGoesThroughTheWritersBounds(t *testing.T) {
 	size := int64(len(l.Record)) + 1
 
 	// The byte budget: room for two lines.
-	r := e.recorderWith(1000, 2*size+1, nil, nil)
+	r := e.recorderWith(1000, 2*size+1, nil, onTestDay)
 	for range 3 {
 		r.AddLine(l)
 	}
@@ -410,7 +410,7 @@ func TestAddLineGoesThroughTheWritersBounds(t *testing.T) {
 	}
 
 	// Below the free-space floor nothing is written.
-	floor := e.recorderWith(1000, 0, func() (uint64, error) { return 1 << 20, nil }, nil)
+	floor := e.recorderWith(1000, 0, func() (uint64, error) { return 1 << 20, nil }, onTestDay)
 	next := l
 	next.Date = "2026-11-06"
 	floor.AddLine(next)
@@ -504,7 +504,8 @@ func textLog(buf *bytes.Buffer) *slog.Logger {
 // is ever later; a future day file would outlive retention), and logs the
 // skip without the line. CheckLine still passes it: one such line never
 // costs a follower its whole batch.
-func TestAddLineSkipsADateAfterTomorrow(t *testing.T) {
+// So does one dated further back than a line can have waited.
+func TestAddLineHoldsTheDateWindow(t *testing.T) {
 	e := newRecorderEnv(t)
 	dir := e.site(t, testView)
 	now := time.Date(2026, 11, 4, 23, 0, 0, 0, time.UTC)
@@ -518,8 +519,8 @@ func TestAddLineSkipsADateAfterTomorrow(t *testing.T) {
 	if err := json.Unmarshal(l.Record, &rec); err != nil {
 		t.Fatal(err)
 	}
-	stored := map[string]bool{"2026-11-03": true, "2026-11-04": true, "2026-11-05": true, "2026-11-06": false, "9999-12-31": false}
-	for _, d := range []string{"2026-11-03", "2026-11-04", "2026-11-05", "2026-11-06", "9999-12-31"} {
+	stored := map[string]bool{"2020-02-29": false, "2026-10-31": false, "2026-11-01": true, "2026-11-03": true, "2026-11-04": true, "2026-11-05": true, "2026-11-06": false, "9999-12-31": false}
+	for _, d := range []string{"2020-02-29", "2026-10-31", "2026-11-01", "2026-11-03", "2026-11-04", "2026-11-05", "2026-11-06", "9999-12-31"} {
 		at := l
 		at.Date = d
 		if err := CheckLine(at); err != nil {
@@ -539,6 +540,9 @@ func TestAddLineSkipsADateAfterTomorrow(t *testing.T) {
 	out := logs.String()
 	if n := strings.Count(out, "dated after tomorrow"); n != 2 {
 		t.Fatalf("logged %d skips, want 2: %s", n, out)
+	}
+	if n := strings.Count(out, "dated too long ago"); n != 2 {
+		t.Fatalf("logged %d old lines, want 2: %s", n, out)
 	}
 	for _, s := range []string{"9999", "2026-11-06", rec.V, "/pricing", "shop.example", "news", "Chrome"} {
 		if strings.Contains(out, s) {
@@ -600,7 +604,7 @@ func TestWorstHonestLineFitsTheCap(t *testing.T) {
 	}
 	e := newRecorderEnv(t)
 	dir := e.site(t, testView)
-	r := NewRecorder(RecorderConfig{DailyCap: 100, Salts: NewSalts(e.data), Geo: g, WithSite: e.withSite, Log: slog.New(slog.DiscardHandler)})
+	r := NewRecorder(RecorderConfig{DailyCap: 100, Salts: NewSalts(e.data), Geo: g, WithSite: e.withSite, Now: onTestDay, Log: slog.New(slog.DiscardHandler)})
 	h := scriptHit()
 	h.Kind, h.IP = "e", "81.2.69.142"
 	h.Address = strings.Repeat("a", 253) + "/" + strings.Repeat("p", 300)

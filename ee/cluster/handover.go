@@ -16,6 +16,7 @@ import (
 
 	"github.com/ittrail/sitebin.io/ee/cluster/journal"
 	"github.com/ittrail/sitebin.io/ee/cluster/repl"
+	"github.com/ittrail/sitebin.io/ee/cluster/wire"
 	"github.com/ittrail/sitebin.io/internal/ids"
 )
 
@@ -987,7 +988,8 @@ func refusalReply(status int, body []byte) peerReply {
 	if json.Unmarshal(body, &e) != nil || e.Error == "" {
 		return peerReply{status: status, code: fmt.Sprintf("HTTP_%d", status), msg: http.StatusText(status)}
 	}
-	rep := peerReply{status: status, code: e.Error, msg: e.Message}
+	const most = 1 << 10
+	rep := peerReply{status: status, code: wire.CleanText(e.Error, most), msg: wire.CleanText(e.Message, most)}
 	if status == http.StatusConflict && e.Error == codeSuperseded && e.State.Epoch > 0 {
 		rep.state = &e.State
 	}

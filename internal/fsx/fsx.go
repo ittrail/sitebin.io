@@ -51,13 +51,41 @@ var (
 	ErrNotDir = errors.New("fsx: not a real folder")
 	// ErrTooDeep is Walk's answer for a tree deeper than MaxDepth.
 	ErrTooDeep = errors.New("fsx: the tree is deeper than the walk goes")
+	// ErrChanged is Entry.Open's answer for a file that another file has taken
+	// the place of since it was listed.
+	ErrChanged = errors.New("fsx: another file has taken its place")
+	// ErrTooMany is WalkEntries' answer for a tree with more names than it was
+	// to go through.
+	ErrTooMany = errors.New("fsx: the tree holds more names than the walk goes through")
 	// ErrAbsent is Walk's answer, and the only one, for a start that is not
 	// there: the start itself or a folder on the way to it is missing. Such
 	// an error is fs.ErrNotExist too. Nothing that happens during the walk
 	// is ever ErrAbsent: a caller may read it as "nothing there", and a
 	// walk that broke off is never that.
 	ErrAbsent = errors.New("fsx: the walk's start is not there")
+	// ErrTooLarge is WalkWithin's answer for a tree that lists more than its
+	// budget holds.
+	ErrTooLarge = errors.New("fsx: the tree lists more than there is room for")
 )
+
+// Budget is how much a listing may hold, in bytes: the path of every entry
+// plus EntryCost, and what its reader takes for itself.
+type Budget struct{ left int64 }
+
+// EntryCost is what an entry costs beside its path. An entry of a cluster
+// manifest takes about as much in its JSON.
+const EntryCost = 48
+
+// NewBudget is a budget of n bytes.
+func NewBudget(n int64) *Budget { return &Budget{left: n} }
+
+// Take takes n bytes, or answers ErrTooLarge once there are fewer.
+func (b *Budget) Take(n int) error {
+	if b.left -= int64(n); b.left < 0 {
+		return ErrTooLarge
+	}
+	return nil
+}
 
 // WalkFunc is called by Walk for every path, with the path's own info (Lstat,
 // never following a link) and a readlink for it. Returning fs.SkipDir from a
@@ -134,6 +162,13 @@ func absent(err error) error { return fmt.Errorf("%w: %w", ErrAbsent, err) }
 //
 // func Walk(root *os.Root, rel string, fn WalkFunc) error
 
+// WalkWithin is Walk for a caller that keeps what it is given: each entry
+// takes its path and EntryCost from b, on unix before its folder is even read
+// to the end, and past b the walk ends with ErrTooLarge. fn may take from b
+// too.
+//
+// func WalkWithin(root *os.Root, rel string, b *Budget, fn WalkFunc) error
+
 // WalkAll calls fn for everything below root, with paths relative to it, by
 // the same rules as Walk; root's own folder is not reported. Because root is
 // open, there is no absent start.
@@ -146,6 +181,44 @@ func absent(err error) error { return fmt.Errorf("%w: %w", ErrAbsent, err) }
 // Walk. fn's own errors never reach skip.
 //
 // func WalkAll(root *os.Root, fn WalkFunc, skip func(path string, err error) error) error
+
+// Entry is what WalkEntries found: a path, relative to the walk's root, and its
+// own info (Lstat, never following a link).
+//
+// Its methods go by the folder the entry was listed in, whatever its path
+// leads to by now, and cost the same however deep it lies. They are valid only
+// while the walk's function runs, as WalkFunc's readlink is.
+type Entry struct {
+	Path string
+	Info fs.FileInfo
+	in   folderRef
+}
+
+// Readlink is the target of the link the entry is.
+//
+// func (e Entry) Readlink() (string, error)
+
+// Open opens the regular file the entry is, without following a link and
+// without an open that can block. Something that is no regular file by now is
+// ErrNotRegular, and another file ErrChanged. The FileInfo is the open file's.
+//
+// func (e Entry) Open() (*os.File, fs.FileInfo, error)
+
+// Again is the entry that has e's name by now, looked at afresh in the folder e
+// was listed in.
+//
+// func (e Entry) Again() (Entry, error)
+
+// Lchown gives the entry to uid and gid: a link itself, never what it leads to.
+//
+// func (e Entry) Lchown(uid, gid int) error
+
+// WalkEntries is WalkAll with entries that can be opened. It goes through
+// maxNames names at most, all folders together: one that is still being listed
+// then is left, and the walk ends with ErrTooMany. So neither the time nor the
+// memory a tree takes is up to whoever fills it.
+//
+// func WalkEntries(root *os.Root, maxNames int, fn func(e Entry) error, skip func(path string, err error) error) error
 
 // Special reports whether mode is a named pipe, a socket or a device: what a
 // container can make in a folder it mounts, beside files, folders and links,

@@ -181,7 +181,8 @@ func parseLine(l Line) (Record, error) {
 // The writer checks it again before its date names a file, and drops it
 // when it fails, or when it is dated after tomorrow in UTC (no site's local
 // date is ever later, and a day file from the future would outlive every
-// retention). It applies the exact cleaners again (reclean) and stores the
+// retention) or before lineMaxAge (each date has caps and a byte budget of its
+// own, so a node that could choose any would have no budget). It applies the exact cleaners again (reclean) and stores the
 // record re-encoded through Record, so a field Record does not know is never
 // stored. It returns false, and counts the line as dropped, when the queue
 // is full.
@@ -192,6 +193,11 @@ func parseLine(l Line) (Record, error) {
 func (r *Recorder) AddLine(l Line) bool {
 	return r.enqueue(job{line: &l})
 }
+
+// lineMaxAge is how many days back, in UTC, another node's line may be dated:
+// yesterday is a site's local day still, and the rest is for lines that waited
+// on a node cut off from the writer.
+const lineMaxAge = 3
 
 // takeLine is the writer's half of AddLine: the line checked again, held to
 // the date window, cleaned again and re-encoded, with its batch and cap
@@ -204,6 +210,10 @@ func (r *Recorder) takeLine(l Line) (batchKey, batchLine, bool) {
 	}
 	if l.Date > r.c.Now().UTC().AddDate(0, 0, 1).Format("2006-01-02") {
 		r.c.Log.Warn("analytics: a line from another node is dated after tomorrow, dropped", "site", l.ViewID)
+		return batchKey{}, batchLine{}, false
+	}
+	if l.Date < r.c.Now().UTC().AddDate(0, 0, -lineMaxAge).Format("2006-01-02") {
+		r.c.Log.Warn("analytics: a line from another node is dated too long ago, dropped", "site", l.ViewID)
 		return batchKey{}, batchLine{}, false
 	}
 	if !reclean(&rec) {

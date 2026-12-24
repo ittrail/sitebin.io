@@ -186,11 +186,43 @@ func dispatch(ctx context.Context, version string, deps CommandDeps, waits cliWa
 			return mapNotWriter(env.DataDir, err)
 		}
 		fmt.Fprintf(out, "removed %s (%s); its certificate is refused from now on.\n", gone.Name, gone.ID)
+		for _, name := range unreachedMembers(env.DataDir) {
+			fmt.Fprintf(out, "%s was not reached at the last contact: until it is, it does not know that %s is removed.\n", name, gone.Name)
+		}
+		fmt.Fprint(out, removedKeeps(gone.Name))
 		return nil
 	case "leave":
 		return cliLeave(ctx, version, env.DataDir, out, rest)
 	}
 	return usageErr("unknown command %q", cmd)
+}
+
+// removedKeeps says what a removed node still has, and how to end the part of
+// it that would let its holder in again.
+func removedKeeps(name string) string {
+	return "its folder still holds a copy of this cluster's data, its instance secret and its CA key. " +
+		"With the secret, whoever has that folder can sign in here as any account, and as an operator order a join token.\n" +
+		"unless " + name + "'s folder is erased or in good hands: stop Sitebin on this node, delete the file " + SecretFile + " in its data folder and start it again. " +
+		"It makes a new secret, the other nodes restart with it, and everybody signs in again.\n"
+}
+
+// unreachedMembers names the members this node's last poll did not reach.
+func unreachedMembers(dataDir string) []string {
+	st, err := NewStateStore(dataDir).Current()
+	if err != nil {
+		return nil
+	}
+	p, err := LoadPeers(dataDir)
+	if err != nil {
+		return nil // no poll yet
+	}
+	var out []string
+	for _, s := range p.Peers {
+		if e, ok := st.Node(s.NodeID); ok && s.LastErrorAt.After(s.LastReached) {
+			out = append(out, e.Name)
+		}
+	}
+	return out
 }
 
 // override answers the given variables from m and every other from getenv.

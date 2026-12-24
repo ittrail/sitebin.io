@@ -4,18 +4,24 @@ package cluster
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+	"unicode"
+
+	"github.com/ittrail/sitebin.io/internal/ids"
 )
 
 // trickle opens a TLS connection to addr, sends headers announcing a huge
@@ -185,6 +191,32 @@ func TestInputIsNotEchoedInErrors(t *testing.T) {
 	}
 	if err := validListen(secret + ":99999"); err == nil || strings.Contains(err.Error(), secret) {
 		t.Errorf("validListen port: %v", err)
+	}
+}
+
+// What a peer says when it refuses reaches the operator's terminal through
+// the switch and through leave and join: as text only.
+func TestRefusalsCarryNoTerminalEscapes(t *testing.T) {
+	bad := "no\x1b[2J\x1b]0;x\x07\r\n\u202eok " + strings.Repeat("ü", 4000)
+	body, err := json.Marshal(map[string]string{"error": "MOVED\x1b[1A", "message": bad})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep := refusalReply(http.StatusConflict, body)
+	perr := decodePeerError(&http.Response{StatusCode: http.StatusConflict, Body: io.NopCloser(bytes.NewReader(body))})
+	for _, s := range []string{rep.code + ": " + rep.msg, perr.Error()} {
+		if strings.ContainsFunc(s, func(r rune) bool { return !unicode.IsPrint(r) }) || len(s) > 3000 || !strings.HasPrefix(s, "MOVED?[1A: no?[2J") {
+			t.Errorf("a refusal reads %q", s)
+		}
+	}
+	dir := t.TempDir()
+	req := SwitchRequest{ID: ids.New(), At: time.Now()}
+	if err := writeMarker(dir, SwitchResultFile, SwitchResult{ID: req.ID, Step: swAborted.String(), Message: bad}); err != nil {
+		t.Fatal(err)
+	}
+	err = waitSwitch(context.Background(), dir, cliWaits{switchMax: time.Minute}, io.Discard, req, "node-b")
+	if err == nil || strings.ContainsFunc(err.Error(), func(r rune) bool { return !unicode.IsPrint(r) }) {
+		t.Errorf("the switch ends with %q", err)
 	}
 }
 

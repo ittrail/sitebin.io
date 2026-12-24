@@ -26,6 +26,7 @@ import (
 	"github.com/ittrail/sitebin.io/ee/cluster/journal"
 	"github.com/ittrail/sitebin.io/ee/cluster/units"
 	"github.com/ittrail/sitebin.io/ee/cluster/wire"
+	"github.com/ittrail/sitebin.io/internal/fsx"
 	"github.com/ittrail/sitebin.io/internal/store"
 )
 
@@ -587,7 +588,7 @@ var (
 // persistentCause says why err, a unit's failure, will not go away by
 // trying again, or "" when it may: a network error, a timeout, a BUSY
 // answer, another 5xx, a cancelled context, an error of this node's own
-// tree. A persistent failure costs the unit's site and promotability, never
+// tree (but not one that is too large to list). A persistent failure costs the unit's site and promotability, never
 // the node's rotation.
 func persistentCause(err error) string {
 	var pe *wire.PeerError
@@ -604,6 +605,8 @@ func persistentCause(err error) string {
 		return "the applier refuses it"
 	case errors.Is(err, errForeign):
 		return "the writer's copy is another cluster's"
+	case errors.Is(err, fsx.ErrTooLarge):
+		return "this node's copy lists more than a unit may"
 	case errors.As(err, &pe) && pe.Code == CodeWalkFailed:
 		return "the writer cannot read it"
 	case errors.As(err, &pe) && pe.Status == http.StatusBadRequest:

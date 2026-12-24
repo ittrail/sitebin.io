@@ -1489,7 +1489,11 @@ function Step14 {
 function Step15 {
     Out { docker rm -f $Nodes.t.c } | Out-Null
     Assert "t is re-created from the older image on its own data" (StartNode "t" $OldImage)
-    $why = "version 1.1.0 is older than the writer's 1.2.0"
+    # "sitebin 1.1.0 (enterprise edition, ...)": the images' own versions, so
+    # that the older one can be any release.
+    $v = @($OldImage, $Image | ForEach-Object { ((Out { docker run --rm --entrypoint sitebin $_ version }) -split " ")[1] })
+    $why = "version $($v[0]) is older than the writer's $($v[1])"
+    Say $why
     $ok = WaitUntil 120 {
         $sx = Status "w"
         if (-not $sx) { return $false }

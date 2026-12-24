@@ -4,11 +4,13 @@ package fsx
 
 import (
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -116,6 +118,12 @@ func openRegularAt(base int, rel string) (int, error) {
 	if dir != base {
 		defer unix.Close(dir)
 	}
+	return openFileAt(dir, leaf, rel)
+}
+
+// openFileAt opens the regular file leaf of the open folder dir; rel is its
+// path, for the errors.
+func openFileAt(dir int, leaf, rel string) (int, error) {
 	fd, err := openat(dir, leaf, fileFlags)
 	if err != nil {
 		if refused(err) {
@@ -185,7 +193,22 @@ func Walk(root *os.Root, rel string, fn WalkFunc) error {
 		return invalid("walk", rel)
 	}
 	var werr error
-	if err := withRootFD(root, func(base int) { werr = walker{fn: fn}.from(base, rel) }); err != nil {
+	if err := withRootFD(root, func(base int) { werr = walker{fn: fn.entries()}.from(base, rel) }); err != nil {
+		return err
+	}
+	return werr
+}
+
+// WalkWithin: see fsx.go.
+func WalkWithin(root *os.Root, rel string, b *Budget, fn WalkFunc) error {
+	if !validRel(rel) {
+		return invalid("walk", rel)
+	}
+	if err := b.Take(len(rel) + EntryCost); err != nil {
+		return err
+	}
+	var werr error
+	if err := withRootFD(root, func(base int) { werr = walker{fn: fn.entries(), budget: b}.from(base, rel) }); err != nil {
 		return err
 	}
 	return werr
@@ -194,16 +217,133 @@ func Walk(root *os.Root, rel string, fn WalkFunc) error {
 // WalkAll: see fsx.go.
 func WalkAll(root *os.Root, fn WalkFunc, skip func(path string, err error) error) error {
 	var werr error
-	if err := withRootFD(root, func(base int) { werr = walker{fn: fn, skip: skip}.below(base, ".", ".", 0) }); err != nil {
+	if err := withRootFD(root, func(base int) { werr = walker{fn: fn.entries(), skip: skip}.below(base, ".", ".", 0) }); err != nil {
 		return err
 	}
 	return werr
 }
 
-// walker is one walk: Walk's, whose every error ends it, or WalkAll's.
+// WalkEntries: see fsx.go.
+func WalkEntries(root *os.Root, maxNames int, fn func(e Entry) error, skip func(path string, err error) error) error {
+	var werr error
+	if err := withRootFD(root, func(base int) {
+		werr = walker{fn: fn, skip: skip, left: &maxNames}.below(base, ".", ".", 0)
+	}); err != nil {
+		return err
+	}
+	return werr
+}
+
+// folderRef is the open folder an entry was listed in, and its name there.
+type folderRef struct {
+	fd   int
+	name string
+}
+
+// Readlink: see fsx.go.
+func (e Entry) Readlink() (string, error) { return readlinkAt(e.in.fd, e.in.name) }
+
+// Again: see fsx.go.
+func (e Entry) Again() (Entry, error) {
+	info, err := lstatAt(e.in.fd, e.in.name)
+	if err != nil {
+		return Entry{}, &fs.PathError{Op: "lstat", Path: e.Path, Err: err}
+	}
+	e.Info = info
+	return e, nil
+}
+
+// Lchown: see fsx.go.
+func (e Entry) Lchown(uid, gid int) error {
+	err := ignoringEINTR(func() error { return unix.Fchownat(e.in.fd, e.in.name, uid, gid, unix.AT_SYMLINK_NOFOLLOW) })
+	if err != nil {
+		return &fs.PathError{Op: "lchown", Path: e.Path, Err: err}
+	}
+	return nil
+}
+
+// Open: see fsx.go.
+func (e Entry) Open() (*os.File, fs.FileInfo, error) {
+	fd, err := openFileAt(e.in.fd, e.in.name, e.Path)
+	if err != nil {
+		return nil, nil, err
+	}
+	f := os.NewFile(uintptr(fd), e.Path)
+	st, err := f.Stat()
+	if err == nil && !sameEntry(e.Info, st) {
+		err = &fs.PathError{Op: "open", Path: e.Path, Err: ErrChanged}
+	}
+	if err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	return f, st, nil
+}
+
+// sameEntry reports whether two infos, the walk's own or os's, are of one
+// file.
+func sameEntry(a, b fs.FileInfo) bool {
+	id := func(fi fs.FileInfo) (dev, ino uint64) {
+		switch st := fi.Sys().(type) {
+		case *unix.Stat_t:
+			return uint64(st.Dev), uint64(st.Ino)
+		case *syscall.Stat_t:
+			return uint64(st.Dev), uint64(st.Ino)
+		}
+		return 0, 0
+	}
+	adev, aino := id(a)
+	bdev, bino := id(b)
+	return aino != 0 && adev == bdev && aino == bino
+}
+
+// walker is one walk: Walk's, whose every error ends it, WalkAll's or
+// WalkEntries'.
 type walker struct {
-	fn   WalkFunc
-	skip func(path string, err error) error
+	fn     func(e Entry) error
+	skip   func(path string, err error) error
+	left   *int    // how many more names it goes through; nil: any
+	budget *Budget // WalkWithin's
+}
+
+// entries is fn for a walker.
+func (fn WalkFunc) entries() func(e Entry) error {
+	return func(e Entry) error { return fn(e.Path, e.Info, e.Readlink) }
+}
+
+// namesAtOnce is how many names of a folder are read before they are counted.
+const namesAtOnce = 1024
+
+// names lists the open folder d, at path p, whose entries' paths begin with
+// prefix. Where names are counted or have a budget it reads them in parts, so a
+// folder of any size takes no more memory than there is room for.
+func (w walker) names(d *os.File, p, prefix string) ([]string, error) {
+	if w.left == nil && w.budget == nil {
+		return d.Readdirnames(-1)
+	}
+	var all []string
+	for {
+		some, err := d.Readdirnames(namesAtOnce)
+		if w.left != nil {
+			if *w.left -= len(some); *w.left < 0 {
+				return nil, &fs.PathError{Op: "walk", Path: p, Err: ErrTooMany}
+			}
+		}
+		if w.budget != nil {
+			for _, n := range some {
+				if err := w.budget.Take(len(prefix) + len(n) + EntryCost); err != nil {
+					return nil, err
+				}
+			}
+		}
+		all = append(all, some...)
+		if err == io.EOF {
+			return all, nil
+		}
+		if err != nil {
+			return all, err
+		}
+	}
 }
 
 // broken is the walk's answer to a path it cannot go through.
@@ -240,7 +380,7 @@ func (w walker) from(base int, rel string) error {
 // visit calls fn for p (the entry name in the open folder parent) and walks
 // below it when it is a folder. depth is p's depth below the walk's start.
 func (w walker) visit(parent int, name, p string, info fs.FileInfo, depth int) error {
-	err := w.fn(p, info, func() (string, error) { return readlinkAt(parent, name) })
+	err := w.fn(Entry{Path: p, Info: info, in: folderRef{parent, name}})
 	if err == fs.SkipDir {
 		return nil
 	}
@@ -274,7 +414,14 @@ func (w walker) below(parent int, name, p string, depth int) error {
 	if afterOpenDir != nil {
 		afterOpenDir(p)
 	}
-	names, err := d.Readdirnames(-1)
+	prefix := p + "/"
+	if p == "." {
+		prefix = ""
+	}
+	names, err := w.names(d, p, prefix)
+	if errors.Is(err, ErrTooMany) {
+		return err
+	}
 	if errors.Is(err, unix.ENOENT) {
 		// Removed after it was opened (Linux's getdents then says ENOENT):
 		// it vanished, with everything in it, as fs.WalkDir treats it. Its
@@ -286,10 +433,6 @@ func (w walker) below(parent int, name, p string, depth int) error {
 		return w.broken("readdir", p, err)
 	}
 	sort.Strings(names)
-	prefix := p + "/"
-	if p == "." {
-		prefix = ""
-	}
 	dfd := int(d.Fd())
 	for _, n := range names {
 		child := prefix + n

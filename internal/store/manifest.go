@@ -153,10 +153,24 @@ func linkLike(mode fs.FileMode) bool { return mode&(fs.ModeSymlink|fs.ModeIrregu
 // any other error fails the walk, so a manifest is never shorter than the
 // tree. The walk is fsx.Walk: on unix by descriptor, so a FIFO a container
 // swapped in for a folder can never block it (and with it the unit's lock).
+//
+// A manifest is held in memory whole, and a container writes as many paths into
+// its site as it likes, so a unit that lists more than MaxManifest is an error
+// too: fsx.ErrTooLarge.
 func WalkUnit(root *os.Root, unit string, roots []string, skip func(rel string) bool) (Manifest, error) {
+	return WalkUnitWithin(root, unit, roots, skip, MaxManifest)
+}
+
+// MaxManifest bounds what a unit may list: about the bytes its manifest takes
+// as JSON.
+const MaxManifest = 256 << 20
+
+// WalkUnitWithin is WalkUnit for a unit that lists no more than max bytes.
+func WalkUnitWithin(root *os.Root, unit string, roots []string, skip func(rel string) bool, max int64) (Manifest, error) {
 	m := Manifest{Unit: unit, Entries: []Entry{}}
+	b := fsx.NewBudget(max)
 	for _, r := range roots {
-		if err := walkRoot(root, r, skip, &m); err != nil {
+		if err := walkRoot(root, r, skip, b, &m); err != nil {
 			return Manifest{}, fmt.Errorf("manifest %s: %w", unit, err)
 		}
 	}
@@ -164,7 +178,7 @@ func WalkUnit(root *os.Root, unit string, roots []string, skip func(rel string) 
 	return m, nil
 }
 
-func walkRoot(root *os.Root, rel string, skip func(string) bool, m *Manifest) error {
+func walkRoot(root *os.Root, rel string, skip func(string) bool, b *fsx.Budget, m *Manifest) error {
 	// Every parent must be a real directory (fsx.Walk: ErrNotDir otherwise):
 	// os.Root keeps a link inside the data dir, but a linked parent would
 	// still show another unit's files under this one's name. Only a missing
@@ -172,7 +186,7 @@ func walkRoot(root *os.Root, rel string, skip func(string) bool, m *Manifest) er
 	// fs.ErrNotExist from the middle of a walk included, fails it, because an
 	// absent root that was really a walk cut short would be a manifest a
 	// follower deletes by.
-	err := fsx.Walk(root, rel, func(p string, fi fs.FileInfo, readlink func() (string, error)) error {
+	err := fsx.WalkWithin(root, rel, b, func(p string, fi fs.FileInfo, readlink func() (string, error)) error {
 		m.Exists = true // rel itself is the first visit
 		if skip != nil && skip(p) {
 			if fi.IsDir() {
@@ -180,7 +194,7 @@ func walkRoot(root *os.Root, rel string, skip func(string) bool, m *Manifest) er
 			}
 			return nil
 		}
-		return addEntry(p, fi, readlink, m)
+		return addEntry(p, fi, readlink, b, m)
 	})
 	if errors.Is(err, fsx.ErrAbsent) {
 		return nil
@@ -189,7 +203,7 @@ func walkRoot(root *os.Root, rel string, skip func(string) bool, m *Manifest) er
 }
 
 // addEntry records one path, by its own (Lstat) info.
-func addEntry(p string, fi fs.FileInfo, readlink func() (string, error), m *Manifest) error {
+func addEntry(p string, fi fs.FileInfo, readlink func() (string, error), b *fsx.Budget, m *Manifest) error {
 	mode := fi.Mode()
 	e := Entry{Path: p, Mode: uint32(mode.Perm())}
 	switch {
@@ -211,6 +225,9 @@ func addEntry(p string, fi fs.FileInfo, readlink func() (string, error), m *Mani
 			}
 			e.Type, e.Site = EntryIndex, site
 		} else {
+			if err := b.Take(len(target)); err != nil {
+				return err
+			}
 			e.Type, e.Target = EntryLink, target
 		}
 	case mode.IsDir():

@@ -83,8 +83,10 @@ func LoadOrCreateID(dataDir string) (string, error) {
 // The same holds for a filesystem that does not support syncing a directory
 // at all (EINVAL, ENOTSUP: some FUSE and network mounts): there is nothing
 // more to do, and failing would only cost the id on every first start.
-func syncDir(dir string) error {
-	d, err := os.Open(dir)
+func syncDir(dir string) error { return syncOpened(os.Open(dir)) }
+
+// syncOpened is syncDir for the folder d, just opened, which it closes.
+func syncOpened(d *os.File, err error) error {
 	if err != nil {
 		if runtime.GOOS == "windows" {
 			return nil

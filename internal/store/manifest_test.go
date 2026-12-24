@@ -6,10 +6,13 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/ittrail/sitebin.io/internal/fsx"
 )
 
 func openDataRoot(t *testing.T, dir string) *os.Root {
@@ -394,5 +397,39 @@ func TestReadUnitHearsNothingAndRefusesNonCore(t *testing.T) {
 	want := errors.New("boom")
 	if ok, err := s.ReadUnit(UnitZones, func() error { return want }); !ok || err != want {
 		t.Errorf("fn's error: %v %v", ok, err)
+	}
+}
+
+// What a unit lists is held in memory whole, so it has a bound: paths and the
+// targets of links count, and a folder of many names is not read to its end.
+func TestWalkUnitIsBounded(t *testing.T) {
+	s := newTestStore(t)
+	site, _, _ := s.Create()
+	deep := filepath.Join(site.FilesDir(), strings.Repeat("d", 100), strings.Repeat("e", 100))
+	if err := os.MkdirAll(deep, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 40 {
+		if err := os.WriteFile(filepath.Join(deep, strconv.Itoa(i)), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root, unit := openDataRoot(t, s.Root()), SiteUnit(site.ViewID)
+	m, err := WalkUnitWithin(root, unit, unitRoots(t, unit), nil, 40*(200+fsx.EntryCost)+4000)
+	if err != nil || len(m.Entries) < 43 {
+		t.Fatalf("a unit within its bound: %d entries, %v", len(m.Entries), err)
+	}
+	if m, err := WalkUnitWithin(root, unit, unitRoots(t, unit), nil, 40*200); !errors.Is(err, fsx.ErrTooLarge) || len(m.Entries) != 0 {
+		t.Fatalf("a unit past its bound: %d entries, %v", len(m.Entries), err)
+	}
+	if runtime.GOOS == "windows" {
+		return
+	}
+	os.RemoveAll(filepath.Join(site.FilesDir(), strings.Repeat("d", 100)))
+	if err := os.Symlink(strings.Repeat("t", 3000), filepath.Join(site.FilesDir(), "link")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := WalkUnitWithin(root, unit, unitRoots(t, unit), nil, 2500); !errors.Is(err, fsx.ErrTooLarge) {
+		t.Fatalf("a link's target does not count: %v", err)
 	}
 }

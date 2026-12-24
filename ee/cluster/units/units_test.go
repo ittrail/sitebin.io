@@ -141,6 +141,20 @@ func TestBackslashIsANameByteOnUnix(t *testing.T) {
 	}
 }
 
+// entriesOf is what the unit name lists at now, as Walk lists it.
+func entriesOf(t *testing.T, root *os.Root, name string, now time.Time) []store.Entry {
+	t.Helper()
+	u, err := units.Parse(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := store.WalkUnit(root, name, u.Roots(), units.SkipAt(now))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m.Entries
+}
+
 func TestWalkSkipsUnclassified(t *testing.T) {
 	dir := t.TempDir()
 	r := featured.Build(t, dir, featured.Options{})
@@ -164,8 +178,8 @@ func TestWalkSkipsUnclassified(t *testing.T) {
 	if n := strings.Count(buf.String(), "lost+found"); n != 1 {
 		t.Errorf("lost+found logged %d times over two walks:\n%s", n, buf.String())
 	}
-	for name, m := range first.Units {
-		for _, e := range m.Entries {
+	for name := range first.Units {
+		for _, e := range entriesOf(t, root, name, time.Now()) {
 			if isStray(e.Path) {
 				t.Errorf("unit %s lists %s", name, e.Path)
 			}
@@ -700,7 +714,8 @@ func TestServingAndLanes(t *testing.T) {
 func TestWalkCoversBuild(t *testing.T) {
 	dir := t.TempDir()
 	featured.Build(t, dir, featured.Options{})
-	res, err := units.Walk(openRoot(t, dir), time.Now(), quiet())
+	root := openRoot(t, dir)
+	res, err := units.Walk(root, time.Now(), quiet())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -708,13 +723,13 @@ func TestWalkCoversBuild(t *testing.T) {
 		t.Errorf("Unclassified = %v", res.Unclassified)
 	}
 	owner := map[string][]string{}
-	for name, m := range res.Units {
+	for name := range res.Units {
 		u, err := units.Parse(name)
 		if err != nil {
 			t.Errorf("Walk named %q: %v", name, err)
 			continue
 		}
-		for _, e := range m.Entries {
+		for _, e := range entriesOf(t, root, name, time.Now()) {
 			if !u.Contains(e.Path) {
 				t.Errorf("unit %s lists %s outside its roots", name, e.Path)
 			}
@@ -759,13 +774,14 @@ func TestExpiredSaltInNoManifest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, e := range with.Units["salts"].Entries {
+	salts := entriesOf(t, root, "salts", now)
+	for _, e := range salts {
 		if strings.HasSuffix(e.Path, filepath.Base(old)) {
 			t.Errorf("the expired salt is listed: %s", e.Path)
 		}
 	}
-	if len(with.Units["salts"].Entries) < 3 { // the folder, today, yesterday
-		t.Errorf("salts entries = %+v", with.Units["salts"].Entries)
+	if len(salts) < 3 { // the folder, today, yesterday
+		t.Errorf("salts entries = %+v", salts)
 	}
 	if err := os.Remove(old); err != nil {
 		t.Fatal(err)
@@ -778,11 +794,7 @@ func TestExpiredSaltInNoManifest(t *testing.T) {
 		t.Error("an expired salt changes the digest")
 	}
 	// a day later the first fresh salt is expired too, and leaves the digest
-	later, err := units.Walk(root, now.AddDate(0, 0, 3), quiet())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if n := len(later.Units["salts"].Entries); n != 1 {
+	if n := len(entriesOf(t, root, "salts", now.AddDate(0, 0, 3))); n != 1 {
 		t.Errorf("three days later salts hold %d entries, want only the folder", n)
 	}
 }

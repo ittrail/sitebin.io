@@ -24,6 +24,31 @@ type BackupMark struct {
 	// Bytes is the size of the compressed archive as written — the size of
 	// the file the backup produced, wherever its output went.
 	Bytes int64 `json:"bytes"`
+	// NoFiles are the sites the backup holds without their files.
+	NoFiles []BackupGap `json:"no_files,omitempty"`
+}
+
+// BackupGap is a site a backup does not hold a part of.
+type BackupGap struct {
+	Site string `json:"site"` // the view ID
+	Why  string `json:"why"`
+	// Since is when the first of the backups in a row ended that do not hold
+	// it: the last one that does goes one day, and nothing is left of that
+	// part of the site then.
+	Since time.Time `json:"since"`
+}
+
+// CountFrom sets since when m's gaps last, with last as the note before m.
+func (m *BackupMark) CountFrom(last BackupMark) {
+	for i := range m.NoFiles {
+		gap := &m.NoFiles[i]
+		gap.Since = m.At
+		for _, b := range last.NoFiles {
+			if b.Site == gap.Site && !b.Since.IsZero() {
+				gap.Since = b.Since
+			}
+		}
+	}
 }
 
 // WriteBackupMark records m in dataDir, replacing the previous note in one

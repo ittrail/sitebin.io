@@ -602,14 +602,25 @@
   }
   function rowFor(id) { return (S.regRows || []).find((r) => r.ViewID === id) || (S.reg && S.reg.Rows.find((r) => r.ViewID === id)); }
 
+  // The sites a backup holds without their files, from its note. One that was
+  // missing from the backup before, too, is the urgent case: once the last
+  // backup that has it is deleted, none does.
+  function backupGaps(b) {
+    return ((b && b.no_files) || []).map((x) => {
+      const again = new Date(x.since) < new Date(b.at);
+      return { site: x.site, again, text: (again ? "In no backup since " + fmtDate(x.since, true) + ": " : "Not in the last backup: ") + x.why };
+    });
+  }
+
   // The last complete backup, from the note `sitebin backup` leaves. A day
   // and a bit is the nightly rhythm; older than that, something stopped it.
   function backupLine(b) {
     if (!b) return '<div class="line">' + ic("download") + '<div class="grow"><b>Backups</b><span class="s">None recorded on this data. <span class="mono">sitebin backup</span> leaves a note when it completes.</span></div><span class="st s-off">' + ic("dot") + "None</span></div>";
     const age = Date.now() - new Date(b.at).getTime(), stale = age > 26 * 3600e3;
+    const gaps = backupGaps(b), look = stale || gaps.length;
     const when = new Date(b.at), today = new Date().toDateString() === when.toDateString();
     const hm = String(when.getHours()).padStart(2, "0") + ":" + String(when.getMinutes()).padStart(2, "0");
-    return '<div class="line">' + ic("download") + '<div class="grow"><b>Backups</b><span class="s">Last: ' + hm + " " + (today ? "today" : fmtDate(b.at, true)) + ", " + fmtBytes(b.bytes) + (b.skipped ? ", " + b.skipped + " skipped" : "") + '.</span></div><span class="st ' + (stale ? "s-warn" : "s-ok") + '">' + ic(stale ? "alert" : "check") + (stale ? ago(b.at) : "OK") + "</span></div>";
+    return '<div class="line">' + ic("download") + '<div class="grow"><b>Backups</b><span class="s">Last: ' + hm + " " + (today ? "today" : fmtDate(b.at, true)) + ", " + fmtBytes(b.bytes) + (b.skipped ? ", " + b.skipped + " skipped" : "") + "." + (gaps.length ? " Without files of " + (gaps.length === 1 ? "one site" : gaps.length + " sites") + "." : "") + '</span></div><span class="st ' + (look ? "s-warn" : "s-ok") + '">' + ic(look ? "alert" : "check") + (stale ? ago(b.at) : look ? "Look" : "OK") + "</span></div>";
   }
 
   async function renderOp() {
@@ -626,6 +637,7 @@
     for (const x of (rep.Rows || []).slice(0, 5)) tri.push(["s-bad", "flag", "Abuse report: " + x.Reason, x.Target + (x.Details ? " · “" + x.Details + "”" : ""), x.Site ? x.Site.ViewID : "", x.Site ? "Review" : "Reports"]);
     const held = reg.Rows.filter((r) => r.Held);
     if (held.length) tri.push(["s-info", "hold", held.length + (held.length === 1 ? " evidence hold" : " evidence holds"), held.map((r) => r.Name || r.ViewID).join(", "), held[0].ViewID, "Show"]);
+    for (const x of backupGaps(health.backup).sort((a, b) => b.again - a.again).slice(0, 5)) tri.push([x.again ? "s-bad" : "s-warn", "download", "Backup without files of a site", x.text, x.site, "Review"]);
     const used = health.data_total > 0 && health.data_free >= 0 ? health.data_total - health.data_free : -1;
     const pct = used >= 0 ? Math.round(used / health.data_total * 100) : -1;
     const diskText = used >= 0 ? fmtBytes(used) + " used of " + fmtBytes(health.data_total) + ". Site data " + fmtBytes(f.Bytes) + (health.backup ? "; the last backup was " + fmtBytes(health.backup.bytes) + " (backups on the same disk count too)" : "") + "." : "";
@@ -1029,7 +1041,7 @@
       } catch (err) { fail(err); }
     };
     const clusterRemove = async (n) => {
-      const v = await dialog({ title: "Remove " + n.name + " from the cluster?", body: "Its certificate is refused from now on, and it leaves the cluster once it learns of it. To join again, it starts from an empty data folder with a new join token. Type its name, " + n.name + ", to go on.",
+      const v = await dialog({ title: "Remove " + n.name + " from the cluster?", body: "Its certificate is refused from now on, and it leaves the cluster once it learns of it. To join again, it starts from an empty data folder with a new join token. Its folder keeps a copy of this cluster's data and of the instance secret, which signs every sign-in, an operator's too: unless that folder is erased or in good hands, stop Sitebin on the writer afterwards, delete the file .secret in its data folder and start it again. The other nodes follow, and everybody signs in again. Type its name, " + n.name + ", to go on.",
         html: '<div class="field"><input type="text" name="confirm" autocomplete="off" placeholder="' + esc(n.name) + '" aria-label="Type the node\'s name"></div>', actions: [{ label: "Cancel", value: null }, { label: "Remove", value: true, danger: true }] });
       if (!v) return;
       try {

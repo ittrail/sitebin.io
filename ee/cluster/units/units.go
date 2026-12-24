@@ -567,13 +567,20 @@ func Of(rel string, isDir bool) (Unit, Class, error) {
 
 // WalkResult is what Walk found.
 type WalkResult struct {
-	Units        map[string]store.Manifest // every unit present, by name
-	Unclassified []string                  // paths no rule names: left out, never deleted
+	Units        map[string]Listed // every unit present, by name
+	Unclassified []string          // paths no rule names: left out, never deleted
 	// Failed names the units whose listing failed (an unreadable folder in
 	// them). Such a unit is UNKNOWN to every consumer: not absent, never
 	// deleted, and it has no manifest and no digest here. Names only: the error text is logged.
 	Failed []string
 }
+
+// Listed is a unit Walk listed. It holds the digest and not the manifest: the
+// manifests of all units together have no bound.
+type Listed struct{ digest string }
+
+// Digest is the digest of the unit's manifest.
+func (l Listed) Digest() string { return l.digest }
 
 // loggedOnce remembers the unclassified paths already logged, per data
 // folder, so a poll that walks every few seconds says it once. It is bounded:
@@ -610,7 +617,7 @@ func Walk(root *os.Root, now time.Time, log *slog.Logger) (WalkResult, error) {
 	if log == nil {
 		log = slog.Default()
 	}
-	res := WalkResult{Units: map[string]store.Manifest{}}
+	res := WalkResult{Units: map[string]Listed{}}
 	found := map[string]bool{}
 	failed := map[string]bool{}
 	var visit func(dir string) error
@@ -675,7 +682,7 @@ func Walk(root *os.Root, now time.Time, log *slog.Logger) (WalkResult, error) {
 			failed[name] = true
 			continue
 		}
-		res.Units[name] = m
+		res.Units[name] = Listed{digest: m.Digest()}
 	}
 	for n := range failed {
 		delete(res.Units, n)

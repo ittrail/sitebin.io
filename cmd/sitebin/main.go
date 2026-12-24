@@ -15,8 +15,10 @@
 //	sitebin scan <id|domain>|--all [--lock]  run the abuse rules over sites on disk
 //	sitebin analytics import-umami <view-id> <events.jsonl> [--reports <file>] [--until <RFC3339>]
 //	                            import a site's Umami history through the running server
-//	sitebin backup [file]       write a tar.gz of the data dir
-//	sitebin restore <file>      restore the data dir from a backup
+//	sitebin backup [file]       write a tar.gz of the data dir; exit code 3 when it is written
+//	                            but lacks the files of a site, 1 when there is none
+//	sitebin restore <file>      restore the data dir from a backup; exit code 3 when something
+//	                            of a site could not be written, 1 when it stopped
 //	sitebin cluster …           cluster mode (Enterprise)
 //
 // On a cluster follower the writing commands (writingCommand) refuse before
@@ -178,8 +180,12 @@ func main() {
 			out = os.Args[2]
 		}
 		if err := backup(out); err != nil {
-			complain("backup failed:", err)
-			os.Exit(1)
+			code, what := backupExit(err), "backup failed:"
+			if code == 3 {
+				what = "backup written, but"
+			}
+			complain(what, err)
+			os.Exit(code)
 		}
 	case "restore":
 		if len(os.Args) < 3 {
@@ -187,8 +193,12 @@ func main() {
 			os.Exit(2)
 		}
 		if err := restore(os.Args[2]); err != nil {
-			complain("restore failed:", err)
-			os.Exit(1)
+			code, what := backupExit(err), "restore failed:"
+			if code == 3 {
+				what = "restored, but"
+			}
+			complain(what, err)
+			os.Exit(code)
 		}
 	case "agent":
 		if err := runAgent(os.Args[2:]); err != nil {

@@ -449,3 +449,50 @@ func TestRenameUnlocked(t *testing.T) {
 		t.Errorf("after a failed move the folder is %v", after["a/b"])
 	}
 }
+
+// An entry is read by way of the folder it was listed in, wherever that is by
+// now, and never another in its place.
+func TestAnEntryIsTheOneThatWasListed(t *testing.T) {
+	dir, root := tree(t, map[string]string{"a/f": "listed", "a/g": "g", "a/h": "h", "a/i": "i", "other/f": "another"})
+	at := func(p string) string { return filepath.Join(dir, filepath.FromSlash(p)) }
+	must := func(err error) {
+		if err != nil {
+			t.Helper()
+			t.Fatal(err)
+		}
+	}
+	got := map[string]error{}
+	must(WalkEntries(root, 100, func(e Entry) error {
+		switch e.Path {
+		case "a/f": // the folder is moved away, and another put in its place
+			must(os.Rename(at("a"), at("z")))
+			must(os.Rename(at("other"), at("a")))
+		case "a/g":
+			must(os.Remove(at("z/g")))
+			must(os.Symlink("f", at("z/g")))
+		case "a/h":
+			must(os.Remove(at("z/h")))
+			fsxtest.Pipe(t, at("z/h"))
+		case "a/i":
+			must(os.WriteFile(at("z/new"), []byte("new"), 0o644))
+			must(os.Rename(at("z/new"), at("z/i")))
+		default:
+			return nil
+		}
+		f, _, err := e.Open()
+		got[e.Path] = err
+		if err != nil {
+			return nil
+		}
+		defer f.Close()
+		if b, err := io.ReadAll(f); err != nil || string(b) != "listed" {
+			t.Errorf("%s holds %q (%v)", e.Path, b, err)
+		}
+		return nil
+	}, nil))
+	for p, want := range map[string]error{"a/f": nil, "a/g": ErrNotRegular, "a/h": ErrNotRegular, "a/i": ErrChanged} {
+		if err, ok := got[p]; !ok || !errors.Is(err, want) {
+			t.Errorf("%s: %v (walked %v), want %v", p, err, ok, want)
+		}
+	}
+}

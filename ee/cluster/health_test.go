@@ -696,8 +696,9 @@ func TestDoneWaitsForTheHealthLoop(t *testing.T) {
 	}
 }
 
-// At most healthMaxConns connections are open at once:
-// the next one is answered only once one of them closes.
+// At most healthMaxConns connections are open at once, and those somebody only
+// holds keep no check out: the next one is answered, and the one open longest
+// is closed for it.
 func TestHealthListenerCapsConnections(t *testing.T) {
 	_, ha, _ := startHealthNode(t, Options{})
 	ask := "GET /serve HTTP/1.1\r\nHost: h\r\n\r\n"
@@ -722,27 +723,30 @@ func TestHealthListenerCapsConnections(t *testing.T) {
 			t.Fatalf("connection %d: %d %q", i+1, resp.StatusCode, body)
 		}
 	}
-	// The next connection is made (the kernel queues it), but not answered.
 	extra, err := net.DialTimeout("tcp", ha, 5*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer extra.Close()
+	extra.SetDeadline(time.Now().Add(5 * time.Second))
 	if _, err := io.WriteString(extra, ask); err != nil {
 		t.Fatal(err)
 	}
-	br := bufio.NewReader(extra)
-	extra.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-	if _, err := br.Peek(1); err == nil {
-		t.Fatalf("connection %d was answered while %d were open", healthMaxConns+1, healthMaxConns)
-	} else if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
-		t.Fatalf("connection %d: %v, want no answer yet", healthMaxConns+1, err)
+	if resp, body := readAnswer(t, bufio.NewReader(extra)); resp.StatusCode != 200 || body != "in rotation\n" {
+		t.Fatalf("connection %d: %d %q", healthMaxConns+1, resp.StatusCode, body)
 	}
-	// One closes: the waiting one is let in and answered.
-	held[0].Close()
-	extra.SetReadDeadline(time.Now().Add(5 * time.Second))
-	if resp, body := readAnswer(t, br); resp.StatusCode != 200 || body != "in rotation\n" {
-		t.Fatalf("connection %d once one closed: %d %q", healthMaxConns+1, resp.StatusCode, body)
+	// held[0] is closed, held[1] still answers.
+	held[0].SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := held[0].Read(make([]byte, 1)); err == nil {
+		t.Fatal("the connection open longest got more than its answer")
+	} else if ne, ok := err.(net.Error); ok && ne.Timeout() {
+		t.Fatalf("%d connections are open", healthMaxConns+1)
+	}
+	if _, err := io.WriteString(held[1], ask); err != nil {
+		t.Fatal(err)
+	}
+	if resp, _ := readAnswer(t, bufio.NewReader(held[1])); resp.StatusCode != 200 {
+		t.Fatalf("a held connection within the limit: %d", resp.StatusCode)
 	}
 }
 

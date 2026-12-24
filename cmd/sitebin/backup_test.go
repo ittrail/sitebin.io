@@ -13,9 +13,11 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/ittrail/sitebin.io/internal/fsx"
 	"github.com/ittrail/sitebin.io/internal/store"
 	"github.com/ittrail/sitebin.io/internal/storetest"
 )
@@ -386,17 +388,17 @@ func TestBackupDoesNotFollowAFileSwappedForALink(t *testing.T) {
 	victim := filepath.Join(src, "sites", "abc", "files", "page.html")
 	os.WriteFile(victim, []byte("page"), 0o644)
 
-	real := openForBackup
-	openForBackup = func(r *os.Root, name string) (*os.File, error) {
-		if name == "page.html" { // the swap happens between the lstat and the open
+	real := openContent
+	openContent = func(e fsx.Entry) (*os.File, fs.FileInfo, error) {
+		if e.Path == "page.html" { // the swap happens between the lstat and the open
 			os.Remove(victim)
 			if err := os.Symlink(secret, victim); err != nil {
 				t.Fatal(err)
 			}
 		}
-		return real(r, name)
+		return real(e)
 	}
-	defer func() { openForBackup = real }()
+	defer func() { openContent = real }()
 
 	archive := filepath.Join(t.TempDir(), "backup.tar.gz")
 	if err := backupData(src, archive); err != nil {
@@ -426,17 +428,17 @@ func TestBackupDoesNotDescendIntoADirectorySwappedForALink(t *testing.T) {
 	os.WriteFile(filepath.Join(files, "a.txt"), []byte("a"), 0o644)
 	os.WriteFile(filepath.Join(files, "b", "page.html"), []byte("page"), 0o644)
 
-	real := openForBackup
-	openForBackup = func(r *os.Root, name string) (*os.File, error) {
-		if name == "a.txt" { // b is swapped while a.txt is being read
+	real := openContent
+	openContent = func(e fsx.Entry) (*os.File, fs.FileInfo, error) {
+		if e.Path == "a.txt" { // b is swapped while a.txt is being read
 			os.RemoveAll(filepath.Join(files, "b"))
 			if err := os.Symlink(outside, filepath.Join(files, "b")); err != nil {
 				t.Fatal(err)
 			}
 		}
-		return real(r, name)
+		return real(e)
 	}
-	defer func() { openForBackup = real }()
+	defer func() { openContent = real }()
 
 	archive := filepath.Join(t.TempDir(), "backup.tar.gz")
 	if err := backupData(src, archive); err != nil {
@@ -539,10 +541,10 @@ func TestBackupSkipsAFolderSwappedWhileInsideIt(t *testing.T) {
 			os.MkdirAll(filepath.Join(src, "sites", "xyz", "files"), 0o755)
 			os.WriteFile(filepath.Join(src, "sites", "xyz", "files", "other.txt"), []byte("other"), 0o644)
 			outside := t.TempDir()
-			real := openForBackup
-			openForBackup = func(r *os.Root, name string) (*os.File, error) {
-				f, err := real(r, name)
-				if name == "b/1.txt" {
+			real := openContent
+			openContent = func(e fsx.Entry) (*os.File, fs.FileInfo, error) {
+				f, fi, err := real(e)
+				if e.Path == "b/1.txt" {
 					os.RemoveAll(filepath.Join(files, "b"))
 					if kind == "link-out" {
 						os.Symlink(outside, filepath.Join(files, "b"))
@@ -550,9 +552,9 @@ func TestBackupSkipsAFolderSwappedWhileInsideIt(t *testing.T) {
 						os.WriteFile(filepath.Join(files, "b"), []byte("now a file"), 0o644)
 					}
 				}
-				return f, err
+				return f, fi, err
 			}
-			defer func() { openForBackup = real }()
+			defer func() { openContent = real }()
 			archive := filepath.Join(t.TempDir(), "backup.tar.gz")
 			if err := backupData(src, archive); err != nil {
 				t.Fatalf("one site's container aborted the whole backup: %v", err)
@@ -1287,20 +1289,45 @@ func TestBackupReadsASitesSettingsBeforeItsFiles(t *testing.T) {
 	}
 }
 
+// cutTar writes names and bodies as writeTarFiles does, and leaves the archive
+// broken off inside the last file's content.
+func cutTar(t *testing.T, path string, names []string, bodies map[string]string) {
+	t.Helper()
+	last := names[len(names)-1]
+	bodies[last] += strings.Repeat("x", 2048)
+	whole := filepath.Join(t.TempDir(), "whole.tar.gz")
+	writeTarFiles(t, whole, names, bodies)
+	f, err := os.Open(whole)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := io.ReadAll(gz)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, b[:bytes.LastIndexByte(b, 'x')-1000], 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // A restore that stopped names those it already turned into file sites.
 func TestRestoreThatStopsNamesThemToo(t *testing.T) {
-	archive := filepath.Join(t.TempDir(), "a.tar.gz")
-	writeTarFiles(t, archive,
-		[]string{"sites/abc/files/index.html", "sites/abc/meta.json", "sites/xyz/files/index.html", "sites/xyz/files/app/", "sites/xyz/meta.json"},
-		map[string]string{"sites/abc/files/index.html": "page", "sites/abc/meta.json": `{"id":"abc","mode":"webserver"}`,
-			"sites/xyz/files/index.html": "page", "sites/xyz/meta.json": `{"id":"xyz","mode":"webserver"}`})
+	archive := filepath.Join(t.TempDir(), "a.tar")
+	cutTar(t, archive,
+		[]string{"sites/abc/files/index.html", "sites/abc/meta.json", "sites/xyz/files/index.html"},
+		map[string]string{"sites/abc/files/index.html": "page", "sites/abc/meta.json": `{"id":"abc","mode":"webserver"}`})
 	dst := t.TempDir()
 	writeTree(t, dst, map[string]string{
 		"sites/abc/meta.json": `{"id":"abc","mode":"container"}`, "sites/abc/files/app/.env": "PASSWORD=x",
-		"sites/xyz/meta.json": `{"id":"xyz","mode":"container"}`, "sites/xyz/files/app": "a file, not a folder"})
+		"sites/xyz/meta.json": `{"id":"xyz","mode":"container"}`, "sites/xyz/files/app": "x"})
 	said := stderrOf(t, func() {
-		if err := restoreData(dst, archive); err == nil {
-			t.Error("the restore put a folder over a file")
+		if err := restoreData(dst, archive); backupExit(err) != 1 {
+			t.Errorf("the restore of half an archive said %v", err)
 		}
 	})
 	if !strings.Contains(said, "publicly reachable") || !strings.Contains(said, "sites/abc") {
@@ -1309,23 +1336,91 @@ func TestRestoreThatStopsNamesThemToo(t *testing.T) {
 	if strings.Contains(said, "sites/xyz") {
 		t.Errorf("a site that is in container mode still is named:\n%s", said)
 	}
+	if _, err := os.Lstat(filepath.Join(dst, "sites", "xyz", "files", "index.html")); !os.IsNotExist(err) {
+		t.Errorf("half a file was left as if it were whole: %v", err)
+	}
 }
 
-// An entry that cannot be written ends the restore, and the error names the
-// site it is in: the operator has to clear the place by hand.
-func TestRestoreErrorNamesTheEntry(t *testing.T) {
-	archive := filepath.Join(t.TempDir(), "a.tar.gz")
+// An entry of a site that cannot be written costs the site this entry. It is
+// named, and everything else is restored.
+func TestRestoreGoesOnPastWhatItCannotRestore(t *testing.T) {
 	for name, live := range map[string]string{
-		"sites/abc/files/app/":        "sites/abc/files/app",              // a file where a folder goes
-		"sites/abc/files/app/x.txt":   "sites/abc/files/app/x.txt/in.txt", // a folder where a file goes
-		"sites/abc/files/app/b/y.txt": "sites/abc/files/app",              // a file on the way
-		"sites/abc/meta.json":         "sites/abc/meta.json/in.txt",       // outside the content
+		"sites/abc/files/app/x.txt": "sites/abc/files/app/x.txt/in.txt", // a folder where a file goes
+		"sites/abc/stats.json":      "sites/abc/stats.json/in.txt",      // outside the content
+		"sites/abc/files/z/":        "",                                 // files/ itself is no folder
 	} {
-		writeTarFiles(t, archive, []string{name}, map[string]string{name: "x"})
 		dst := t.TempDir()
+		if live == "" {
+			live = "sites/abc/files"
+		}
 		writeTree(t, dst, map[string]string{live: "in the way"})
-		if err := restoreData(dst, archive); err == nil || !strings.Contains(err.Error(), `"`+name+`"`) {
-			t.Errorf("%s: the error is %v; want one that names the entry", name, err)
+		names := []string{"sites/abc/meta.json", name, "sites/xyz/meta.json", "sites/xyz/files/index.html"}
+		archive := filepath.Join(t.TempDir(), "a.tar.gz")
+		writeTarFiles(t, archive, names, map[string]string{"sites/abc/meta.json": "{}", name: "x", "sites/xyz/meta.json": "{}", "sites/xyz/files/index.html": "xyz"})
+		var err error
+		said := stderrOf(t, func() { err = restoreData(dst, archive) })
+		if backupExit(err) != 3 {
+			t.Errorf("%s: the restore said %v (exit code %d), want 3", name, err, backupExit(err))
+		}
+		if !strings.Contains(said, "could not be restored: 1\n") || !strings.Contains(said, `sites/abc: 1, such as "`+strings.TrimSuffix(name, "/")+`" (`) {
+			t.Errorf("%s is not named:\n%s", name, said)
+		}
+		if b, err := os.ReadFile(filepath.Join(dst, filepath.FromSlash(live))); err != nil || string(b) != "in the way" {
+			t.Errorf("%s: what is not in the archive is %q now, %v", name, b, err)
+		}
+		for _, p := range []string{"sites/abc/meta.json", "sites/xyz/meta.json", "sites/xyz/files/index.html"} {
+			if _, err := os.Stat(filepath.Join(dst, filepath.FromSlash(p))); err != nil {
+				t.Errorf("%s: not restored: %v", name, err)
+			}
+		}
+	}
+}
+
+// A file makes room for the folder the archive has in its place, and an empty
+// folder for the file.
+func TestRestorePutsTheArchivesKindInPlace(t *testing.T) {
+	for name, live := range map[string]string{
+		"sites/abc/files/app/":        "sites/abc/files/app",
+		"sites/abc/files/app/b/y.txt": "sites/abc/files/app",
+		"sites/abc/files/app/x.txt":   "sites/abc/files/app/x.txt/",
+	} {
+		dst := t.TempDir()
+		if strings.HasSuffix(live, "/") {
+			if err := os.MkdirAll(filepath.Join(dst, filepath.FromSlash(live)), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			writeTree(t, dst, map[string]string{live: "in the way"})
+		}
+		archive := filepath.Join(t.TempDir(), "a.tar.gz")
+		writeTarFiles(t, archive, []string{name}, map[string]string{name: "x"})
+		var err error
+		said := stderrOf(t, func() { err = restoreData(dst, archive) })
+		fi, serr := os.Lstat(filepath.Join(dst, filepath.FromSlash(name)))
+		if err != nil || serr != nil || fi.IsDir() != strings.HasSuffix(name, "/") || !strings.Contains(said, "in their place: 1\n") {
+			t.Errorf("%s: %v, %v, %v\n%s", name, err, fi, serr, said)
+		}
+	}
+}
+
+// What cannot be written of the instance's own files still ends the restore,
+// and so does an archive that cannot be read, or a full disk.
+func TestRestoreEndsWithoutTheInstancesOwnFiles(t *testing.T) {
+	archive, name := filepath.Join(t.TempDir(), "a.tar.gz"), "accounts/a1/account.json"
+	writeTarFiles(t, archive, []string{name}, map[string]string{name: "x"})
+	dst := t.TempDir()
+	writeTree(t, dst, map[string]string{name + "/in.txt": "in the way"})
+	if err := restoreData(dst, archive); backupExit(err) != 1 || !strings.Contains(err.Error(), `"`+name+`"`) {
+		t.Errorf("the restore said %v; want an error that names the entry", err)
+	}
+	for err, want := range map[error]bool{
+		&fs.PathError{Op: "write", Err: syscall.ENOSPC}: true,
+		archiveError{io.ErrUnexpectedEOF}:               true,
+		&fs.PathError{Op: "open", Err: syscall.EACCES}:  false,
+		errFolderInPlace: false,
+	} {
+		if endsRestore(err) != want {
+			t.Errorf("%v ends the restore: %v, want %v", err, !want, want)
 		}
 	}
 }

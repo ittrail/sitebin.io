@@ -146,7 +146,7 @@ func waitSwitch(ctx context.Context, dataDir string, waits cliWaits, out io.Writ
 				if res.Message == "" {
 					return fmt.Errorf("the switch ended at %s", res.Step)
 				}
-				return errors.New(res.Message)
+				return errors.New(oneLine(res.Message))
 			}
 			step(res.Step)
 			if res.Step == swUnknown.String() {
@@ -161,7 +161,7 @@ func waitSwitch(ctx context.Context, dataDir string, waits cliWaits, out io.Writ
 					if err := collectSwitchResult(dataDir, req.ID); err != nil {
 						fmt.Fprintf(out, "warning: the switch's result cannot be removed: %s\n", oneLine(err.Error()))
 					}
-					return errors.New(msg)
+					return errors.New(oneLine(msg))
 				}
 			}
 		}

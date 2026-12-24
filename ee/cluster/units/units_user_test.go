@@ -19,13 +19,14 @@ import (
 func TestUserChosenTempLookingNamesReplicate(t *testing.T) {
 	dir := t.TempDir()
 	r := featured.Build(t, dir, featured.Options{})
-	res, err := units.Walk(openRoot(t, dir), time.Now(), quiet())
+	root := openRoot(t, dir)
+	res, err := units.Walk(root, time.Now(), quiet())
 	if err != nil {
 		t.Fatal(err)
 	}
 	listed := map[string]bool{}
-	for _, m := range res.Units {
-		for _, e := range m.Entries {
+	for name := range res.Units {
+		for _, e := range entriesOf(t, root, name, time.Now()) {
 			listed[e.Path] = true
 		}
 	}

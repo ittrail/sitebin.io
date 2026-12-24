@@ -23,6 +23,7 @@ import (
 
 	"github.com/ittrail/sitebin.io/ee/cluster/units"
 	"github.com/ittrail/sitebin.io/ee/cluster/wire"
+	"github.com/ittrail/sitebin.io/internal/fsx"
 	"github.com/ittrail/sitebin.io/internal/provenance"
 	"github.com/ittrail/sitebin.io/internal/store"
 	"github.com/ittrail/sitebin.io/internal/storetest"
@@ -679,6 +680,7 @@ func TestPersistentCause(t *testing.T) {
 		{errUnknownMeta, true},
 		{fmt.Errorf("%w: x", errBadManifest), true},
 		{errTooLargeAnswer, true},
+		{fmt.Errorf("manifest: %w", fsx.ErrTooLarge), true},
 		{fmt.Errorf("%w: x", errBadAnswer), true},
 		{fmt.Errorf("%w: x", store.ErrApplyRefused), true},
 		{fmt.Errorf("%w: x", errForeign), true},

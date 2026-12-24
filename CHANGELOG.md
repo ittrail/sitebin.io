@@ -8,6 +8,65 @@ edition) and a GitHub release carrying this section as its notes.
 
 ## [Unreleased]
 
+## [1.2.3] - 2026-12-24
+
+A security release for backups and clusters. What one site's app does to its
+files can no longer end the backup or the restore of the whole instance, and a
+node removed from a cluster stays out. There is no new setting and the data
+needs no migration.
+
+### Before you update
+
+- **Scripts around `sitebin backup` and `sitebin restore`** must know exit
+  code 3. The archive is written, or the restore is done, but files of the
+  sites it names are missing. Keep such an archive. Every other code but 0
+  means that there is none.
+- *(Enterprise)* **The snapshots agent on the host** is the same program:
+  replace it with the new one and restart it.
+- **Clusters.** Update every node, the followers first and the writer last.
+  Versions 1.2.2 and 1.2.3 work together meanwhile; a removed node is kept out
+  for certain once every node runs 1.2.3.
+- *(Enterprise)* **Did you remove a node from a cluster, and is its folder in
+  other hands?** It still holds the instance secret. Stop Sitebin on the
+  writer, delete `.secret` in its data folder and start it again. It makes a
+  new one, the other nodes restart with it and everybody signs in again.
+
+### Security
+
+- **Nothing in one site ends the backup of the others.** A file an app holds
+  open for itself or swaps at the wrong moment is left out and named; the
+  backup goes on and ends with exit code 3. Files an app closed to everybody
+  are named with exit code 0, as before.
+- **What one site may cost a backup is bounded.** A file of holes takes no room
+  or time beyond what is on the disk, apart from 4 GiB and 3 bytes for each
+  byte there. A site may have 4 million files and folders, and 30 minutes, one
+  second for each MiB and 10 ms for each name. The time a slow line takes does
+  not count. Past a bound, the rest of that site is left out and named.
+- **Nothing in one site ends the restore of the others**, neither with
+  `sitebin restore` nor from the console. What cannot be written is named, and
+  the exit code is 3. A path of any length gets its owner.
+- *(Enterprise)* **A node removed from a cluster stays out**, also when a member
+  had not heard of the removal. If a member became the writer before it heard
+  of one, the error on the other nodes names the command to run there.
+  `sitebin cluster remove` and the console say what the removed node still has.
+- *(Enterprise)* **One site cannot use up the writer's memory.** A site whose
+  list of paths is longer than 256 MiB is not replicated: the writer alone
+  serves it, and no follower can take over while it is so.
+- *(Enterprise)* **A former writer starts again** when an app has made files of
+  its site unreadable. They are left out of the copy it sets aside, and the
+  operator's mail says so.
+- *(Enterprise)* **Held connections do not keep the health check out**, texts
+  from other nodes are shown on the terminal as text, and statistics from
+  another node are taken for the last three days only.
+
+### Fixed
+
+- A file that is saved while the backup reads it is in the backup, with its new
+  content.
+- `sitebin restore` into an existing folder never writes into another name of
+  the file it replaces.
+- A restore says that files are missing that are nested too deep.
+
 ## [1.2.2] - 2026-12-24
 
 A security release. Update soon if people you do not know well can sign up,

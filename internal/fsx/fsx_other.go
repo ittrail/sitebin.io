@@ -146,6 +146,58 @@ func Walk(root *os.Root, rel string, fn WalkFunc) error {
 	return walkDir(root, rel, fn, nil)
 }
 
+// folderRef is the walk's root: here an entry is found by its path again.
+type folderRef = *os.Root
+
+// Readlink: see fsx.go.
+func (e Entry) Readlink() (string, error) { return e.in.Readlink(e.Path) }
+
+// Again: see fsx.go.
+func (e Entry) Again() (Entry, error) {
+	info, err := e.in.Lstat(e.Path)
+	if err != nil {
+		return Entry{}, err
+	}
+	e.Info = info
+	return e, nil
+}
+
+// Lchown: see fsx.go.
+func (e Entry) Lchown(int, int) error { return errors.ErrUnsupported }
+
+// Open: see fsx.go.
+func (e Entry) Open() (*os.File, fs.FileInfo, error) {
+	f, st, err := OpenRegular(e.in, e.Path)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !os.SameFile(e.Info, st) {
+		f.Close()
+		return nil, nil, &fs.PathError{Op: "open", Path: e.Path, Err: ErrChanged}
+	}
+	return f, st, nil
+}
+
+// WalkEntries: see fsx.go.
+func WalkEntries(root *os.Root, maxNames int, fn func(e Entry) error, skip func(path string, err error) error) error {
+	return WalkAll(root, func(p string, info fs.FileInfo, _ func() (string, error)) error {
+		if maxNames--; maxNames < 0 {
+			return &fs.PathError{Op: "walk", Path: p, Err: ErrTooMany}
+		}
+		return fn(Entry{Path: p, Info: info, in: root})
+	}, skip)
+}
+
+// WalkWithin: see fsx.go.
+func WalkWithin(root *os.Root, rel string, b *Budget, fn WalkFunc) error {
+	return Walk(root, rel, func(p string, info fs.FileInfo, readlink func() (string, error)) error {
+		if err := b.Take(len(p) + EntryCost); err != nil {
+			return err
+		}
+		return fn(p, info, readlink)
+	})
+}
+
 // WalkAll: see fsx.go.
 func WalkAll(root *os.Root, fn WalkFunc, skip func(path string, err error) error) error {
 	return walkDir(root, ".", func(p string, info fs.FileInfo, readlink func() (string, error)) error {

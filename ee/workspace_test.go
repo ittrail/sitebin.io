@@ -4,6 +4,7 @@ package ee
 
 import (
 	"encoding/json"
+	"fmt"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
@@ -430,5 +431,32 @@ func TestHealthReportsTheLastBackupAndTheDisk(t *testing.T) {
 	}
 	if total, _ := h["data_total"].(float64); total <= 0 {
 		t.Errorf("data_total = %v, want the volume's size", h["data_total"])
+	}
+	if b["no_files"] != nil {
+		t.Errorf("files missing from a whole backup: %v", b["no_files"])
+	}
+	since := at.Add(-24 * time.Hour)
+	if err := store.WriteBackupMark(p.host.DataDir(), store.BackupMark{At: at, Entries: 12, Skipped: 1, Bytes: 3456,
+		NoFiles: []store.BackupGap{{Site: "xyz", Why: "they could not be read", Since: since}}}); err != nil {
+		t.Fatal(err)
+	}
+	b, _ = read()["backup"].(map[string]any)
+	if got := fmt.Sprint(b["no_files"]); got != fmt.Sprintf("[map[since:%s site:xyz why:they could not be read]]", since.Format(time.RFC3339)) {
+		t.Errorf("no_files = %s", got)
+	}
+}
+
+// The operator's page reads the sites a backup lacks files of from the note's
+// own fields, and does not call such a backup OK.
+func TestWorkspaceNamesWhatIsMissingFromTheBackup(t *testing.T) {
+	app, err := fs.ReadFile(uiFS, "ui/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"b.no_files", "x.site", "x.since", "x.why", "backupGaps(health.backup)",
+		"gaps = backupGaps(b), look = stale || gaps.length", `look ? "Look" : "OK"`} {
+		if !strings.Contains(string(app), want) {
+			t.Errorf("app.js has no %s", want)
+		}
 	}
 }

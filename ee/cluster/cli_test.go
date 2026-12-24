@@ -362,9 +362,17 @@ func TestCLIRemoveAndLeave(t *testing.T) {
 	ce, _ := cst.Find("node-c")
 
 	out := mustCLI(t, w.dir, nil, "remove", "node-c")
-	if out != "removed node-c ("+ce.ID+"); its certificate is refused from now on.\n" {
+	if out != "removed node-c ("+ce.ID+"); its certificate is refused from now on.\n"+removedKeeps("node-c") ||
+		!strings.Contains(out, "delete the file .secret") {
 		t.Fatalf("remove: %q", out)
 	}
+	listMember(t, w, "node-d", "127.0.0.1:1") // nothing listens there
+	listMember(t, w, "node-e", "")
+	pollOnce(t, w.node)
+	if out := mustCLI(t, w.dir, nil, "remove", "node-e"); !strings.Contains(out, "node-d was not reached") || strings.Contains(out, "node-b was not") {
+		t.Fatalf("remove with a member out of reach: %q", out)
+	}
+	mustCLI(t, w.dir, nil, "remove", "node-d")
 	if _, err := runCLI(t, w.dir, nil, "remove", "node-a"); !errors.Is(err, ErrIsWriter) {
 		t.Fatalf("remove writer: %v", err)
 	}
@@ -992,13 +1000,13 @@ func TestResumePending(t *testing.T) {
 	if err := writeMarker(dir, PendingFile, pendingMarker{Since: time.Now().UTC(), Why: "it reaches no other member"}); err != nil {
 		t.Fatal(err)
 	}
-	go func() {
+	go func(dir string) {
 		for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
 			if took, _ := takeMarker(dir, ResumeFile); took {
 				return
 			}
 		}
-	}()
+	}(dir)
 	_, err = cliRun{waits: longWaits}.run(t, dir, "resume", "--yes")
 	if want := "this node waits again: it reaches no other member; run sitebin cluster resume again once you are sure no other node was promoted"; err == nil || err.Error() != want {
 		t.Fatalf("resume = %v\nwant %q", err, want)

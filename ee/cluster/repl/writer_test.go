@@ -1764,3 +1764,26 @@ func TestManifestEncodingBounded(t *testing.T) {
 		t.Fatalf("a small manifest = %d %s", st, code)
 	}
 }
+
+// A large manifest is answered one at a time; the others hear BUSY, and small
+// ones go on beside it.
+func TestLargeManifestsOneAtATime(t *testing.T) {
+	rg := newRig(t, rigOpts{})
+	rg.w.smallManifest = 600
+	unit := store.SiteUnit(rg.root.Sites["plain"].ViewID)
+	var a ManifestAnswer
+	if st, code := rg.getJSON(t, ManifestPath, q("unit", unit), &a); st != 200 || len(a.Entries) == 0 {
+		t.Fatalf("a large manifest = %d %s", st, code)
+	}
+	rg.w.large.Lock()
+	if st, code := rg.getJSON(t, ManifestPath, q("unit", unit), &a); st != http.StatusServiceUnavailable || code != CodeBusy {
+		t.Errorf("a second large manifest = %d %s", st, code)
+	}
+	if st, code := rg.getJSON(t, ManifestPath, q("unit", store.UnitSecret), &a); st != 200 {
+		t.Errorf("a small manifest beside a large one = %d %s", st, code)
+	}
+	rg.w.large.Unlock()
+	if st, code := rg.getJSON(t, ManifestPath, q("unit", unit), &a); st != 200 {
+		t.Errorf("a large manifest after the other = %d %s", st, code)
+	}
+}

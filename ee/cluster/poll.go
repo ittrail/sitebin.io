@@ -11,12 +11,10 @@ import (
 	"io"
 	"net/http"
 	"slices"
-	"strings"
 	"sync"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
+	"github.com/ittrail/sitebin.io/ee/cluster/wire"
 	"github.com/ittrail/sitebin.io/internal/ids"
 )
 
@@ -179,21 +177,8 @@ func checkReport(req *PollRequest) error {
 	return nil
 }
 
-// cleanText cuts s to maxReportText bytes on a character boundary and
-// replaces every control character and invalid byte with '?'.
-func cleanText(s string) string {
-	var b strings.Builder
-	for _, r := range s {
-		if unicode.IsControl(r) || r == utf8.RuneError {
-			r = '?'
-		}
-		if b.Len()+utf8.RuneLen(r) > maxReportText {
-			break
-		}
-		b.WriteRune(r)
-	}
-	return b.String()
-}
+// cleanText is wire.CleanText for a report's text.
+func cleanText(s string) string { return wire.CleanText(s, maxReportText) }
 
 func (n *Node) handlePoll(w http.ResponseWriter, r *http.Request) { n.servePoll(w, r, nil) }
 
@@ -519,7 +504,7 @@ func (n *Node) pollPeer(ctx context.Context, e NodeEntry, body []byte) (peerPoll
 	switch {
 	case errors.Is(err, ErrLeft), errors.Is(err, ErrNotMember):
 		return out, err
-	case errors.Is(err, ErrForeignCluster), errors.Is(err, ErrSplitWriter), errors.Is(err, ErrWriterDropped):
+	case errors.Is(err, ErrForeignCluster), errors.Is(err, ErrSplitWriter), errors.Is(err, ErrWriterDropped), errors.Is(err, ErrRemovedMember):
 		n.logRefusalOnce(e.ID, e.Name, err)
 		n.noteFailed(e.ID, err.Error(), false)
 		out.failed = true

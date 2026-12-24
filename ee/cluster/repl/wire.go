@@ -32,12 +32,12 @@ const (
 
 // Bounds.
 const (
-	MaxWait           = 25 * time.Second // longest long poll
-	MaxRecords        = 10000            // records per journal answer
-	MaxDigests        = 5000             // units per digests page
-	MaxDeltaRequest   = 4 << 20          // a delta request body
-	DefaultMaxStreams = 16               // concurrent manifest, file and delta answers
-	MaxManifest       = 256 << 20        // a manifest answer
+	MaxWait           = 25 * time.Second  // longest long poll
+	MaxRecords        = 10000             // records per journal answer
+	MaxDigests        = 5000              // units per digests page
+	MaxDeltaRequest   = 4 << 20           // a delta request body
+	DefaultMaxStreams = 16                // concurrent manifest, file and delta answers
+	MaxManifest       = store.MaxManifest // a manifest answer
 )
 
 // The error codes of the replication routes, in wire.WriteError's shape. A

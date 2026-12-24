@@ -4,7 +4,10 @@ package main
 
 import (
 	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"errors"
+	"io"
 	"io/fs"
 	"maps"
 	"os"
@@ -444,7 +447,7 @@ func TestRestoreFollowsWhatLaterEntriesReplace(t *testing.T) {
 	for name, c := range map[string]struct {
 		entries []entry
 		want    string // the files there afterwards, below sites/, that the archive brought
-		stops   string // the entry it stops at
+		misses  string // the entry that is left out, named
 	}{
 		"a folder, then a link in its place": {
 			entries: []entry{{d, site + "a/b", ""}, {d, site + "a/b", ""}, {l, site + "a/b", "../other"}, {f, site + "a/b/c", ""}},
@@ -460,18 +463,17 @@ func TestRestoreFollowsWhatLaterEntriesReplace(t *testing.T) {
 		},
 		"a folder, then a file in its place": {
 			entries: []entry{{f, site + "one", ""}, {d, site + "a/b", ""}, {d, site + "a/b", ""}, {h, site + "a/b", site + "one"}, {f, site + "a/b/c", ""}, {f, site + "last", ""}},
-			want:    "abc/files/a/b abc/files/one",
-			stops:   "a/b/c",
+			want:    "abc/files/a/b/c abc/files/last abc/files/one",
 		},
 		"a folder with something in it, then a link": {
 			entries: []entry{{f, site + "a/b/c", ""}, {l, site + "a/b", "../other"}, {f, site + "a/b/e", ""}},
-			want:    "abc/files/a/b/c",
-			stops:   "a/b",
+			want:    "abc/files/a/b/c abc/files/a/b/e",
+			misses:  "a/b",
 		},
 		"a folder with something in it, then a file": {
 			entries: []entry{{f, site + "a/b/c", ""}, {f, site + "a/b", ""}, {f, site + "a/b/e", ""}},
-			want:    "abc/files/a/b/c",
-			stops:   "a/b",
+			want:    "abc/files/a/b/c abc/files/a/b/e",
+			misses:  "a/b",
 		},
 		"the same folder in two sites": {
 			entries: []entry{{f, site + "link/c", ""}, {f, site + "link/e", ""}, {f, "sites/xyz/files/link/c", ""}, {f, "sites/xyz/files/link/e", ""}},
@@ -513,8 +515,12 @@ func TestRestoreFollowsWhatLaterEntriesReplace(t *testing.T) {
 				}
 				var rerr error
 				said := stderrOf(t, func() { rerr = restoreData(dst, archive) })
-				if (rerr != nil) != (c.stops != "") || rerr != nil && !strings.Contains(rerr.Error(), `"`+site+c.stops+`"`) {
-					t.Errorf("restore = %v, want it to stop at %q\n%s", rerr, c.stops, said)
+				want := 0
+				if c.misses != "" {
+					want = 3
+				}
+				if backupExit(rerr) != want || want != 0 && !strings.Contains(said, `"`+site+c.misses+`" (`+errFolderInPlace.Error()) {
+					t.Errorf("restore = %v, want it to leave out %q\n%s", rerr, c.misses, said)
 				}
 				var got []string
 				sites := filepath.Join(dst, "sites")
@@ -628,8 +634,8 @@ func TestRestoreLeavesOutWhatIsNestedTooDeep(t *testing.T) {
 
 	dst := t.TempDir()
 	said := stderrOf(t, func() {
-		if err := restoreData(dst, archive); err != nil {
-			t.Errorf("restore: %v", err)
+		if err := restoreData(dst, archive); backupExit(err) != 3 {
+			t.Errorf("restore: %v, want to hear that not everything is restored", err)
 		}
 	})
 	for _, content := range []string{"sites/abc/files/", "sites/vvv/files/_raw/"} {
@@ -660,7 +666,7 @@ func TestRestoreLeavesOutWhatIsNestedTooDeep(t *testing.T) {
 	if len(got) < 2*store.MaxFolderDepth || len(got) != len(want) {
 		t.Errorf("the next backup holds %d entries of %d", len(got), len(want))
 	}
-	for _, want := range []string{"a site's folders can be nested at most 500 deep: 6\n", "sites/abc: 3,", "sites/vvv: 3,"} {
+	for _, want := range []string{"files and folders of sites that could not be restored: 6\n", "sites/abc: 3,", "sites/vvv: 3,", "a site's folders can be nested at most 500 deep)\n"} {
 		if !strings.Contains(said, want) {
 			t.Errorf("the restore does not say %q:\n%.2000s", want, said)
 		}
@@ -692,23 +698,24 @@ func TestAgentExtractAnswersTheWarnings(t *testing.T) {
 	}
 	var warnings []string
 	stderrOf(t, func() { warnings, err = s.cfg.Extract(incoming, f) })
-	if err != nil || len(warnings) != 1 || !strings.Contains(warnings[0], "sites/abc may still hold") {
-		t.Errorf("Extract = %q, %v; want a warning about sites/abc alone", warnings, err)
+	// The second is about the owner of what is in there.
+	if err != nil || len(warnings) != 2 || !strings.Contains(warnings[0], "sites/abc may still hold") || !strings.Contains(warnings[1], "sites/abc: 1,") {
+		t.Errorf("Extract = %q, %v; want warnings about sites/abc alone", warnings, err)
 	}
 }
 
 // A restore that stops part-way leaves the sites it already restored without
 // links too.
 func TestRestoreThatStopsStillCleansTheFileSites(t *testing.T) {
-	archive := filepath.Join(t.TempDir(), "a.tar.gz")
-	writeTarFiles(t, archive,
-		[]string{"sites/abc/files/index.html", "sites/abc/meta.json", "sites/xyz/files/app/", "sites/xyz/files/app/x.txt"},
-		map[string]string{"sites/abc/files/index.html": "page", "sites/abc/meta.json": `{"id":"abc","mode":"webserver"}`, "sites/xyz/files/app/x.txt": "x"})
+	archive := filepath.Join(t.TempDir(), "a.tar")
+	cutTar(t, archive,
+		[]string{"sites/abc/files/index.html", "sites/abc/meta.json", "sites/xyz/files/app/x.txt"},
+		map[string]string{"sites/abc/files/index.html": "page", "sites/abc/meta.json": `{"id":"abc","mode":"webserver"}`})
 	dst := t.TempDir()
-	writeTree(t, dst, map[string]string{"sites/abc/files/app/index.js": "app", "sites/xyz/files/app": "a file, not a folder"})
+	writeTree(t, dst, map[string]string{"sites/abc/files/app/index.js": "app"})
 	linkAt(t, "index.js", filepath.Join(dst, "sites", "abc", "files", "app", "main"))
-	if err := restoreData(dst, archive); err == nil {
-		t.Error("the restore put a folder over a file")
+	if err := restoreData(dst, archive); backupExit(err) != 1 {
+		t.Errorf("the restore of half an archive said %v", err)
 	}
 	if got := linksAndSpecials(t, filepath.Join(dst, "sites", "abc")); len(got) != 0 {
 		t.Errorf("the restored site still holds %v", got)
@@ -772,5 +779,316 @@ func TestRestoreSumsUpWhatItReplacesAndSkips(t *testing.T) {
 	}
 	if n := strings.Count(said, "\n"); n != 5 { // two sums of two lines, and the restore's own
 		t.Errorf("the restore said %d lines, want 5:\n%s", n, said)
+	}
+}
+
+// One site whose own files/ cannot be read must not cost every other site its
+// backup: it is left out by name, like a folder below it.
+func TestBackupGoesOnPastASiteWhoseFilesAreClosed(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission bits do not bind root")
+	}
+	for _, mode := range []fs.FileMode{0, 0o300, 0o600} {
+		t.Run(strconv.FormatUint(uint64(mode), 8), func(t *testing.T) {
+			src := t.TempDir()
+			writeTree(t, src, map[string]string{
+				"sites/abc/meta.json":        "{}",
+				"sites/abc/files/index.html": "abc",
+				"sites/xyz/meta.json":        "{}",
+				"sites/xyz/files/index.html": "xyz",
+			})
+			closed := filepath.Join(src, "sites", "abc", "files")
+			if err := os.Chmod(closed, mode); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { os.Chmod(closed, 0o755) })
+			archive := filepath.Join(t.TempDir(), "backup.tar.gz")
+			said := stderrOf(t, func() {
+				if err := backupData(src, archive); !errors.Is(err, errWithoutFiles) || backupExit(err) != 3 {
+					t.Errorf("the backup said %v (exit code %d), want to hear that files are missing", err, backupExit(err))
+				}
+			})
+			if !strings.Contains(said, "skipped sites/abc/files: ") || !strings.Contains(said, "\nsites/abc is in this backup without its files: they could not be read (") {
+				t.Errorf("the site is not named:\n%s", said)
+			}
+			first, _, err := store.ReadBackupMark(src)
+			if err != nil || len(first.NoFiles) != 1 || first.NoFiles[0].Site != "abc" || !first.NoFiles[0].Since.Equal(first.At) || first.Skipped != 1 {
+				t.Fatalf("the note is %+v, %v", first, err)
+			}
+			said = stderrOf(t, func() { backupData(src, filepath.Join(t.TempDir(), "next.tar.gz")) })
+			if next, _, _ := store.ReadBackupMark(src); len(next.NoFiles) != 1 || !next.NoFiles[0].Since.Equal(first.At) ||
+				!strings.Contains(said, "\nsites/abc is in this backup AGAIN without its files, in no backup since "+first.At.Format("2006-01-02 15:04 UTC")) {
+				t.Errorf("the next note is %+v, and the backup said:\n%s", next, said)
+			}
+			dst := t.TempDir()
+			if err := restoreData(dst, archive); err != nil {
+				t.Fatalf("restore: %v", err)
+			}
+			for _, p := range []string{"sites/abc/meta.json", "sites/xyz/meta.json", "sites/xyz/files/index.html"} {
+				if _, err := os.Stat(filepath.Join(dst, filepath.FromSlash(p))); err != nil {
+					t.Errorf("not in the backup: %v", err)
+				}
+			}
+			// What comes back can be used, whatever it was.
+			if fi, err := os.Stat(filepath.Join(dst, "sites", "abc", "files")); err == nil && fi.Mode().Perm()&0o700 != 0o700 {
+				t.Errorf("the site's folder came back closed: %v", fi.Mode())
+			}
+		})
+	}
+}
+
+// The File viewer has a site's files in a folder of their own, which can be
+// closed like files/ itself. In a site of another kind that name is any
+// folder's.
+func TestBackupSaysThatAViewersFilesAreMissing(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission bits do not bind root")
+	}
+	for _, c := range []struct {
+		mode   string
+		closed fs.FileMode
+		exit   int
+	}{{store.ModeViewer, 0, 3}, {store.ModeViewer, 0o600, 3}, {store.ModeViewer, 0o500, 0}, {store.ModeWebserver, 0, 0}} {
+		src := t.TempDir()
+		writeTree(t, src, map[string]string{
+			"sites/abc/meta.json":         `{"mode":"` + c.mode + `"}`,
+			"sites/abc/files/_raw/me.txt": "me",
+		})
+		raw := filepath.Join(src, "sites", "abc", "files", "_raw")
+		if err := os.Chmod(raw, c.closed); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Chmod(raw, 0o755) })
+		var err error
+		said := stderrOf(t, func() { err = backupData(src, filepath.Join(t.TempDir(), "backup.tar.gz")) })
+		mark, _, _ := store.ReadBackupMark(src)
+		if backupExit(err) != c.exit || (len(mark.NoFiles) == 1) != (c.exit == 3) {
+			t.Errorf("%s with _raw %04o: %v (exit code %d), note %+v\n%s", c.mode, c.closed, err, backupExit(err), mark, said)
+		}
+	}
+}
+
+// The folder with a site's files can be closed while the backup is in it. What
+// was read by then is in the archive, the rest is missing, and the backup of
+// every other site goes on.
+func TestBackupGoesOnPastASiteThatIsClosedWhileItIsRead(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission bits do not bind root")
+	}
+	for name, c := range map[string]struct {
+		mode, closes, during string
+	}{
+		"with more to come":      {store.ModeWebserver, "files", "b"},
+		"in its last folder":     {store.ModeWebserver, "files", "c"},
+		"a viewer's":             {store.ModeViewer, "files/_raw", "_raw/b"},
+		"a viewer's last folder": {store.ModeViewer, "files/_raw", "_raw/c"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			below := "sites/abc/files/" + strings.TrimSuffix(c.during, path.Base(c.during))
+			src := t.TempDir()
+			writeTree(t, src, map[string]string{
+				"sites/abc/meta.json":        `{"mode":"` + c.mode + `"}`,
+				below + "a.html":             "a",
+				below + "b/b.html":           "b",
+				below + "c/c.html":           "c",
+				"sites/xyz/meta.json":        "{}",
+				"sites/xyz/files/index.html": "xyz",
+			})
+			closed := filepath.Join(src, "sites", "abc", filepath.FromSlash(c.closes))
+			t.Cleanup(func() { os.Chmod(closed, 0o755) })
+			afterDirCheck = func(rel string) {
+				if rel == "sites/abc/files/"+c.during {
+					if err := os.Chmod(closed, 0); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+			defer func() { afterDirCheck = nil }()
+			archive := filepath.Join(t.TempDir(), "backup.tar.gz")
+			var err error
+			said := stderrOf(t, func() { err = backupData(src, archive) })
+			if backupExit(err) != 3 {
+				t.Fatalf("the backup said %v (exit code %d), want to hear that files are missing\n%s", err, backupExit(err), said)
+			}
+			if mark, _, err := store.ReadBackupMark(src); err != nil || len(mark.NoFiles) != 1 || mark.NoFiles[0].Site != "abc" {
+				t.Errorf("the note is %+v, %v", mark, err)
+			}
+			if n := strings.Count(said, "\nsites/abc is in this backup without its files: "); n != 1 {
+				t.Errorf("the site is named %d times:\n%s", n, said)
+			}
+			got := archiveEntries(t, archive)
+			for _, want := range []string{below + "a.html", "sites/xyz/meta.json", "sites/xyz/files/index.html"} {
+				if _, ok := got[want]; !ok {
+					t.Errorf("%s is not in the archive", want)
+				}
+			}
+		})
+	}
+}
+
+// A folder that is closed above the one the backup is in keeps nothing from it.
+func TestBackupIsWholeWhenOnlyTheWayInCloses(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission bits do not bind root")
+	}
+	root := twoSites(t)
+	files := filepath.Join(root, "sites", "abc", "files")
+	writeTree(t, root, map[string]string{"sites/abc/meta.json": `{"mode":"viewer"}`, "sites/abc/files/_raw/d/d.txt": "d", "sites/abc/files/_raw/e.txt": "e"})
+	for _, p := range []string{"a.txt", "b", "c.txt"} {
+		os.RemoveAll(filepath.Join(files, p))
+	}
+	t.Cleanup(func() { os.Chmod(files, 0o755) })
+	afterDirCheck = func(rel string) {
+		if rel == "sites/abc/files/_raw/d" {
+			if err := os.Chmod(files, 0); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	defer func() { afterDirCheck = nil }()
+	said, got := backedUp(t, root, 0)
+	for _, p := range []string{"sites/abc/files/_raw/d/d.txt", "sites/abc/files/_raw/e.txt"} {
+		if _, ok := got[p]; !ok {
+			t.Errorf("%s is not in the archive\n%s", p, said)
+		}
+	}
+}
+
+// What stands in an entry's place may be a file its owner may not write to, as
+// every object of a Git repository is: the archive's comes back all the same.
+func TestRestoreOverReadOnlyFiles(t *testing.T) {
+	names := []string{"sites/abc/git/objects/aa/bb", "sites/abc/files/app/key.txt"}
+	src, dst := t.TempDir(), t.TempDir()
+	for _, n := range names {
+		writeTree(t, src, map[string]string{n: "the archive's"})
+		writeTree(t, dst, map[string]string{n: "newer"})
+		for _, root := range []string{src, dst} {
+			if err := os.Chmod(filepath.Join(root, filepath.FromSlash(n)), 0o444); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	archive := filepath.Join(t.TempDir(), "backup.tar.gz")
+	if err := backupData(src, archive); err != nil {
+		t.Fatal(err)
+	}
+	if err := restoreData(dst, archive); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	for _, n := range names {
+		p := filepath.Join(dst, filepath.FromSlash(n))
+		b, err := os.ReadFile(p)
+		if err != nil || string(b) != "the archive's" {
+			t.Errorf("%s = %q, %v", n, b, err)
+		}
+		if fi, err := os.Lstat(p); err != nil || fi.Mode().Perm() != 0o444 {
+			t.Errorf("%s is %v, %v", n, fi, err)
+		}
+	}
+}
+
+// A restore that stops half way leaves no folder open that the archive has
+// closed.
+func TestRestoreThatStopsClosesItsFolders(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	writeTree(t, src, map[string]string{"sites/abc/files/shut/f": strings.Repeat("x", 4096)})
+	shut := filepath.FromSlash("sites/abc/files/shut")
+	if err := os.Chmod(filepath.Join(src, shut), 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		os.Chmod(filepath.Join(src, shut), 0o755)
+		os.Chmod(filepath.Join(dst, shut), 0o755)
+	})
+	archive := filepath.Join(t.TempDir(), "backup.tar.gz")
+	if err := backupData(src, archive); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := io.ReadAll(gz)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Cut off inside the file's content.
+	cut := filepath.Join(t.TempDir(), "cut.tar")
+	if err := os.WriteFile(cut, plain[:bytes.Index(plain, []byte("xxxx"))+1000], 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := restoreData(dst, cut); err == nil {
+		t.Fatal("half an archive was restored")
+	}
+	if fi, err := os.Lstat(filepath.Join(dst, shut)); err != nil || fi.Mode().Perm() != 0o555 {
+		t.Errorf("the folder is %v, %v; want it closed as in the archive", fi, err)
+	}
+}
+
+// A folder comes back with everything that was in it and with its
+// permissions, also when these keep its owner from writing into it, and also
+// when a closed one stands in its place.
+func TestRestoreFillsAFolderItsOwnerCannotWriteTo(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission bits do not bind root")
+	}
+	src := t.TempDir()
+	writeTree(t, src, map[string]string{
+		"sites/abc/meta.json":                 "{}",
+		"sites/abc/files/app/mod/lib/code.js": "code",
+		"sites/abc/files/app/mod/top.js":      "top",
+		"sites/abc/files/app/last.js":         "last",
+	})
+	modes := map[string]fs.FileMode{
+		"sites/abc/files/app/mod/lib": 0o555,
+		"sites/abc/files/app/mod":     0o500,
+		"sites/abc/files":             0o500,
+	}
+	chmod := func(root, rel string, mode fs.FileMode) {
+		t.Helper()
+		p := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.Chmod(p, mode); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Chmod(p, 0o755) })
+	}
+	for _, rel := range []string{"sites/abc/files/app/mod/lib", "sites/abc/files/app/mod", "sites/abc/files"} {
+		chmod(src, rel, modes[rel])
+	}
+	archive := filepath.Join(t.TempDir(), "backup.tar.gz")
+	if err := backupData(src, archive); err != nil {
+		t.Fatal(err)
+	}
+	fresh, there := t.TempDir(), t.TempDir()
+	writeTree(t, there, map[string]string{"sites/abc/files/app/mod/old.js": "old"})
+	chmod(there, "sites/abc/files/app/mod", 0)
+	chmod(there, "sites/abc/files", 0)
+	for what, dst := range map[string]string{"into nothing": fresh, "over closed folders": there} {
+		t.Run(what, func(t *testing.T) {
+			err := restoreData(dst, archive)
+			for rel, mode := range modes {
+				if rel == "sites/abc/files" {
+					mode = 0o700 // Sitebin's own: it stays open to it
+				}
+				fi, serr := os.Stat(filepath.Join(dst, filepath.FromSlash(rel)))
+				if serr != nil || fi.Mode().Perm()&0o700 != mode&0o700 {
+					t.Errorf("%s came back as %v, %v; want %04o for its owner", rel, fi, serr, mode&0o700)
+				}
+				chmod(dst, rel, 0o755)
+			}
+			if err != nil {
+				t.Fatalf("restore: %v", err)
+			}
+			for rel, want := range map[string]string{"app/mod/lib/code.js": "code", "app/mod/top.js": "top", "app/last.js": "last"} {
+				if b, err := os.ReadFile(filepath.Join(dst, "sites", "abc", "files", filepath.FromSlash(rel))); err != nil || string(b) != want {
+					t.Errorf("%s = %q, %v", rel, b, err)
+				}
+			}
+		})
 	}
 }

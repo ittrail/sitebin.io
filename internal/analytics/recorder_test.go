@@ -51,8 +51,13 @@ func (e *recorderEnv) site(t *testing.T, viewID string) string {
 	return dir
 }
 
+// onTestDay is a clock at which lines of the days the tests use, 2026-11-04 to
+// 07, are all still taken.
+func onTestDay() time.Time { return time.Date(2026, 11, 6, 12, 0, 0, 0, time.UTC) }
+
 func (e *recorderEnv) recorder(dailyCap int) *Recorder {
 	return NewRecorder(RecorderConfig{
+		Now:      onTestDay,
 		DailyCap: dailyCap,
 		Salts:    NewSalts(e.data),
 		WithSite: e.withSite,

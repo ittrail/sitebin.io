@@ -78,7 +78,8 @@ var whyOrder = []string{whyJournal, whyContainers, whyInbox, whyGit, whyWhole}
 // SetAside is a set-aside's record, DivergedDir/<epoch>-<time>/set-aside.json:
 // the units this node wrote as the writer of Epoch after AfterSeq that the
 // cluster did not keep, copied to the folder's units/ at At by Node. Why says
-// how they were found. MailedAt is set once the operator was told.
+// how they were found. LeftOut names, at most maxLeftOut of them, what of the
+// sites' files could not be copied. MailedAt is set once the operator was told.
 type SetAside struct {
 	Epoch    uint64     `json:"epoch"`
 	AfterSeq uint64     `json:"after_seq"`
@@ -86,8 +87,15 @@ type SetAside struct {
 	Why      []string   `json:"why"`
 	At       time.Time  `json:"at"`
 	Node     string     `json:"node"`
+	LeftOut  []string   `json:"left_out,omitempty"`
 	MailedAt *time.Time `json:"mailed_at,omitempty"`
 }
+
+// maxLeftOut bounds SetAside.LeftOut, and maxLeftOutName each name in it.
+const (
+	maxLeftOut     = 50
+	maxLeftOutName = 300
+)
 
 // asideName is the shape of a set-aside folder's name, <epoch>-<time>.
 var asideName = regexp.MustCompile(`^[1-9][0-9]{0,19}-[0-9]{8}T[0-9]{6}Z$`)
@@ -348,7 +356,8 @@ func (p asidePlan) copies() bool { return p.recorded == "" && (len(p.set) > 0 ||
 // the record is written and every folder synced, and only then are the
 // notes and the segments removed. Any error stops it with nothing removed
 // that was not set aside: a partial folder is removed, the segments and
-// notes stay, and the next start tries again.
+// notes stay, and the next start tries again. What an app or an FTP client did
+// to a site's own files is no such error (asideCopy.content).
 func setAside(dataDir string, st State, nodeID string, now time.Time, log *slog.Logger, before func() error) ([]SetAsideSummary, error) {
 	if log == nil {
 		log = slog.Default()
@@ -531,10 +540,19 @@ func planAside(r *os.Root, dataDir, jdir string, st State, e uint64, newest bool
 		if err != nil {
 			return p, fmt.Errorf("the data folder cannot be listed: %w", err)
 		}
-		if len(res.Failed) > 0 {
-			return p, fmt.Errorf("the units %s cannot be listed", strings.Join(res.Failed, ", "))
-		}
 		p.set = asideUnits{}
+		var failed []string
+		for _, name := range res.Failed {
+			// A site's files may be why; its copy goes past them, and still
+			// fails for anything else.
+			if u, err := units.Parse(name); err != nil || u.Kind != units.Site {
+				failed = append(failed, name)
+			}
+			p.set.add(name, whyWhole)
+		}
+		if len(failed) > 0 {
+			return p, fmt.Errorf("the units %s cannot be listed", strings.Join(failed, ", "))
+		}
 		for name := range res.Units {
 			p.set.add(name, whyWhole)
 		}
@@ -575,6 +593,7 @@ func writeAside(r *os.Root, dataDir, name string, sa SetAside, log *slog.Logger)
 	if err := c.finish(); err != nil {
 		return err
 	}
+	sa.LeftOut = c.leftOut
 	if err := putAsideRecord(dataDir, rel, sa); err != nil {
 		return err
 	}
@@ -630,6 +649,9 @@ type asideCopy struct {
 	// times are set once everything below them is in place.
 	dirs   []copiedDir
 	warned bool
+	// done are the folders whose whole tree is copied and synced.
+	done    map[string]bool
+	leftOut []string // SetAside.LeftOut
 }
 
 type copiedDir struct {
@@ -647,7 +669,11 @@ func (c *asideCopy) unit(name string) error {
 		return err
 	}
 	for _, root := range u.Roots() {
-		if err := c.root(name, root); err != nil {
+		copyRoot := c.root
+		if u.Kind == units.Site && path.Base(root) == "files" {
+			copyRoot = c.content
+		}
+		if err := copyRoot(name, root); err != nil {
 			return err
 		}
 	}
@@ -655,8 +681,123 @@ func (c *asideCopy) unit(name string) error {
 }
 
 func (c *asideCopy) root(unit, root string) error {
+	err := fsx.Walk(c.r, root, c.entry(unit, root))
+	if errors.Is(err, fsx.ErrAbsent) {
+		return nil // the unit is gone: its name in the record says so
+	}
+	return err
+}
+
+// content copies root, a site's files. An app and an FTP client write there as
+// Sitebin's own user and may close, nest and swap what they like, which must
+// not keep this node from starting: what is closed is opened for the copy, and
+// what cannot be read all the same is left out, by name. Everything else is an
+// error, as for any unit.
+func (c *asideCopy) content(unit, root string) error {
+	site := path.Dir(root)
+	switch fi, err := c.r.Lstat(site); {
+	case errors.Is(err, fs.ErrNotExist):
+		return nil
+	case err != nil:
+		return err
+	case !fi.IsDir():
+		return &fs.PathError{Op: "set aside", Path: site, Err: fsx.ErrNotDir}
+	}
+	sr, err := c.r.OpenRoot(site)
+	if err != nil {
+		return err
+	}
+	defer sr.Close()
+	from, room, entry := len(c.dirs), fsx.NewBudget(asideContentMax), c.entry(unit, root)
+	top := path.Base(root)
+	err = fsx.WalkUnlocked(sr, true, func(p string, fi fs.FileInfo, readlink func() (string, error)) error {
+		skip := error(nil)
+		if fi.IsDir() {
+			skip = fs.SkipDir
+		}
+		if p != top && !strings.HasPrefix(p, top+"/") {
+			return skip // not of this root
+		}
+		p = site + "/" + p
+		if err := room.Take(len(p) + fsx.EntryCost); err != nil {
+			c.leaveOut(unit, p, err)
+			return errAsideFull
+		}
+		err := entry(p, fi, readlink)
+		var se *sourceError
+		if errors.As(err, &se) && unreadable(se.err) {
+			c.leaveOut(unit, p, se.err)
+			return skip
+		}
+		return err
+	}, func(p string, err error) error {
+		if p == "." || !unreadable(err) {
+			return err
+		}
+		c.leaveOut(unit, site+"/"+p, err)
+		return nil
+	})
+	if err != nil && err != errAsideFull {
+		return err
+	}
+	dirs := c.dirs[from:]
+	c.dirs = c.dirs[:from]
+	if len(dirs) == 0 {
+		return nil
+	}
+	if c.done == nil {
+		c.done = map[string]bool{}
+	}
+	c.done[dirs[0].rel] = true
+	return c.finishDirs(dirs)
+}
+
+// asideContentMax bounds what the copy of one site's files keeps in memory, as
+// a manifest is bounded.
+const asideContentMax = store.MaxManifest
+
+// errAsideFull ends the copy of a site's files at asideContentMax.
+var errAsideFull = errors.New("cluster: a site's files are too many to set aside")
+
+// sourceError is an error of the live entry, not of its copy.
+type sourceError struct{ err error }
+
+func (e *sourceError) Error() string { return e.err.Error() }
+func (e *sourceError) Unwrap() error { return e.err }
+
+// unreadable reports whether err says that an entry cannot be read as it is
+// now, rather than that reading failed.
+func unreadable(err error) bool {
+	return errors.Is(err, fs.ErrPermission) || errors.Is(err, fsx.ErrNotRegular) ||
+		errors.Is(err, fsx.ErrNotDir) || errors.Is(err, fsx.ErrTooDeep)
+}
+
+// leaveOut notes that p, and everything in it, is not copied.
+func (c *asideCopy) leaveOut(unit, p string, err error) {
+	if len(c.leftOut) >= maxLeftOut {
+		return
+	}
+	name := p
+	if len(name) > maxLeftOutName {
+		name = strings.ToValidUTF8(name[:maxLeftOutName], "") + "..."
+	}
+	c.leftOut = append(c.leftOut, name)
+	c.log.Warn("cluster: a part of a site's files cannot be read and is not set aside", "unit", unit, "path", name, "why", causeOf(err))
+}
+
+// causeOf is err without the path it names.
+func causeOf(err error) string {
+	var pe *fs.PathError
+	if errors.As(err, &pe) {
+		err = pe.Err
+	}
+	return err.Error()
+}
+
+// entry copies one entry of root, a root of unit.
+func (c *asideCopy) entry(unit, root string) fsx.WalkFunc {
 	first := true
-	err := fsx.Walk(c.r, root, func(p string, fi fs.FileInfo, readlink func() (string, error)) error {
+	return func(p string, fi fs.FileInfo, readlink func() (string, error)) error {
 		if first {
 			first = false
 			if err := c.r.MkdirAll(path.Dir(c.dst+"/"+p), 0o700); err != nil {
@@ -685,7 +826,7 @@ func (c *asideCopy) root(unit, root string) error {
 					c.skipped(p)
 					return nil // an irregular entry that is no link
 				}
-				return err
+				return &sourceError{err}
 			}
 			return makeLinkAt(c.r, c.dataDir, p, target, dst)
 		case mode.IsDir():
@@ -701,11 +842,7 @@ func (c *asideCopy) root(unit, root string) error {
 			c.skipped(p) // a FIFO, a socket, a device: nothing to keep
 			return nil
 		}
-	})
-	if errors.Is(err, fsx.ErrAbsent) {
-		return nil // the unit is gone: its name in the record says so
 	}
-	return err
 }
 
 func (c *asideCopy) skipped(p string) {
@@ -730,7 +867,7 @@ func (c *asideCopy) file(p, dst string, fi fs.FileInfo) error {
 		return nil // gone meanwhile
 	}
 	if err != nil {
-		return err
+		return &sourceError{err}
 	}
 	defer src.Close()
 	out, err := c.r.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
@@ -756,17 +893,8 @@ func (c *asideCopy) file(p, dst string, fi fs.FileInfo) error {
 // finish gives every copied folder its mode and time, the deepest first,
 // and syncs each, so that the copy is durable before anything is removed.
 func (c *asideCopy) finish() error {
-	for i := len(c.dirs) - 1; i >= 0; i-- {
-		d := c.dirs[i]
-		if err := syncDir(abs(c.dataDir, d.rel)); err != nil {
-			return err
-		}
-		if err := c.r.Chmod(d.rel, d.mode); err != nil {
-			return err
-		}
-		if err := c.r.Chtimes(d.rel, d.mtime, d.mtime); err != nil {
-			return err
-		}
+	if err := c.finishDirs(c.dirs); err != nil {
+		return err
 	}
 	// The folders made on the way (units/sites/<id>, ...).
 	copied := make(map[string]bool, len(c.dirs))
@@ -777,11 +905,30 @@ func (c *asideCopy) finish() error {
 		switch {
 		case !fi.IsDir():
 			return nil
-		case copied[p]:
+		case copied[p], c.done[p]:
 			return fs.SkipDir // synced above, and so is everything below it
 		}
 		return syncDir(abs(c.dataDir, p))
 	})
+}
+
+// finishDirs is finish for dirs. A folder is opened through the data folder's
+// root: its path may be longer than the system takes in one piece.
+func (c *asideCopy) finishDirs(dirs []copiedDir) error {
+	for i := len(dirs) - 1; i >= 0; i-- {
+		d := dirs[i]
+		if err := syncOpened(c.r.Open(d.rel)); err != nil {
+			return err
+		}
+		// The times first: a folder closed to its owner may be out of reach.
+		if err := c.r.Chtimes(d.rel, d.mtime, d.mtime); err != nil {
+			return err
+		}
+		if err := c.r.Chmod(d.rel, d.mode); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // readBounded reads at most max bytes of the file at p.

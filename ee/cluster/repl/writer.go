@@ -83,6 +83,10 @@ type Writer struct {
 	polls  map[string]int // concurrent journal requests by peer
 
 	maxManifest int // MaxManifest; tests lower it
+	// large is held by the one manifest over smallManifest that is listed and
+	// answered at a time.
+	large         sync.Mutex
+	smallManifest int
 
 	// digestMu is held across a walk: one walk at a time, and a request that
 	// waits for it then shares it when it covers the request's min.
@@ -176,7 +180,7 @@ func NewWriter(o WriterOptions) (*Writer, error) {
 	return &Writer{
 		o: o, log: o.Logger, peerOf: peerKey,
 		perPeer: max(o.MaxStreams/2, 1), peerStreams: map[string]int{},
-		polls: map[string]int{}, maxManifest: MaxManifest,
+		polls: map[string]int{}, maxManifest: MaxManifest, smallManifest: smallManifest,
 	}, nil
 }
 
@@ -738,6 +742,13 @@ func (w *Writer) takeStream(peer string) (release func(), ok bool) {
 	}, true
 }
 
+// smallManifest is up to where manifests are listed and answered side by side,
+// as many as there are streams. Of the larger ones, up to MaxManifest, the
+// writer's memory holds one at a time; the others are answered BUSY.
+const smallManifest = 8 << 20
+
+var errLargeBusy = errors.New("repl: another large manifest is being answered")
+
 // siteAbsent reports whether sites/<id> is not there. It is asked before
 // any lock is taken, because the store's lock maps grow by every id they are
 // asked about. sites/ must be present; a read error is an error, never
@@ -812,6 +823,12 @@ func (w *Writer) handleManifest(rw http.ResponseWriter, r *http.Request) {
 		}
 	}
 	var a ManifestAnswer
+	large := false
+	defer func() {
+		if large {
+			w.large.Unlock()
+		}
+	}()
 	err = locks.ReadUnit(u, func() error {
 		if siteKind(u) {
 			if err := sitesPresent(root); err != nil {
@@ -819,7 +836,16 @@ func (w *Writer) handleManifest(rw http.ResponseWriter, r *http.Request) {
 			}
 		}
 		// SkipAt: no temp file, and no salt past its life.
-		m, err := store.WalkUnit(root, u.Name, u.Roots(), units.SkipAt(w.o.Now()))
+		list := func(max int) (store.Manifest, error) {
+			return store.WalkUnitWithin(root, u.Name, u.Roots(), units.SkipAt(w.o.Now()), int64(max))
+		}
+		m, err := list(min(w.smallManifest, w.maxManifest))
+		if errors.Is(err, fsx.ErrTooLarge) && w.smallManifest < w.maxManifest {
+			if large = w.large.TryLock(); !large {
+				return errLargeBusy
+			}
+			m, err = list(w.maxManifest)
+		}
 		if err != nil {
 			return err
 		}
@@ -833,6 +859,10 @@ func (w *Writer) handleManifest(rw http.ResponseWriter, r *http.Request) {
 		}
 		return nil
 	})
+	if errors.Is(err, errLargeBusy) {
+		busy(rw, false)
+		return
+	}
 	if err != nil {
 		w.log.Warn("repl: a unit cannot be listed", "unit", u.Name, "err", err)
 		walkFailed(rw)

@@ -324,6 +324,13 @@ func (n *Node) asideMailBody(name string, sa SetAside) string {
 	mailLine(&b, "Why", strings.Join(sa.Why, ", "))
 	mailLine(&b, "Folder", DivergedDir+"/"+name+" in "+self+"'s data folder")
 	mailLine(&b, "Set aside", mailTime(sa.At))
+	if n := len(sa.LeftOut); n > 0 {
+		count := fmt.Sprint(n)
+		if n == maxLeftOut {
+			count = "at least " + count
+		}
+		mailLine(&b, "Not copied", count+" entries of sites' files that cannot be read; "+asideFile+" in that folder names them")
+	}
 	b.WriteString("\nCompare what the folder holds with the live sites, and copy back by hand what should be kept. The folder is kept for 30 days, then deleted.\n")
 	return b.String()
 }

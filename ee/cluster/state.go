@@ -30,6 +30,9 @@ var (
 	// ErrWriterDropped: a newer state no longer lists this node, which is the
 	// writer. Nothing is adopted and no marker is written.
 	ErrWriterDropped = errors.New("cluster: a state that removes this writer was refused; the operator must check the cluster")
+	// ErrRemovedMember: a newer state lists a node that was removed. Nothing is
+	// adopted.
+	ErrRemovedMember = errors.New("cluster: a state that lists a removed node was refused")
 	// ErrNotMember: there is no cluster.json to change.
 	ErrNotMember = errors.New("cluster: this node is not a member of a cluster")
 	// ErrLeft: the folder left its cluster (the cluster/left marker exists).
@@ -53,6 +56,10 @@ type State struct {
 	// (history.go). A state written before histories has none; older readers
 	// ignore the field, so StateFormat stays 1.
 	History []EpochEntry `json:"history,omitempty"`
+	// Removed names the nodes taken out of the cluster, oldest first
+	// (removed.go). Older readers ignore the field, and an older writer drops
+	// it; each node keeps what it knows.
+	Removed []RemovedNode `json:"removed,omitempty"`
 }
 
 // NodeEntry is one member of the cluster.
@@ -203,6 +210,10 @@ func (s State) Validate() error {
 // Adopt decides whether a remote state, received from member from, replaces
 // the local one. It does not write anything.
 //
+// A higher epoch that lists a node the local state knows as removed is
+// refused (ErrRemovedMember), whoever sends it: a member that has not heard of
+// the removal still takes that node's word, and would pass it on.
+//
 // Known limit (accepted): a cluster trusts every member. Whoever holds a
 // member's key (and the replicated CA key) can claim writership by
 // sending epoch + 1 naming itself, and the other nodes adopt it. That is
@@ -218,6 +229,10 @@ func Adopt(local, remote State, from string) (bool, error) {
 	}
 	switch {
 	case remote.Epoch > local.Epoch:
+		if n, ok := local.listsRemoved(remote); ok {
+			return false, fmt.Errorf("%w: %s, at epoch %d; if that epoch's writer is a member, run there: sitebin cluster remove %s",
+				ErrRemovedMember, n.Name, remote.Epoch, n.Name)
+		}
 		return true, nil
 	case remote.Epoch < local.Epoch:
 		return false, nil
@@ -364,6 +379,7 @@ func (s *StateStore) updateLocked(self string, fn func(*State) error) (State, er
 	}
 	next.Revision = st.Revision + 1
 	next.UpdatedAt = s.now()
+	next.Removed = keepRemoved(next, st.Removed, st.gone(next, next.UpdatedAt))
 	if err := s.writeLocked(next); err != nil {
 		return State{}, err
 	}
@@ -413,7 +429,8 @@ func (s *StateStore) stored(st State) {
 }
 
 // Offer adopts remote (received from member from) when Adopt says so, writing
-// it exactly as received, without a revision bump.
+// it as received, without a revision bump, with the removed nodes this node
+// knows of added.
 func (s *StateStore) Offer(remote State, from string) (bool, error) {
 	adopted, _, err := s.offer(remote, from)
 	return adopted, err
@@ -440,6 +457,12 @@ func (s *StateStore) offer(remote State, from string) (adopted, removed bool, er
 		if err != nil || !ok {
 			return err
 		}
+		known := [][]RemovedNode{local.Removed, remote.Removed}
+		if remote.Epoch == local.Epoch {
+			// A writer that keeps no list of them took these out.
+			known = append(known, local.gone(remote, s.now()))
+		}
+		remote.Removed = keepRemoved(remote, known...)
 		b, err := encodeState(remote)
 		if err != nil {
 			return err

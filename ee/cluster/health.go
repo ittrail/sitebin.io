@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -18,8 +19,9 @@ import (
 // The health listener: the two questions a distributor in
 // front of the cluster asks each node, on plain HTTP, off unless
 // SITEBIN_CLUSTER_HEALTH_LISTEN names an address. It answers a status code
-// and a word, nothing else: the operator may bind it on a public interface,
-// so no answer names a node, an epoch, a timing or a host. Every HTTP
+// and a word, nothing else: no answer names a node, an epoch, a timing or a
+// host, should the port be open to more than the distributor. It should not
+// be; the operator's firewall sees to that. Every HTTP
 // answer carries net/http's Date; the ones net/http writes itself (400, 431,
 // 505 for a request it cannot read) are plain text too, without no-store,
 // which no distributor needs for a check.
@@ -50,8 +52,8 @@ const (
 	healthMaxHeaderBytes = 8 << 10
 	// healthMaxConns bounds the health listener's open connections: it runs
 	// in the backend's process, beside authz and the store, and a
-	// distributor needs a handful. The next connection waits until one
-	// closes.
+	// distributor needs a handful. One more closes the one open longest, so
+	// connections that are only held never keep a check out.
 	healthMaxConns = 64
 )
 
@@ -279,49 +281,52 @@ func (n *Node) serveHealth(ctx context.Context, ln net.Listener) error {
 	return err
 }
 
-// limitListener accepts a connection only while fewer than its capacity
-// are open: Accept waits for one to close first, and the next connection
-// waits in the kernel's queue meanwhile. Close ends a waiting Accept.
+// limitListener holds at most max connections open: to accept one more it
+// closes the one open longest. A check is over in no time, so what it closes
+// is a connection somebody holds.
 type limitListener struct {
 	net.Listener
-	slots     chan struct{}
-	done      chan struct{}
-	closeOnce sync.Once
+	max  int
+	mu   sync.Mutex
+	open []*limitConn // the longest open first
 }
 
 func newLimitListener(ln net.Listener, n int) *limitListener {
-	return &limitListener{Listener: ln, slots: make(chan struct{}, n), done: make(chan struct{})}
+	return &limitListener{Listener: ln, max: n}
 }
 
 func (l *limitListener) Accept() (net.Conn, error) {
-	select {
-	case l.slots <- struct{}{}:
-	case <-l.done:
-		return nil, net.ErrClosed
-	}
-	c, err := l.Listener.Accept()
+	conn, err := l.Listener.Accept()
 	if err != nil {
-		<-l.slots
 		return nil, err
 	}
-	return &limitConn{Conn: c, release: func() { <-l.slots }}, nil
+	c := &limitConn{Conn: conn, l: l}
+	var oldest *limitConn
+	l.mu.Lock()
+	if len(l.open) >= l.max {
+		oldest = l.open[0]
+	}
+	l.open = append(l.open, c)
+	l.mu.Unlock()
+	if oldest != nil {
+		oldest.Close()
+	}
+	return c, nil
 }
 
-func (l *limitListener) Close() error {
-	l.closeOnce.Do(func() { close(l.done) })
-	return l.Listener.Close()
-}
-
-// limitConn gives its slot back once, when it is closed.
+// limitConn leaves its listener's list when it is closed.
 type limitConn struct {
 	net.Conn
-	once    sync.Once
-	release func()
+	l *limitListener
 }
 
 func (c *limitConn) Close() error {
 	err := c.Conn.Close()
-	c.once.Do(c.release)
+	c.l.mu.Lock()
+	defer c.l.mu.Unlock()
+	if i := slices.Index(c.l.open, c); i >= 0 {
+		c.l.open = slices.Delete(c.l.open, i, i+1)
+	}
 	return err
 }
 
