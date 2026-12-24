@@ -240,7 +240,7 @@ func TestGlobIsItsRegularExpression(t *testing.T) {
 
 // What a pattern holds does not decide what a page view costs.
 func TestGlobCostsTheSameForEveryPattern(t *testing.T) {
-	path := "/" + strings.Repeat("a", 1<<20)
+	path := "/" + strings.Repeat("a", 1<<14)
 	for _, pat := range []string{
 		"/" + strings.Repeat("*a", 149) + "b",
 		"/" + strings.Repeat("**a", 99) + "b",
@@ -249,12 +249,24 @@ func TestGlobCostsTheSameForEveryPattern(t *testing.T) {
 		if !ok {
 			t.Fatalf("CompileGlob refused a pattern of %d bytes", len(pat))
 		}
-		start := time.Now()
-		if g.Match(path) {
-			t.Error("matched a path without its last letter")
+		re := regexp.MustCompile("^" + strings.NewReplacer("**", ".*", "*", "[^/]*").Replace(pat) + "$")
+		// Against a regular expression on the same machine, not against a clock.
+		var expression, took time.Duration
+		for try := 0; try < 5 && took >= expression; try++ {
+			began := time.Now()
+			if re.MatchString(path) {
+				t.Fatal("the expression matches a path without its last letter")
+			}
+			expression, began = time.Since(began), time.Now()
+			for range 10 {
+				if g.Match(path) {
+					t.Fatal("matched a path without its last letter")
+				}
+			}
+			took = time.Since(began)
 		}
-		if d := time.Since(start); d > 2*time.Second {
-			t.Errorf("%.12q… took %v for a path of 1 MiB", pat, d)
+		if took >= expression {
+			t.Errorf("%.12q: ten times took %v, a regular expression once %v", pat, took, expression)
 		}
 	}
 }

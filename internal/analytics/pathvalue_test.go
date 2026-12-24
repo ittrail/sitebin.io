@@ -55,16 +55,29 @@ func TestPathValueIsItsRegularExpression(t *testing.T) {
 // Every page view of a query is held against the path of a goal or a step, so
 // one full of stars must not cost much more than any other.
 func TestPathValueFullOfStarsIsMatchedFast(t *testing.T) {
-	goal := newTarget("path", "/"+strings.Repeat("*a", 140)+"*") // the path has a hundred
-	rec, began := &Record{K: "p", P: "/" + strings.Repeat("ab", 100) + ".html"}, time.Now()
-	for i := range 100_000 {
-		if goal.matches(rec) {
-			t.Fatal("it matches")
+	value, path := "/"+strings.Repeat("*a", 140)+"*", "/"+strings.Repeat("ab", 100)+".html" // the path has a hundred
+	goal, rec := newTarget("path", value), &Record{K: "p", P: path}
+	re := regexp.MustCompile(`(?s)^` + strings.ReplaceAll(value, "*", ".*") + `$`)
+	// Against a regular expression on the same machine, not against a clock.
+	var expression, took time.Duration
+	for range 5 {
+		began := time.Now()
+		for range 200 {
+			if re.MatchString(path) {
+				t.Fatal("the expression matches")
+			}
 		}
-		if took := time.Since(began); took > 3*time.Second {
-			t.Fatalf("%d paths took %v", i+1, took)
+		expression, began = time.Since(began), time.Now()
+		for range 2000 {
+			if goal.matches(rec) {
+				t.Fatal("it matches")
+			}
+		}
+		if took = time.Since(began); took < expression {
+			return
 		}
 	}
+	t.Errorf("2000 paths took %v, 200 with a regular expression %v", took, expression)
 }
 
 // A query ends with the request that asked it.
