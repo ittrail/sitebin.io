@@ -3,6 +3,7 @@
 package containers
 
 import (
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -144,6 +145,14 @@ func TestParseErrors(t *testing.T) {
 		"nested env":       {svc("    environment: {A: {b: c}}\n"), "plain value"},
 		"volume no target": {svc("    volumes: [data]\n"), "folder:/path"},
 		"volume nested":    {svc("    volumes: ['a/b:/x']\n"), "is not a folder name"},
+		"volume slash":     {svc("    volumes: ['a/:/x']\n"), "is not a folder name"},
+		"volume dot":       {svc("    volumes: ['./a:/x']\n"), "is not a folder name"},
+		"volume dot after": {svc("    volumes: ['a/.:/x']\n"), "is not a folder name"},
+		"volume around":    {svc("    volumes: ['a/../b:/x']\n"), "is not a folder name"},
+		"volume here":      {svc("    volumes: ['.:/x']\n"), "is not a folder name"},
+		"volume dots":      {svc("    volumes: ['..a:/x']\n"), "is not a folder name"},
+		"volume absolute":  {svc("    volumes: ['/a:/x']\n"), "is not a folder name"},
+		"volume variable":  {svc("    volumes: ['a${X}/b:/x']\n"), "is not a folder name"},
 		"volume hidden":    {svc("    volumes: ['.git:/x']\n"), "is not a folder name"},
 		"volume dotdot":    {svc("    volumes: ['..:/x']\n"), "is not a folder name"},
 		"volume raw":       {svc("    volumes: ['_raw:/x']\n"), "is not a folder name"},
@@ -268,6 +277,55 @@ func TestPostgresRefusesTheOldDataPath(t *testing.T) {
 	} {
 		if _, err := Parse([]byte(src)); err != nil {
 			t.Errorf("%q: %v", src, err)
+		}
+	}
+}
+
+// A folder mounted above the place where an image keeps its data does not hold
+// that data, so a project with one does not start. It is still read, for its
+// databases.
+func TestCheckDataPaths(t *testing.T) {
+	for vol, want := range map[string]string{
+		"mysql-8.4 db:/var/lib":                     `services.db.volumes: "db:/var/lib": mysql-8.4 keeps its data in /var/lib/mysql, which this folder does not hold; mount a new, empty folder there (e.g. db-data:/var/lib/mysql), not db, which is no data folder`,
+		"mysql-8.4 db:/var:ro":                      "(e.g. db-data:/var/lib/mysql)",
+		"alpine-postgres-18 db:/var/lib":            "(e.g. db-data:/var/lib/postgresql)",
+		"alpine-postgres-18 db:/var":                "(e.g. db-data:/var/lib/postgresql)",
+		"mysql-8.4 db:/var/lib/mysql":               "",
+		"mysql-8.4 db:/var/lib/mysql-files":         "",
+		"mysql-8.4 db:/var/lib/mysql/sub":           "",
+		"mysql-8.4 db:/var/li":                      "",
+		"alpine-postgres-18 db:/var/lib/postgresql": "",
+		"alpine-node-22 db:/var/lib":                "",
+		"alpine-dotnet-10 db:/var":                  "",
+		// A folder above is right where the data really is in it.
+		"alpine-postgres-18 db:/var/lib PGDATA=/var/lib/pgdata":                                 "",
+		"alpine-postgres-18 db:/var/lib PGDATA=/var/lib/pgdata/":                                "",
+		"alpine-postgres-18 db:/data PGDATA=/data/pg":                                           "",
+		"alpine-postgres-18 db:/var/lib PGDATA=/var/lib/postgresql/x":                           "(e.g. db-data:/var/lib/postgresql)",
+		"alpine-postgres-18 db:/var/lib PGDATA=/var/lib/postgresql":                             "(e.g. db-data:/var/lib/postgresql)",
+		"alpine-postgres-18 db:/var/lib PGDATA=":                                                "(e.g. db-data:/var/lib/postgresql)",
+		"alpine-postgres-18 db:/var/lib,in:/var/lib/postgresql/18":                              "",
+		"alpine-postgres-18 db:/var/lib,in:/var/lib/postgresql/x":                               "(e.g. db-data:/var/lib/postgresql)",
+		"alpine-postgres-18 db:/var/lib,in:/var/lib/postgresql/18 PGDATA=/var/lib/postgresql/x": "(e.g. db-data:/var/lib/postgresql)",
+		"mysql-8.4 db:/var/lib PGDATA=/var/lib/pgdata":                                          "(e.g. db-data:/var/lib/mysql)",
+	} {
+		f := strings.Fields(vol)
+		volumes, _ := json.Marshal(strings.Split(f[1], ","))
+		file := []byte("services:\n  db:\n    image: " + f[0] + "\n    volumes: " + string(volumes) + "\n")
+		if len(f) > 2 {
+			file = append(file, "    environment: ["+f[2]+"]\n"...)
+		}
+		spec, err := Parse(file)
+		if err != nil {
+			t.Errorf("%s: Parse: %v", vol, err)
+			continue
+		}
+		if UsesDatabase(file) != (len(spec.Services[0].Image.DataPaths) > 0) {
+			t.Errorf("%s: whether it has a database is not seen", vol)
+		}
+		err = spec.checkDataPaths()
+		if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
+			t.Errorf("%s: %v, want %q", vol, err, want)
 		}
 	}
 }

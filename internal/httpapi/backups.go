@@ -76,7 +76,9 @@ func (a *API) ownerSince(site *store.Site) time.Time {
 }
 
 // offered answers the versions of the site this caller may see: none from
-// before its current owner got it.
+// before its current owner got it. The time is all a list has to go by; what a
+// version holds is given out only once its own settings name that owner
+// (snapshotLayout).
 func (a *API) offered(ctx context.Context, site *store.Site) ([]snapshots.Version, int, error) {
 	vs, pending, err := a.snap.Versions(ctx, site.ViewID)
 	if err != nil {
@@ -132,6 +134,10 @@ func (a *API) agentFailed(w http.ResponseWriter, site *store.Site, err error) {
 		writeError(w, 404, "no such version of this site")
 		return
 	}
+	if errors.Is(err, errOtherOwner) {
+		writeError(w, 404, "This version is of a time when the site had another owner, so its files are not available.")
+		return
+	}
 	a.log.Error("backups: agent", "id", site.ViewID, "err", err)
 	writeError(w, 502, "the backups cannot be read right now; try again in a minute")
 }
@@ -160,18 +166,31 @@ func (a *API) listBackups(w http.ResponseWriter, r *http.Request, site *store.Si
 	writeJSON(w, 200, map[string]any{"available": true, "versions": out, "pending": pending})
 }
 
+// errOtherOwner says that a snapshot is of a time when the site was not its
+// current owner's.
+var errOtherOwner = errors.New("the snapshot is of another owner's time")
+
 // snapshotLayout reads the site's meta.json in the snapshot: the folder of
-// files/ its content was in, and whether it ran in Container mode.
+// files/ its content was in, and whether it ran in Container mode. A snapshot
+// whose settings name another owner than the site has now, or the same one
+// before the site went away and came back, is errOtherOwner: when it was made
+// does not say whose it is, once the instance was restored to an earlier day,
+// or when the site changed hands while the backup ran.
 func (a *API) snapshotLayout(ctx context.Context, site *store.Site, id string) (root string, container bool, err error) {
 	b, err := a.snap.Meta(ctx, id, site.ViewID)
 	if err != nil {
 		return "", false, err
 	}
 	var m struct {
-		Mode string `json:"mode"`
+		Mode  string     `json:"mode"`
+		Owner string     `json:"owner_account_id"`
+		Since *time.Time `json:"owner_since"`
 	}
 	if err := json.Unmarshal(b, &m); err != nil {
 		return "", false, fmt.Errorf("the snapshot's meta.json: %w", err)
+	}
+	if m.Owner != site.Meta.OwnerAccountID || !sameInstant(m.Since, site.Meta.OwnerSince) {
+		return "", false, errOtherOwner
 	}
 	root = "sites/" + site.ViewID + "/files/"
 	if m.Mode == store.ModeViewer {
@@ -349,7 +368,7 @@ func (a *API) restoreBackup(w http.ResponseWriter, r *http.Request, site *store.
 				return nil
 			}
 			if err := rep.Symlink(rel, h.Linkname); errors.Is(err, store.ErrBadPath) && !errors.Is(err, store.ErrTooDeep) {
-				a.log.Warn("backups: restore skipped a link out of the site", "id", site.ViewID, "path", rel)
+				a.log.Warn("backups: restore skipped a link that cannot be there", "id", site.ViewID, "path", rel)
 			} else if err != nil {
 				return err
 			}
@@ -398,8 +417,7 @@ func (a *API) restoreBackup(w http.ResponseWriter, r *http.Request, site *store.
 				defer a.startAfterRestore(site, rt.Kick)
 			}
 			if err := rt.Stop(site.ViewID); err != nil {
-				a.log.Error("backups: stop before restore", "id", site.ViewID, "err", err)
-				writeError(w, 503, "The project could not be stopped, so nothing was restored.")
+				respondErr(w, a.notStopped(site, err, "The project could not be stopped, so nothing was restored."))
 				return
 			}
 		}
@@ -426,7 +444,7 @@ func (a *API) restoreBackup(w http.ResponseWriter, r *http.Request, site *store.
 // restoreStillFits answers the check a restore makes again after its
 // snapshot and under the site lock at the commit: the site's type still
 // matches the version's, it has not changed hands, and the caller still
-// manages it (gitStandingHolds's rules, on the meta.json given).
+// manages it (standingHolds's rules, on the meta.json given).
 func (a *API) restoreStillFits(was store.Meta, act actor, snapContainer bool) func(store.Meta) error {
 	return func(m store.Meta) error {
 		if (m.Mode == store.ModeContainer) != snapContainer {
@@ -435,16 +453,7 @@ func (a *API) restoreStillFits(was store.Meta, act actor, snapContainer bool) fu
 		if m.OwnerAccountID != was.OwnerAccountID || !sameInstant(m.OwnerSince, was.OwnerSince) {
 			return &apiError{409, "The site changed hands while the restore was getting ready, so nothing was restored."}
 		}
-		holds := true
-		switch act.role {
-		case roleOwner:
-			holds = act.account != "" && m.OwnerAccountID == act.account
-		case roleAdmin:
-			holds = m.LiveAdmin(act.account, time.Now())
-		case rolePassword:
-			holds = m.EditPasswordHash == was.EditPasswordHash
-		}
-		if !holds {
+		if !standingHolds(act, was, m) {
 			return &apiError{409, "You no longer manage this site, so nothing was restored."}
 		}
 		return nil

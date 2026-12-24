@@ -42,7 +42,10 @@ var followerWrites = map[string]func(s *Store, site *Site) error{
 	"PurgeSpecials": func(s *Store, site *Site) error { _, err := s.PurgeSpecials(site); return err },
 	"SweepSpecials": func(s *Store, site *Site) error { _, err := s.SweepSpecials(site); return err },
 	"AddDomain":     func(s *Store, site *Site) error { return s.AddDomain(site, "new.example.org") },
-	"RemoveDomain":  func(s *Store, site *Site) error { return s.RemoveDomain(site, "client.example.org") },
+	"AddDomainAs": func(s *Store, site *Site) error {
+		return s.AddDomainAs(context.Background(), site, "new.example.org", false)
+	},
+	"RemoveDomain": func(s *Store, site *Site) error { return s.RemoveDomain(site, "client.example.org") },
 	"ReconcileDomains": func(s *Store, site *Site) error {
 		return s.ReconcileDomains(context.Background(), site, time.Now())
 	},
@@ -82,7 +85,7 @@ var followerWrites = map[string]func(s *Store, site *Site) error{
 	"ScanBeforeServing": func(s *Store, site *Site) error { return s.ScanBeforeServing(site) },
 	"ApplyScan":         func(s *Store, site *Site) error { _, err := s.ApplyScan(site, nil); return err },
 	"RecheckWarning":    func(s *Store, site *Site) error { _, err := s.RecheckWarning(site); return err },
-	"ClearFindings":     func(s *Store, site *Site) error { _, err := s.ClearFindings(site); return err },
+	"ClearFindings":     func(s *Store, site *Site) error { _, err := s.ClearFindings(site, ""); return err },
 	"SetLock":           func(s *Store, site *Site) error { _, err := s.SetLock(site, nil); return err },
 	"ReleaseLock":       func(s *Store, site *Site) error { _, err := s.ReleaseLock(site, "operator"); return err },
 	"SetHold":           func(s *Store, site *Site) error { _, err := s.SetHold(site, nil); return err },
@@ -113,6 +116,7 @@ var followerWrites = map[string]func(s *Store, site *Site) error{
 		return err
 	},
 	"RenameChecked":  func(s *Store, site *Site) error { return s.RenameChecked(site, "index.html", "moved.html", false) },
+	"SetAsideLinks":  func(s *Store, site *Site) error { _, err := s.SetAsideLinks(site); return err },
 	"WriteSPAMarker": func(s *Store, site *Site) error { return s.WriteSPAMarker(site) },
 	"SetTrusted":     func(s *Store, site *Site) error { return s.SetTrusted(site, true) },
 	"WithLock": func(s *Store, site *Site) error {
@@ -129,6 +133,10 @@ var followerWrites = map[string]func(s *Store, site *Site) error{
 	"Update": func(s *Store, site *Site) error {
 		return s.Update(site, func(m *Meta) error { m.Name = "x"; return nil })
 	},
+	"UpdateMoving": func(s *Store, site *Site) error {
+		return s.UpdateMoving(site, func(m *Meta) error { m.Name = "x"; return nil }, func(Meta) error { return nil })
+	},
+	"FinishMoves": func(s *Store, site *Site) error { return s.FinishMoves(func(*Site) error { return nil }) },
 	"UpdateObserved": func(s *Store, site *Site) error {
 		return s.UpdateObserved(site, func(m *Meta) error { m.Name = "x"; return nil })
 	},
@@ -155,6 +163,7 @@ var followerSilent = map[string]func(s *Store, site *Site){
 	"RecordViews":        func(s *Store, site *Site) { s.RecordViews(site, 3) },
 	"RecordCSPViolation": func(s *Store, site *Site) { s.RecordCSPViolation(site, 1, []string{"x"}, 1) },
 	"RemoveSPAMarker":    func(s *Store, site *Site) { s.RemoveSPAMarker(site) },
+	"SweepTmp":           func(s *Store, site *Site) { s.SweepTmp(time.Now().AddDate(1, 0, 0)) },
 	"ReconcileZones":     func(s *Store, site *Site) { s.ReconcileZones(context.Background(), time.Now().AddDate(1, 0, 0)) },
 }
 
@@ -164,7 +173,7 @@ var followerSilent = map[string]func(s *Store, site *Site){
 // fails. The applier and the cluster tests reuse the list.
 var notWriting = []string{
 	"AbuseRules", "AccountBoundAddresses", "AccountUsage", "AllSites", "BasePathWarning", "ByAddress", "ByDomain",
-	"ByEditID", "ByteCap", "ByViewID", "CheckMove", "CheckUnlocked", "CountDomains", "DanglingIndexLinks", "Dependents",
+	"ByEditID", "ByteCap", "ByViewID", "CheckCopy", "CheckMove", "CheckUnlocked", "CountDomains", "DanglingIndexLinks", "Dependents",
 	"EffMaxBytes", "EffMaxFiles", "Follower", "GitWriteRunning", "HostAddresses",
 	"HostAddressesStrict", "HostKnown", "InOperatorZone", "ListDir", "ListFiles", "ListReports",
 	"LockPurgeAt", "LockPurgeDue", "LockRetention", "LockRetentionEnds", "MarkChanged", "MeasureAccounts",

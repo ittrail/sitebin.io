@@ -51,6 +51,9 @@ http://sitebin.example {
 			@proxied header X-Sitebin-Upstream *
 			reverse_proxy @proxied {http.request.header.X-Sitebin-Upstream} {
 				header_up -X-Sitebin-Peer
+				transport http {
+					max_response_header 64KB
+				}
 			}
 			uri strip_prefix /v/{re.view.1}
 			root * /data/sites/{re.view.1}/files
@@ -88,12 +91,12 @@ http://sitebin.example {
 			handle @spa {
 				try_files {path} /index.html
 				file_server {
-					hide .sitebin-spa .sitebin-trusted
+					hide .sitebin-spa .sitebin-trusted /data/sites/{re.view.1}/files/sitebin-container-compose.yaml /data/sites/{re.view.1}/files/_raw/sitebin-container-compose.yaml
 				}
 			}
 			handle {
 				file_server {
-					hide .sitebin-spa .sitebin-trusted
+					hide .sitebin-spa .sitebin-trusted /data/sites/{re.view.1}/files/sitebin-container-compose.yaml /data/sites/{re.view.1}/files/_raw/sitebin-container-compose.yaml
 				}
 			}
 		}
@@ -221,17 +224,20 @@ http://*.sitebin.example {
 			@proxied header X-Sitebin-Upstream *
 			reverse_proxy @proxied {http.request.header.X-Sitebin-Upstream} {
 				header_up -X-Sitebin-Peer
+				transport http {
+					max_response_header 64KB
+				}
 			}
 			@spa file /.sitebin-spa
 			handle @spa {
 				try_files {path} /index.html
 				file_server {
-					hide .sitebin-spa .sitebin-trusted
+					hide .sitebin-spa .sitebin-trusted /data/sites/{labels.2}/files/sitebin-container-compose.yaml /data/sites/{labels.2}/files/_raw/sitebin-container-compose.yaml
 				}
 			}
 			handle {
 				file_server {
-					hide .sitebin-spa .sitebin-trusted
+					hide .sitebin-spa .sitebin-trusted /data/sites/{labels.2}/files/sitebin-container-compose.yaml /data/sites/{labels.2}/files/_raw/sitebin-container-compose.yaml
 				}
 			}
 		}
@@ -354,21 +360,27 @@ http://:80 {
 			reverse_proxy @proxiedmount {http.request.header.X-Sitebin-Upstream} {
 				header_up X-Forwarded-Prefix {http.request.header.X-Sitebin-Mount}
 				header_up -X-Sitebin-Peer
+				transport http {
+					max_response_header 64KB
+				}
 			}
 			@proxied header X-Sitebin-Upstream *
 			reverse_proxy @proxied {http.request.header.X-Sitebin-Upstream} {
 				header_up -X-Sitebin-Peer
+				transport http {
+					max_response_header 64KB
+				}
 			}
 			@spa file /.sitebin-spa
 			handle @spa {
 				try_files {path} /index.html
 				file_server {
-					hide .sitebin-spa .sitebin-trusted
+					hide .sitebin-spa .sitebin-trusted /data/sites/{http.request.header.X-Sitebin-Site}/files/sitebin-container-compose.yaml /data/sites/{http.request.header.X-Sitebin-Site}/files/_raw/sitebin-container-compose.yaml
 				}
 			}
 			handle {
 				file_server {
-					hide .sitebin-spa .sitebin-trusted
+					hide .sitebin-spa .sitebin-trusted /data/sites/{http.request.header.X-Sitebin-Site}/files/sitebin-container-compose.yaml /data/sites/{http.request.header.X-Sitebin-Site}/files/_raw/sitebin-container-compose.yaml
 				}
 			}
 		}
@@ -430,6 +442,9 @@ http://sitebin.example:8480 {
 			@proxied header X-Sitebin-Upstream *
 			reverse_proxy @proxied {http.request.header.X-Sitebin-Upstream} {
 				header_up -X-Sitebin-Peer
+				transport http {
+					max_response_header 64KB
+				}
 			}
 			uri strip_prefix /v/{re.view.1}
 			root * /data/sites/{re.view.1}/files
@@ -467,12 +482,12 @@ http://sitebin.example:8480 {
 			handle @spa {
 				try_files {path} /index.html
 				file_server {
-					hide .sitebin-spa .sitebin-trusted
+					hide .sitebin-spa .sitebin-trusted /data/sites/{re.view.1}/files/sitebin-container-compose.yaml /data/sites/{re.view.1}/files/_raw/sitebin-container-compose.yaml
 				}
 			}
 			handle {
 				file_server {
-					hide .sitebin-spa .sitebin-trusted
+					hide .sitebin-spa .sitebin-trusted /data/sites/{re.view.1}/files/sitebin-container-compose.yaml /data/sites/{re.view.1}/files/_raw/sitebin-container-compose.yaml
 				}
 			}
 		}
@@ -601,17 +616,20 @@ http://*.sitebin.example:8480 {
 			@proxied header X-Sitebin-Upstream *
 			reverse_proxy @proxied {http.request.header.X-Sitebin-Upstream} {
 				header_up -X-Sitebin-Peer
+				transport http {
+					max_response_header 64KB
+				}
 			}
 			@spa file /.sitebin-spa
 			handle @spa {
 				try_files {path} /index.html
 				file_server {
-					hide .sitebin-spa .sitebin-trusted
+					hide .sitebin-spa .sitebin-trusted /data/sites/{labels.2}/files/sitebin-container-compose.yaml /data/sites/{labels.2}/files/_raw/sitebin-container-compose.yaml
 				}
 			}
 			handle {
 				file_server {
-					hide .sitebin-spa .sitebin-trusted
+					hide .sitebin-spa .sitebin-trusted /data/sites/{labels.2}/files/sitebin-container-compose.yaml /data/sites/{labels.2}/files/_raw/sitebin-container-compose.yaml
 				}
 			}
 		}
@@ -735,21 +753,27 @@ http://:8480 {
 			reverse_proxy @proxiedmount {http.request.header.X-Sitebin-Upstream} {
 				header_up X-Forwarded-Prefix {http.request.header.X-Sitebin-Mount}
 				header_up -X-Sitebin-Peer
+				transport http {
+					max_response_header 64KB
+				}
 			}
 			@proxied header X-Sitebin-Upstream *
 			reverse_proxy @proxied {http.request.header.X-Sitebin-Upstream} {
 				header_up -X-Sitebin-Peer
+				transport http {
+					max_response_header 64KB
+				}
 			}
 			@spa file /.sitebin-spa
 			handle @spa {
 				try_files {path} /index.html
 				file_server {
-					hide .sitebin-spa .sitebin-trusted
+					hide .sitebin-spa .sitebin-trusted /data/sites/{http.request.header.X-Sitebin-Site}/files/sitebin-container-compose.yaml /data/sites/{http.request.header.X-Sitebin-Site}/files/_raw/sitebin-container-compose.yaml
 				}
 			}
 			handle {
 				file_server {
-					hide .sitebin-spa .sitebin-trusted
+					hide .sitebin-spa .sitebin-trusted /data/sites/{http.request.header.X-Sitebin-Site}/files/sitebin-container-compose.yaml /data/sites/{http.request.header.X-Sitebin-Site}/files/_raw/sitebin-container-compose.yaml
 				}
 			}
 		}

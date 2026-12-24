@@ -3,11 +3,16 @@
 package httpapi
 
 import (
+	"bytes"
+	"context"
+	"io"
+	"log/slog"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ittrail/sitebin.io/internal/fsx"
 	"github.com/ittrail/sitebin.io/internal/fsx/fsxtest"
@@ -177,6 +182,108 @@ func TestAuthzNeverSendsCaddyToAPipe(t *testing.T) {
 	}
 	if h := ask("/app/missing").Header().Get(notFoundHeader); h != "/app/404.html" {
 		t.Errorf("the not-found page is %q", h)
+	}
+}
+
+// Nor to a link: Caddy's file server follows one wherever it leads, out of the
+// site too. No path of a site that was a container site goes through one, at any
+// place in it.
+func TestAuthzNeverSendsCaddyThroughALink(t *testing.T) {
+	e := newEnv(t, nil)
+	c := e.createSite(t, nil, map[string]string{
+		"index.html": "start", "app/index.html": "app", "app/real/index.html": "r", "app/real/x.css": "x",
+		"app/text/index.txt": "t", "app/start/a.css": "a",
+	})
+	site, err := e.st.ByViewID(c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	set := func(fn func(m *store.Meta)) {
+		t.Helper()
+		if err := e.st.Update(site, func(m *store.Meta) error { fn(m); return nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	set(func(m *store.Meta) {
+		m.Container = &store.ContainerMeta{}
+		m.NotFoundPage = "app/404.html"
+	})
+	dir := site.ContentDir()
+	for name, target := range map[string]string{
+		"app/in":               "real/x.css",
+		"app/out":              "../../meta.json",
+		"app/folder":           "real",
+		"app/up":               "../../../..",
+		"app/404.html":         "real/index.html",
+		"app/start/index.html": "../real/index.html",
+		"app/nowhere":          "gone",
+	} {
+		if err := os.Symlink(target, filepath.Join(dir, filepath.FromSlash(name))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ask := func(uri string) *httptest.ResponseRecorder {
+		return authzFor(t, e, c.ID+"."+e.cfg.ViewDomain, map[string]string{"X-Forwarded-Uri": uri})
+	}
+	links := []string{"/app/in", "/app/out", "/app/folder", "/app/folder/", "/app/folder/x.css", "/app/folder/missing",
+		"/app/up/meta.json", "//app/./up//meta.json", "/app/up/", "/app/404.html", "/app/start/", "/app/start", "/app/nowhere", "/app/%6fut"}
+	files := []string{"/", "/app/", "/app", "/app/real/x.css", "/app/real/", "/app/text/", "/app/start/a.css", "/app/real/../index.html"}
+	check := func(uris []string, want int) {
+		t.Helper()
+		for _, uri := range uris {
+			w := ask(uri)
+			if w.Code != want {
+				t.Errorf("%s = %d, want %d", uri, w.Code, want)
+			}
+			if h := w.Header().Get(notFoundHeader); h != "" {
+				t.Errorf("%s names the not-found page %s, which is a link", uri, h)
+			}
+		}
+	}
+	check(links, 404)
+	check(files, 200)
+	check([]string{"/missing", "/app/missing/x", "/app/real/x.css/below"}, 200) // Caddy's own 404
+	set(func(m *store.Meta) { m.SPAFallback = true })
+	check(links, 404)
+	check(append(files, "/some/route"), 200)
+	start := filepath.Join(dir, "index.html")
+	if err := os.Remove(start); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../meta.json", start); err != nil {
+		t.Fatal(err)
+	}
+	check([]string{"/", "/some/route", "/index.html"}, 404)
+	check([]string{"/app/real/x.css"}, 200)
+}
+
+// What authz cannot look at it does not hand on: Caddy opens a file in a folder
+// it may enter but not list.
+func TestAuthzDoesNotHandOnWhatItCannotLookAt(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission bits do not bind root")
+	}
+	e := newEnv(t, nil)
+	c := e.createSite(t, nil, map[string]string{"app/closed/x.css": "x", "app/x.css": "x"})
+	site, err := e.st.ByViewID(c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.Update(site, func(m *store.Meta) error { m.Container = &store.ContainerMeta{}; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	closed := filepath.Join(site.ContentDir(), "app", "closed")
+	if err := os.Symlink("../../../meta.json", filepath.Join(closed, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(closed, 0o311); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(closed, 0o755) })
+	for uri, want := range map[string]int{"/app/closed/link": 404, "/app/x.css": 200} {
+		if w := authzFor(t, e, c.ID+"."+e.cfg.ViewDomain, map[string]string{"X-Forwarded-Uri": uri}); w.Code != want {
+			t.Errorf("%s = %d, want %d", uri, w.Code, want)
+		}
 	}
 }
 
@@ -364,7 +471,7 @@ func TestAnUnreadableFolderIsNamed(t *testing.T) {
 	if w := e.call(t, "GET", "/api/sites/"+edit+"/download", pw, nil); w.Code != 403 || !strings.Contains(w.Body.String(), "app/secret") {
 		t.Errorf("download = %d %s, want a 403 that names the folder", w.Code, w.Body)
 	}
-	if n, refusal, err := e.api.gitAllowance(site); n != 0 || refusal != msgGitUnreadable || err != nil {
+	if n, refusal, err := e.api.gitAllowance(site, actor{role: rolePassword}); n != 0 || refusal != msgGitUnreadable || err != nil {
 		t.Errorf("gitAllowance = %d, %q, %v", n, refusal, err)
 	}
 	// Replacing every file is the way out: the folder goes with them.
@@ -401,5 +508,177 @@ func TestRestoreOverAnUnreadableFolder(t *testing.T) {
 	}
 	if _, err := os.Lstat(locked); !os.IsNotExist(err) {
 		t.Errorf("the folder survived the restore: %v", err)
+	}
+}
+
+// Docker looks the folders of a container site up again whenever it restarts a
+// container by itself, and follows a link it finds there. So none of the ways
+// into a site's files leaves a link at their top, whatever links the app made
+// below. A new way in gets a line here.
+//
+// Not listed, because they write no file of a site: a Git push, which stays in
+// the repository, and a change of owner, which is in meta.json.
+func TestNoWayInLeavesALinkAtTheTop(t *testing.T) {
+	const top = "app/up/" // up leads to the top of the site's files
+	type way struct {
+		name string
+		do   func(t *testing.T, b *backupEnv) *httptest.ResponseRecorder
+		code int
+	}
+	send := func(b *backupEnv, method, path, contentType string, body io.Reader) *httptest.ResponseRecorder {
+		req := authed(httptest.NewRequest(method, path, body), b.pw)
+		req.Header.Set("Content-Type", contentType)
+		return b.public(t, req)
+	}
+	upload := func(query string, files, zipped map[string]string) func(*testing.T, *backupEnv) *httptest.ResponseRecorder {
+		return func(t *testing.T, b *backupEnv) *httptest.ResponseRecorder {
+			body, ct := filesBody(t, nil, files, zipped)
+			return send(b, "POST", "/api/sites/"+b.editID+"/files"+query, ct, body)
+		}
+	}
+	dav := func(method, path, to, body string) func(*testing.T, *backupEnv) *httptest.ResponseRecorder {
+		return func(t *testing.T, b *backupEnv) *httptest.ResponseRecorder {
+			base := "/dav/" + b.editID + "/"
+			req := httptest.NewRequest(method, base+path, strings.NewReader(body))
+			req.SetBasicAuth("sitebin", b.pw)
+			if to != "" {
+				req.Header.Set("Destination", base+to)
+				req.Header.Set("Overwrite", "T") // without it, whatever is there stays (412)
+			}
+			return b.public(t, req)
+		}
+	}
+	ftp := func(from, to string) func(*testing.T, *backupEnv) *httptest.ResponseRecorder {
+		return func(t *testing.T, b *backupEnv) *httptest.ResponseRecorder {
+			w := httptest.NewRecorder()
+			if err := (ftpGuard{st: b.st, site: b.site}).Rename(from, to); err != nil {
+				w.Code = 550
+			}
+			return w
+		}
+	}
+	mode := func(modes ...string) func(*testing.T, *backupEnv) *httptest.ResponseRecorder {
+		return func(t *testing.T, b *backupEnv) (w *httptest.ResponseRecorder) {
+			for _, m := range modes {
+				w = b.putJSON(t, b.editID, b.pw, map[string]any{"mode": m})
+			}
+			return w
+		}
+	}
+	file := map[string]string{top + "data": "x"}
+	for _, c := range []way{
+		{"upload", upload("", file, nil), 200},
+		{"ZIP upload", upload("", nil, file), 200},
+		{"replace upload", upload("?replace=true", file, nil), 200},
+		{"replace upload of a ZIP", upload("?replace=true", nil, file), 200},
+		{"atomic upload", upload("?atomic=true", file, nil), 200},
+		{"atomic upload of a ZIP", upload("?atomic=true", nil, file), 200},
+		{"WebDAV PUT", dav("PUT", top+"data", "", "x"), 201},
+		{"WebDAV MKCOL", dav("MKCOL", top+"data", "", ""), 201},
+		{"WebDAV COPY of a link", dav("COPY", "app/link", "data", ""), 201},
+		{"WebDAV COPY of a link to a folder", dav("COPY", "app/current", "data", ""), 201},
+		{"WebDAV MOVE of a file", dav("MOVE", "app/index.js", "data", ""), 201},
+		{"WebDAV MOVE of a folder", dav("MOVE", "app/sub", "data", ""), 201},
+		{"WebDAV MOVE of a link", dav("MOVE", "app/link", "data", ""), 400},
+		{"WebDAV MOVE of a link to a folder", dav("MOVE", "app/current", "data", ""), 400},
+		{"WebDAV MOVE of a link over a folder", dav("MOVE", "app/current", "full", ""), 400},
+		{"WebDAV MOVE of a link by way of a link", dav("MOVE", "app/link", top+"data", ""), 400},
+		{"FTP rename of a link", ftp("app/link", "data"), 550},
+		{"FTP rename of a link by way of a link", ftp("app/link", top+"data"), 550},
+		{"site restore", func(t *testing.T, b *backupEnv) *httptest.ResponseRecorder {
+			writeSnapshotOf(t, b.dir, "nightly-app", tOld.Add(3*time.Hour), b.site.ViewID, snapMeta("container", "acct-1"), []snapFile{
+				{path: "app/index.js", body: "ok", mtime: tOld}, {path: "app/up", link: "..", mtime: tOld},
+				{path: "app/link", link: "index.js", mtime: tOld}, {path: "data", link: "app", mtime: tOld},
+				{path: top + "more", link: "../app", mtime: tOld},
+			})
+			b.agent.IndexNow(context.Background())
+			return b.restore(t, "nightly-app")
+		}, 200},
+		{"leaving container mode", mode("webserver"), 200},
+		{"leaving for the File viewer and back", mode("viewer", "container"), 200},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			withContainers(t, &fakeRuntime{})
+			b := newBackupEnv(t)
+			if err := b.st.Update(b.site, func(m *store.Meta) error {
+				m.Mode, m.OwnerAccountID, m.WebDAVEnabled = store.ModeContainer, "acct-1", true
+				m.Container = &store.ContainerMeta{Enabled: true}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			dir := b.site.FilesDir()
+			for _, rel := range []string{"app/index.js", "app/sub/a.txt", "full/b.txt"} {
+				if err := b.st.SaveFile(b.site, rel, strings.NewReader("ok")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for name, target := range map[string]string{"up": "..", "link": "index.js", "current": "sub"} {
+				if err := os.Symlink(target, filepath.Join(dir, "app", name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if w := c.do(t, b); w.Code != c.code {
+				t.Errorf("answered %d %s, want %d", w.Code, w.Body, c.code)
+			}
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, e := range entries {
+				if e.Type()&os.ModeSymlink != 0 {
+					t.Errorf("%s is a link", e.Name())
+				}
+			}
+			if c.code == 400 {
+				for _, rel := range []string{"app/link", "app/current", "full/b.txt"} {
+					if _, err := os.Lstat(filepath.Join(dir, rel)); err != nil {
+						t.Errorf("after the refusal: %v", err)
+					}
+				}
+			}
+		})
+	}
+}
+
+// A link that is at the top all the same is not mounted, and the operator reads
+// of it: the runtime's question for a folder takes every one out of the way.
+func TestALinkAtTheTopIsSetAsideBeforeAMount(t *testing.T) {
+	e := newEnv(t, nil)
+	var logged bytes.Buffer
+	e.api.log = slog.New(slog.NewTextHandler(&logged, nil))
+	c := e.createSite(t, nil, map[string]string{"app/index.js": "ok"})
+	site, err := e.st.ByViewID(c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"data", "other"} {
+		if err := os.Symlink("../../..", filepath.Join(site.FilesDir(), name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		rel, err := e.api.SiteService().PrepareVolume(c.ID, "data")
+		if err != nil || rel != "sites/"+c.ID+"/files/data" {
+			t.Fatalf("PrepareVolume = %q, %v", rel, err)
+		}
+	}
+	if fi, err := os.Lstat(filepath.Join(site.FilesDir(), "data")); err != nil || !fi.IsDir() {
+		t.Errorf("data is %v, %v", fi, err)
+	}
+	if _, err := os.Lstat(filepath.Join(site.FilesDir(), "other")); !os.IsNotExist(err) {
+		t.Errorf("the other link is still there: %v", err)
+	}
+	if err := os.Symlink("../../..", filepath.Join(site.FilesDir(), "late")); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []int{1, 0} {
+		if n, err := e.api.SiteService().SetAsideLinks(c.ID); n != want || err != nil {
+			t.Errorf("SetAsideLinks = %d, %v; want %d", n, err, want)
+		}
+	}
+	log := logged.String()
+	if n := strings.Count(log, "set aside"); n != 3 || !strings.Contains(log, "level=WARN") || !strings.Contains(log, c.ID) || !strings.Contains(log, "target=../../..") {
+		t.Errorf("logged %d lines:\n%s", n, log)
 	}
 }

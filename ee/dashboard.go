@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/ittrail/sitebin.io/ee/account"
@@ -76,11 +78,80 @@ func (p *provider) PublicRoutes() map[string]http.Handler {
 	p.clusterRoutes(routes)
 	p.workspaceRoutes(routes)
 	// Every account route learns which interface the account chose (the
-	// workspace frame) and whether the request wants JSON answers.
+	// workspace frame) and whether the request wants JSON answers. And every
+	// one that takes a body takes a bounded one: a form is parsed before
+	// anything else is known about a request, so its size is the only limit
+	// there is on what a parse holds in memory or puts in /tmp.
 	for pat, h := range routes {
-		routes[pat] = p.withUI(h)
+		h = p.withUI(h)
+		if strings.HasPrefix(pat, "POST ") && !p.boundsItsBody(pat) {
+			h = boundForm(h)
+		}
+		if signedOutForms[pat] {
+			h = p.ownPagesOnly(h)
+		}
+		routes[pat] = h
 	}
 	return routes
+}
+
+// signedOutForms are the forms a visitor sends before there is a session, so
+// with no CSRF token to carry. Several of them end in one.
+var signedOutForms = map[string]bool{
+	"POST /account/login":         true,
+	"POST /account/signup":        true,
+	"POST /account/verify":        true,
+	"POST /account/reset":         true,
+	"POST /account/reset/confirm": true,
+}
+
+// ownPagesOnly refuses a POST a browser sends for a page of another address:
+// Sec-Fetch-Site says so ("none" is the person at the keyboard: a form sent
+// again on a reload), or, from a browser that sends none (Safari before 16.4,
+// any browser on a plain-HTTP instance), Origin names another host than the
+// request and the instance's own address, which a proxy may tell apart. The
+// account pages' Referrer-Policy lets a browser name this one. A client that
+// sends neither is no browser, and nobody's browser is signed in by it.
+func (p *provider) ownPagesOnly(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		foreign := false
+		if s := r.Header.Get("Sec-Fetch-Site"); s != "" {
+			foreign = s != "same-origin" && s != "none"
+		} else if o := r.Header.Get("Origin"); o != "" {
+			u, err := url.Parse(o)
+			own, _ := url.Parse(p.baseURL())
+			foreign = err != nil || u.Host == "" || !strings.EqualFold(u.Host, r.Host) && (own == nil || !strings.EqualFold(u.Host, own.Host))
+		}
+		if foreign {
+			p.securityHeaders(w)
+			w.WriteHeader(http.StatusForbidden)
+			msgTmpl.Execute(w, msgView{Title: "Please use the form on this page", Body: "That form was sent from another website, so nothing was done. Open the sign-in page here and send it again.", Back: "/account/login?stay=1"})
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
+}
+
+// accountFormLimit bounds the body of an account form. The largest real one
+// names a few hundred sites.
+const accountFormLimit = 256 << 10
+
+func boundForm(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Body = http.MaxBytesReader(w, r.Body, accountFormLimit)
+		h.ServeHTTP(w, r)
+	})
+}
+
+// boundsItsBody names the routes that are no form: orders and events of other
+// servers, whose handlers read the raw body, up to a limit of their own.
+func (p *provider) boundsItsBody(pat string) bool {
+	switch pat {
+	case "POST " + gdprDeletePath, "POST " + gdprExportPath, "POST " + gdprSuspendPath:
+		return true
+	}
+	wr, ok := p.billing.(billing.WebhookReceiver)
+	return ok && pat == "POST /account/billing/"+wr.WebhookPath()+"/webhook"
 }
 
 // canCheckout reports whether a backend is active and can sell a plan. It
@@ -329,8 +400,9 @@ func (p *provider) handleSelectTier(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "upgrading to a paid tier requires checkout", http.StatusForbidden)
 		return
 	}
-	// An unlisted tier is the operator's to give, never the customer's to take.
-	if t.Unlisted() {
+	// An unlisted tier is the operator's to give, never the customer's to
+	// take, and so is one that carries the admin flag.
+	if t.Unlisted() || t.Admin {
 		http.Error(w, "this plan is not on offer", http.StatusForbidden)
 		return
 	}
@@ -689,7 +761,9 @@ func (p *provider) securityHeaders(w http.ResponseWriter) {
 	w.Header().Set("Content-Security-Policy", csp)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
-	w.Header().Set("Referrer-Policy", "no-referrer")
+	// same-origin tells no other site anything, and lets a browser name this
+	// host in the Origin of a form it posts here (ownPagesOnly).
+	w.Header().Set("Referrer-Policy", "same-origin")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 }
@@ -777,12 +851,13 @@ type tierOption struct {
 }
 
 // planOptions is the list of plans an account's pages show: every tier in
-// catalogue order, minus the unlisted ones the account is not on. An unlisted
-// tier is an operator's gift; only its holder may see it, as the current plan.
+// catalogue order, minus the unlisted ones and the admin tiers the account is
+// not on. Those are the operator's to give; only their holder may see them, as
+// the current plan.
 func (p *provider) planOptions(current eeconfig.Tier) []tierOption {
 	opts := []tierOption{}
 	for _, t := range p.cfg.Tiers {
-		if t.Unlisted() && t.ID != current.ID {
+		if (t.Unlisted() || t.Admin) && t.ID != current.ID {
 			continue
 		}
 		label := t.Label

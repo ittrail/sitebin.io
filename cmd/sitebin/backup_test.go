@@ -1248,6 +1248,45 @@ func TestRestoreNamesSitesWhoseAppFilesArePublicNow(t *testing.T) {
 	}
 }
 
+// A site's settings are archived before its files, so that the owner they name
+// is not one who got the site after the files were read.
+func TestBackupReadsASitesSettingsBeforeItsFiles(t *testing.T) {
+	src := t.TempDir()
+	writeTree(t, src, map[string]string{
+		"sites/abc/files/index.html": "abc", "sites/abc/meta.json": "{}", "sites/abc/stats.json": "{}",
+		"sites/bare/meta.json": "{}", "sites/xyz/files/index.html": "xyz", "sites/xyz/meta.json": "{}",
+	})
+	archive := filepath.Join(t.TempDir(), "a.tar.gz")
+	if err := backupData(src, archive); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for tr := tar.NewReader(gz); ; {
+		h, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h.Typeflag == tar.TypeReg {
+			got = append(got, strings.TrimPrefix(h.Name, "sites/"))
+		}
+	}
+	if want := "abc/meta.json abc/files/index.html abc/stats.json bare/meta.json xyz/meta.json xyz/files/index.html"; strings.Join(got, " ") != want {
+		t.Errorf("the archive holds %q, want %q", got, want)
+	}
+}
+
 // A restore that stopped names those it already turned into file sites.
 func TestRestoreThatStopsNamesThemToo(t *testing.T) {
 	archive := filepath.Join(t.TempDir(), "a.tar.gz")

@@ -19,6 +19,7 @@ import (
 	"github.com/ittrail/sitebin.io/internal/ext"
 	"github.com/ittrail/sitebin.io/internal/snapshots"
 	"github.com/ittrail/sitebin.io/internal/store"
+	"github.com/ittrail/sitebin.io/internal/termtext"
 )
 
 // runAgent is `sitebin agent`: run on the instance's HOST, beside its backups,
@@ -129,7 +130,7 @@ func parseAgent(args []string) (agentSetup, error) {
 		Container: *container, Docker: snapshots.NewDockerClient(*docker),
 		Extract: func(dst string, r io.Reader) (warnings []string, err error) {
 			_, err = restoreFrom(dst, r, restoreOpts{Owner: owner, Warn: func(msg string) {
-				fmt.Fprintln(os.Stderr, msg)
+				fmt.Fprintln(os.Stderr, termtext.Lines(msg, ""))
 				warnings = append(warnings, msg)
 			}})
 			return warnings, err

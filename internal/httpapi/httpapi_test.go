@@ -698,6 +698,7 @@ func TestPathModeGateAndUnlock(t *testing.T) {
 	// cookie passes the path-mode gate
 	creq := httptest.NewRequest("GET", "/internal/authz", nil)
 	creq.Header.Set("X-Sitebin-View", c.ID)
+	creq.Header.Set("X-Forwarded-Uri", "/v/"+c.ID+"/page")
 	creq.Header.Set("Cookie", strings.Split(cookie, ";")[0])
 	if w := e.internal(t, creq); w.Code != 200 {
 		t.Fatalf("cookie path authz: %d", w.Code)
@@ -1743,6 +1744,9 @@ func TestSiteServiceAllEnumeratesTheInstance(t *testing.T) {
 	}
 	if byID[b.ID].Files != 2 {
 		t.Errorf("Files = %d, want 2 — the console reports usage per site", byID[b.ID].Files)
+	}
+	if byID[b.ID].Entries < 2 {
+		t.Errorf("Entries = %d, want the 2 files at least", byID[b.ID].Entries)
 	}
 	if byID[a.ID].ViewURL == "" {
 		t.Error("ViewURL empty: the console links a site by it")

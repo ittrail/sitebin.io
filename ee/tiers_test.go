@@ -452,6 +452,113 @@ func TestCreateSyncsStaleTierBeforeGranting(t *testing.T) {
 	}
 }
 
+// TestEndedPlanLeavesThePaidTier covers what PayGate really answers once a
+// plan is over: a status that is not live, with the free tier (cancelled,
+// refunded, charged back) or still with the paid one (paused, unpaid). The
+// stored tier is the paid one by then, because an earlier sync wrote it.
+func TestEndedPlanLeavesThePaidTier(t *testing.T) {
+	const site = "abcdefghijklmnopqrstuvwxyz"
+	for _, c := range [][2]string{{"free", "cancelled"}, {"pro", "canceled"}, {"pro", "paused"}, {"pro", "unpaid"}} {
+		t.Run(c[1]+" "+c[0], func(t *testing.T) {
+			srv := pgStub(t, c[0], c[1], 200)
+			defer srv.Close()
+			p := setupPayGate(t, srv.URL)
+			acc, err := p.accounts.CreateOAuth(account.OIDCProv, "stack-user-ended", "ended@example.com", true, "pro")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := linkOwned(p, acc, site); err != nil {
+				t.Fatal(err)
+			}
+			sites := p.host.Sites().(*fakeSites)
+			sites.site(site)
+
+			if g, _, err := p.QuotaFor(acc.ID); err != nil || g.MaxSiteBytes != 1000 {
+				t.Errorf("QuotaFor = %+v, %v; want the free caps", g, err)
+			}
+			if got := p.effectiveTierFresh(acc).ID; got != "free" {
+				t.Errorf("the dashboard shows %q, want free", got)
+			}
+			p.syncTier(acc)
+			if reload, _ := p.accounts.ByID(acc.ID); reload.Tier != "free" {
+				t.Errorf("stored tier = %q, want free", reload.Tier)
+			}
+			if g := sites.quotas[site]; g.MaxSiteBytes != 1000 || g.MaxExpiryDays != 7 {
+				t.Errorf("the site keeps the paid caps: %+v", g)
+			}
+		})
+	}
+}
+
+// TestNoAnswerKeepsThePaidTier: only PayGate's own word ends a plan. Without
+// an answer the paying customer keeps what they have.
+func TestNoAnswerKeepsThePaidTier(t *testing.T) {
+	const site = "abcdefghijklmnopqrstuvwxyz"
+	for name, code := range map[string]int{"outage": 500, "refused key": 401, "unknown address": 404, "empty answer": 200} {
+		t.Run(name, func(t *testing.T) {
+			srv := pgStub(t, "", "", code)
+			defer srv.Close()
+			p := setupPayGate(t, srv.URL)
+			acc, err := p.accounts.CreateOAuth(account.OIDCProv, "stack-user-paying", "paying@example.com", true, "pro")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := linkOwned(p, acc, site); err != nil {
+				t.Fatal(err)
+			}
+			sites := p.host.Sites().(*fakeSites)
+			sites.site(site)
+
+			if got := p.effectiveTierFresh(acc).ID; got != "pro" {
+				t.Errorf("effective tier = %q, want pro", got)
+			}
+			p.syncTier(acc)
+			if reload, _ := p.accounts.ByID(acc.ID); reload.Tier != "pro" {
+				t.Errorf("stored tier = %q, want pro", reload.Tier)
+			}
+			if len(sites.quotas) != 0 {
+				t.Errorf("sites restamped without an answer: %v", sites.quotas)
+			}
+		})
+	}
+}
+
+// A plan paid with the direct backend is that backend's to end, also for a
+// person whose plan at PayGate is over.
+func TestEndedPlanLeavesADirectSubscriptionAlone(t *testing.T) {
+	srv := pgStub(t, "free", "cancelled", 200)
+	defer srv.Close()
+	t.Setenv("SITEBIN_BILLING", "stripe")
+	t.Setenv("SITEBIN_STRIPE_SECRET_KEY", "sk_test_x")
+	t.Setenv("SITEBIN_STRIPE_WEBHOOK_SECRET", "whsec_test")
+	p := setupPayGate(t, srv.URL)
+	acc, err := p.accounts.CreateOAuth(account.OIDCProv, "stack-user-direct", "direct@example.com", true, "pro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bill := func(provider, status string) {
+		t.Helper()
+		if err := p.accounts.Update(acc, func(cur *account.Account) error {
+			cur.Billing = &account.Billing{Provider: provider, Subscription: "sub_1", Status: status}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bill("stripe", "active")
+	if got := p.effectiveTier(acc).ID; got != "pro" {
+		t.Errorf("a running direct subscription resolves to %q, want pro", got)
+	}
+	bill("stripe", "canceled")
+	if got := p.effectiveTier(acc).ID; got != "free" {
+		t.Errorf("a cancelled direct subscription resolves to %q, want free", got)
+	}
+	bill("paddle", "active") // a backend this instance no longer sells with
+	if got := p.effectiveTier(acc).ID; got != "free" {
+		t.Errorf("the record of an unused backend resolves to %q, want free", got)
+	}
+}
+
 func TestSyncTierIsANoOpWhenNothingChanged(t *testing.T) {
 	srv := pgStub(t, "free", "active", 200)
 	defer srv.Close()

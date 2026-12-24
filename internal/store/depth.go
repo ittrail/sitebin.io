@@ -53,8 +53,9 @@ func folders(rel string) int {
 
 // CheckMove answers ErrTooDeep when what is at from (both native, relative to
 // the site's files) would be nested too deep at to, the deepest folder in it
-// counted. For a caller that would remove what is at to first; RenameChecked
-// asks by itself. The caller holds the site lock.
+// counted, and ErrLinkMove for a link that would leave its folder. For a caller
+// that would remove what is at to first; RenameChecked asks by itself. The
+// caller holds the site lock.
 //
 // copied says that from stays. A folder that is only moved, and to no deeper
 // place, is not looked into: nothing in it gets deeper. In any other a folder
@@ -70,6 +71,9 @@ func (s *Store) CheckMove(site *Site, from, to string, copied bool) error {
 
 func checkMove(root *os.Root, from, to string, copied bool) error {
 	fi, err := root.Lstat(from)
+	if err == nil && !copied && isLink(fi) && filepath.Dir(from) != filepath.Dir(to) {
+		return ErrLinkMove
+	}
 	if err != nil || !fi.IsDir() {
 		return CheckFileDepth(to) // what is not there is for the move to say
 	}

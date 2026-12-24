@@ -44,7 +44,7 @@ func TestSiteUsageCountsRepository(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if u != (Usage{FileBytes: 100, Files: 1}) || u.Bytes() != 100 {
+	if u != (Usage{FileBytes: 100, Files: 1, Entries: 1}) || u.Bytes() != 100 {
 		t.Fatalf("without a repository: %+v, Bytes %d", u, u.Bytes())
 	}
 	if site.GitDir() != filepath.Join(site.Dir(), "git") {
@@ -61,6 +61,33 @@ func TestSiteUsageCountsRepository(t *testing.T) {
 	// The container runtime's stop rule keeps counting files only.
 	if b, n, _ := s.Usage(site); b != 100 || n != 1 {
 		t.Fatalf("Usage = %d bytes, %d files; want the files alone", b, n)
+	}
+}
+
+// What holds no bytes takes a place on the disk all the same: empty files,
+// folders and links are entries, and only the files are Files.
+func TestSiteUsageCountsEntries(t *testing.T) {
+	s := newTestStore(t)
+	site, _, _ := s.Create()
+	for _, d := range []string{"a/b", "c"} {
+		if err := os.MkdirAll(filepath.Join(site.ContentDir(), d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := Usage{FileBytes: 3, Files: 3, Entries: 6}
+	for name, body := range map[string]string{"a/b/empty": "", "a/empty": "", "c/full": "abc"} {
+		if err := os.WriteFile(filepath.Join(site.ContentDir(), name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Symlink("full", filepath.Join(site.ContentDir(), "c", "link")); err != nil {
+			t.Fatal(err)
+		}
+		want.Entries++
+	}
+	if u, err := s.SiteUsage(site); err != nil || u != want {
+		t.Errorf("usage = %+v, %v; want %+v", u, err, want)
 	}
 }
 
@@ -169,7 +196,9 @@ var byteChecks = []struct {
 	{"Store.ExtractZip (zip uploads)", "internal/store", "TestExtractZipCountsRepository"},
 	{"Replacement (staged replace: budget fixed at BeginReplace)", "internal/store", "TestReplaceBudgetCountsRepository"},
 	{"Replacement merge (atomic upload: checked again at Commit)", "internal/store", "TestMergeCountsRepository"},
+	{"StagedFile (WebDAV, FTP: checked at the commit)", "internal/store", "TestStagedCommitCountsTheSite"},
 	{"WebDAV PUT", "internal/httpapi", "TestWebDAVPutCountsRepository"},
+	{"WebDAV COPY (asked before it begins)", "internal/httpapi", "TestWebDAVCopyCountsTheSite"},
 	{"FTP transfers (Session.UsedOutside)", "internal/ftp", "TestFTPCountsRepository"},
 	{"FTP login hands over the repository's bytes", "internal/httpapi", "TestFTPAuthReportsRepository"},
 	{"EXCEPTION: container stop rule keeps counting files only", "ee/containers", "TestEnforceStorageIgnoresRepository"},
@@ -198,8 +227,10 @@ var accountChecks = []struct {
 }{
 	{"Store.SaveFile, Store.ExtractZip, Replacement", "internal/store", "TestStoreFunnelsCountTheAccount"},
 	{"Replacement merge (atomic upload: ByteCap again at Commit)", "internal/store", "TestMergeCommitCountsTheAccount"},
+	{"StagedFile (WebDAV, FTP: checked at the commit)", "internal/store", "TestStagedCommitCountsTheAccount"},
 	{"API upload (store.SaveFile through the route)", "internal/httpapi", "TestAPIUploadCountsTheAccount"},
 	{"WebDAV PUT", "internal/httpapi", "TestWebDAVPutCountsTheAccount"},
+	{"WebDAV COPY (asked before it begins)", "internal/httpapi", "TestWebDAVCopyCountsTheAccount"},
 	{"FTP transfers (Session.UsedOutside)", "internal/httpapi", "TestFTPCountsTheAccount"},
 	{"Git push allowance", "internal/httpapi", "TestGitAllowanceCountsTheAccount"},
 	{"Container stop rule (enforceStorage)", "ee/containers", "TestEnforceStorageCountsTheAccount"},

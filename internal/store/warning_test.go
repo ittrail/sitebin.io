@@ -111,7 +111,7 @@ func TestReviewLiftsTheWarning(t *testing.T) {
 	s, _ := guardedStore(t)
 	site, _, _ := s.Create()
 	s.SaveFile(site, "index.html", strings.NewReader(asksPassword))
-	if cleared, err := s.ClearFindings(site); err != nil || !cleared {
+	if cleared, err := s.ClearFindings(site, shown(t, s, site)); err != nil || !cleared {
 		t.Fatal(cleared, err)
 	}
 	if got := reload(t, s, site); got.Meta.VisitorWarning != nil {
@@ -145,7 +145,7 @@ func TestReviewedFlagStillWarns(t *testing.T) {
 	site, _, _ := s.Create()
 	page := asksPassword + `<a href="upi://pay?pa=shop@okaxis">UPI</a>`
 	s.SaveFile(site, "notes.txt", strings.NewReader(page))
-	if cleared, _ := s.ClearFindings(site); !cleared {
+	if cleared, _ := s.ClearFindings(site, shown(t, s, site)); !cleared {
 		t.Fatal("the note was not flagged")
 	}
 	s.SaveFile(site, "index.html", strings.NewReader(page))

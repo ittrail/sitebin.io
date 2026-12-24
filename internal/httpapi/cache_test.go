@@ -3,6 +3,7 @@ package httpapi
 import (
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -329,11 +330,88 @@ func TestAuthzNeverServesTheComposeFile(t *testing.T) {
 	// A path view names the same file under /v/<id>/.
 	e2 := newEnv(t, map[string]string{"SITEBIN_VIEW_ACCESS": "path"})
 	c2 := e2.createSite(t, nil, map[string]string{"index.html": "x", "sitebin-container-compose.yaml": "services: {}\n"})
-	req := httptest.NewRequest("GET", "/internal/authz", nil)
-	req.Header.Set("X-Sitebin-View", c2.ID)
-	req.Header.Set("X-Forwarded-Uri", "/v/"+c2.ID+"/sitebin-container-compose.yaml")
-	if got := e2.internal(t, req).Code; got != 404 {
-		t.Errorf("path view: %d, want 404", got)
+	view := "/v/" + c2.ID
+	pathView := func(uri string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("GET", "/internal/authz", nil)
+		req.Header.Set("X-Sitebin-View", c2.ID)
+		req.Header.Set("X-Forwarded-Uri", uri)
+		return e2.internal(t, req)
+	}
+	checkUnder(t, "path view", view, pathView)
+
+	// So does a custom domain with a path.
+	e3 := mountEnv(t)
+	e3.ownedSite(t, "u1", map[string]string{"index.html": "root"}, "client.example.org")
+	e3.ownedSite(t, "u1", map[string]string{"index.html": "x", "sitebin-container-compose.yaml": "services: {}\n"}, "client.example.org/docs")
+	checkUnder(t, "domain with a path", "/docs", func(uri string) *httptest.ResponseRecorder {
+		return e3.internal(t, authzReq("client.example.org", uri, ""))
+	})
+}
+
+// checkUnder asks for the compose file of a site under prefix in every
+// spelling, and for its start page.
+func checkUnder(t *testing.T, name, prefix string, ask func(uri string) *httptest.ResponseRecorder) {
+	t.Helper()
+	const file = "sitebin-container-compose.yaml"
+	first := prefix[:2] + "%" + strconv.FormatInt(int64(prefix[2]), 16) + prefix[3:] // one letter escaped
+	for _, uri := range []string{
+		prefix + "/" + file,
+		prefix + "//" + file,
+		prefix + "/./" + file,
+		prefix + "/x/../" + file,
+		prefix + "/_raw/" + file,
+		prefix + "/_raw//" + file,
+		"/" + prefix + "/" + file,
+		"/" + prefix + "//_raw/" + file,
+		"/." + prefix + "/" + file,
+		"/x/.." + prefix + "/" + file,
+		"/%2e" + prefix + "/" + file,
+		"/x/%2e%2e" + prefix + "/" + file,
+		prefix + "/%2e%2e" + prefix + "/" + file,
+		prefix + "%2F" + file,
+		prefix + "/%2F" + file,
+		first + "/" + file,
+		"/" + first + "//" + file,
+	} {
+		if w := ask(uri); w.Code != 404 {
+			t.Errorf("%s: %s = %d, want 404", name, uri, w.Code)
+		}
+	}
+	for _, uri := range []string{prefix + "/", prefix + "/index.html", "/" + prefix + "//index.html", first + "/index.html?a=/../b"} {
+		if w := ask(uri); w.Code != 200 {
+			t.Errorf("%s: %s = %d, want 200", name, uri, w.Code)
+		}
+	}
+}
+
+// What authz decides about is what the file server serves: it strips the
+// prefix from the path before that is decoded, so a path that only decodes to
+// one under the prefix is another file there.
+func TestPathInSite(t *testing.T) {
+	for _, c := range []struct {
+		uri, prefix, path string
+		ok                bool
+	}{
+		{"/a/b", "", "/a/b", true},
+		{"//a/./b/../c/", "", "/a/c/", true},
+		{"/x/%2e%2e/a", "", "/a", true},
+		{"/docs/", "/docs", "/", true},
+		{"/docs/a/b?x=/docs/..", "/docs", "/a/b", true},
+		{"//docs//a//b/", "/docs", "/a/b/", true},
+		{"/docs/a%2Fb", "/docs", "/a/b", true},
+		{"/docs/a%20b/%C3%BC", "/docs", "/a b/\u00fc", true},
+		{"/d%6Fcs/a", "/docs", "/a", true},
+		{"/x/../docs/a", "/docs", "/a", true},
+		{"/x/%2e%2e/docs/a", "/docs", "/a", false},
+		{"/docs/%2e%2e/docs/a", "/docs", "/a", false},
+		{"/%2Fdocs/a", "/docs", "/a", false},
+		{"/docs%2Fa", "/docs", "/a", true},
+		{"/other", "/docs", "/other", false},
+		{"no path", "/docs", "/", false},
+	} {
+		if p, ok := pathInSite(c.uri, c.prefix); ok != c.ok || ok && p != c.path {
+			t.Errorf("pathInSite(%q, %q) = %q, %v; want %q, %v", c.uri, c.prefix, p, ok, c.path, c.ok)
+		}
 	}
 }
 

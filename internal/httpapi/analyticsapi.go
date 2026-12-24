@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -303,6 +304,10 @@ func (a *API) analyticsError(w http.ResponseWriter, site *store.Site, err error)
 		writeError(w, 400, strings.TrimPrefix(err.Error(), "analytics: "))
 		return
 	}
+	if errors.Is(err, context.Canceled) {
+		writeError(w, 503, "the request ended before the answer was ready") // to nobody
+		return
+	}
 	a.log.Error("analytics: query failed", "id", site.ViewID, "err", err)
 	if errors.Is(err, analytics.ErrDayTooLarge) {
 		writeError(w, 500, "this day's analytics file is too large to read")
@@ -319,6 +324,7 @@ func (a *API) analyticsQueryOr400(w http.ResponseWriter, r *http.Request, site *
 		writeError(w, 400, err.Error())
 		return q, false
 	}
+	q.Context = r.Context()
 	return q, true
 }
 

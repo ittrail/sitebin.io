@@ -259,7 +259,7 @@ func TestExportCarriesOffersInvitationsAndShares(t *testing.T) {
 	// The recipient's export.
 	raw, out = e.gdprExport(rcpt)
 	recv := listOf(t, out, "ownership", "offers_received")
-	if len(recv) != 2 {
+	if len(recv) != 3 {
 		t.Fatalf("offers_received = %v", recv)
 	}
 	var fromOwner, fromThird map[string]any
@@ -267,6 +267,11 @@ func TestExportCarriesOffersInvitationsAndShares(t *testing.T) {
 		switch o["id"] {
 		case sent.ID:
 			fromOwner = o
+		case acc2.ID:
+			// Made to an address the account no longer has, and accepted by it.
+			if o["from_email"] != "owner@example.com" || o["state"] != ownership.StateAccepting {
+				t.Errorf("the offer it accepted = %v", o)
+			}
 		default:
 			fromThird = o
 		}
@@ -662,7 +667,15 @@ func TestLockHoldsCountsAnAdminOfALockedSite(t *testing.T) {
 func TestRegisterShowsAdminsAndOpenOffers(t *testing.T) {
 	t.Setenv("SITEBIN_ADMIN_ACCOUNTS", "boss@example.com")
 	e := newGDPREnv(t)
-	boss, _ := adminUser(t, e.p, e.mux, "boss@example.com", "admin")
+	boss, bossID := adminUser(t, e.p, e.mux, "boss@example.com", "admin")
+	// This instance sends mail, so the operator's address has to be verified.
+	bossAcc, err := e.p.accounts.ByID(bossID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.p.accounts.Update(bossAcc, func(a *account.Account) error { a.EmailVerified = true; return nil }); err != nil {
+		t.Fatal(err)
+	}
 	until := inDays(12)
 	e.shared(until)
 	e.site(tid(44))
@@ -1059,5 +1072,19 @@ func TestPruneRetriesAfterAFailedPrune(t *testing.T) {
 	e.p.ownershipTick(now.Add(5 * time.Minute))
 	if _, err := e.p.owner.GetOffer(o.ID); !errors.Is(err, ownership.ErrNotFound) {
 		t.Error("the tick after a failed prune did not prune again")
+	}
+}
+
+func TestExportLeavesOutWhoDeletedASiteWithItsPassword(t *testing.T) {
+	log := []provenance.Entry{
+		{Action: provenance.ActionSiteDelete, Auth: provenance.AuthPassword, IP: "198.51.100.7", UA: "curl"},
+		{Action: provenance.ActionSignin, Account: "me", IP: "203.0.113.1", UA: "browser"},
+	}
+	out := redactForeign(log, "me")
+	if out[0].IP != "" || out[0].UA != "" || out[0].Action != provenance.ActionSiteDelete {
+		t.Errorf("exported %+v, want the notice without the address", out[0])
+	}
+	if out[1].IP == "" || out[1].UA == "" {
+		t.Errorf("the account's own entry lost its data: %+v", out[1])
 	}
 }

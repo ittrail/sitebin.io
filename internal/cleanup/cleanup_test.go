@@ -941,3 +941,53 @@ func TestRunSkipsWhileNotWriter(t *testing.T) {
 		t.Fatalf("the writer's pass did not sweep the expired site: %v", err)
 	}
 }
+
+// What the last run left in tmp/ goes when the server starts, and what was too
+// young then goes later.
+func TestRunClearsWhatTheLastRunLeft(t *testing.T) {
+	st, err := store.New(t.TempDir(), "sitebin.example", 1<<20, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	left := func(name string) string {
+		p := filepath.Join(st.Root(), "tmp", name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	age := func(p string) {
+		if err := os.Chtimes(p, time.Now(), time.Now().Add(-2*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old, young := left("write-a-0"), left("write-a-1")
+	age(old)
+	ticks := make(chan time.Time)
+	oldTicker, oldAfter := newTicker, afterPass
+	newTicker = func(time.Duration) (<-chan time.Time, func()) { return ticks, func() {} }
+	passes := make(chan bool)
+	afterPass = func(ran bool) { passes <- ran }
+	t.Cleanup(func() { newTicker, afterPass = oldTicker, oldAfter })
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { Run(ctx, st, time.Hour, nil, Options{}); close(done) }()
+	defer func() { cancel(); <-done }()
+
+	gone := func(p string) bool { _, err := os.Stat(p); return os.IsNotExist(err) }
+	for end := time.Now().Add(5 * time.Second); !gone(old) && time.Now().Before(end); {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !gone(old) || gone(young) {
+		t.Errorf("at the start: the old one is gone: %v, the young one: %v", gone(old), gone(young))
+	}
+	age(young)
+	ticks <- time.Now()
+	<-passes
+	if !gone(young) {
+		t.Error("a pass left it")
+	}
+}

@@ -39,7 +39,21 @@ func normalizeDomain(domain string) (string, error) {
 // ErrDomainPending when the claim is recorded but the proof is not in place —
 // the claim, with the records to create, is then in site.Meta.DomainClaims.
 // Calling again re-checks with the same token.
+//
+// The site's owner is asking; AddDomainAs is for everybody else who may
+// manage the site.
 func (s *Store) AddDomain(site *Site, domain string) error {
+	return s.AddDomainAs(context.Background(), site, domain, true)
+}
+
+// AddDomainAs is AddDomain for a request: ctx ends the DNS lookup with it, and
+// byOwner says whether the account that owns the site is asking. Someone who
+// only manages this one site — an admin, a holder of its edit password — may
+// add any address too, but not on the strength of what the owner holds
+// elsewhere: such a claim (DomainClaim.OwnProof) waits for a DNS record of its
+// own, or for the owner to ask for the same address.
+func (s *Store) AddDomainAs(ctx context.Context, site *Site, domain string, byOwner bool) error {
+	byOwner = byOwner || site.Meta.OwnerAccountID == "" // nobody's elsewhere to lean on
 	o, err := s.begin()
 	if err != nil {
 		return err
@@ -56,7 +70,7 @@ func (s *Store) AddDomain(site *Site, domain string) error {
 		}
 	}
 	now := time.Now().UTC()
-	viaZone, err := s.refuseForeignZone(site, d, now)
+	viaZone, err := s.refuseForeignZone(site, d, now, byOwner)
 	if err != nil {
 		return err
 	}
@@ -64,7 +78,7 @@ func (s *Store) AddDomain(site *Site, domain string) error {
 		if got, err := s.siteAtLink(d); err == nil && got.ViewID == site.ViewID {
 			// Already ours, idempotent — and for an address held through the
 			// host, the owner's "check now" for a record of its own.
-			s.recheckOwnProof(site, d, now)
+			s.recheckOwnProof(ctx, site, d, now)
 			return nil
 		}
 	}
@@ -94,10 +108,13 @@ func (s *Store) AddDomain(site *Site, domain string) error {
 	var claim DomainClaim
 	err = s.Update(site, func(m *Meta) error {
 		if i := claimIndex(m, d); i >= 0 {
+			if byOwner {
+				m.DomainClaims[i].OwnProof = false // the owner wants it too
+			}
 			claim = m.DomainClaims[i]
 			return nil
 		}
-		claim = DomainClaim{Domain: d, Token: newClaimToken(), RequestedAt: now}
+		claim = DomainClaim{Domain: d, Token: newClaimToken(), RequestedAt: now, OwnProof: !byOwner}
 		m.DomainClaims = append(m.DomainClaims, claim)
 		return nil
 	})
@@ -110,10 +127,10 @@ func (s *Store) AddDomain(site *Site, domain string) error {
 	}
 	// Another address of the owner holds the host by its own proof: this one
 	// attaches through it, with no lookup.
-	if !viaZone && s.vouchFor(site, d).Healthy {
+	if !viaZone && s.vouchForClaim(site, claim).Healthy {
 		return o.attach(site, d, now, true)
 	}
-	ok, found, verr := s.verify(context.Background(), site, claim)
+	ok, found, verr := s.verify(ctx, site, claim)
 	if verr != nil {
 		s.stampCheck(site, d, now, lookupFailed(verr))
 		return fmt.Errorf("%w: the DNS lookup failed (%v); try again in a moment", ErrDomainPending, verr)
@@ -129,12 +146,12 @@ func (s *Store) AddDomain(site *Site, domain string) error {
 // the host, and makes it independent when the proof is there. Anything else —
 // no proof yet, a failed lookup, an address that is not held through the
 // host — leaves it as it is: it stays attached either way.
-func (s *Store) recheckOwnProof(site *Site, d string, now time.Time) {
+func (s *Store) recheckOwnProof(ctx context.Context, site *Site, d string, now time.Time) {
 	c, ok := claimOf(site.Meta, d)
 	if !ok || !c.ViaHost {
 		return
 	}
-	if proven, _, err := s.verify(context.Background(), site, c); err == nil && proven {
+	if proven, _, err := s.verify(ctx, site, c); err == nil && proven {
 		s.stampOK(site, d, now)
 	}
 }
@@ -241,6 +258,9 @@ func (s *Store) RemoveDomain(site *Site, domain string) error {
 		if os.IsNotExist(err) {
 			return ErrNotFound
 		}
+		return err
+	}
+	if err := site.allows(meta); err != nil {
 		return err
 	}
 	if err := o.removeDomainLocked(site, &meta, d); err != nil {

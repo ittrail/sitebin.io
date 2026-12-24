@@ -100,11 +100,11 @@ func (p *provider) suspend(w http.ResponseWriter, acc *account.Account, reason s
 		http.Error(w, `{"error":"could not suspend the account"}`, http.StatusInternalServerError)
 		return
 	}
-	lockReason := "account suspended"
-	if reason != "" {
-		lockReason += ": " + reason
+	// A site that lost its marker is the account's all the same.
+	if err := p.linkOwnedMarkers(acc); err != nil {
+		slog.Warn("suspension: could not look for sites without a marker", "account", acc.ID, "err", err)
 	}
-	lock := &ext.SiteLock{At: now, Reason: store.CleanLockReason(lockReason), By: ext.LockByAccount}
+	lock := suspensionLock(now, reason)
 	n, failed := p.eachSite(acc, func(id string) (bool, error) {
 		// An account lock never replaces a lock that is there already.
 		before, _ := p.host.Sites().Info(id)
@@ -120,6 +120,32 @@ func (p *provider) suspend(w http.ResponseWriter, acc *account.Account, reason s
 	slog.Info("suspension: account suspended on the stack's order; its sites are locked",
 		"account", acc.ID, "subject", acc.OAuthSubject, "locked", n, "reason", reason)
 	json.NewEncoder(w).Encode(map[string]any{"status": "suspended", "found": true, "sitesLocked": n})
+}
+
+// suspensionLock is the lock a suspension puts on the account's sites.
+func suspensionLock(at time.Time, reason string) *ext.SiteLock {
+	text := "account suspended"
+	if reason != "" {
+		text += ": " + reason
+	}
+	return &ext.SiteLock{At: at, Reason: store.CleanLockReason(text), By: ext.LockByAccount}
+}
+
+// lockIfSuspended locks a site that has just joined an account by adoption or
+// takeover when the account was suspended meanwhile: the suspension walked the
+// sites the account had then.
+func (p *provider) lockIfSuspended(accountID, viewID string) {
+	acc, err := p.accounts.ByID(accountID)
+	if err != nil {
+		slog.Error("suspension: could not read the account a site joined", "account", accountID, "site", viewID, "err", err)
+		return
+	}
+	if !acc.Suspended() {
+		return
+	}
+	if err := p.host.Sites().SetLock(viewID, suspensionLock(*acc.SuspendedAt, acc.SuspendedReason)); err != nil {
+		slog.Error("suspension: could not lock a site that joined a suspended account", "account", accountID, "site", viewID, "err", err)
+	}
 }
 
 func (p *provider) unsuspend(w http.ResponseWriter, acc *account.Account) {

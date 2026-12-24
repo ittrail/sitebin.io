@@ -2,6 +2,7 @@ package store
 
 import (
 	"archive/zip"
+	"bytes"
 	"compress/flate"
 	"errors"
 	"fmt"
@@ -36,9 +37,11 @@ func (s *Store) ExtractZip(site *Site, r io.ReaderAt, size int64) error {
 	l := o.lockSite(site.ViewID)
 	l.Lock()
 	defer l.Unlock()
-	if err := s.CheckUnlocked(site); err != nil {
+	meta, err := unlockedMeta(site)
+	if err != nil {
 		return err
 	}
+	site.Meta = meta // where the content lives, as it is now
 	// Files and repository share the byte cap (SiteUsage).
 	u, err := s.SiteUsage(site)
 	if err != nil {
@@ -58,6 +61,56 @@ func (s *Store) ExtractZip(site *Site, r io.ReaderAt, size int64) error {
 	return s.renewExpiryLocked(&o, site)
 }
 
+const (
+	// maxArchiveEntries is the most entries, folders included, an archive
+	// may list, whatever the site's file cap (a container site has none).
+	maxArchiveEntries = 200_000
+	// maxArchiveDir is the most bytes those entries may take: their names,
+	// extra fields and comments.
+	maxArchiveDir = 64 << 20
+)
+
+// dirReader is an archive as zip.NewReader reads it: it counts the entries of
+// the directory in the bytes as they pass, and stops the reading past limit.
+// The number the archive states of itself is nothing to go by.
+type dirReader struct {
+	r     io.ReaderAt
+	limit int
+	read  bool // the directory has been read: what follows is content
+
+	// The directory is one sequential read. next is where it goes on, size
+	// and entries what it has shown so far, tail its last bytes, where a
+	// signature may begin.
+	next    int64
+	size    int64
+	entries int
+	tail    []byte
+}
+
+var dirEntrySignature = []byte("PK\x01\x02")
+
+func (d *dirReader) ReadAt(p []byte, off int64) (int, error) {
+	n, err := d.r.ReadAt(p, off)
+	if d.read {
+		return n, err
+	}
+	if off != d.next {
+		d.size, d.entries, d.tail = 0, 0, nil
+	}
+	const over = 3 // one less than a signature
+	seam := append(d.tail, p[:min(n, over)]...)
+	d.entries += bytes.Count(seam, dirEntrySignature) + bytes.Count(p[:n], dirEntrySignature)
+	if n >= over {
+		seam = p[n-over : n]
+	}
+	d.tail = bytes.Clone(seam[max(0, len(seam)-over):])
+	d.next = off + int64(n)
+	if d.size += int64(n); d.size > maxArchiveDir || d.entries > d.limit {
+		return 0, fmt.Errorf("%w: the archive lists more than %d entries, folders included; send it in parts", ErrTooManyFiles, d.limit)
+	}
+	return n, err
+}
+
 type zipEntry struct {
 	f   *zip.File
 	rel string
@@ -65,11 +118,22 @@ type zipEntry struct {
 
 // zipEntries opens an archive and bounds it before anything is written: a
 // symlink, a bad path, a name twice or more entries than maxFiles is refused.
+//
+// The archive's directory is bounded while it is read (dirReader): one entry
+// takes many times its bytes in memory, and a folder's counts like any.
 func zipEntries(r io.ReaderAt, size int64, maxFiles int) ([]zipEntry, error) {
-	zr, err := zip.NewReader(r, size)
+	d := &dirReader{r: r, limit: maxArchiveEntries}
+	if maxFiles < maxArchiveEntries/2 {
+		d.limit = min(maxArchiveEntries, 2*maxFiles+1000) // room for the folders
+	}
+	zr, err := zip.NewReader(d, size)
+	d.read = true
 	if err != nil {
 		if damagedEntry(err) {
 			return nil, fmt.Errorf("%w: %v", ErrBadArchive, err)
+		}
+		if errors.Is(err, ErrTooManyFiles) {
+			return nil, err
 		}
 		return nil, fmt.Errorf("read zip: %w", err) // the spool, not the upload
 	}

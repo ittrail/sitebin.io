@@ -28,9 +28,10 @@ import (
 // switch the anti-phishing headers off for the site. Validating at the
 // filesystem is the fix that cannot be forgotten per method.
 //
-// It also enforces the file-count cap on creation, for the same reason: a
-// created lock-null resource is a file the quota has to count, and PUT is not
-// the only way to make one.
+// It also enforces the site's caps on creation by a LOCK, for the same
+// reason: a created lock-null resource is a file the quota has to count, and
+// the DAV library does not hear when its commit is refused, as it does for
+// every other method: it would keep the lock.
 //
 // And it resolves every name through an os.Root, never webdav.Dir, which
 // follows symlinks: a container site's folders are written by code Sitebin
@@ -49,6 +50,9 @@ type siteFS struct {
 	// lockHeld says the handler holds the site lock for this request (its
 	// mutating methods); LOCK does not, and its staged file takes it.
 	lockHeld bool
+	// full is why a PUT is refused whose body is larger than the room there
+	// was for it when it began (http.MaxBytesReader).
+	full error
 
 	mu sync.Mutex
 	// held is the abuse guard's hold on this request, answered as a 403
@@ -58,9 +62,12 @@ type siteFS struct {
 	// (store.ErrFollower: the store turned cluster follower while the
 	// request ran), answered as the cluster gate's unavailable answer.
 	cut bool
-	// tooDeep says a folder of this request would have been nested too deep
-	// (store.ErrTooDeep), answered as the API answers it.
-	tooDeep bool
+	// refused is what else the store refused this request for: a folder
+	// nested too deep (store.ErrTooDeep), or a file the site has no room for
+	// (a cap, or a folder that cannot be counted), or the caller stopped
+	// managing the site while the request ran (errStandingGone). Answered by
+	// davRefused.
+	refused error
 }
 
 func newSiteFS(st *store.Store, site *store.Site, lockHeld bool) *siteFS {
@@ -73,14 +80,16 @@ func newSiteFS(st *store.Store, site *store.Site, lockHeld bool) *siteFS {
 // parallel one. Mutating methods hold the site lock, so the read is current.
 func (f *siteFS) unlocked() error {
 	if err := f.st.CheckUnlocked(f.site); err != nil {
+		f.note(err)
 		return os.ErrPermission
 	}
 	return nil
 }
 
 // note remembers, for the response, a refusal the DAV library cannot
-// answer: the abuse guard's hold, the write barrier's (ErrFollower), or a
-// folder nested too deep. It answers err.
+// answer: the abuse guard's hold, the write barrier's (ErrFollower), or what
+// else a client is told why (refused), a caller who no longer manages the
+// site included. It answers err.
 func (f *siteFS) note(err error) error {
 	var h *store.HeldError
 	switch {
@@ -93,19 +102,36 @@ func (f *siteFS) note(err error) error {
 		f.mu.Lock()
 		f.cut = true
 		f.mu.Unlock()
-	case errors.Is(err, store.ErrTooDeep):
+	case errors.Is(err, store.ErrTooDeep), errors.Is(err, store.ErrTooLarge),
+		errors.Is(err, store.ErrTooManyFiles), errors.Is(err, store.ErrUnreadable),
+		errors.Is(err, errStandingGone):
 		f.mu.Lock()
-		f.tooDeep = true
+		f.refused = err
 		f.mu.Unlock()
 	}
 	return err
 }
 
-// tooDeepNoted reports whether note saw a folder nested too deep.
-func (f *siteFS) tooDeepNoted() bool {
+// noted is what note remembered in refused.
+func (f *siteFS) noted() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.tooDeep
+	return f.refused
+}
+
+// davRefused answers act with why the store refused a write: no room as a
+// WebDAV client knows it (507), anything else as the API does.
+func davRefused(w http.ResponseWriter, err error, act actor) {
+	switch {
+	case errors.Is(err, store.ErrAccountFull): // before ErrTooLarge, which it also is
+		http.Error(w, msgAccountFull, http.StatusInsufficientStorage)
+	case errors.Is(err, store.ErrTooLarge):
+		http.Error(w, "site size limit exceeded", http.StatusInsufficientStorage)
+	case errors.Is(err, store.ErrTooManyFiles):
+		http.Error(w, "file count limit exceeded", http.StatusInsufficientStorage)
+	default:
+		respondErr(w, errorFor(err, act))
+	}
 }
 
 // refusal is what note remembered.
@@ -123,7 +149,12 @@ type stagedDAVFile struct {
 }
 
 func (s stagedDAVFile) Close() error {
-	return s.fs.note(s.StagedFile.Close())
+	err := s.StagedFile.Close()
+	var large *http.MaxBytesError
+	if errors.As(err, &large) {
+		err = s.fs.full
+	}
+	return s.fs.note(err)
 }
 
 // rootName maps a DAV name onto a name inside the content root.
@@ -170,6 +201,7 @@ func (w *heldWriter) WriteHeader(code int) {
 		return
 	}
 	w.wrote = true
+	refused := w.fs.noted()
 	switch h, cut := w.fs.refusal(); {
 	case h != nil:
 		w.swallow = true
@@ -177,9 +209,9 @@ func (w *heldWriter) WriteHeader(code int) {
 	case cut:
 		w.swallow = true
 		w.unavailable(w.ResponseWriter)
-	case w.fs.tooDeepNoted():
+	case refused != nil:
 		w.swallow = true
-		storeError(w.ResponseWriter, store.ErrTooDeep)
+		davRefused(w.ResponseWriter, refused, w.act)
 	default:
 		w.ResponseWriter.WriteHeader(code)
 	}
@@ -227,10 +259,11 @@ func (f *siteFS) Mkdir(ctx context.Context, name string, perm os.FileMode) error
 	})
 }
 
-// checkMove refuses a MOVE or a COPY whose result would be nested too deep.
-// The DAV library removes what is at the destination first, and copies file by
-// file, so this is asked before it begins. The handler holds the site lock.
-func (f *siteFS) checkMove(from, to string, copied bool) error {
+// checkMove refuses a MOVE or a COPY whose result would be nested too deep,
+// and a COPY the site has no room for. The DAV library removes what is at the
+// destination first, and copies file by file, so this is asked before it
+// begins. The handler holds the site lock.
+func (f *siteFS) checkMove(r *http.Request, from, to string) error {
 	if f.check(from) != nil || f.check(to) != nil {
 		return nil // refused by the request itself
 	}
@@ -238,7 +271,16 @@ func (f *siteFS) checkMove(from, to string, copied bool) error {
 	if o == "." || n == "." {
 		return nil
 	}
-	return f.st.CheckMove(f.site, o, n, copied)
+	may := r.Header.Get("Overwrite") // as the library reads it
+	if r.Method == "COPY" && may == "F" || r.Method == "MOVE" && may != "T" {
+		if _, err := f.Stat(r.Context(), to); err == nil {
+			return nil // which it answers with 412
+		}
+	}
+	if r.Method == "COPY" {
+		return f.st.CheckCopy(f.site, o, n, r.Header.Get("Depth") == "0")
+	}
+	return f.st.CheckMove(f.site, o, n, false)
 }
 
 // change runs a change the store does not make itself (a folder, a delete)
@@ -254,14 +296,20 @@ func (f *siteFS) OpenFile(ctx context.Context, name string, flag int, perm os.Fi
 	if err := f.check(name); err != nil {
 		return nil, err
 	}
-	if flag&os.O_CREATE != 0 {
+	if flag&os.O_CREATE != 0 && !f.lockHeld {
 		if _, err := f.Stat(ctx, name); err != nil && os.IsNotExist(err) {
-			_, count, uerr := f.st.Usage(f.site)
-			if uerr != nil {
-				return nil, uerr
+			u, err := f.st.SiteUsage(f.site)
+			if err != nil {
+				return nil, f.note(err)
 			}
-			if count+1 > f.maxFiles {
-				return nil, store.ErrTooManyFiles
+			if u.Files+1 > f.maxFiles {
+				return nil, f.note(store.ErrTooManyFiles)
+			}
+			if maxBytes, account := f.st.ByteCap(f.site); u.Bytes() > maxBytes {
+				if account {
+					return nil, f.note(store.ErrAccountFull)
+				}
+				return nil, f.note(store.ErrTooLarge)
 			}
 		}
 	}
@@ -304,11 +352,11 @@ func (f *siteFS) OpenFile(ctx context.Context, name string, flag int, perm os.Fi
 // through the content root, so never through a link out of the site.
 //
 // Missing folders are made as a change of the write barrier of their own,
-// before the client's body streams (the staged file is opened next to its
-// target), and never with the request's site lock lent (lockHeld false,
+// before the file is written (a staged file is opened only for a folder that
+// is there), and never with the request's site lock lent (lockHeld false,
 // whatever f.lockHeld says): the change marks the site itself, inside it,
 // so it never dirties the request's lock, and a freeze is never pinned on
-// that stream, however slow the client. The folders are then marked before
+// that write, however large the file. The folders are then marked before
 // SetFollower(true) returns, or refused with nothing made. This cannot
 // deadlock with the request's WithLock in the same goroutine: the change
 // takes no lock, only an op of its own (begin) and the barrier's read side,

@@ -63,7 +63,8 @@ type fakeSites struct {
 	// SetContainerLimits writes their Limits.
 	containers []ext.ContainerSite
 	// adopt is the state of the OwnershipSites methods adopt_test.go fakes.
-	adopt *adoptFake
+	adopt     *adoptFake
+	adoptOnce sync.Once
 	// xfer is the state of the fake TransferSite (transfer_accept_test.go).
 	xfer *xferFake
 	// infoCalls counts Info per site (Info walks a site's files in the real
@@ -192,6 +193,7 @@ func (s *fakeSites) ContainerSite(id string) (ext.ContainerSite, error) {
 	}
 	return ext.ContainerSite{}, fmt.Errorf("%w: %s", ext.ErrSiteGone, id)
 }
+func (s *fakeSites) SetAsideLinks(string) (int, error) { return 0, nil }
 func (s *fakeSites) PrepareVolume(string, string) (string, error) {
 	return "", errors.New("no volumes")
 }
@@ -477,12 +479,15 @@ func (s *fakeSites) ReleaseLock(id, by string) (bool, error) {
 }
 
 // ClearFindings mirrors the store: the findings go (into the reviewed set).
-func (s *fakeSites) ClearFindings(id string) error {
+func (s *fakeSites) ClearFindings(id, shown string) error {
 	info, ok := s.infos[id]
 	if !ok {
 		return fmt.Errorf("%w: %s", ext.ErrSiteGone, id)
 	}
-	info.Findings = nil
+	if info.FindingsKey != shown {
+		return ext.ErrFindingsChanged
+	}
+	info.Findings, info.FindingsKey = nil, ""
 	s.infos[id] = info
 	s.cleared = append(s.cleared, id)
 	return nil

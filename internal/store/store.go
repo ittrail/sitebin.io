@@ -192,6 +192,10 @@ type Store struct {
 	// turned on. See SetFollower.
 	gitFrozen bool
 
+	// staging holds the names in tmp/ of the staged writes and replacements
+	// that are open. See SweepTmp.
+	staging sync.Map
+
 	// scanner serves the abuse rules every write is scanned with, and
 	// scanHook hears every decision. See guard.go.
 	scanner  *abuse.Loader
@@ -226,6 +230,23 @@ type Site struct {
 	EditID string
 	Meta   Meta
 	dir    string
+	stands func(Meta) error // see Require
+}
+
+// Require binds every later change through this handle to stands: it is asked
+// under the site lock, with meta.json as it is at that moment, and its error
+// refuses the change. A gate sets it to the standing it let the caller in
+// with. A request may send its content long after the gate, and a transfer, a
+// share that ended or a new edit password in between must count for it.
+// UpdateObserved does not ask: what Sitebin observed is nobody's change.
+func (s *Site) Require(stands func(Meta) error) { s.stands = stands }
+
+// allows is what Require set, asked on m.
+func (s *Site) allows(m Meta) error {
+	if s.stands == nil {
+		return nil
+	}
+	return s.stands(m)
 }
 
 func (s *Site) Dir() string      { return s.dir }
@@ -507,7 +528,7 @@ func (s *Store) load(dir string) (*Site, error) {
 // meta.json under the site lock, applies mutate, bumps updated_at, and writes
 // it back. site.Meta is refreshed with the result.
 func (s *Store) Update(site *Site, mutate func(*Meta) error) error {
-	return s.update(site, mutate, true)
+	return s.update(site, mutate, true, nil)
 }
 
 // UpdateObserved is Update for a write that only records what Sitebin
@@ -517,10 +538,11 @@ func (s *Store) Update(site *Site, mutate func(*Meta) error) error {
 // is neither. A write that changes what the site serves (attaching or
 // detaching a domain) is a change and goes through Update.
 func (s *Store) UpdateObserved(site *Site, mutate func(*Meta) error) error {
-	return s.update(site, mutate, false)
+	return s.update(site, mutate, false, nil)
 }
 
-func (s *Store) update(site *Site, mutate func(*Meta) error, touch bool) error {
+// update is Update; move, when set, is UpdateMoving's.
+func (s *Store) update(site *Site, mutate func(*Meta) error, touch bool, move func(Meta) error) error {
 	o, err := s.begin()
 	if err != nil {
 		return err
@@ -537,13 +559,25 @@ func (s *Store) update(site *Site, mutate func(*Meta) error, touch bool) error {
 		}
 		return err
 	}
+	if touch {
+		if err := site.allows(meta); err != nil {
+			return err
+		}
+	}
+	was := meta
 	if err := mutate(&meta); err != nil {
 		return err
 	}
 	if touch {
 		meta.UpdatedAt = time.Now().UTC()
 	}
-	if err := o.change(func() error { return writeMeta(site.dir, meta) }); err != nil {
+	write := func() error { return o.change(func() error { return writeMeta(site.dir, meta) }) }
+	if move != nil {
+		err = s.moving(site.ViewID, was, meta, move, write)
+	} else {
+		err = write()
+	}
+	if err != nil {
 		return err
 	}
 	site.Meta = meta
@@ -570,6 +604,9 @@ func (s *Store) delete(site *Site, force bool) error {
 		// never shown anywhere to be relied on.
 		if m != nil && m.Locked != nil && !force {
 			return ErrLocked
+		}
+		if m != nil {
+			return site.allows(*m)
 		}
 		return nil
 	})

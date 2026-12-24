@@ -6,7 +6,7 @@ branding:
 
 inputs:
   folder:
-    description: Folder to deploy (its contents become the site).
+    description: Folder to deploy (its contents become the site, except .git).
     required: true
   base_url:
     description: Sitebin base URL, e.g. https://sitebin.example.com (for creating a new site).
@@ -33,7 +33,7 @@ outputs:
     description: The site's edit URL (create mode).
     value: ${{ steps.deploy.outputs.edit_url }}
   edit_password:
-    description: The site's edit password, shown once (create mode).
+    description: The site's edit password (create mode). It is never shown again and is masked in the log, so a later step has to store it.
     value: ${{ steps.deploy.outputs.edit_password }}
 
 runs:
@@ -52,7 +52,7 @@ runs:
         set -euo pipefail
         [ -d "$FOLDER" ] || { echo "folder '$FOLDER' not found"; exit 1; }
         tmp="$(mktemp -d)"
-        ( cd "$FOLDER" && zip -qr "$tmp/site.zip" . )
+        ( cd "$FOLDER" && zip -qr "$tmp/site.zip" . -x '.git' '.git/*' '*/.git' '*/.git/*' )
         if [ -n "${EDIT_URL:-}" ]; then
           : "${EDIT_PASSWORD:?edit_password is required with edit_url}"
           edit_id="${EDIT_URL##*/e/}"
@@ -62,13 +62,19 @@ runs:
           echo "Updated $EDIT_URL"
         else
           : "${BASE_URL:?base_url is required to create a site}"
-          args=(-F "zip=@$tmp/site.zip" -F "mode=${MODE:-webserver}")
-          [ -n "${VIEW_PASSWORD:-}" ] && args+=(-F "view_password=$VIEW_PASSWORD")
+          args=(-F "zip=@$tmp/site.zip" --form-string "mode=${MODE:-webserver}")
+          [ -n "${VIEW_PASSWORD:-}" ] && args+=(--form-string "view_password=$VIEW_PASSWORD")
           curl -fsS -X POST "${args[@]}" "$BASE_URL/api/sites" > "$tmp/resp.json"
         fi
         # surface the useful fields as step outputs (no jq dependency)
-        for k in view_url edit_url edit_password; do
-          v="$(grep -o "\"$k\":\"[^\"]*\"" "$tmp/resp.json" | head -1 | sed "s/\"$k\":\"//;s/\"$//")"
-          echo "$k=$v" >> "$GITHUB_OUTPUT"
-        done
-        cat "$tmp/resp.json"
+        field() { grep -o "\"$1\":\"[^\"]*\"" "$tmp/resp.json" | head -1 | sed "s/\"$1\":\"//;s/\"$//" || true; }
+        # The answer holds the new site's password and the log may be public:
+        # masked first, and never printed.
+        pw="$(field edit_password)"
+        [ -z "$pw" ] || echo "::add-mask::$pw"
+        {
+          echo "view_url=$(field view_url)"
+          echo "edit_url=$(field edit_url)"
+          echo "edit_password=$pw"
+        } >> "$GITHUB_OUTPUT"
+        echo "Site: $(field view_url)"

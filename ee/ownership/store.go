@@ -430,6 +430,12 @@ func (s *Store) OffersByEmail(email string) ([]Offer, error) {
 	return s.offersWhere(func(o Offer) bool { return o.ToEmail == e })
 }
 
+// OffersAcceptedBy lists the offers an account accepted, newest first,
+// whatever its address is now.
+func (s *Store) OffersAcceptedBy(account string) ([]Offer, error) {
+	return s.offersWhere(func(o Offer) bool { return account != "" && o.AcceptedBy == account })
+}
+
 // OffersBySite lists every offer, final or not, that names the site.
 func (s *Store) OffersBySite(viewID string) ([]Offer, error) {
 	return s.offersWhere(func(o Offer) bool {

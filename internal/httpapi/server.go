@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net"
@@ -54,7 +55,9 @@ type API struct {
 	verifyCache    *auth.VerifyCache
 	createLimiter  *auth.Limiter
 	reportLimiter  *auth.Limiter // abuse reports per source
-	reportGlobal   *auth.Limiter // abuse reports instance-wide
+	reportGlobal   *auth.Limiter // abuse reports about sites here, instance-wide
+	reportStray    *auth.Limiter // abuse reports naming no site here, instance-wide
+	reportsRefused *auth.Limiter // the operator is told once an hour that reports are refused
 	reportDedupe   *auth.Limiter // one report per (target, source) per day
 	cspLimiter     *auth.Limiter // CSP reports per source
 	authLimiter    *auth.Limiter // per (ip, target)
@@ -81,6 +84,13 @@ type API struct {
 	analyticsGeo   *analytics.Geo    // nil: no GeoIP database
 	engine         *analytics.Engine // answers the analytics API from the day files
 	imports        sync.Map          // view id → struct{}: the sites an Umami import is running into
+
+	// receipts and diskFree bound the bodies on their way in (receive.go);
+	// diskFree is the data volume's free space, set by tests only.
+	receipts receipts
+	diskFree func() (uint64, error)
+	// gitInput stands between a push that has arrived and git; tests only.
+	gitInput func(io.Reader) io.Reader
 
 	analyticsLimiter *auth.Limiter // the script's records per (site, client network)
 
@@ -121,6 +131,8 @@ func New(cfg config.Config, st *store.Store, secret []byte, webFS fs.FS) (*API, 
 		createLimiter:  auth.NewLimiter(float64(cfg.RateCreatePerHour), cfg.RateCreateBurst),
 		reportLimiter:  auth.NewLimiter(20, 5),
 		reportGlobal:   auth.NewLimiter(200, 50),
+		reportStray:    auth.NewLimiter(50, 25),
+		reportsRefused: auth.NewLimiter(1, 1),
 		reportDedupe:   auth.NewLimiter(1.0/24, 1),
 		cspLimiter:     auth.NewLimiter(cspPerHour, cspBurst),
 		authLimiter:    auth.NewLimiter(float64(cfg.RateAuthPer5Min)*12, cfg.RateAuthPer5Min), // per-5min → per-hour
@@ -279,13 +291,13 @@ func (a *API) Public() http.Handler {
 	mux.HandleFunc("DELETE /api/sites/{editID}/forms/{key}", a.withEditAuth(a.recorded(provenance.ActionFormRemove, a.removeForm)))
 	mux.HandleFunc("POST /api/sites/{editID}/forms/{key}/confirmation", a.withEditAuth(a.recorded(provenance.ActionFormResend, a.resendFormConfirmation)))
 
-	mux.HandleFunc("GET /api/sites/{editID}/git", a.withEditAuth(a.gitInfo))
-	mux.HandleFunc("GET /api/sites/{editID}/git/refs", a.withEditAuth(a.gitRefs))
-	mux.HandleFunc("GET /api/sites/{editID}/git/log", a.withEditAuth(a.gitLog))
-	mux.HandleFunc("GET /api/sites/{editID}/git/commit/{sha}", a.withEditAuth(a.gitCommit))
-	mux.HandleFunc("GET /api/sites/{editID}/git/tree", a.withEditAuth(a.gitTree))
-	mux.HandleFunc("GET /api/sites/{editID}/git/blob", a.withEditAuth(a.gitBlob))
-	mux.HandleFunc("GET /api/sites/{editID}/git/archive", a.withDownloadAuth(a.gitArchive))
+	mux.HandleFunc("GET /api/sites/{editID}/git", a.withEditAuth(gitOwned(a.gitInfo)))
+	mux.HandleFunc("GET /api/sites/{editID}/git/refs", a.withEditAuth(gitOwned(a.gitRefs)))
+	mux.HandleFunc("GET /api/sites/{editID}/git/log", a.withEditAuth(gitOwned(a.gitLog)))
+	mux.HandleFunc("GET /api/sites/{editID}/git/commit/{sha}", a.withEditAuth(gitOwned(a.gitCommit)))
+	mux.HandleFunc("GET /api/sites/{editID}/git/tree", a.withEditAuth(gitOwned(a.gitTree)))
+	mux.HandleFunc("GET /api/sites/{editID}/git/blob", a.withEditAuth(gitOwned(a.gitBlob)))
+	mux.HandleFunc("GET /api/sites/{editID}/git/archive", a.withDownloadAuth(gitOwned(a.gitArchive)))
 	mux.HandleFunc("DELETE /api/sites/{editID}/git", a.withEditAuth(a.recorded(provenance.ActionGitDelete, a.deleteGitRepo)))
 
 	mux.HandleFunc("GET /api/sites/{editID}/analytics", a.withEditAuthEvenLocked(a.getAnalytics))
@@ -421,6 +433,9 @@ func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 // entry is the peer Caddy actually saw; earlier entries are client-supplied
 // and untrustworthy.
 func clientIP(r *http.Request) string { return auth.ClientIP(r) }
+
+// clientNet is what the client address ip counts as in a limit per client.
+func clientNet(ip string) string { return auth.ClientNet(ip) }
 
 func hostWithoutPort(h string) string {
 	if host, _, err := net.SplitHostPort(h); err == nil {
@@ -833,7 +848,9 @@ func (a *API) editAuth(next func(http.ResponseWriter, *http.Request, *store.Site
 			return
 		}
 		if st != standNone {
-			next(w, withActor(r, actor{surface: a.apiSurface(r), auth: provenance.AuthToken, account: account, role: st.role()}), site)
+			act := actor{surface: a.apiSurface(r), auth: provenance.AuthToken, account: account, role: st.role()}
+			requireStanding(site, act)
+			next(w, withActor(r, act), site)
 			return
 		}
 		// The owner or an admin, signed in, on Sitebin's own edit page: the
@@ -846,7 +863,9 @@ func (a *API) editAuth(next func(http.ResponseWriter, *http.Request, *store.Site
 			return
 		}
 		if st != standNone {
-			next(w, withActor(r, actor{surface: a.apiSurface(r), auth: provenance.AuthSession, account: account, role: st.role()}), site)
+			act := actor{surface: a.apiSurface(r), auth: provenance.AuthSession, account: account, role: st.role()}
+			requireStanding(site, act)
+			next(w, withActor(r, act), site)
 			return
 		}
 		pw := r.Header.Get("X-Edit-Password")
@@ -873,13 +892,53 @@ func (a *API) editAuth(next func(http.ResponseWriter, *http.Request, *store.Site
 				writeError(w, 403, "this site was created without an account, so it has no API — create it while signed in at "+a.apiAccountHint()+" to script it")
 				return
 			}
-			next(w, withActor(r, actor{surface: a.apiSurface(r), auth: provenance.AuthPassword, role: rolePassword}), site)
+			act := actor{surface: a.apiSurface(r), auth: provenance.AuthPassword, role: rolePassword}
+			requireStanding(site, act)
+			next(w, withActor(r, act), site)
 		case verifyThrottled:
 			writeError(w, 429, "too many password attempts, slow down")
 		default:
 			writeError(w, 401, "wrong edit password")
 		}
 	}
+}
+
+// errStandingGone refuses a change whose caller lost the site after the gate
+// let the request in.
+var errStandingGone = &apiError{http.StatusForbidden, "you no longer manage this site, so this was not applied"}
+
+// standingHolds reports whether the standing act was let in with, on a site
+// whose meta.json was was, still holds with now:
+//   - an owner: the site still has that owner;
+//   - an admin: the site has the same owner, and still lists the admin with
+//     no end date or one ahead (store.Meta.LiveAdmin);
+//   - the edit password: its hash has not changed (a rotation, a transfer).
+//
+// It reads meta.json only. The plan's half of an admin's standing
+// (SharingAllowed) was asked at the gate, and nothing that holds the site
+// lock may wait for a plan lookup.
+func standingHolds(act actor, was, now store.Meta) bool {
+	switch act.role {
+	case roleOwner:
+		return act.account != "" && now.OwnerAccountID == act.account
+	case roleAdmin:
+		return now.OwnerAccountID == was.OwnerAccountID && now.LiveAdmin(act.account, time.Now())
+	case rolePassword:
+		return now.EditPasswordHash == was.EditPasswordHash
+	}
+	return false
+}
+
+// requireStanding binds the request's changes to the standing its gate found
+// (store.Site.Require). Every gate that hands a site to a writer calls it.
+func requireStanding(site *store.Site, act actor) {
+	was := site.Meta
+	site.Require(func(now store.Meta) error {
+		if !standingHolds(act, was, now) {
+			return errStandingGone
+		}
+		return nil
+	})
 }
 
 type verifyResult int
@@ -915,7 +974,7 @@ func (a *API) verifyEditIP(clientIP string, site *store.Site, pw string) verifyR
 	if a.verifyCache.Check(cacheKey) {
 		return verifyOK
 	}
-	if !a.authLimiter.Allow(clientIP+"|"+site.EditID) || !a.targetLimiter.Allow(site.EditID) {
+	if !a.authLimiter.Allow(clientNet(clientIP)+"|"+site.EditID) || !a.targetLimiter.Allow(site.EditID) {
 		return verifyThrottled
 	}
 	if !auth.VerifyPassword(site.Meta.EditPasswordHash, pw) {

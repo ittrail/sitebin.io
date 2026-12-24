@@ -71,6 +71,14 @@ func TestLinkOrCreateOAuth(t *testing.T) {
 	if err != nil || acc2.ID != acc.ID {
 		t.Fatalf("relogin: %v, %q vs %q", err, acc2.ID, acc.ID)
 	}
+	// the address the provider names now is the account's
+	id.Email = "moved@example.com"
+	if acc3, err := p.linkOrCreateOAuth(id); err != nil || acc3.ID != acc.ID || acc3.Email != "moved@example.com" || !acc3.EmailVerified {
+		t.Fatalf("relogin with a new address: %v, %+v", err, acc3)
+	}
+	if _, err := p.accounts.ByEmail("u@example.com"); err == nil {
+		t.Error("the address given up still belongs to the account")
+	}
 	// a local account with the same email collides
 	if _, err := p.local.Signup("taken@example.com", "password123", ""); err != nil {
 		t.Fatal(err)

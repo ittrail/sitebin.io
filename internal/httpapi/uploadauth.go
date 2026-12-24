@@ -163,6 +163,7 @@ func (a *API) withUploadAuth(next func(http.ResponseWriter, *http.Request, *stor
 			respondErr(w, err)
 			return
 		}
+		requireStanding(site, act)
 		next(w, withActor(r, act), site)
 	}
 }

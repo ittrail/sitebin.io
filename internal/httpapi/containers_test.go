@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ittrail/sitebin.io/internal/cleanup"
 	"github.com/ittrail/sitebin.io/internal/ext"
 	"github.com/ittrail/sitebin.io/internal/store"
 )
@@ -223,6 +224,238 @@ func TestLeavingContainerModeWaitsForTheContainers(t *testing.T) {
 	}
 }
 
+// A project the runtime leaves running, because its owner would lose data with
+// it, stays as it is, and whoever wanted it stopped reads why.
+func TestAProjectThatRunsOnIsNotStopped(t *testing.T) {
+	rt := &fakeRuntime{}
+	withContainers(t, rt)
+	e := newEnv(t, nil)
+	c := e.createSite(t, map[string]string{"mode": "container"}, nil)
+	edit := editIDFrom(t, c.EditURL)
+	started(t, e, c.ID)
+	rt.stopErr = &ext.StopRefused{Reason: "export the data first"}
+	for name, ask := range map[string]func() *httptest.ResponseRecorder{
+		"stop": func() *httptest.ResponseRecorder {
+			return e.call(t, "POST", "/api/sites/"+edit+"/containers/stop", c.EditPassword, nil)
+		},
+		"another mode": func() *httptest.ResponseRecorder {
+			return e.putJSON(t, edit, c.EditPassword, map[string]any{"mode": "webserver"})
+		},
+	} {
+		before, _ := e.st.ByViewID(c.ID)
+		if w := ask(); w.Code != 409 || !strings.Contains(w.Body.String(), "export the data first") {
+			t.Errorf("%s: %d %s", name, w.Code, w.Body)
+		}
+		site, _ := e.st.ByViewID(c.ID)
+		if m := site.Meta; m.Mode != store.ModeContainer || !m.Container.Enabled {
+			t.Errorf("%s: mode %s, %+v; want the project wanted as before", name, m.Mode, m.Container)
+		}
+		if seq := before.Meta.Container.RestartSeq; name == "stop" && site.Meta.Container.RestartSeq != seq {
+			t.Errorf("%s: the project would be started again", name)
+		}
+	}
+	// Deleting the site is another matter.
+	if w := e.call(t, "DELETE", "/api/sites/"+edit, c.EditPassword, nil); w.Code != 200 {
+		t.Errorf("delete: %d %s", w.Code, w.Body)
+	}
+}
+
+// started is what a Start does to a site's settings.
+func started(t *testing.T, e *env, viewID string) {
+	t.Helper()
+	site, err := e.st.ByViewID(viewID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.Update(site, func(m *store.Meta) error {
+		m.Container.Enabled = true
+		m.Container.RestartSeq++
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Files are served only of a project that is stopped: one started while the
+// mode is being changed keeps the site in container mode, and runs.
+func TestAProjectStartedDuringAModeChangeStaysAContainerSite(t *testing.T) {
+	rt := &fakeRuntime{}
+	withContainers(t, rt)
+	e := newEnv(t, nil)
+	c := e.createSite(t, map[string]string{"mode": "container"}, nil)
+	if err := e.api.SiteService().SyncContainerEndpoints(c.ID, []string{"app:3000", "api:8080"}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := e.st.ByViewID(c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.kicked = nil
+	rt.onStop = func(id string) { started(t, e, id) }
+	w := e.putJSON(t, editIDFrom(t, c.EditURL), c.EditPassword, map[string]any{"mode": "webserver"})
+	if w.Code != 409 {
+		t.Fatalf("leave = %d %s, want a 409", w.Code, w.Body)
+	}
+	site, err := e.st.ByViewID(c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := site.Meta; m.Mode != store.ModeContainer || !m.Container.Enabled || m.Container.RestartSeq < 2 || len(rt.kicked) != 1 {
+		t.Errorf("mode %s, %+v, kicked %v; want the project wanted and applied anew", m.Mode, m.Container, rt.kicked)
+	}
+	if !slices.Equal(site.Meta.Addresses, before.Meta.Addresses) {
+		t.Errorf("the project's addresses went from %+v to %+v", before.Meta.Addresses, site.Meta.Addresses)
+	}
+	rt.onStop = nil
+	if w := e.putJSON(t, editIDFrom(t, c.EditURL), c.EditPassword, map[string]any{"mode": "webserver"}); w.Code != 200 {
+		t.Fatalf("leave again = %d %s", w.Code, w.Body)
+	}
+	if site, _ = e.st.ByViewID(c.ID); site.Meta.Mode != store.ModeWebserver || site.Meta.Addresses != nil {
+		t.Errorf("after leaving: mode %s, addresses %+v", site.Meta.Mode, site.Meta.Addresses)
+	}
+}
+
+// A site that left container mode has left it: that its ports' addresses could
+// not be cleared changes nothing for the owner, and the sweep clears them.
+func TestLeavingContainerModeWithoutClearingTheAddresses(t *testing.T) {
+	withContainers(t, &fakeRuntime{})
+	e := newEnv(t, nil)
+	c := e.createSite(t, map[string]string{"mode": "container"}, nil)
+	if err := e.api.SiteService().SyncContainerEndpoints(c.ID, []string{"app:3000", "api:8080"}); err != nil {
+		t.Fatal(err)
+	}
+	site, err := e.st.ByViewID(c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta := filepath.Join(filepath.Dir(site.FilesDir()), "meta.json")
+	e.st.SetWriteCheck(func() error { // refuses one write, the first after the mode's
+		if b, err := os.ReadFile(meta); err != nil || !bytes.Contains(b, []byte(`"mode": "webserver"`)) && !bytes.Contains(b, []byte(`"mode":"webserver"`)) {
+			return err
+		}
+		e.st.SetWriteCheck(nil)
+		return errors.New("no writes now")
+	})
+	defer e.st.SetWriteCheck(nil)
+	if w := e.putJSON(t, editIDFrom(t, c.EditURL), c.EditPassword, map[string]any{"mode": "webserver"}); w.Code != 200 {
+		t.Errorf("leave = %d %s", w.Code, w.Body)
+	}
+	site, err = e.st.ByViewID(c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if site.Meta.Mode != store.ModeWebserver || len(site.Meta.Addresses) == 0 {
+		t.Fatalf("mode %s, addresses %+v; want a file site whose addresses were not cleared", site.Meta.Mode, site.Meta.Addresses)
+	}
+	if _, err := cleanup.Sweep(e.st, time.Now(), cleanup.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if site, _ = e.st.ByViewID(c.ID); site.Meta.Addresses != nil {
+		t.Errorf("after the sweep: addresses %+v", site.Meta.Addresses)
+	}
+}
+
+// A request that read the site before it became a container site has stopped
+// no project, so it does not switch the site to files.
+func TestAModeChangeStopsTheProjectItLeaves(t *testing.T) {
+	rt := &fakeRuntime{}
+	withContainers(t, rt)
+	e := newEnv(t, nil)
+	c := e.createSite(t, nil, map[string]string{"index.html": "x"})
+	old, err := e.st.ByViewID(c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := e.putJSON(t, editIDFrom(t, c.EditURL), c.EditPassword, map[string]any{"mode": "container"}); w.Code != 200 {
+		t.Fatalf("enter: %d %s", w.Code, w.Body)
+	}
+	mode, name := store.ModeViewer, "renamed"
+	err = e.api.applySettings(old, updateSet{Mode: &mode, Name: &name})
+	var ae *apiError
+	if !asAPIError(err, &ae) || ae.code != 409 {
+		t.Errorf("applySettings = %v, want a 409", err)
+	}
+	site, err := e.st.ByViewID(c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if site.Meta.Mode != store.ModeContainer || !site.Meta.Container.Enabled || site.Meta.Name != "" {
+		t.Errorf("mode %s, name %q, %+v; want nothing changed", site.Meta.Mode, site.Meta.Name, site.Meta.Container)
+	}
+}
+
+// A mode change refused for another setting in the same request leaves the
+// project running.
+func TestARefusedModeChangeStartsTheProjectAgain(t *testing.T) {
+	rt := &fakeRuntime{}
+	withContainers(t, rt)
+	e := newEnv(t, nil)
+	c := e.createSite(t, map[string]string{"mode": "container"}, nil)
+	rt.kicked = nil
+	if w := e.putJSON(t, editIDFrom(t, c.EditURL), c.EditPassword, map[string]any{"mode": "webserver", "cache": "sometimes"}); w.Code != 400 {
+		t.Fatalf("leave = %d %s, want a 400", w.Code, w.Body)
+	}
+	site, err := e.st.ByViewID(c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if site.Meta.Mode != store.ModeContainer || !site.Meta.Container.Enabled || len(rt.kicked) != 1 {
+		t.Errorf("mode %s, %+v, kicked %v; want the project running again", site.Meta.Mode, site.Meta.Container, rt.kicked)
+	}
+}
+
+// Every write that wants the project started is a new order to the runtime,
+// entering container mode again with the same file included.
+func TestEnteringContainerModeAgainIsANewStart(t *testing.T) {
+	rt := &fakeRuntime{}
+	withContainers(t, rt)
+	e := newEnv(t, nil)
+	c := e.createSite(t, map[string]string{"mode": "container"}, nil)
+	seq := func() int {
+		t.Helper()
+		site, err := e.st.ByViewID(c.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return site.Meta.Container.RestartSeq
+	}
+	before := seq()
+	for _, mode := range []string{"webserver", "container"} {
+		if w := e.putJSON(t, editIDFrom(t, c.EditURL), c.EditPassword, map[string]any{"mode": mode}); w.Code != 200 {
+			t.Fatalf("%s: %d %s", mode, w.Code, w.Body)
+		}
+	}
+	if after := seq(); after <= before {
+		t.Errorf("restart_seq went from %d to %d", before, after)
+	}
+}
+
+// Start on a site that is a file site by now wants no project.
+func TestStartAfterTheSiteLeftContainerMode(t *testing.T) {
+	rt := &fakeRuntime{}
+	withContainers(t, rt)
+	e := newEnv(t, nil)
+	c := e.createSite(t, map[string]string{"mode": "container"}, nil)
+	old, err := e.st.ByViewID(c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := e.putJSON(t, editIDFrom(t, c.EditURL), c.EditPassword, map[string]any{"mode": "webserver"}); w.Code != 200 {
+		t.Fatalf("leave: %d %s", w.Code, w.Body)
+	}
+	rt.kicked = nil
+	w, r := httptest.NewRecorder(), httptest.NewRequest("POST", "/", nil)
+	r.SetPathValue("action", "start")
+	e.api.containerAction(w, r, old)
+	site, err := e.st.ByViewID(c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w.Code != 409 || site.Meta.Container.Enabled || len(rt.kicked) != 0 {
+		t.Errorf("start = %d, %+v, kicked %v; want a 409 and nothing wanted", w.Code, site.Meta.Container, rt.kicked)
+	}
+}
+
 // running marks a site's project as running with the given services, the
 // way the runtime would report it.
 func running(t *testing.T, e *env, viewID string, services ...ext.ContainerService) {
@@ -337,7 +570,7 @@ func TestContainerActionsAndLogs(t *testing.T) {
 		t.Fatalf("restart: %d %s", w.Code, w.Body)
 	}
 	site, _ := e.st.ByViewID(c.ID)
-	if site.Meta.Container.RestartSeq != 1 {
+	if site.Meta.Container.RestartSeq != 2 { // the first is entering the mode
 		t.Errorf("restart_seq = %d", site.Meta.Container.RestartSeq)
 	}
 	if w := e.call(t, "POST", base+"stop", c.EditPassword, nil); w.Code != 202 {
@@ -351,7 +584,7 @@ func TestContainerActionsAndLogs(t *testing.T) {
 		t.Fatalf("start: %d", w.Code)
 	}
 	site, _ = e.st.ByViewID(c.ID)
-	if !site.Meta.Container.Enabled || site.Meta.Container.RestartSeq != 2 {
+	if !site.Meta.Container.Enabled || site.Meta.Container.RestartSeq != 3 {
 		t.Errorf("after start: %+v", site.Meta.Container)
 	}
 	if w := e.call(t, "POST", base+"explode", c.EditPassword, nil); w.Code != 404 {

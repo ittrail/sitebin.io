@@ -153,7 +153,7 @@ func TestPrepareVolume(t *testing.T) {
 	if got := r.take(); len(got) != 0 {
 		t.Errorf("an existing volume folder marked %v", got)
 	}
-	for _, bad := range []string{"", ".", "..", "a/b", ".hidden", "_raw", "_sitebin", "..\\x", "meta.json"} {
+	for _, bad := range []string{"", ".", "..", "a/b", "a/", "/a", "./a", "a/.", "a/../b", ".hidden", "..a", "_raw", "_sitebin", "..\\x", "meta.json"} {
 		if _, err := s.PrepareVolume(site, bad); !errors.Is(err, ErrBadPath) {
 			t.Errorf("PrepareVolume(%q) = %v, want ErrBadPath", bad, err)
 		}
@@ -282,7 +282,9 @@ func TestContainerModeHasNoFileCap(t *testing.T) {
 	if s.EffMaxFiles(site) != 100 {
 		t.Fatalf("webserver cap = %d", s.EffMaxFiles(site))
 	}
-	site.Meta.Mode = ModeContainer
+	if err := s.Update(site, func(m *Meta) error { m.Mode = ModeContainer; return nil }); err != nil {
+		t.Fatal(err)
+	}
 	for i := 0; i < 150; i++ {
 		if err := s.SaveFile(site, fmt.Sprintf("app/f%03d.txt", i), strings.NewReader("")); err != nil {
 			t.Fatalf("file %d: %v", i, err)

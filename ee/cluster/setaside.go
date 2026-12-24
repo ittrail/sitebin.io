@@ -20,6 +20,7 @@ import (
 
 	"github.com/ittrail/sitebin.io/ee/cluster/journal"
 	"github.com/ittrail/sitebin.io/ee/cluster/units"
+	"github.com/ittrail/sitebin.io/internal/analytics"
 	"github.com/ittrail/sitebin.io/internal/fsx"
 	"github.com/ittrail/sitebin.io/internal/ids"
 	"github.com/ittrail/sitebin.io/internal/store"
@@ -205,9 +206,10 @@ func asideSummaries(list []SetAside, names []string) []SetAsideSummary {
 	return out
 }
 
-// pruneDiverged removes the set-asides older than divergedKeep at now: by
-// the At of the folder's record, and where that cannot be read or is zero
-// (a set-aside a crash cut before its record) by the time in the folder's
+// pruneDiverged removes the set-asides older than divergedKeep at now, and the
+// analytics salts of those it keeps, which an earlier release copied. The age
+// is by the At of the folder's record, and where that cannot be read or is
+// zero (a set-aside a crash cut before its record) by the time in the folder's
 // name. A folder whose name is no set-aside's is never removed, with a
 // warning once. It goes on past a folder that cannot be removed, and
 // answers the first error. It holds asideMu: a record the mark rewrites is
@@ -235,6 +237,10 @@ func pruneDiverged(dataDir string, now time.Time, log *slog.Logger) error {
 			at = sa.At
 		}
 		if now.Sub(at) <= divergedKeep {
+			salts := abs(dataDir, DivergedDir+"/"+name+"/units/"+analytics.SaltsDir)
+			if err := os.RemoveAll(salts); err != nil && first == nil {
+				first = err
+			}
 			continue
 		}
 		if err := removeAside(abs(dataDir, DivergedDir+"/"+name)); err != nil {
@@ -533,6 +539,9 @@ func planAside(r *os.Root, dataDir, jdir string, st State, e uint64, newest bool
 			p.set.add(name, whyWhole)
 		}
 	}
+	// Never the analytics salts: one must be gone two days after its date, and
+	// a set-aside is kept longer. Nothing of a site is lost without them.
+	delete(p.set, store.UnitSalts)
 	return p, nil
 }
 

@@ -96,6 +96,23 @@ type DomainClaim struct {
 	// record of its own. It never vouches for anything (see hostshare.go);
 	// it is cleared the moment its own proof is seen.
 	ViaHost bool `json:"via_host,omitempty"`
+	// OwnProof marks a claim that someone other than the site's owner asked
+	// for. While it is pending it attaches by its own DNS record only: not
+	// through another site of the account on the host, nor through a zone. The
+	// owner asking for the same address clears it. Once attached it says
+	// nothing: the claim is re-checked like any other.
+	OwnProof bool `json:"own_proof,omitempty"`
+}
+
+// mustProve reports whether the claim still waits for a DNS record of its own.
+func (c DomainClaim) mustProve() bool { return c.OwnProof && !c.Verified() }
+
+// claimsProveThemselves marks every claim of a site that changes hands: its
+// new owner asked for none of them.
+func (m *Meta) claimsProveThemselves() {
+	for i := range m.DomainClaims {
+		m.DomainClaims[i].OwnProof = true
+	}
 }
 
 // Verified reports whether the claim is attached.
@@ -314,7 +331,8 @@ func newClaimToken() string {
 //
 // A name in a verified ACCOUNT zone is proven the same way: the zone owner's
 // site holds it, nobody else's can (see zones.go). Once the zone is released
-// the name falls through to the ordinary per-name proof below.
+// the name falls through to the ordinary per-name proof below. So does a claim
+// that must prove itself (OwnProof), in either kind of zone.
 //
 // found says, for a definitive "no", what stood in the way (see
 // DomainClaim.CheckResult); it is never empty then.
@@ -324,14 +342,17 @@ func (s *Store) verify(ctx context.Context, site *Site, c DomainClaim) (ok bool,
 		if !ok && err == nil {
 			found = c.Domain + " is inside the operator's own zone, which only the operator's sites can use"
 		}
-		return ok, found, err
-	}
-	if z, ok := s.accountZoneFor(c.Domain); ok {
+		if !ok || !c.mustProve() {
+			return ok, found, err
+		}
+	} else if z, ok := s.accountZoneFor(c.Domain); ok {
 		owner := site.Meta.OwnerAccountID
-		if owner != "" && owner == z.AccountID {
+		if owner == "" || owner != z.AccountID {
+			return false, c.Domain + " is inside the zone " + z.Zone + ", which another account has proved", nil
+		}
+		if !c.mustProve() {
 			return true, "", nil
 		}
-		return false, c.Domain + " is inside the zone " + z.Zone + ", which another account has proved", nil
 	}
 	if s.verifier == nil {
 		return false, "this instance checks no DNS records, so no domain can be proven", nil
@@ -343,6 +364,9 @@ func (s *Store) verify(ctx context.Context, site *Site, c DomainClaim) (ok bool,
 	}
 	if !ok && err == nil && found == "" {
 		found = "no TXT record " + c.TXTName() + " = " + c.TXTValue() + " is visible yet"
+	}
+	if !ok && err == nil && c.mustProve() {
+		found += "; if the owner of this site uses this host already, the owner can add the address without a record"
 	}
 	return ok, found, err
 }
@@ -411,7 +435,7 @@ func (s *Store) ReconcileDomains(ctx context.Context, site *Site, now time.Time)
 				found       string
 				err         error
 			)
-			if s.vouchFor(site, c.Domain).Healthy {
+			if s.vouchForClaim(site, c).Healthy {
 				// Another address of the owner holds the host by its own
 				// proof: no lookup needed.
 				ok, viaHost = true, true

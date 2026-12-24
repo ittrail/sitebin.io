@@ -8,6 +8,7 @@ import (
 
 	"github.com/ittrail/sitebin.io/internal/provenance"
 	"github.com/ittrail/sitebin.io/internal/store"
+	"github.com/ittrail/sitebin.io/internal/termtext"
 )
 
 // showProvenance is `sitebin provenance <view-id|edit-id|domain|ip|cidr>`: a
@@ -72,9 +73,9 @@ func printEntry(out io.Writer, ind string, e provenance.Entry) {
 	if e.Files > 0 {
 		what = strings.TrimSpace(fmt.Sprintf("%d file(s) %s", e.Files, e.Detail))
 	}
-	fmt.Fprintf(out, "%s%s  %-13s %-22s %-15s account=%s  %s\n", ind, when, e.Action, e.Surface+"/"+e.Auth, orDash(e.IP), orDash(e.Account), what)
+	fmt.Fprintf(out, "%s%s  %-13s %-22s %-15s account=%s  %s\n", ind, when, e.Action, e.Surface+"/"+e.Auth, orDash(e.IP), orDash(termtext.Line(e.Account)), termtext.Line(what))
 	if e.UA != "" {
-		fmt.Fprintf(out, "%s    %s\n", ind, e.UA)
+		fmt.Fprintf(out, "%s    %s\n", ind, termtext.Line(e.UA))
 	}
 }
 

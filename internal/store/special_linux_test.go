@@ -158,6 +158,75 @@ func TestSwappedLinksLeadNoWalkOut(t *testing.T) {
 	})
 }
 
+// Whatever a container swaps in its own folders while a file or a folder is
+// moved or written, no link comes to lie at the top of the site's files, where
+// the runtime finds the folders it mounts.
+func TestNoSwapPutsALinkAtTheTop(t *testing.T) {
+	setup := func(t *testing.T) (s *Store, site *Site, at func(rel string) string) {
+		s = newTestStore(t)
+		site, _, err := s.Create()
+		if err != nil {
+			t.Fatal(err)
+		}
+		project(t, s, site)
+		write(t, site, "app/sub/x.html", "x")
+		return s, site, func(rel string) string { return filepath.Join(site.FilesDir(), filepath.FromSlash(rel)) }
+	}
+	// watch looks at the entry at p until the test ends.
+	watch := func(t *testing.T, p string) {
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if fi, err := os.Lstat(p); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+					t.Errorf("%s is a link", filepath.Base(p))
+					return
+				}
+			}
+		})
+		t.Cleanup(func() { close(stop); wg.Wait() })
+	}
+	t.Run("move", func(t *testing.T) {
+		s, site, at := setup(t)
+		linkAt(t, site, "/", "app/link")
+		watch(t, at("data"))
+		moved := 0
+		fsxtest.Swapped(t, "RenameChecked", at("app/sub"), at("app/link"), func() {
+			if s.RenameChecked(site, "app/sub", "data", false) == nil {
+				moved++
+			}
+			os.RemoveAll(at("data"))
+			// What went is made again, so that there is something to swap.
+			os.Mkdir(at("app/sub"), 0o755)
+			os.Symlink("/", at("app/link"))
+		})
+		if moved == 0 {
+			t.Error("no folder was moved")
+		}
+	})
+	// A folder swapped for a link to the top of the files, while a write into
+	// it is on its way.
+	t.Run("write", func(t *testing.T) {
+		s, site, at := setup(t)
+		linkAt(t, site, "..", "app/up")
+		linkAt(t, site, "/", "app/sub/data.sbtmp")
+		watch(t, at("data"))
+		fsxtest.Swapped(t, "SaveFile", at("app/sub"), at("app/up"), func() {
+			s.SaveFile(site, "app/sub/data", strings.NewReader("x"))
+			for _, dir := range []string{"app/sub", "app/up"} {
+				if fi, err := os.Lstat(at(dir)); err == nil && fi.IsDir() {
+					os.Symlink("/", at(dir+"/data.sbtmp"))
+				}
+			}
+		})
+	})
+}
+
 // Files that come and go during a count never turn it into nothing: a busy
 // container would then have no size at all.
 func TestUsageWhileFilesVanish(t *testing.T) {

@@ -29,9 +29,13 @@ type Image struct {
 	// service can write outside its volumes is bounded.
 	Tmpfs map[string]string
 	// DataPaths are where the image keeps state. One the service does not
-	// mount a folder over gets a tmpfs, so it cannot become an unbounded
-	// anonymous volume on the host's disk.
+	// mount a folder at gets a tmpfs, so it cannot become an unbounded
+	// anonymous volume on the host's disk. A folder mounted above one does
+	// not hold what is in it (Spec.checkDataPaths).
 	DataPaths []string
+	// DataDir is where the image writes its data, in one of DataPaths, unless
+	// the service sets DataPathEnv.
+	DataDir string
 	// DataTmpfs is the tmpfs option string used for an unmounted data path.
 	DataTmpfs string
 	// OldDataPaths are mount targets where earlier versions kept their data
@@ -132,6 +136,7 @@ var catalog = map[string]Image{
 			"/var/run/mysqld": "rw,nosuid,nodev,size=1m,mode=1777",
 		},
 		DataPaths: []string{"/var/lib/mysql"},
+		DataDir:   "/var/lib/mysql",
 		DataTmpfs: "rw,nosuid,nodev,size=256m,mode=1777",
 	},
 	// The Docker Official Image on Alpine. Its entrypoint runs as any uid
@@ -158,6 +163,7 @@ var catalog = map[string]Image{
 		// Since 18 the image keeps the cluster in /var/lib/postgresql/18/docker
 		// (PGDATA), so the folder goes at /var/lib/postgresql.
 		DataPaths:    []string{"/var/lib/postgresql"},
+		DataDir:      "/var/lib/postgresql/18/docker",
 		DataTmpfs:    "rw,nosuid,nodev,size=256m,mode=1777",
 		OldDataPaths: map[string]string{"/var/lib/postgresql/data": "/var/lib/postgresql"},
 		DataPathEnv:  "PGDATA",

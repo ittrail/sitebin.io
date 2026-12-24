@@ -5,8 +5,11 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
+	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -482,5 +485,62 @@ func TestExtractZipBudgetAcrossEntries(t *testing.T) {
 	data := makeZip(t, entries, false)
 	if err := s.ExtractZip(site, bytes.NewReader(data), int64(len(data))); !errors.Is(err, ErrTooLarge) {
 		t.Fatalf("1500 bytes across entries against a 1000-byte cap = %v, want ErrTooLarge", err)
+	}
+}
+
+// folderZip is an archive that lists n folders.
+func folderZip(t *testing.T, n int, comment string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	w := zip.NewWriter(&buf)
+	for i := range n {
+		if _, err := w.CreateHeader(&zip.FileHeader{Name: strconv.Itoa(i) + "/", Comment: comment}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// Every entry of an archive's directory costs memory, a folder's like a
+// file's: the directory is bounded while it is read.
+func TestExtractZipBoundsTheDirectory(t *testing.T) {
+	s, _ := New(t.TempDir(), "sitebin.example", 1<<30, 10)
+	site, _, _ := s.Create()
+	for _, c := range []struct {
+		folders int
+		ok      bool
+	}{{1000, true}, {1020, true}, {1021, false}, {70_000, false}} {
+		data := folderZip(t, c.folders, "")
+		err := s.ExtractZip(site, bytes.NewReader(data), int64(len(data)))
+		if c.ok && err != nil || !c.ok && !errors.Is(err, ErrTooManyFiles) {
+			t.Errorf("%d folders against a cap of 10 files = %v", c.folders, err)
+		}
+	}
+	// Without a file cap the bound is fixed, and long comments count too.
+	if _, err := zipEntries(bytes.NewReader(nil), 0, math.MaxInt); err == nil {
+		t.Error("an empty archive was read")
+	}
+	data := folderZip(t, 1100, strings.Repeat("c", 65_000))
+	if _, err := zipEntries(bytes.NewReader(data), int64(len(data)), math.MaxInt); !errors.Is(err, ErrTooManyFiles) {
+		t.Errorf("a directory of 70 MB = %v", err)
+	}
+}
+
+// What the directory's reader counts does not depend on where the reads fall.
+func TestDirReaderCountsAcrossReads(t *testing.T) {
+	data := folderZip(t, 50, "")
+	for _, step := range []int{1, 2, 3, 4, 5, 7, 46, 47, 4096} {
+		d := &dirReader{r: bytes.NewReader(data), limit: 1000}
+		for off := 0; off < len(data); off += step {
+			if _, err := d.ReadAt(make([]byte, step), int64(off)); err != nil && err != io.EOF {
+				t.Fatal(err)
+			}
+		}
+		if d.entries != 50 {
+			t.Errorf("read %d bytes at a time: %d entries, want 50", step, d.entries)
+		}
 	}
 }

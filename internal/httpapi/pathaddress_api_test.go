@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"encoding/json"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -83,6 +84,30 @@ func TestPayloadWarningsProofsDependents(t *testing.T) {
 	}
 	if _, ok := pb["domain_dependents"]; ok {
 		t.Error("domain_dependents present on a site nothing depends on")
+	}
+}
+
+// Only the owner is told which addresses of other sites hold a host through
+// this one; the others are told that there are some.
+func TestDependentsOnOtherSitesAreTheOwnersToKnow(t *testing.T) {
+	e := mountEnv(t)
+	a := e.ownedSite(t, "u1", map[string]string{"index.html": "root"}, "m.at", "m.at/own")
+	e.ownedSite(t, "u1", map[string]string{"index.html": "x"}, "m.at/other")
+	for role, want := range map[string][]string{
+		roleOwner:    {"m.at/other", "m.at/own"},
+		roleAdmin:    {"m.at/own"},
+		rolePassword: {"m.at/own"},
+	} {
+		p := e.api.payloadFor(withActor(httptest.NewRequest("GET", "/", nil), actor{role: role}), a)
+		deps, _ := p["domain_dependents"].(map[string][]string)
+		got := slices.Sorted(slices.Values(deps["m.at"]))
+		if !slices.Equal(got, want) {
+			t.Errorf("%s: domain_dependents = %v, want %v", role, got, want)
+		}
+		hidden, _ := p["domain_dependents_hidden"].([]string)
+		if slices.Contains(hidden, "m.at") != (role != roleOwner) {
+			t.Errorf("%s: domain_dependents_hidden = %v", role, hidden)
+		}
 	}
 }
 

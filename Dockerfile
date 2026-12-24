@@ -8,7 +8,7 @@ ARG EDITION=community
 # Base images are pinned by digest (multi-arch manifest list) so a build is
 # reproducible and a moved tag cannot change what ships. Bump the tag AND the
 # digest together: `docker buildx imagetools inspect <image:tag>`.
-FROM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS build
+FROM golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN apk add --no-cache git
@@ -66,29 +66,33 @@ RUN set -eux; \
 # http3/qlog.DefaultConnectionTracer, which every Caddy release up to 2.11.9
 # still calls.
 # The builder image decides the Caddy version (CADDY_VERSION, v2.11.9 in this
-# digest) and the Go that compiles it (go1.27.4).
+# digest) and the Go that compiles it (go1.27.5).
 # The --with lines below the replace are not plugins: each raises a module
 # Caddy 2.11.9 brings at a version with a known vulnerability (govulncheck
 # -mode=binary, 2026-11-28; issue #1) to its fixed release. --with only sets a
 # minimum (Go's minimum version selection), so a newer Caddy that requires more
 # is never pulled back the way a --replace would pull it. Each names a package
-# Caddy already imports, because xcaddy blank-imports what --with names. Drop a
+# Caddy already imports, because xcaddy blank-imports what --with names. Raise
+# x/crypto together with x/net: xcaddy gets the lines one after the other, and
+# a version of x/crypto below what x/net requires takes x/net back down. Drop a
 # line once the Caddy in the builder requires that version itself.
-FROM caddy:2-builder@sha256:cda07fe9d82728c7ac44d844306d435e98131423dc7b114f05a8a8ecfff94707 AS caddy-community
+# The DNS plugins are pinned too: without a version a build takes whatever was
+# released last, and they hold the operator's DNS token.
+FROM caddy:2-builder@sha256:409a9e515de42fb07fda78ac23b0c37f75d6a039858c399cad3de5c1c97eeeeb AS caddy-community
 RUN xcaddy build \
     --replace github.com/quic-go/quic-go=github.com/quic-go/quic-go@v0.64.1 \
-    --with golang.org/x/net/html@v0.63.0 \
-    --with golang.org/x/crypto/ocsp@v0.59.0 \
+    --with golang.org/x/net/html@v0.64.0 \
+    --with golang.org/x/crypto/ocsp@v0.60.0 \
     --with github.com/klauspost/compress/zstd@v1.20.5 \
     --with go.opentelemetry.io/otel@v1.47.0 \
     --with go.opentelemetry.io/otel/trace@v1.47.0 \
     --with go.opentelemetry.io/otel/sdk/trace@v1.47.0 \
     --with go.opentelemetry.io/otel/sdk/log@v1.47.0 \
-    --with github.com/caddy-dns/cloudflare \
-    --with github.com/caddy-dns/hetzner/v2 \
-    --with github.com/caddy-dns/duckdns \
-    --with github.com/caddy-dns/netcup \
-    --with github.com/caddy-dns/porkbun
+    --with github.com/caddy-dns/cloudflare@v0.2.4 \
+    --with github.com/caddy-dns/hetzner/v2@v2.0.1 \
+    --with github.com/caddy-dns/duckdns@v0.5.0 \
+    --with github.com/caddy-dns/netcup@v1.0.0 \
+    --with github.com/caddy-dns/porkbun@v0.3.1
 
 # ---- caddy for the enterprise image: the same build, plus the sitebin storage
 # module (caddy/sitebinstorage, its own MIT Go module), which cluster mode's
@@ -98,24 +102,24 @@ RUN xcaddy build \
 # whole build stage, and under QEMU for arm64; local verification runs them.
 # The builder digest, the replace and the raised modules are the community
 # stage's, for the same reasons: keep the two stages' lines equal.
-FROM caddy:2-builder@sha256:cda07fe9d82728c7ac44d844306d435e98131423dc7b114f05a8a8ecfff94707 AS caddy-enterprise
+FROM caddy:2-builder@sha256:409a9e515de42fb07fda78ac23b0c37f75d6a039858c399cad3de5c1c97eeeeb AS caddy-enterprise
 COPY caddy/sitebinstorage /src/sitebinstorage
 COPY internal/caddygen/testdata/cluster-*.caddyfile /src/goldens/
 RUN go -C /src/sitebinstorage vet ./... && SITEBIN_GOLDENS=/src/goldens go -C /src/sitebinstorage test -short ./...
 RUN xcaddy build \
     --replace github.com/quic-go/quic-go=github.com/quic-go/quic-go@v0.64.1 \
-    --with golang.org/x/net/html@v0.63.0 \
-    --with golang.org/x/crypto/ocsp@v0.59.0 \
+    --with golang.org/x/net/html@v0.64.0 \
+    --with golang.org/x/crypto/ocsp@v0.60.0 \
     --with github.com/klauspost/compress/zstd@v1.20.5 \
     --with go.opentelemetry.io/otel@v1.47.0 \
     --with go.opentelemetry.io/otel/trace@v1.47.0 \
     --with go.opentelemetry.io/otel/sdk/trace@v1.47.0 \
     --with go.opentelemetry.io/otel/sdk/log@v1.47.0 \
-    --with github.com/caddy-dns/cloudflare \
-    --with github.com/caddy-dns/hetzner/v2 \
-    --with github.com/caddy-dns/duckdns \
-    --with github.com/caddy-dns/netcup \
-    --with github.com/caddy-dns/porkbun \
+    --with github.com/caddy-dns/cloudflare@v0.2.4 \
+    --with github.com/caddy-dns/hetzner/v2@v2.0.1 \
+    --with github.com/caddy-dns/duckdns@v0.5.0 \
+    --with github.com/caddy-dns/netcup@v1.0.0 \
+    --with github.com/caddy-dns/porkbun@v0.3.1 \
     --with github.com/ittrail/sitebin.io/caddy/sitebinstorage=/src/sitebinstorage
 
 # ---- the caddy the image ships: the edition's ----

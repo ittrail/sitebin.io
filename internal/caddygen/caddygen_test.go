@@ -1,6 +1,8 @@
 package caddygen
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"unicode"
@@ -12,6 +14,12 @@ import (
 func TestSPAMarkerNameMatchesStore(t *testing.T) {
 	if spaMarkerName != store.SPAMarker {
 		t.Fatalf("caddygen spaMarkerName %q != store.SPAMarker %q", spaMarkerName, store.SPAMarker)
+	}
+}
+
+func TestComposeFileMatchesStore(t *testing.T) {
+	if composeFile != store.ComposeFile {
+		t.Fatalf("caddygen composeFile %q != store.ComposeFile %q", composeFile, store.ComposeFile)
 	}
 }
 
@@ -1115,5 +1123,43 @@ func TestEveryContentOriginSetsTheFileTypeFromAuthz(t *testing.T) {
 		if !strings.Contains(typeBlock, "status 2xx") || strings.Contains(typeBlock, "304") {
 			t.Errorf("%s: Content-Type is not limited to 2xx:\n%s", block, typeBlock)
 		}
+	}
+}
+
+// Whatever an app answers, the headers Caddy reads of it are bounded, under
+// every kind of address.
+func TestEveryAppProxyBoundsTheAnswersHeaders(t *testing.T) {
+	dir := "testdata"
+	files, err := filepath.Glob(filepath.Join(dir, "*.caddyfile"))
+	if err != nil || len(files) == 0 {
+		t.Fatal("no goldens", err)
+	}
+	proxies := 0
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Split(string(b), "\n")
+		for i, l := range lines {
+			if !strings.Contains(l, "reverse_proxy @proxied") {
+				continue
+			}
+			proxies++
+			indent := l[:len(l)-len(strings.TrimLeft(l, "\t"))]
+			block := ""
+			for _, m := range lines[i+1:] {
+				if m == indent+"}" || !strings.HasPrefix(m, indent+"\t") {
+					break
+				}
+				block += m + "\n"
+			}
+			if !strings.Contains(block, "max_response_header 64KB") {
+				t.Errorf("%s:%d: %s has no bound on the answer's headers", filepath.Base(f), i+1, strings.TrimSpace(l))
+			}
+		}
+	}
+	if proxies == 0 {
+		t.Error("no proxy to an app in the goldens")
 	}
 }

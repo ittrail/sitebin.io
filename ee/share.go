@@ -275,7 +275,7 @@ func (p *provider) handleShareInvite(w http.ResponseWriter, r *http.Request) {
 	}
 	// Mailed off the request: the lookup of the address runs in the
 	// goroutine, so the answer cannot depend on it.
-	subject, body := p.inviteMail(inv, acc.Email)
+	subject, body := p.inviteMail(inv, senderName(acc))
 	p.mailInBackground(inv.ToEmail, subject, body)
 	p.renderShareMessage(w, http.StatusOK, "Invitation sent", shareAnswer)
 }
@@ -719,7 +719,13 @@ func (p *provider) endShare(w http.ResponseWriter, r *http.Request, actor *accou
 		p.RecordAccountProvenance(adminID, adminLog)
 	}
 	ownerEmail, adminEmail := p.emailOf(ownerID), p.emailOf(adminID)
-	subject, body := p.shareEndedMail(viewID, ownerEmail, adminEmail, actor.Email)
+	name := func(email string) string {
+		if email == "" {
+			return unnamedAccount
+		}
+		return email
+	}
+	subject, body := p.shareEndedMail(viewID, name(ownerEmail), name(adminEmail), senderName(actor))
 	p.mailVerified(ownerEmail, subject, body)
 	p.mailVerified(adminEmail, subject, body)
 	return true
@@ -814,7 +820,7 @@ func (p *provider) shareRowsFor(row *siteRow, canShare bool, open map[string][]o
 			Paused: p.sharePauseText(plans, row.SiteInfo.Owner, a.Account, a.Until, true),
 		}
 		if r.Email == "" {
-			r.Email = "an account that no longer exists"
+			r.Email = "an account that no longer exists or has no confirmed address"
 		}
 		if a.Until != nil {
 			r.Until = dateText(*a.Until)

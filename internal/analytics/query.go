@@ -2,6 +2,7 @@ package analytics
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -36,6 +37,17 @@ type Query struct {
 	Loc      *time.Location
 	Filters  []Filter
 	Unit     string
+	// Context ends the query with its error. It is asked before each day
+	// file; one that is being read is read to its end, as another query may
+	// be waiting for it. nil runs to the end.
+	Context context.Context
+}
+
+func (q Query) ended() func() error {
+	if q.Context == nil {
+		return nil
+	}
+	return q.Context.Err
 }
 
 // Totals are a range's metrics as Umami defines them. Visitors are the sum
@@ -135,6 +147,7 @@ func (e *Engine) Overview(siteDir string, q Query, compare bool) (Overview, erro
 	if err != nil {
 		return Overview{}, err
 	}
+	c.ended = q.ended()
 	unit := q.Unit
 	if unit == "" {
 		unit = autoUnit(q.From, q.To, c.loc)
@@ -157,6 +170,7 @@ func (e *Engine) Overview(siteDir string, q Query, compare bool) (Overview, erro
 		if err != nil {
 			return Overview{}, err
 		}
+		pc.ended = q.ended()
 		prev := newOverviewAcc(nil)
 		if err := e.scan(siteDir, pc, prev.add, prev.addSummary); err != nil {
 			return Overview{}, err
@@ -189,6 +203,7 @@ func (e *Engine) Table(siteDir string, q Query, dimName string, limit, offset in
 	if err != nil {
 		return nil, 0, err
 	}
+	c.ended = q.ended()
 	acc := newTableAcc(d)
 	if err := e.scan(siteDir, c, acc.add, acc.addSummary); err != nil {
 		return nil, 0, err
@@ -211,6 +226,7 @@ func (e *Engine) EventData(siteDir string, q Query, name string) ([]KeyValues, e
 	if err != nil {
 		return nil, err
 	}
+	c.ended = q.ended()
 	acc := newDataAcc()
 	err = e.scan(siteDir, c, func(s *dayScan) {
 		for i := s.lo; i < s.hi; i++ {
@@ -309,6 +325,7 @@ type compiled struct {
 	files         []string // the dates whose day files are read
 	visitFilters  []filter
 	recordFilters []filter
+	ended         func() error // asked before each day file; an error ends the scan. nil: it runs to the end
 }
 
 func compile(from, to time.Time, loc *time.Location, fs []Filter) (*compiled, error) {
@@ -366,6 +383,11 @@ func (e *Engine) scan(siteDir string, c *compiled, fn func(*dayScan), whole whol
 	var s dayScan
 	today := LocalDate(e.now(), c.loc)
 	for _, date := range c.files {
+		if c.ended != nil {
+			if err := c.ended(); err != nil {
+				return err
+			}
+		}
 		if date < today {
 			done, err := e.fromSummary(siteDir, date, c, whole)
 			if err != nil {

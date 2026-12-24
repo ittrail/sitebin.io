@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -247,6 +248,77 @@ func (s *Store) CreateOAuth(provider Provider, subject, email string, emailVerif
 		return nil, err
 	}
 	return a, nil
+}
+
+// RefreshEmail brings the account's address up to what its provider says at a
+// sign-in, so that an address the person gave up there stops counting as
+// theirs here, and is free for whoever holds it now. The index moves with it,
+// under the account's lock: the new address is claimed only when the provider
+// says it is verified, as at the first sign-in. While another account that
+// proved the address holds it, it counts as unverified here. One that never
+// proved it keeps the index, its way in, and takes nothing from the proof.
+// Either way the next sign-in tries again to claim it. A sign-in that names no
+// address, or the known one without calling it verified, changes nothing.
+func (s *Store) RefreshEmail(a *Account, email string, verified bool) error {
+	if email == "" {
+		return nil
+	}
+	norm, err := normalizeEmail(email)
+	if err != nil {
+		return err
+	}
+	if norm == a.Email && !verified {
+		return nil
+	}
+	if norm == a.Email && a.EmailVerified {
+		if id, err := s.resolveIndex("email", hashKey(norm)); err == nil && id == a.ID {
+			return nil
+		}
+	}
+	if err := s.writable(); err != nil {
+		return err
+	}
+	l := s.lock(a.ID)
+	l.Lock()
+	defer l.Unlock()
+	cur, err := s.ByID(a.ID)
+	if err != nil {
+		return err
+	}
+	holds := func(email string) (bool, error) {
+		id, err := s.resolveIndex("email", hashKey(email))
+		return err == nil && id == a.ID, err
+	}
+	claimed := false
+	if verified {
+		err := s.claimIndex("email", hashKey(norm), a.ID, ErrEmailTaken)
+		if claimed = err == nil; errors.Is(err, ErrEmailTaken) {
+			var other *Account
+			if other, err = s.ByEmail(norm); err == nil {
+				verified = other.ID == a.ID || !other.EmailVerified
+			}
+		}
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return err
+		}
+	}
+	old := cur.Email
+	if !claimed && old == norm && cur.EmailVerified == verified {
+		*a = *cur
+		return nil
+	}
+	cur.Email, cur.EmailVerified, cur.UpdatedAt = norm, verified, time.Now().UTC()
+	if err := s.persist(cur); err != nil {
+		if claimed {
+			s.dropIndex("email", hashKey(norm))
+		}
+		return err
+	}
+	if held, _ := holds(old); held && old != norm {
+		s.dropIndex("email", hashKey(old))
+	}
+	*a = *cur
+	return nil
 }
 
 func (s *Store) newAccount(p Provider, email, tier string) *Account {

@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"strings"
 	"sync"
 	"time"
 	_ "time/tzdata" // LoadLocation works without system zoneinfo (Alpine, Windows)
@@ -175,37 +174,94 @@ func analyticsTarget(typ, value string) error {
 }
 
 // Glob is a compiled path glob, for callers that match many paths.
-type Glob struct{ re *regexp.Regexp }
+//
+// It is matched in one pass over the path, keeping the set of places in the
+// pattern reached so far as bits: a byte of the path costs the same few
+// machine words whatever the pattern holds. The patterns are an owner's to
+// choose, and they run for every page the site serves.
+type Glob struct {
+	literal [256]uint16 // of a byte: its row in at, 0 for one the pattern lacks
+	at      []globSet   // where each byte stands in the pattern; at[0] is empty
+	star    globSet     // where a "*" or "**" stands
+	deep    globSet     // where a "**" stands
+	end     int         // one past the pattern's last place
+}
+
+// globSet is a set of places in a pattern, one bit each.
+type globSet [maxGlobLen/64 + 1]uint64
+
+func (s *globSet) add(i int)      { s[i/64] |= 1 << (i % 64) }
+func (s *globSet) has(i int) bool { return s[i/64]&(1<<(i%64)) != 0 }
 
 // CompileGlob compiles pattern; false when it is not a usable glob. "*" is
-// [^/]*, "**" is .*, everything else is literal, anchored at both ends.
+// any text without "/", "**" any text, everything else is literal, and the
+// pattern covers the whole path.
 func CompileGlob(pattern string) (*Glob, bool) {
 	if !GlobOK(pattern) {
 		return nil, false
 	}
-	var b strings.Builder
-	b.WriteString("^")
-	for i := 0; i < len(pattern); i++ {
-		switch c := pattern[i]; {
-		case c == '*' && i+1 < len(pattern) && pattern[i+1] == '*':
-			b.WriteString(".*")
+	g := &Glob{at: make([]globSet, 1)}
+	for i := 0; i < len(pattern); {
+		if c := pattern[i]; c != '*' {
+			if g.literal[c] == 0 {
+				g.literal[c] = uint16(len(g.at))
+				g.at = append(g.at, globSet{})
+			}
+			g.at[g.literal[c]].add(g.end)
 			i++
-		case c == '*':
-			b.WriteString("[^/]*")
-		default:
-			b.WriteString(regexp.QuoteMeta(string(c)))
+		} else {
+			// A run of stars is one: "**" if there are two together in it.
+			run := i
+			for i < len(pattern) && pattern[i] == '*' {
+				i++
+			}
+			g.star.add(g.end)
+			if i-run > 1 {
+				g.deep.add(g.end)
+			}
 		}
+		g.end++
 	}
-	b.WriteString("$")
-	re, err := regexp.Compile(b.String())
-	if err != nil {
-		return nil, false
-	}
-	return &Glob{re}, true
+	return g, true
 }
 
 // Match reports whether path matches the glob in full.
-func (g *Glob) Match(path string) bool { return g.re.MatchString(path) }
+func (g *Glob) Match(path string) bool {
+	var on globSet // the places path has reached
+	on.add(0)
+	g.pass(&on)
+	for i := 0; i < len(path); i++ {
+		c := path[i]
+		at := &g.at[g.literal[c]]
+		stay := &g.star
+		if c == '/' {
+			stay = &g.deep
+		}
+		var carry, any uint64
+		for w := range on {
+			next := on[w] & at[w]
+			kept := on[w] & stay[w]
+			on[w] = next<<1 | carry | kept
+			carry = next >> 63
+			any |= on[w]
+		}
+		if any == 0 {
+			return false
+		}
+		g.pass(&on)
+	}
+	return on.has(g.end)
+}
+
+// pass adds the place after every star reached: a star may stand for nothing.
+func (g *Glob) pass(on *globSet) {
+	var carry uint64
+	for w := range on {
+		s := on[w] & g.star[w]
+		on[w] |= s<<1 | carry
+		carry = s >> 63
+	}
+}
 
 // GlobOK reports whether pattern is a usable path glob: it starts with "/"
 // and is at most 300 bytes. "*" stands for characters within one path

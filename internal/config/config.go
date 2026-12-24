@@ -61,9 +61,12 @@ type Config struct {
 	MaxExpiryDays int // 0 = unlimited
 	WebDAVAllowed bool
 	// Git: every site can carry a bare git repository served over smart HTTP.
-	GitEnabled       bool
-	GitMaxPushBytes  int64  // largest push a repository accepts
-	GitMaxProcesses  int    // git processes running at once
+	GitEnabled      bool
+	GitMaxPushBytes int64 // largest push a repository accepts
+	// GitMaxProcesses is how many git processes run at once. One account (or
+	// one site without an account) may use all of them but one while nobody
+	// else waits for one, and at most half of them while somebody does.
+	GitMaxProcesses  int
 	GitOAuthClientID string // OAuth client id the Git CLI client uses, if any
 
 	// Analytics: privacy-first visit statistics a site opts into.

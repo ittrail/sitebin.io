@@ -134,6 +134,15 @@ func TestClearAddresses(t *testing.T) {
 		t.Fatal(err)
 	}
 	api := addressOf(t, site, "api:8080")
+	if err := s.ClearAddresses(site); err != nil || len(site.Meta.Addresses) != 2 || len(site.Meta.DomainTargets) != 1 {
+		t.Errorf("a container site keeps its addresses: %v, %+v %+v", err, site.Meta.Addresses, site.Meta.DomainTargets)
+	}
+	if !linkExists(filepath.Join(s.addressIndexDir(), api.Label)) {
+		t.Error("a container site's index entry is gone")
+	}
+	if err := s.Update(site, func(m *Meta) error { m.Mode = ModeWebserver; return nil }); err != nil {
+		t.Fatal(err)
+	}
 	if err := s.ClearAddresses(site); err != nil {
 		t.Fatal(err)
 	}

@@ -226,6 +226,12 @@ func Sweep(st *store.Store, now time.Time, opts Options) (int, error) {
 			} else if n > 0 {
 				slog.Info("cleanup: removed links, pipes and sockets left by containers", "id", site.ViewID, "count", n)
 			}
+			// Its ports' addresses went with the containers, unless that failed.
+			if len(site.Meta.Addresses)+len(site.Meta.DomainTargets) > 0 {
+				if err := st.ClearAddresses(site); err != nil {
+					slog.Error("cleanup: clear the addresses left by containers", "id", site.ViewID, "err", err)
+				}
+			}
 		}
 		reconcileGit(st, site)
 		reconcileAccountBytes(st, site)
@@ -468,9 +474,14 @@ var afterPass func(ran bool)
 // by a garbage collection of the changed repositories. A tick while
 // opts.Writer answers false runs no pass; the first one skipped after a pass
 // ran says so in one Debug line.
+//
+// It also clears what the last run left in tmp/, at once and after each sweep.
+// That is no part of Sweep: `sitebin cleanup` runs beside a serving process,
+// whose open uploads it cannot see.
 func Run(ctx context.Context, st *store.Store, interval time.Duration, git *gitrepo.Runner, opts Options) {
 	ticks, stop := newTicker(interval)
 	defer stop()
+	st.SweepTmp(time.Now())
 	ranLast := false
 	for {
 		select {
@@ -482,6 +493,7 @@ func Run(ctx context.Context, st *store.Store, interval time.Duration, git *gitr
 				if _, err := Sweep(st, time.Now(), opts); err != nil {
 					slog.Error("cleanup sweep", "err", err)
 				}
+				st.SweepTmp(time.Now())
 				CollectGit(ctx, st, git)
 			} else if ranLast {
 				slog.Debug("cleanup: the sweep is skipped while this node is not the cluster's writer")

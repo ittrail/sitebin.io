@@ -12,6 +12,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/ittrail/sitebin.io/internal/mediatype"
 )
 
 const (
@@ -92,7 +94,7 @@ var blockedExt = map[string]bool{
 // already be capped by the caller (http.MaxBytesReader); Parse enforces the
 // per-field and per-file rules. Every error is a *ParseError.
 func Parse(r *http.Request, lim Limits) (*Submission, error) {
-	mt, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	mt, params, err := mediatype.Parse(r.Header.Get("Content-Type"))
 	if err != nil {
 		return nil, refuse(415, "send the form as application/x-www-form-urlencoded or multipart/form-data")
 	}
@@ -166,7 +168,10 @@ func parseMultipart(mr *multipart.Reader, sub *Submission, lim Limits) error {
 			return err
 		}
 		name := part.FormName()
-		_, dp, _ := mime.ParseMediaType(part.Header.Get("Content-Disposition"))
+		_, dp, err := mediatype.Parse(part.Header.Get("Content-Disposition"))
+		if errors.Is(err, mediatype.ErrTooLong) {
+			return refuse(400, "the form data is malformed")
+		}
 		filename, isFile := dp["filename"]
 		if !isFile {
 			v, err := io.ReadAll(io.LimitReader(part, int64(MaxTextBytes-text)+1))

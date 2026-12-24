@@ -339,7 +339,7 @@ func TestDeleteGitRepoFreesBytes(t *testing.T) {
 		t.Fatalf("git/ is still there: %v", err)
 	}
 	u, err := s.SiteUsage(site)
-	if err != nil || u != (Usage{FileBytes: 5, Files: 1}) {
+	if err != nil || u != (Usage{FileBytes: 5, Files: 1, Entries: 1}) {
 		t.Fatalf("after: %+v %v", u, err)
 	}
 	// Twice, or on a site that never had one, is not an error.

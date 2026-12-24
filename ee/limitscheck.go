@@ -102,16 +102,16 @@ func (p *provider) limitsCheckWith(acc *account.Account, viewIDs []string, infos
 		read = append(read, info)
 	}
 
-	// Sites: counted by meta.json's owner, not the markers (ownedSiteIDs).
+	// Sites: counted by meta.json's owner, not the markers (countSites).
 	if tier.MaxSites > 0 {
-		owned, err := p.ownedSiteIDs(acc)
+		owned, err := p.countSites(acc)
 		if err != nil {
 			return nil, err
 		}
-		n := len(owned) + len(viewIDs)
+		n := owned + len(viewIDs)
 		lines = append(lines, checkLine{
 			OK: n <= tier.MaxSites, Label: "Sites",
-			Detail: fmt.Sprintf("You own %d, these add %d, and your plan allows %d.", len(owned), len(viewIDs), tier.MaxSites),
+			Detail: fmt.Sprintf("You own %d, these add %d, and your plan allows %d.", owned, len(viewIDs), tier.MaxSites),
 		})
 	}
 

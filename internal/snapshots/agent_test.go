@@ -410,6 +410,34 @@ func TestInstanceRestoreRefusesWithoutSpaceAndChangesNothing(t *testing.T) {
 	}
 }
 
+// hollowSource is a source whose snapshots hold four more files of one site,
+// of a size only a hole can have.
+type hollowSource struct{ Source }
+
+func (h hollowSource) Walk(ctx context.Context, id, prefix string, fn func(Item) error) error {
+	for _, n := range []string{"a", "b", "c", "d"} {
+		if err := fn(Item{Path: "sites/hollow/files/" + n, Size: 1 << 62, Regular: true}); err != nil {
+			return err
+		}
+	}
+	return h.Source.Walk(ctx, id, prefix, fn)
+}
+
+// The sizes a snapshot's files say they have are added up as they are, also
+// past what a number holds, and the operator learns which site it is about.
+func TestInstanceRestoreNamesTheSiteThatTakesTheSpace(t *testing.T) {
+	f := newAgentFixture(t, "healthy")
+	f.a.cfg.Source = hollowSource{f.a.cfg.Source}
+	f.post(t, "/v1/instance/restore", `{"snapshot":"sitebin-2026-11-07"}`)
+	st := waitRestore(t, f.a)
+	if st.State != "failed" || !strings.Contains(st.Message, "Not enough space") || !strings.Contains(st.Message, "sites/hollow with") {
+		t.Fatalf("state = %+v", st)
+	}
+	if f.docker.Calls() != "" {
+		t.Errorf("docker was asked: %s", f.docker.Calls())
+	}
+}
+
 func TestCopiesAreRemovedAfterThirtyDays(t *testing.T) {
 	f := newAgentFixture(t, "healthy")
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
@@ -426,6 +454,29 @@ func TestCopiesAreRemovedAfterThirtyDays(t *testing.T) {
 		if got := err == nil; got != want {
 			t.Errorf("%s kept = %v, want %v", d, got, want)
 		}
+	}
+}
+
+// A copy that is kept for 30 days keeps the analytics salts no longer than the
+// data folder itself does.
+func TestCopiesLoseTheirExpiredSalts(t *testing.T) {
+	f := newAgentFixture(t, "healthy")
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	f.a.cfg.Now = func() time.Time { return now }
+	name := "data.before-restore-" + now.Add(-3*24*time.Hour).Format(stampLayout)
+	salts := filepath.Join(f.base, name, "analytics", "salts")
+	if err := os.MkdirAll(salts, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{"2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10"} {
+		if err := os.WriteFile(filepath.Join(salts, d), []byte(strings.Repeat("s", 32)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.a.pruneCopies()
+	entries, err := os.ReadDir(salts)
+	if err != nil || len(entries) != 2 || entries[0].Name() != "2026-12-09" {
+		t.Errorf("the copy holds %v, %v; want the salts of the last two days", entries, err)
 	}
 }
 

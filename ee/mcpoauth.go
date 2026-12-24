@@ -232,7 +232,9 @@ func (m *mcpOAuth) provisionAccount(subject, email string, verified bool) (strin
 	}
 	id, err := m.provision(subject, email, verified)
 	if err != nil {
-		if errors.Is(err, account.ErrEmailTaken) {
+		if errors.Is(err, errErased) {
+			slog.Info("mcp oauth: no account created: the person's data was erased a short while ago")
+		} else if errors.Is(err, account.ErrEmailTaken) {
 			slog.Warn("mcp oauth: the token's email belongs to an account that signs in another way; not creating a second one", "subject", subject)
 		} else {
 			slog.Error("mcp oauth: could not create the account for a new subject", "subject", subject, "err", err)

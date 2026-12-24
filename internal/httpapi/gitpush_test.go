@@ -228,6 +228,7 @@ func TestGitPushPostGuarantees(t *testing.T) {
 		// before it has the whole pack.
 		cmds := pktLine(zeroSHA+" "+sha+" refs/heads/main\x00report-status\n") + "0000"
 		body := &throttled{head: append([]byte(cmds), pack[:16<<10]...), rest: pack[16<<10:], gate: make(chan struct{})}
+		sent := body.trickle(e)
 
 		type answer struct {
 			code int
@@ -235,7 +236,7 @@ func TestGitPushPostGuarantees(t *testing.T) {
 		}
 		done := make(chan answer, 1)
 		go func() {
-			req, _ := http.NewRequest("POST", g.url("/git/"+edit+".git/git-receive-pack"), body)
+			req, _ := http.NewRequest("POST", g.url("/git/"+edit+".git/git-receive-pack"), sent)
 			req.SetBasicAuth("drop", pw)
 			req.Header.Set("Content-Type", "application/x-git-receive-pack-request")
 			resp, err := http.DefaultClient.Do(req)
@@ -284,14 +285,10 @@ func TestGitPushPostGuarantees(t *testing.T) {
 }
 
 // waitReceiving trickles body until git is receiving the pack: its
-// quarantine directory (objects/tmp_objdir-incoming-*) exists.
-//
-// It never lets the last chunk go. A loopback connection buffers megabytes,
-// so the trickle runs ahead of git: a 1 MiB pack was wholly on its way
-// before git had read its header. A git holding the whole pack can then
-// finish between two looks; on CI's runner it did, every time, and the push
-// it was meant to stop answered 200. Held back, git waits in its quarantine
-// until it is seen and the test lets the rest go (or cuts the push off).
+// quarantine directory (objects/tmp_objdir-incoming-*) exists. It never lets
+// the last chunk go: a git holding the whole pack can finish between two
+// looks. Held back, git waits in its quarantine until it is seen and the test
+// lets the rest go (or cuts the push off).
 func waitReceiving(t *testing.T, site *store.Site, body *throttled) {
 	t.Helper()
 	// Taken before the first receive: until then Read never changes rest.

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"net/http"
 	"os"
 	"path"
@@ -215,8 +216,9 @@ func (a *Agent) findCopy(name string) (Copy, bool) {
 }
 
 // pruneCopies removes kept trees whose contents are older than copyKeep,
-// and staging trees a crashed extraction left more than a day ago. Never
-// while a restore runs.
+// from the others the analytics salts that are past their days, which no copy
+// may keep, and staging trees a crashed extraction left more than a day ago.
+// Never while a restore runs.
 func (a *Agent) pruneCopies() {
 	if a.restoreState().running() {
 		return
@@ -229,6 +231,10 @@ func (a *Agent) pruneCopies() {
 				a.setOrigin(c.Name, time.Time{})
 				a.cfg.Log.Info("instance restore: removed an expired copy", "copy", c.Name)
 			}
+			continue
+		}
+		if err := analytics.NewSalts(filepath.Join(dir, c.Name)).Prune(now); err != nil {
+			a.cfg.Log.Warn("instance restore: a copy keeps analytics salts past their days", "copy", c.Name, "err", err)
 		}
 	}
 	entries, _ := os.ReadDir(dir)
@@ -380,10 +386,16 @@ func (a *Agent) runRestore(ctx context.Context, src Snapshot, cp Copy) {
 	} else {
 		// The whole snapshot's size — Git repositories, accounts and
 		// analytics too, not only the sites' files the index sums.
+		// A file can be a hole for the most part, and its size anything.
+		add := func(a, b int64) int64 { return min(a, math.MaxInt64-restoreHeadroom-carry-b) + b }
 		var size int64
+		sites := map[string]int64{}
 		if err := a.cfg.Source.Walk(ctx, src.ID, "", func(it Item) error {
 			if it.Regular {
-				size += it.Size
+				size = add(size, it.Size)
+				if p := strings.SplitN(it.Path, "/", 3); len(p) == 3 && p[0] == "sites" {
+					sites[p[1]] = add(sites[p[1]], it.Size)
+				}
 			}
 			return nil
 		}); err != nil {
@@ -395,7 +407,16 @@ func (a *Agent) runRestore(ctx context.Context, src Snapshot, cp Copy) {
 			if carry > 0 {
 				what = "the snapshot and this node's cluster folder need"
 			}
-			a.step("failed", fmt.Sprintf("Not enough space: %s about %d MB, %d MB are free. Nothing was changed.", what, (size+carry+restoreHeadroom)>>20, free>>20))
+			largest := ""
+			for s, n := range sites {
+				if largest == "" || n > sites[largest] || n == sites[largest] && s < largest {
+					largest = s
+				}
+			}
+			if largest != "" {
+				largest = fmt.Sprintf(" Its largest site is sites/%.100s with %d MB.", largest, sites[largest]>>20)
+			}
+			a.step("failed", fmt.Sprintf("Not enough space: %s about %d MB, %d MB are free. Nothing was changed.%s", what, (size+carry+restoreHeadroom)>>20, free>>20, largest))
 			return
 		}
 		incoming = filepath.Join(dir, freeName(dir, base, "restore", now))

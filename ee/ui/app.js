@@ -783,7 +783,7 @@
       const what = d.dataset.do;
       if (what === "cancel") { S.confirm = null; renderInsp(); return; }
       const route2 = { lock: "lock", keep: "lock", unlock: "unlock", hold: "hold", unhold: "unhold", delete: "delete", review: "review" }[what];
-      const fields = what === "lock" || what === "keep" ? { reason: insp.querySelector("#lockreason")?.value || "" } : {};
+      const fields = what === "lock" || what === "keep" ? { reason: insp.querySelector("#lockreason")?.value || "" } : what === "review" ? { findings: r.FindingsKey } : {};
       try {
         await post("/account/admin/sites/" + encodeURIComponent(r.ViewID) + "/" + route2, fields);
         toast({ lock: "Locked: served to nobody, frozen for its owner.", keep: "The lock is yours now.", unlock: "Unlocked: served again.", hold: "Evidence hold placed.", unhold: "Hold released.", delete: "Deleted.", review: "Findings dismissed." }[what]);

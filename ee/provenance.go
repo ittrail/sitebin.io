@@ -244,12 +244,13 @@ func counterpartNotice(e provenance.Entry) provenance.Entry {
 }
 
 // redactForeign copies an account log for export, blanking Account, IP and UA
-// on every entry made by another account (the core mirrors a deletion by
-// another account into the site owner's log). The stored log is untouched.
+// on every entry not made by this one (the core mirrors a site's deletion
+// into its owner's log, whoever deleted it: another account, or somebody with
+// the edit password and no account). The stored log is untouched.
 func redactForeign(es []provenance.Entry, accountID string) []provenance.Entry {
 	out := make([]provenance.Entry, len(es))
 	for i, e := range es {
-		if e.Account != "" && e.Account != accountID {
+		if e.Account != accountID {
 			e = counterpartNotice(e)
 		}
 		out[i] = e

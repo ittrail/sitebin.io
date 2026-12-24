@@ -1,22 +1,22 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
-	"mime"
 	"mime/multipart"
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/ittrail/sitebin.io/internal/auth"
 	"github.com/ittrail/sitebin.io/internal/ext"
+	"github.com/ittrail/sitebin.io/internal/mediatype"
 	"github.com/ittrail/sitebin.io/internal/provenance"
 	"github.com/ittrail/sitebin.io/internal/store"
 	"github.com/ittrail/sitebin.io/internal/viewer"
@@ -106,7 +106,7 @@ func settingsFromForm(fields url.Values) (updateSet, error) {
 }
 
 // applySettings validates and persists an updateSet onto the site's meta.
-func (a *API) applySettings(site *store.Site, set updateSet) error {
+func (a *API) applySettings(site *store.Site, set updateSet) (err error) {
 	var expires **time.Time // set → replace, nil → leave alone
 	if len(set.ExpiresAt) > 0 {
 		raw := strings.TrimSpace(string(set.ExpiresAt))
@@ -165,12 +165,18 @@ func (a *API) applySettings(site *store.Site, set updateSet) error {
 			return err
 		}
 	}
+	var stopped *stoppedProject
 	if leaving {
 		// Before the mode is written: the containers must be gone and their
 		// links purged before Caddy starts serving the tree as files.
-		if err := a.leaveContainerMode(site); err != nil {
+		if stopped, err = a.leaveContainerMode(site); err != nil {
 			return err
 		}
+		defer func() {
+			if err != nil {
+				stopped.wantAgain()
+			}
+		}()
 		// And what the containers wrote, which no upload scan ever saw, is
 		// scanned as the file site it is about to become: a hold stops the
 		// switch (the site is locked either way).
@@ -178,18 +184,29 @@ func (a *API) applySettings(site *store.Site, set updateSet) error {
 			return err
 		}
 	}
-	if err := a.writeSettings(site, set, expires); err != nil {
+	if err := a.writeSettings(site, set, expires, stopped); err != nil {
 		return err
 	}
 	if entering {
 		return a.enterContainerMode(site)
 	}
+	if leaving {
+		// The ports' generated addresses go with the containers; the custom
+		// domains stay, and serve the files. The mode is changed by now, so the
+		// request was done whatever comes of it: the sweep clears what is left.
+		if err := a.st.ClearAddresses(site); err != nil {
+			a.log.Error("clear the addresses of a site that left container mode", "id", site.ViewID, "err", err)
+		}
+	}
 	return nil
 }
 
-// writeSettings persists a validated updateSet.
-func (a *API) writeSettings(site *store.Site, set updateSet, expires **time.Time) error {
-	return a.st.Update(site, func(m *store.Meta) error {
+// writeSettings persists a validated updateSet. A site leaves container mode
+// only while its project is still as the request stopped it: the site's files
+// were cleared of what a container can make when nothing ran, and are served
+// from this write on.
+func (a *API) writeSettings(site *store.Site, set updateSet, expires **time.Time, stopped *stoppedProject) error {
+	change := func(m *store.Meta) error {
 		if set.Name != nil {
 			name, err := store.CleanSiteName(*set.Name)
 			if err != nil {
@@ -208,6 +225,9 @@ func (a *API) writeSettings(site *store.Site, set updateSet, expires **time.Time
 			m.Tags = tags
 		}
 		if set.Mode != nil {
+			if m.Mode == store.ModeContainer && *set.Mode != store.ModeContainer && !stopped.still(m) {
+				return errProjectStarted
+			}
 			m.Mode = *set.Mode
 		}
 		if set.EntryFile != nil {
@@ -278,7 +298,27 @@ func (a *API) writeSettings(site *store.Site, set updateSet, expires **time.Time
 			m.ExpiryFromTier = false
 		}
 		return nil
+	}
+	if set.Mode == nil {
+		return a.st.Update(site, change)
+	}
+	// The files move with the mode that says where they are, under one lock. A
+	// write that waits for it finds both, and counts what is there.
+	return a.st.UpdateMoving(site, change, func(m store.Meta) error {
+		at := *site
+		at.Meta = m
+		_, err := a.layOut(&at)
+		return err
 	})
+}
+
+// FinishModeSwitches puts the files of every site whose switch of the mode was
+// cut off by the end of the process where the saved mode says. It is for the
+// start of the server, before anything writes.
+func (a *API) FinishModeSwitches() {
+	if err := a.st.FinishMoves(a.syncViewerLayout); err != nil {
+		a.log.Error("a mode switch was cut off, and its files could not be put back; the next start tries again", "err", err)
+	}
 }
 
 // apiError carries a user-facing message with a status code through the
@@ -318,56 +358,91 @@ func asAPIError(err error, target **apiError) bool {
 // viewer sites get their wrapper (re)generated, webserver sites get raw
 // files restored. Persists the effective entry file when it changed.
 //
-// The wrapper and the moved files are written outside the site lock, so the
-// move runs as the store's change of the site (ChangeContent), which marks
-// the site's unit: a cluster follower, or a store turning into one, refuses
-// it with nothing moved.
+// The mode is the one the site has now, whatever it was when the request
+// began, and it cannot change while the files move: both under the site lock.
 func (a *API) syncViewerLayout(site *store.Site) error {
+	// The markers and the viewer's pages are not written through the store's
+	// own checks, so the caller's standing is asked here. A lock is no reason
+	// to stop: the layout belongs to a change that came before it.
+	if err := a.st.CheckUnlocked(site); err != nil && !errors.Is(err, store.ErrLocked) {
+		return err
+	}
+	var entry string
+	if err := a.st.WithLock(site.ViewID, func() error {
+		now, err := a.st.ByViewID(site.ViewID)
+		if err != nil {
+			return err
+		}
+		site.Meta = now.Meta
+		entry, err = a.layOut(site)
+		return err
+	}); err != nil {
+		return err
+	}
+	if entry != site.Meta.EntryFile {
+		return a.st.Update(site, func(m *store.Meta) error { m.EntryFile = entry; return nil })
+	}
+	return nil
+}
+
+// layOut puts the site's files where its mode wants them, and answers the entry
+// file to persist. The caller holds the site lock.
+//
+// The wrapper is written and the files are moved as the store's change of the
+// site (ChangeContent), which marks the site's unit: a cluster follower, or a
+// store turning into one, refuses it with nothing moved.
+func (a *API) layOut(site *store.Site) (entry string, err error) {
+	entry = site.Meta.EntryFile
 	spaOn := site.Meta.Mode == store.ModeWebserver && site.Meta.SPAFallback
 	// Clear the SPA marker before any viewer move so it isn't swept into _raw.
 	if !spaOn {
 		a.st.RemoveSPAMarker(site)
 	}
-	if site.Meta.Mode != store.ModeViewer {
-		if err := a.st.ChangeContent(site, false, func() error { return viewer.Remove(site) }); err != nil {
-			return err
+	if err := a.st.ChangeContent(site, true, func() error {
+		if site.Meta.Mode != store.ModeViewer {
+			return viewer.Remove(site)
 		}
-	} else {
-		var entry string
-		if err := a.st.ChangeContent(site, false, func() error {
-			var err error
-			entry, err = viewer.Apply(site)
-			return err
-		}); err != nil {
-			return err
-		}
-		if entry != site.Meta.EntryFile {
-			if err := a.st.Update(site, func(m *store.Meta) error { m.EntryFile = entry; return nil }); err != nil {
-				return err
-			}
-		}
+		var err error
+		entry, err = viewer.Apply(site)
+		return err
+	}); err != nil {
+		return "", err
 	}
 	if spaOn {
-		return a.st.WriteSPAMarker(site)
+		return entry, a.st.WriteSPAMarker(site)
 	}
-	return nil
+	return entry, nil
 }
 
 // partFilename extracts the filename from a multipart part, preserving
 // relative paths (Part.FileName strips directories since Go 1.17, but folder
 // uploads send paths like "assets/app.js").
-func partFilename(p *multipart.Part) string {
-	if _, params, err := mime.ParseMediaType(p.Header.Get("Content-Disposition")); err == nil {
-		if fn := params["filename"]; fn != "" {
-			return fn
-		}
+func partFilename(p *multipart.Part) (string, error) {
+	_, params, err := mediatype.Parse(p.Header.Get("Content-Disposition"))
+	if errors.Is(err, mediatype.ErrTooLong) {
+		return "", &apiError{400, "the name of a file is too long"}
 	}
-	return p.FileName()
+	if fn := params["filename"]; err == nil && fn != "" {
+		return fn, nil
+	}
+	return p.FileName(), nil
 }
 
 // uploadFormRoom is what a multipart body may carry beyond the site's size
 // cap: boundaries, part headers and form fields.
 const uploadFormRoom = 10 << 20
+
+const (
+	// maxSettingsBytes is the most a JSON body of settings may hold.
+	maxSettingsBytes = 1 << 20
+	// maxFormFields and maxFormBytes bound the form fields of one upload,
+	// everything in it that is not a file, names included.
+	maxFormFields = 200
+	maxFormBytes  = 1 << 20
+	// maxCreateDomains is how many custom domains one creation may ask for;
+	// each may cost a round of DNS queries.
+	maxCreateDomains = 50
+)
 
 // UploadReadTimeout is how long the public server reads one request's body
 // (cmd/sitebin's ReadTimeout): an upload must arrive within it. Here so the
@@ -430,25 +505,37 @@ type uploadSink interface {
 	ExtractZip(r io.ReaderAt, size int64) error
 }
 
-// liveSink writes into the site as it serves.
+// liveSink writes into the site as it serves. The store does that under the
+// site's lock, so a file is handed to it only once it has arrived.
 type liveSink struct {
-	st   *store.Store
+	a    *API
 	site *store.Site
 }
 
-func (l liveSink) SaveFile(p string, r io.Reader) error    { return l.st.SaveFile(l.site, p, r) }
-func (l liveSink) ExtractZip(r io.ReaderAt, n int64) error { return l.st.ExtractZip(l.site, r, n) }
+func (l liveSink) SaveFile(p string, r io.Reader) error {
+	if _, err := store.CleanRelPath(p); err != nil {
+		return err
+	}
+	in, err := l.a.receive(l.site, r, l.a.st.EffMaxBytes(l.site))
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	return l.a.st.SaveFile(l.site, p, in)
+}
+
+func (l liveSink) ExtractZip(r io.ReaderAt, n int64) error { return l.a.st.ExtractZip(l.site, r, n) }
 
 // consumeUploads streams a multipart body into sink: "files" parts are
 // stored under their filename, "zip" parts are extracted, other parts are
-// collected as form fields and returned. maxBytes is the site's size cap,
-// which also bounds a zip archive's spool.
-func (a *API) consumeUploads(r *http.Request, sink uploadSink, maxBytes int64) (url.Values, error) {
+// collected as form fields and returned.
+func (a *API) consumeUploads(r *http.Request, site *store.Site, sink uploadSink) (url.Values, error) {
 	mr, err := r.MultipartReader()
 	if err != nil {
 		return nil, &apiError{400, "expected multipart/form-data"}
 	}
 	fields := url.Values{}
+	nfields, nbytes := 0, 0
 	for {
 		part, err := mr.NextPart()
 		if err == io.EOF {
@@ -464,7 +551,11 @@ func (a *API) consumeUploads(r *http.Request, sink uploadSink, maxBytes int64) (
 		}
 		switch part.FormName() {
 		case "files", "file":
-			name := partFilename(part)
+			name, err := partFilename(part)
+			if err != nil {
+				part.Close()
+				return fields, err
+			}
 			if name == "" {
 				part.Close()
 				continue
@@ -474,7 +565,7 @@ func (a *API) consumeUploads(r *http.Request, sink uploadSink, maxBytes int64) (
 				return fields, err
 			}
 		case "zip":
-			err := a.extractZipPart(sink, bodyReader{part}, maxBytes)
+			err := a.extractZipPart(r.Context(), site, sink, bodyReader{part})
 			part.Close()
 			if err != nil {
 				return fields, err
@@ -485,42 +576,44 @@ func (a *API) consumeUploads(r *http.Request, sink uploadSink, maxBytes int64) (
 			if err != nil {
 				return fields, err
 			}
+			nfields++
+			nbytes += len(part.FormName()) + len(v)
+			if nfields > maxFormFields || nbytes > maxFormBytes {
+				return fields, &apiError{400, fmt.Sprintf("too many form fields: one request may carry %d of them, %d KB together", maxFormFields, maxFormBytes>>10)}
+			}
 			fields.Add(part.FormName(), string(v))
 		}
 	}
 }
 
-// zipSpoolSlots bounds how many archives are spooled at once: each is up to a
-// site's byte cap on disk, and the spool lives on the data volume, so a burst
-// of uploads must queue rather than fill it.
-var zipSpoolSlots = make(chan struct{}, 4)
+// zipSlots bounds how many archives are unpacked at once. One waits at most
+// zipSlotWait for its turn.
+var zipSlots = make(chan struct{}, 4)
 
-// extractZipPart spools a zip part to a temp file (zip needs random access)
-// under the data volume — never the container's /tmp, which is unbounded and
-// not what the operator sized — and extracts it into sink. maxBytes is the
-// site's size cap: no archive larger than that can hold what fits.
-func (a *API) extractZipPart(sink uploadSink, part io.Reader, maxBytes int64) error {
-	zipSpoolSlots <- struct{}{}
-	defer func() { <-zipSpoolSlots }()
-	spool := filepath.Join(a.cfg.DataDir, "tmp")
-	if err := os.MkdirAll(spool, 0o755); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(spool, "sitebin-zip-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	defer tmp.Close()
+const zipSlotWait = 2 * time.Minute
+
+// extractZipPart takes a zip part in, whole (zip needs random access), and
+// extracts it into sink. No archive larger than the site's size cap can hold
+// what fits. Its turn at unpacking comes only once it has arrived: an archive
+// may take minutes to do so.
+func (a *API) extractZipPart(ctx context.Context, site *store.Site, sink uploadSink, part io.Reader) error {
 	// allow generous compressed size; extraction enforces the real quota
-	n, err := io.Copy(tmp, io.LimitReader(part, maxBytes+1))
+	in, err := a.receive(site, part, a.st.EffMaxBytes(site))
 	if err != nil {
 		return err
 	}
-	if n > maxBytes {
-		return store.ErrTooLarge
+	defer in.Close()
+	t := time.NewTimer(zipSlotWait)
+	defer t.Stop()
+	select {
+	case zipSlots <- struct{}{}:
+		defer func() { <-zipSlots }()
+	case <-ctx.Done():
+		return errUploadCutOff
+	case <-t.C:
+		return &apiError{503, "the server is busy unpacking other archives; try again in a minute"}
 	}
-	return sink.ExtractZip(tmp, n)
+	return sink.ExtractZip(in, in.size)
 }
 
 // pendingDomain is one claimed-but-unproven custom domain and the DNS
@@ -831,13 +924,18 @@ func (a *API) createSiteWith(r *http.Request, opts createOpts) (*store.Site, str
 	}
 
 	// Stamp ownership + per-site quota caps BEFORE uploads are processed, so the
-	// tier caps are enforced on this request's files.
+	// tier caps are enforced on this request's files. The plan's lifetime goes
+	// with them: a creation that never gets to its end (a lock, a restart)
+	// leaves a site that expires.
 	if gated || opts.origin != "" {
 		if err := a.st.Update(site, func(m *store.Meta) error {
 			m.Origin = opts.origin
 			if gated {
 				m.OwnerAccountID = owner
 				stampCaps(m, grant)
+				if m.QuotaExpiryDays > 0 {
+					setTierExpiry(m, time.Now())
+				}
 			}
 			return nil
 		}); err != nil {
@@ -854,13 +952,40 @@ func (a *API) createSiteWith(r *http.Request, opts createOpts) (*store.Site, str
 		return fail(err)
 	}
 
+	// The site joins its owner's account before its content is read. Reading
+	// may take minutes, and whatever ends an account's right to publish finds
+	// its sites through the account. So the site can change hands before the
+	// creation is over, and everything from here on, fail's delete included,
+	// holds only while it is still its owner's.
+	if owner != "" {
+		requireStanding(site, actor{account: owner, role: roleOwner})
+	}
+	if p, ok := ext.Get(); ok && owner != "" {
+		if err := p.OnSiteCreated(owner, site.ViewID); err != nil {
+			var ce *ext.CreateError
+			if errors.As(err, &ce) {
+				return fail(&apiError{ce.Status, ce.Msg})
+			}
+			a.log.Error("link owned site", "account", owner, "site", site.ViewID, "err", err)
+			return fail(&apiError{503, "could not add the site to your account, try again in a minute"})
+		}
+	}
+
 	set, err := opts.fill(site)
+	if err == nil {
+		// A lock placed while the content came in (the owner's suspension)
+		// ends the creation. fail's delete keeps the locked site.
+		err = a.st.CheckUnlocked(site)
+	}
 	if errors.Is(err, store.ErrHeld) {
 		// The abuse guard locked the site on its first files. It stays, as
 		// evidence — its creation recorded like any other, since who made
 		// it is the first thing the operator will ask — and its caller gets
-		// neither its address nor its password.
-		a.keepHeld(site, owner)
+		// neither its address nor its password. It has its plan's lifetime,
+		// which applies again should the operator release it, and it is in
+		// its owner's account, so the owner's dashboard shows it locked and a
+		// suspension of the owner finds it.
+		a.log.Info("site created and held for review", "id", site.ViewID, "owner", owner)
 		a.recordCreate(r, site, a.creator(r, owner, opts))
 		return nil, "", nil, &apiError{403, msgHeldCreate}
 	}
@@ -870,13 +995,18 @@ func (a *API) createSiteWith(r *http.Request, opts createOpts) (*store.Site, str
 
 	domains := set.Domains
 	set.Domains = nil
+	// The caller's own expiry is judged as on a site that has none yet: the
+	// date stamped above covers a creation that breaks off and is not one
+	// the caller could have moved. (The store reads its own copy.)
+	site.Meta.ExpiresAt, site.Meta.ExpiryFromTier = nil, false
 	if err := a.applySettings(site, set); err != nil {
 		return fail(err)
 	}
 	// A tier expiry cap is also the default lifetime: capped sites created
 	// without an explicit expiry (e.g. anonymous drops on a hosted instance)
-	// expire at the cap instead of living forever.
-	if site.Meta.QuotaExpiryDays > 0 && site.Meta.ExpiresAt == nil {
+	// expire at the cap instead of living forever. It counts from now, when
+	// the content is in.
+	if site.Meta.QuotaExpiryDays > 0 && (site.Meta.ExpiresAt == nil || site.Meta.ExpiryFromTier) {
 		if err := a.st.Update(site, func(m *store.Meta) error { setTierExpiry(m, time.Now()); return nil }); err != nil {
 			return fail(err)
 		}
@@ -885,24 +1015,37 @@ func (a *API) createSiteWith(r *http.Request, opts createOpts) (*store.Site, str
 	if err := a.syncViewerLayout(site); err != nil {
 		return fail(err)
 	}
-	var warnings []string
-	for _, d := range domains {
-		if err := a.st.AddDomain(site, d); err != nil {
-			warnings = append(warnings, fmt.Sprintf("domain %q not added: %v", d, err))
-		}
-	}
+	warnings := a.claimAtCreation(r.Context(), site, domains)
 
-	// Record ownership on the account once creation fully succeeded.
-	if owner != "" {
-		if p, ok := ext.Get(); ok {
-			if err := p.OnSiteCreated(owner, site.ViewID); err != nil {
-				a.log.Error("link owned site", "account", owner, "site", site.ViewID, "err", err)
-			}
-		}
-	}
 	a.recordCreate(r, site, a.creator(r, owner, opts))
 	a.log.Info("site created", "id", site.ViewID, "owner", owner, "origin", opts.origin)
 	return site, editPassword, warnings, nil
+}
+
+// claimAtCreation claims the custom domains a creation asks for, as
+// claimDomain does for a site that exists: only where they are allowed, each
+// address once, and with lookups that end with the request. It returns a
+// warning for each that is not attached; none fails the creation. Whoever
+// creates a site is its owner.
+func (a *API) claimAtCreation(ctx context.Context, site *store.Site, domains []string) (warnings []string) {
+	asked := make(map[string]bool)
+	for _, d := range domains {
+		key := domainKey(d)
+		if asked[key] {
+			continue
+		}
+		if len(asked) == maxCreateDomains {
+			return append(warnings, fmt.Sprintf("a new site takes at most %d custom domains at once; add the others to the site", maxCreateDomains))
+		}
+		asked[key] = true
+		if err := customDomainsAllowed(); err != nil {
+			return append(warnings, "custom domains not added: "+err.Error())
+		}
+		if err := a.st.AddDomainAs(ctx, site, d, true); err != nil {
+			warnings = append(warnings, fmt.Sprintf("domain %q not added: %v", d, err))
+		}
+	}
+	return warnings
 }
 
 // creator is who is creating a site, for its provenance record.
@@ -913,30 +1056,6 @@ func (a *API) creator(r *http.Request, owner string, opts createOpts) actor {
 	return a.createActor(r, owner)
 }
 
-// keepHeld finishes the bookkeeping of a creation the abuse guard held: the
-// site is stamped with its plan's lifetime, which applies again should the
-// operator release it, and linked to its owner, so the owner's dashboard
-// shows it locked and a suspension of the owner finds it.
-func (a *API) keepHeld(site *store.Site, owner string) {
-	if err := a.st.Update(site, func(m *store.Meta) error {
-		if m.QuotaExpiryDays > 0 && m.ExpiresAt == nil {
-			exp := time.Now().Add(time.Duration(m.QuotaExpiryDays) * 24 * time.Hour).UTC()
-			m.ExpiresAt, m.ExpiryFromTier = &exp, true
-		}
-		return nil
-	}); err != nil {
-		a.log.Error("held site: stamp expiry", "id", site.ViewID, "err", err)
-	}
-	if owner != "" {
-		if p, ok := ext.Get(); ok {
-			if err := p.OnSiteCreated(owner, site.ViewID); err != nil {
-				a.log.Error("link owned site", "account", owner, "site", site.ViewID, "err", err)
-			}
-		}
-	}
-	a.log.Info("site created and held for review", "id", site.ViewID, "owner", owner)
-}
-
 func (a *API) createSite(w http.ResponseWriter, r *http.Request) {
 	a.createCORS(w, r)
 	// An upload token belongs to one existing site; it creates nothing.
@@ -944,7 +1063,7 @@ func (a *API) createSite(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 403, msgUploadTokenOnlyUploads)
 		return
 	}
-	if !a.createLimiter.Allow(clientIP(r)) {
+	if !a.createLimiter.Allow(clientNet(clientIP(r))) {
 		writeError(w, 429, "site creation rate limit reached, try again later")
 		return
 	}
@@ -959,13 +1078,19 @@ func (a *API) createSite(w http.ResponseWriter, r *http.Request) {
 			ct := r.Header.Get("Content-Type")
 			switch {
 			case strings.HasPrefix(ct, "multipart/"):
-				fields, err := a.consumeUploads(r, liveSink{st: a.st, site: site}, a.st.EffMaxBytes(site))
+				fields, err := a.consumeUploads(r, site, liveSink{a: a, site: site})
 				if err != nil {
 					return set, err
 				}
 				return settingsFromForm(fields)
 			case strings.Contains(ct, "json"):
+				// Settings only: the room an upload has is for files.
+				r.Body = http.MaxBytesReader(w, r.Body, maxSettingsBytes)
 				if err := json.NewDecoder(r.Body).Decode(&set); err != nil && err != io.EOF {
+					var tooLarge *http.MaxBytesError
+					if errors.As(err, &tooLarge) {
+						return set, tooLarge
+					}
 					return set, &apiError{400, "invalid JSON body"}
 				}
 			}
@@ -1115,7 +1240,7 @@ func (a *API) uploadFiles(w http.ResponseWriter, r *http.Request, site *store.Si
 			return
 		}
 		defer rep.Abort()
-		if _, err := a.consumeUploads(r, countingSink{rep, note}, a.st.EffMaxBytes(site)); err != nil {
+		if _, err := a.consumeUploads(r, site, countingSink{rep, note}); err != nil {
 			fail(err)
 			return
 		}
@@ -1136,7 +1261,7 @@ func (a *API) uploadFiles(w http.ResponseWriter, r *http.Request, site *store.Si
 			return
 		}
 		defer m.Abort()
-		if _, err := a.consumeUploads(r, countingSink{m, note}, a.st.EffMaxBytes(site)); err != nil {
+		if _, err := a.consumeUploads(r, site, countingSink{m, note}); err != nil {
 			fail(err)
 			return
 		}
@@ -1145,7 +1270,7 @@ func (a *API) uploadFiles(w http.ResponseWriter, r *http.Request, site *store.Si
 			fail(err)
 			return
 		}
-	} else if _, err := a.consumeUploads(r, countingSink{liveSink{st: a.st, site: site}, note}, a.st.EffMaxBytes(site)); err != nil {
+	} else if _, err := a.consumeUploads(r, site, countingSink{liveSink{a: a, site: site}, note}); err != nil {
 		fail(err)
 		return
 	}
@@ -1186,7 +1311,7 @@ func (a *API) addDomain(w http.ResponseWriter, r *http.Request, site *store.Site
 		writeError(w, 400, `body must be {"domain": "example.com"} — on a container site optionally with "target": "service:port"`)
 		return
 	}
-	pending, err := a.claimDomain(site, body.Domain, body.Target)
+	pending, err := a.claimDomain(r.Context(), site, body.Domain, body.Target, a.actorOf(r).role)
 	if err != nil {
 		respondErr(w, err)
 		return
@@ -1227,12 +1352,12 @@ const (
 // On a container site the domain serves target, one of the HTTP ports the
 // compose file declares; without one it keeps the target it has, or gets the
 // port of the site's own address.
-func (a *API) claimDomain(site *store.Site, domain, target string) (pending string, err error) {
-	// Custom domains are an enterprise feature; the community build has no
-	// provider and rejects them.
-	if p, ok := ext.Get(); !ok {
-		return "", &apiError{403, "custom domains are an enterprise feature and are not available on this instance; see the Enterprise edition"}
-	} else if err := p.CustomDomainsAllowed(); err != nil {
+//
+// role is the caller's on the site. Only the owner may use what the account
+// holds elsewhere, a host of another site or a zone: an admin's address, or
+// one asked for with the edit password, proves itself (store.AddDomainAs).
+func (a *API) claimDomain(ctx context.Context, site *store.Site, domain, target, role string) (pending string, err error) {
+	if err := customDomainsAllowed(); err != nil {
 		return "", &apiError{403, err.Error()}
 	}
 	target = strings.TrimSpace(target)
@@ -1244,12 +1369,12 @@ func (a *API) claimDomain(site *store.Site, domain, target string) (pending stri
 			return "", addressError(site.Meta.UnknownEndpoint(target))
 		}
 	}
-	key := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
+	key := domainKey(domain)
 	if !a.domainChecks.Allow(site.ViewID+"|"+key) || !a.domainSites.Allow(site.ViewID) {
 		return "", &apiError{429, fmt.Sprintf("%s was checked a moment ago; try again in a minute. "+
 			"The instance also checks pending domains by itself every %d minutes.", key, a.recheckMinutes())}
 	}
-	err = a.st.AddDomain(site, domain)
+	err = a.st.AddDomainAs(ctx, site, domain, role == roleOwner)
 	if err == nil || errors.Is(err, store.ErrDomainPending) {
 		// The domain is claimed now, attached or not: it serves its port as
 		// soon as it is attached.
@@ -1272,6 +1397,22 @@ func (a *API) claimDomain(site *store.Site, domain, target string) (pending stri
 		}
 	}
 	return strings.TrimPrefix(err.Error(), store.ErrDomainPending.Error()+": "), nil
+}
+
+// customDomainsAllowed is the edition and licence gate of a custom domain.
+// Custom domains are an enterprise feature; the community build has no
+// provider and rejects them.
+func customDomainsAllowed() error {
+	p, ok := ext.Get()
+	if !ok {
+		return errors.New("custom domains are an enterprise feature and are not available on this instance; see the Enterprise edition")
+	}
+	return p.CustomDomainsAllowed()
+}
+
+// domainKey is one spelling of an address as a client may write it.
+func domainKey(domain string) string {
+	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
 }
 
 // recheckMinutes is how often the sweep checks pending domains on its own.

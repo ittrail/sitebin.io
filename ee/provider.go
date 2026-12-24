@@ -56,6 +56,12 @@ type provider struct {
 	// acceptRuns holds the offers a run is moving now (claimAccept): one run
 	// per offer in this process, the accept's or the background loop's.
 	acceptRuns sync.Map
+	// siteSlots holds one mutex per account id (holdSiteSlots).
+	siteSlots sync.Map
+	// erased remembers the erasures the stack ordered (gdpr.go).
+	erased erasures
+	// adminUnproven holds the accounts isAdmin already logged a refusal for.
+	adminUnproven sync.Map
 	// The background loop of ownership_loop.go. tickMu lets one tick run at a
 	// time and guards lastReconcile and loopLogged; loopStop/loopDone are nil
 	// until Init starts the loop.
@@ -76,6 +82,9 @@ type provider struct {
 	// separately because a few places need PayGate specifically.
 	paygate  *billing.PayGate
 	mcpOAuth *mcpOAuth
+	// consent asks the stack whether a person accepted the required
+	// documents; nil without a stack registration (mcpconsent.go).
+	consent *stackConsent
 	// limits throttles the local-auth routes. Site passwords have the core's
 	// limiter; these are the account's.
 	limits *authLimiters
@@ -226,9 +235,14 @@ func (p *provider) Init(h ext.Host) error {
 	})
 	// Where the instance is registered with a stack, a token is honoured only
 	// for a person who passed its consent gate, and such a person's first
-	// token creates their account. See mcpconsent.go.
-	if p.mcpOAuth != nil && cfg.StackRegistration != nil {
-		p.mcpOAuth.consent = newStackConsent(cfg.StackRegistration).complete
+	// token creates their account. See mcpconsent.go. A first sign-in in the
+	// browser asks the same before it creates one (oauth.go).
+	if cfg.StackRegistration != nil {
+		p.consent = newStackConsent(cfg.StackRegistration)
+		p.erased.onErase = p.consent.forget
+	}
+	if p.mcpOAuth != nil && p.consent != nil {
+		p.mcpOAuth.consent = p.consent.complete
 		p.mcpOAuth.provision = p.provisionFromToken
 		p.mcpOAuth.provisioned = p.recordTokenSignup
 	}
@@ -240,6 +254,10 @@ func (p *provider) Init(h ext.Host) error {
 	// not stop Sitebin from serving. Only the writer speaks for the cluster.
 	if !follower {
 		p.registerWithStack()
+	}
+	if t, ok := cfg.Tier(cfg.DefaultTier); ok && t.Admin && len(cfg.AdminAccounts) > 0 {
+		slog.Warn("the default tier carries the admin flag, so SITEBIN_ADMIN_ACCOUNTS alone decides who opens the admin console; give the flag to a tier of its own",
+			"tier", t.ID)
 	}
 	// Exactly one backend is built, so an unselected provider is not merely
 	// unrouted but absent.
@@ -353,37 +371,66 @@ var errUnknownTier = errors.New("account references a tier id that is not config
 
 // paygateTier resolves an account's tier from PayGate, when PayGate is
 // configured and governs that account. ok=false with a nil error means PayGate
-// does not govern this account, has no subscription for it, or answered with a
-// tier id this instance does not configure — all of which mean "fall back to
-// the stored tier". Both effectiveTier and effectiveTierStrict go through here
-// so their PayGate handling cannot drift apart.
-func (p *provider) paygateTier(acc *account.Account) (eeconfig.Tier, bool, error) {
-	return p.paygateTierVia(acc, false)
-}
-
-// paygateTierVia is paygateTier with the choice of asking PayGate afresh:
-// the dashboard does, because the customer may have just paid on the
-// stack's plan page and the cache (default 5m) still says otherwise.
-func (p *provider) paygateTierVia(acc *account.Account, fresh bool) (eeconfig.Tier, bool, error) {
-	if p.paygate == nil || acc.Provider != account.OIDCProv || acc.OAuthSubject == "" {
-		return eeconfig.Tier{}, false, nil
+// does not govern this account, does not know it, or answered with a tier id
+// this instance does not configure — all of which mean "fall back to the
+// stored tier". Both effectiveTier and effectiveTierStrict go through here so
+// their PayGate handling cannot drift apart.
+//
+// A plan PayGate says has ended is an answer, and it resolves to the default
+// tier. The stored tier must not stand in for it: syncTier wrote the paid tier
+// there while the plan ran, so falling back to it would let the plan outlive
+// its cancellation or refund for good. Only a lookup that failed falls back to
+// the stored tier.
+//
+// end is set, beside that tier, when it is a plan that ended.
+//
+// fresh asks PayGate now: the dashboard does, because the customer may have
+// just paid on the stack's plan page and the cache (default 5m) still says
+// otherwise.
+func (p *provider) paygateTier(acc *account.Account, fresh bool) (t eeconfig.Tier, ok bool, end *billing.PlanEnd, err error) {
+	if !p.paygateGoverns(acc) {
+		return eeconfig.Tier{}, false, nil, nil
 	}
 	lookup := p.paygate.TierFor
 	if fresh {
 		lookup = p.paygate.RefreshTierFor
 	}
 	id, ok, err := lookup(context.Background(), acc.OAuthSubject)
+	if errors.As(err, &end) {
+		if p.directSubscription(acc) {
+			return eeconfig.Tier{}, false, nil, nil
+		}
+		t, found := p.cfg.Tier(p.cfg.DefaultTier)
+		if !found {
+			return eeconfig.Tier{}, false, nil, fmt.Errorf("%w: the default tier %q", errUnknownTier, p.cfg.DefaultTier)
+		}
+		return t, true, end, nil
+	}
 	if err != nil {
-		return eeconfig.Tier{}, false, fmt.Errorf("paygate tier lookup for %s: %w", acc.ID, err)
+		return eeconfig.Tier{}, false, nil, fmt.Errorf("paygate tier lookup for %s: %w", acc.ID, err)
 	}
 	if !ok {
-		return eeconfig.Tier{}, false, nil
+		return eeconfig.Tier{}, false, nil, nil
 	}
 	if t, found := p.cfg.Tier(id); found {
-		return t, true, nil
+		return t, true, nil, nil
 	}
 	slog.Warn("paygate returned a tier missing from tiers config; using stored tier", "tier", id)
-	return eeconfig.Tier{}, false, nil
+	return eeconfig.Tier{}, false, nil, nil
+}
+
+// paygateGoverns reports whether PayGate knows acc: an account the stack's
+// sign-in made.
+func (p *provider) paygateGoverns(acc *account.Account) bool {
+	return p.paygate != nil && acc.Provider == account.OIDCProv && acc.OAuthSubject != ""
+}
+
+// directSubscription reports whether acc pays through the direct backend this
+// instance sells with (Stripe or Paddle, with PayGate only as a source of
+// tiers). Its stored tier is then what that backend's webhook wrote, and a
+// plan that ended at PayGate says nothing about it.
+func (p *provider) directSubscription(acc *account.Account) bool {
+	return p.billing != nil && liveSubscription(acc) && acc.Billing.Provider == p.billing.Name()
 }
 
 // storedTier resolves the tier recorded on the account itself. An account with
@@ -408,9 +455,10 @@ func (p *provider) storedTier(acc *account.Account) (eeconfig.Tier, bool) {
 
 // effectiveTier resolves the tier that governs an account's quotas. With
 // PayGate configured, accounts signed in through the generic OIDC provider
-// (their OAuth subject is the stack user id) resolve live from PayGate;
-// everything else — other providers, unknown tier ids, PayGate misses or
-// outages — falls back to the stored tier, then the default.
+// (their OAuth subject is the stack user id) resolve live from PayGate, which
+// includes a plan that has ended (the default tier); everything else — other
+// providers, unknown tier ids, PayGate outages — falls back to the stored
+// tier, then the default.
 //
 // It fails open, so it is the right choice for creation: a config or PayGate
 // problem must not stop a customer publishing. Callers that PERSIST the answer
@@ -428,7 +476,7 @@ func (p *provider) effectiveTierFresh(acc *account.Account) eeconfig.Tier {
 }
 
 func (p *provider) effectiveTierVia(acc *account.Account, fresh bool) eeconfig.Tier {
-	t, ok, err := p.paygateTierVia(acc, fresh)
+	t, ok, _, err := p.paygateTier(acc, fresh)
 	switch {
 	case err != nil:
 		slog.Warn("paygate lookup failed; using stored tier", "account", acc.ID, "err", err)
@@ -445,18 +493,26 @@ func (p *provider) effectiveTierVia(acc *account.Account, fresh bool) eeconfig.T
 // Callers that would destroy data or overwrite the stored tier on a wrong
 // answer use this one, and get no tier at all when the answer is not known.
 func (p *provider) effectiveTierStrict(acc *account.Account) (eeconfig.Tier, error) {
-	t, ok, err := p.paygateTier(acc)
+	t, _, err := p.strictPlan(acc)
+	return t, err
+}
+
+// strictPlan is effectiveTierStrict with the end of the plan, when the tier is
+// the default one because PayGate says so. One answer for both, so that a
+// caller that acts on the end cannot see a newer answer in between.
+func (p *provider) strictPlan(acc *account.Account) (eeconfig.Tier, *billing.PlanEnd, error) {
+	t, ok, end, err := p.paygateTier(acc, false)
 	if err != nil {
-		return eeconfig.Tier{}, err
+		return eeconfig.Tier{}, nil, err
 	}
 	if ok {
-		return t, nil
+		return t, end, nil
 	}
 	t, authoritative := p.storedTier(acc)
 	if !authoritative {
-		return eeconfig.Tier{}, fmt.Errorf("%w: account %s is on tier %q, which is not in SITEBIN_TIERS", errUnknownTier, acc.ID, acc.Tier)
+		return eeconfig.Tier{}, nil, fmt.Errorf("%w: account %s is on tier %q, which is not in SITEBIN_TIERS", errUnknownTier, acc.ID, acc.Tier)
 	}
-	return t, nil
+	return t, nil, nil
 }
 
 // errNotInitialized is QuotaFor's answer in a process that never ran Init
@@ -517,19 +573,40 @@ func (p *provider) grantForAccount(acc *account.Account) (ext.CreateGrant, error
 	p.syncTier(acc)
 	tier := p.effectiveTier(acc)
 	if tier.MaxSites > 0 {
-		owned, _ := p.ownedSiteIDs(acc)
-		if len(owned) >= tier.MaxSites {
-			label := tier.Label
-			if label == "" {
-				label = tier.ID
-			}
-			return ext.CreateGrant{}, &ext.CreateError{
-				Status: 403,
-				Msg:    fmt.Sprintf("your %s plan allows %d site(s); delete one or upgrade at %s/account", label, tier.MaxSites, p.baseURL()),
-			}
+		owned, err := p.countSites(acc)
+		if err != nil {
+			return ext.CreateGrant{}, errSitesUncounted
+		}
+		if owned >= tier.MaxSites {
+			return ext.CreateGrant{}, p.siteCapError(tier)
 		}
 	}
 	return grantFromTier(acc.ID, tier), nil
+}
+
+// errSitesUncounted refuses a creation while the account's sites cannot be
+// listed: the count is unknown, not zero.
+var errSitesUncounted = &ext.CreateError{Status: 503, Msg: "could not read your account's sites, try again in a minute"}
+
+func (p *provider) siteCapError(tier eeconfig.Tier) *ext.CreateError {
+	label := tier.Label
+	if label == "" {
+		label = tier.ID
+	}
+	return &ext.CreateError{
+		Status: 403,
+		Msg:    fmt.Sprintf("your %s plan allows %d site(s); delete one or upgrade at %s/account", label, tier.MaxSites, p.baseURL()),
+	}
+}
+
+// holdSiteSlots makes counting the account's sites and adding one to them a
+// single step: a creation, an adoption and a takeover hold it from the count
+// to the marker, so two at once cannot both take the plan's last site.
+func (p *provider) holdSiteSlots(accountID string) (release func()) {
+	l, _ := p.siteSlots.LoadOrStore(accountID, &sync.Mutex{})
+	mu := l.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
 }
 
 // grantFromTier stamps a tier's caps into a CreateGrant.
@@ -556,16 +633,57 @@ func grantFromTier(owner string, t eeconfig.Tier) ext.CreateGrant {
 	}
 }
 
-// OnSiteCreated records site ownership on the account.
+// OnSiteCreated takes a new site into the account, or refuses it: the grant
+// was given before the site existed, so the account is asked again here. The
+// marker is written first and the account read after it, while a suspension
+// marks the account first and reads the markers after: whichever comes
+// second sees the other.
 func (p *provider) OnSiteCreated(ownerAccountID, viewID string) error {
 	if ownerAccountID == "" {
 		return nil
 	}
+	defer p.holdSiteSlots(ownerAccountID)()
 	acc, err := p.accounts.ByID(ownerAccountID)
 	if err != nil {
 		return err
 	}
-	return p.accounts.LinkSite(acc, viewID)
+	if err := p.accounts.LinkSite(acc, viewID); err != nil {
+		return err
+	}
+	if err := p.keepsNewSite(ownerAccountID); err != nil {
+		if uerr := p.accounts.UnlinkSite(acc, viewID); uerr != nil {
+			slog.Warn("could not drop the marker of a refused site; the hourly reconciliation will", "account", acc.ID, "site", viewID, "err", uerr)
+		}
+		return err
+	}
+	return nil
+}
+
+// keepsNewSite reports whether the account may keep the site just linked to
+// it: it still exists, is not suspended, and its plan holds that many sites.
+func (p *provider) keepsNewSite(accountID string) error {
+	acc, err := p.accounts.ByID(accountID)
+	if err != nil {
+		return err
+	}
+	if acc.Suspended() {
+		return &ext.CreateError{Status: 403, Msg: "this account is suspended"}
+	}
+	if p.cfg.Mode != eeconfig.ModeTiers {
+		return nil
+	}
+	tier := p.effectiveTier(acc)
+	if tier.MaxSites <= 0 {
+		return nil
+	}
+	n, err := p.countSites(acc)
+	if err != nil {
+		return errSitesUncounted
+	}
+	if n > tier.MaxSites {
+		return p.siteCapError(tier)
+	}
+	return nil
 }
 
 // accountForAPI resolves the caller of an API-shaped request: an
@@ -755,7 +873,7 @@ func (p *provider) syncTier(acc *account.Account) {
 	if p.cfg.Mode != eeconfig.ModeTiers {
 		return
 	}
-	t, err := p.effectiveTierStrict(acc)
+	t, end, err := p.strictPlan(acc)
 	if err != nil {
 		// An unresolvable tier is never a reason to rewrite the account: the
 		// stored tier is the only remaining record of what it is on, and the
@@ -768,6 +886,12 @@ func (p *provider) syncTier(acc *account.Account) {
 		} else {
 			slog.Warn("tier sync: could not resolve tier", "account", acc.ID, "err", err)
 		}
+		return
+	}
+	// Before the tier is overwritten, which until now is where the ended
+	// plan is named.
+	if err := p.trackPlan(acc, t, end); err != nil {
+		slog.Warn("tier sync: could not record the plan; the next pass retries", "account", acc.ID, "err", err)
 		return
 	}
 	if t.ID == acc.Tier {
@@ -859,7 +983,15 @@ func (p *provider) restampSites(acc *account.Account, t eeconfig.Tier) error {
 // browser sign-in would have (linkOrCreateOAuth): the generic OIDC identity,
 // the token's email and its verification, the tier for new accounts. The
 // verifier calls it only after the stack confirmed the person's consent.
+//
+// Never for a person the stack has just had erased: a token issued before the
+// erasure is valid until it expires, and would bring the account back.
 func (p *provider) provisionFromToken(subject, email string, emailVerified bool) (string, error) {
+	p.erased.mu.Lock()
+	defer p.erased.mu.Unlock()
+	if p.erased.holds(subject, time.Now()) {
+		return "", errErased
+	}
 	acc, err := p.accounts.CreateOAuth(account.OIDCProv, subject, email, emailVerified, p.tierForNewAccount())
 	if err != nil {
 		// Two first requests at once: the other one created it a moment ago.

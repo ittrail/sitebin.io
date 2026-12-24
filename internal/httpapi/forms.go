@@ -265,7 +265,7 @@ func (a *API) cleanFormInput(in formInput, create bool) (store.FormPatch, error)
 func (a *API) allowConfirmation(site *store.Site, addr, caller string) bool {
 	return a.forms.confirmSite.Allow(site.ViewID) &&
 		a.forms.confirmAddr.Allow(confirmAddrKey(addr)) &&
-		a.forms.confirmCaller.Allow(caller) &&
+		a.forms.confirmCaller.Allow(clientNet(caller)) &&
 		a.forms.confirmInstance.Allow("all")
 }
 

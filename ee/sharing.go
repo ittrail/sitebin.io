@@ -284,6 +284,27 @@ func (p *provider) ownedSiteIDs(acc *account.Account) ([]string, error) {
 	return out, errors.Join(failed...)
 }
 
+// countSites is how many sites the account has, for its plan's site cap: the
+// sites that exist and that meta.json gives to it. A site whose owner cannot
+// be read counts, because its marker says it is the account's and nothing
+// says otherwise. An error means the markers could not be listed.
+func (p *provider) countSites(acc *account.Account) (int, error) {
+	ids, err := p.accounts.ListSiteIDs(acc)
+	if err != nil {
+		slog.Error("could not list the sites of an account", "account", acc.ID, "err", err)
+		return 0, err
+	}
+	n := 0
+	for _, id := range ids {
+		owner, err := p.siteOwner(id)
+		if errors.Is(err, ext.ErrSiteGone) || (err == nil && owner != acc.ID) {
+			continue
+		}
+		n++
+	}
+	return n, nil
+}
+
 // ownedSiteInfos is the Info of every site meta.json gives to the account, in
 // the one Info read each (which carries the owner). A site that no longer
 // exists is skipped. For walks that need the Info anyway.

@@ -61,7 +61,7 @@ func (p *provider) linkOwnedMarkers(acc *account.Account) error {
 		if err := p.accounts.LinkSite(acc, site); err != nil {
 			return fmt.Errorf("link the marker of %s: %w", site, err)
 		}
-		slog.Info("account deletion: linked a missing site marker", "account", acc.ID, "site", site)
+		slog.Info("linked a missing site marker", "account", acc.ID, "site", site)
 	}
 	return nil
 }
@@ -159,7 +159,7 @@ func (p *provider) beforeAccountDelete(acc *account.Account, by ext.ChangeBy) er
 		}
 		p.RecordAccountProvenance(s.ownerID, counterpartNotice(e))
 		ownerEmail := p.emailOf(s.ownerID)
-		subject, body := p.shareGoneMail(s.label, ownerEmail, acc.Email, true)
+		subject, body := p.shareGoneMail(s.label, ownerEmail, shownEmail(acc), true)
 		p.mailVerified(ownerEmail, subject, body)
 	}
 	if sp, ok := p.host.Sites().(ext.SiteProvenance); ok {
@@ -191,7 +191,9 @@ func (p *provider) beforeAccountDelete(acc *account.Account, by ext.ChangeBy) er
 
 // cancelAccountRecords ends the open and paused offers and the open
 // invitations from the account and to its address, and returns what it
-// ended. The account's own are cancelled. Those made TO it end as a lapse
+// ended. Made to its address means that the account proved it (isRecipient,
+// isInvitee): without that, the records are somebody else's and stay. The
+// account's own are cancelled. Those made TO it end as a lapse
 // does (expired): "cancelled" would tell their sender that an account
 // existed for the address, so the sender hears the expiry's words and an
 // invitation lapses silently. A listing or an update error other than "no
@@ -205,7 +207,7 @@ func (p *provider) cancelAccountRecords(acc *account.Account) ([]ownership.Offer
 	if err != nil {
 		return nil, nil, fmt.Errorf("list the account's invitations: %w", err)
 	}
-	if acc.Email != "" {
+	if acc.EmailVerified && acc.Email != "" {
 		toMe, err := p.owner.OffersByEmail(acc.Email)
 		if err != nil {
 			return nil, nil, fmt.Errorf("list the offers made to the account: %w", err)
@@ -279,7 +281,7 @@ func (p *provider) mailOfferCancelled(o ownership.Offer, deleted *account.Accoun
 	if o.NotifiedAt == nil {
 		return
 	}
-	subject, body := p.transferCancelledMail(o, deleted.Email, false)
+	subject, body := p.transferCancelledMail(o, shownEmail(deleted), false)
 	p.mailVerified(o.ToEmail, subject, body)
 }
 
@@ -296,7 +298,7 @@ func (p *provider) mailOfferEnded(o ownership.Offer) {
 // mailInviteCancelled tells the invitee of an invitation the deleted account
 // made that it was cancelled.
 func (p *provider) mailInviteCancelled(inv ownership.Invite, deleted *account.Account) {
-	subject, body := p.inviteCancelledMail(inv, deleted.Email, false)
+	subject, body := p.inviteCancelledMail(inv, shownEmail(deleted), false)
 	p.mailVerified(inv.ToEmail, subject, body)
 }
 
@@ -369,7 +371,7 @@ func (p *provider) endAdminsOfDeletedSite(acc *account.Account, ds deletedSite) 
 			Account: a.Account, Site: ds.site, Detail: "no longer an admin of the site: the site was deleted",
 		})
 		adminEmail := p.emailOf(a.Account)
-		subject, body := p.shareGoneMail(ds.label, acc.Email, adminEmail, false)
+		subject, body := p.shareGoneMail(ds.label, shownEmail(acc), adminEmail, false)
 		p.mailVerified(adminEmail, subject, body)
 	}
 }

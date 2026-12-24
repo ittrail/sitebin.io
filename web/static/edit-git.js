@@ -21,7 +21,6 @@ function gitCredentialLines(repoURL, o) {
     "git config --global credential." + base + ".oauthClientId " + o.client_id,
     "git config --global credential." + base + ".oauthAuthorizeEndpoint " + o.authorize_endpoint,
     "git config --global credential." + base + ".oauthTokenEndpoint " + o.token_endpoint,
-    "git config --global credential." + base + ".oauthDeviceEndpoint " + o.device_endpoint,
     "git config --global credential." + base + ".oauthScopes \"" + (o.scopes || []).join(" ") + "\"",
   ];
 }
@@ -165,7 +164,8 @@ const gitTab = (() => {
       sec.appendChild(el("strong", "", "Sign in with your account (OAuth)"));
       sec.appendChild(cmdBlock(gitCredentialLines(info.url, o), "Copy all"));
       sec.appendChild(el("p", "sub", "These lines make the account sign-in the way in for every repository on " +
-        new URL(info.url).host + ", on this machine: Git asks its credential manager per host, not per repository."));
+        new URL(info.url).host + ", on this machine: Git asks its credential manager per host, not per repository. " +
+        "The sign-in opens your browser; on a machine without one, use an API token."));
       const note = el("p", "sub", "Git Credential Manager comes with Git for Windows; on macOS and Linux install it first: ");
       const a = el("a", "", "installation docs");
       a.href = "https://github.com/git-ecosystem/git-credential-manager/blob/release/docs/install.md";
@@ -371,7 +371,9 @@ const gitTab = (() => {
       ul.appendChild(li);
     }
     box.appendChild(ul);
-    if (d.files_truncated) box.appendChild(el("p", "sub", "Only the first " + files.length + " changed files are shown; this commit changes more."));
+    if (d.files_truncated) box.appendChild(el("p", "sub", files.length
+      ? "Only the first " + files.length + " changed files are shown; this commit changes more."
+      : "This commit holds too many files to list what it changes."));
     box.appendChild(el("p", "sub", "The Files section below now shows this commit."));
   }
 

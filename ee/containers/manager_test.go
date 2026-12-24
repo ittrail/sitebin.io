@@ -30,6 +30,10 @@ type fakeContainer struct {
 	body     CreateBody
 	state    string
 	nets     []string
+	// own are the volumes Docker made for it, by path: an image's data path
+	// nothing was mounted at.
+	own  map[string]string
+	exit int // its exit code
 }
 
 type fakeEngine struct {
@@ -57,7 +61,10 @@ type fakeEngine struct {
 	selfNets   map[string]Endpoint // what an inspection names as networks
 	selfName   string              // what an inspection names as the container
 	removeErr  map[string]error    // by container name: ContainerRemove fails
-	listErr    error               // ContainerList fails
+	stops      []stopped           // the calls of ContainerStop
+	// stopHook runs before a stop, outside the lock.
+	stopHook func(ctx context.Context, name string)
+	listErr  error // ContainerList fails
 	// listHook runs before ContainerList answers, outside the lock.
 	listHook func()
 	// lists records every listing's filter ("containers <labels>" or
@@ -73,6 +80,8 @@ type fakeEngine struct {
 	removeHook func(ctx context.Context, name string) error
 	// existsHook runs before an image check, outside the lock.
 	existsHook func(ctx context.Context, ref string) error
+	volumes    map[string]bool // the volumes Docker made that are still there
+	inspectErr error           // ContainerInspect fails for a project's container
 }
 
 // listedSite reports whether a listing since the last resetLists filtered
@@ -157,7 +166,7 @@ func (f *fakeEngine) ContainerList(_ context.Context, labels ...string) ([]Conta
 	}
 	var out []ContainerSummary
 	for _, c := range f.containers {
-		out = append(out, ContainerSummary{ID: c.id, Names: []string{"/" + c.name}, State: c.state, Labels: c.body.Labels})
+		out = append(out, ContainerSummary{ID: c.id, Names: []string{"/" + c.name}, State: c.state, Labels: maps.Clone(c.body.Labels)})
 	}
 	return out, nil
 }
@@ -225,9 +234,45 @@ func (f *fakeEngine) ContainerStart(ctx context.Context, id string) error {
 	return nil
 }
 
-// ContainerRemove detaches the container from every network, as the Engine
-// does.
+// stopped is one call of ContainerStop.
+type stopped struct {
+	name  string
+	grace time.Duration
+}
+
+func (f *fakeEngine) ContainerStop(ctx context.Context, id string, grace time.Duration) error {
+	f.mu.Lock()
+	hook, name := f.stopHook, id
+	if c := f.byID(id); c != nil {
+		name = c.name
+	}
+	f.mu.Unlock()
+	if hook != nil {
+		hook(ctx, name)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c := f.byID(id)
+	if c == nil {
+		return &engineError{404, "No such container: " + id}
+	}
+	c.state = "exited"
+	f.stops = append(f.stops, stopped{name, grace})
+	return nil
+}
+
+// ContainerRemove detaches the container from every network, and removes the
+// volumes Docker made for it, as the Engine does.
 func (f *fakeEngine) ContainerRemove(ctx context.Context, id string) error {
+	return f.remove(ctx, id, false)
+}
+func (f *fakeEngine) ContainerRemoveKeepingVolumes(ctx context.Context, id string) error {
+	return f.remove(ctx, id, true)
+}
+func (f *fakeEngine) remove(ctx context.Context, id string, keep bool) error {
 	f.mu.Lock()
 	hook, name := f.removeHook, id
 	if c := f.byID(id); c != nil {
@@ -246,6 +291,11 @@ func (f *fakeEngine) ContainerRemove(ctx context.Context, id string) error {
 			return err
 		}
 		delete(f.containers, c.name)
+		for _, v := range c.own {
+			if !keep {
+				delete(f.volumes, v)
+			}
+		}
 		for n, on := range f.attached {
 			f.attached[n] = slices.DeleteFunc(on, func(x string) bool { return x == c.id })
 		}
@@ -253,6 +303,11 @@ func (f *fakeEngine) ContainerRemove(ctx context.Context, id string) error {
 	return nil
 }
 func (f *fakeEngine) ContainerInspect(_ context.Context, id string) (Inspect, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if c := f.byID(id); c != nil {
+		return f.inspectProject(c)
+	}
 	in := Inspect{ID: "self-" + id, Name: f.selfName}
 	in.NetworkSettings.Networks = f.selfNets
 	for _, m := range f.mounts {
@@ -264,6 +319,33 @@ func (f *fakeEngine) ContainerInspect(_ context.Context, id string) (Inspect, er
 		}{m.Type, m.Name, m.Source, m.Destination})
 	}
 	in.HostConfig.Mounts = f.hostMounts
+	return in, nil
+}
+
+// inspectProject is the inspection of a project's container.
+func (f *fakeEngine) inspectProject(c *fakeContainer) (Inspect, error) {
+	if f.inspectErr != nil {
+		return Inspect{}, f.inspectErr
+	}
+	var in Inspect
+	in.ID, in.Name = c.id, "/"+c.name
+	in.Config.Image, in.Config.Env = c.body.Image, c.body.Env
+	in.State.ExitCode = c.exit
+	in.HostConfig.Mounts = c.body.HostConfig.Mounts
+	mount := func(kind, name, at string) {
+		in.Mounts = append(in.Mounts, struct {
+			Type        string `json:"Type"`
+			Name        string `json:"Name"`
+			Source      string `json:"Source"`
+			Destination string `json:"Destination"`
+		}{kind, name, "", at})
+	}
+	for _, m := range c.body.HostConfig.Mounts {
+		mount(m.Type, m.Source, m.Target)
+	}
+	for at, v := range c.own {
+		mount("volume", v, at)
+	}
 	return in, nil
 }
 func (f *fakeEngine) ContainerLogs(_ context.Context, id string, _ int) (string, error) {
@@ -348,11 +430,17 @@ type fakeSites struct {
 	listErr   error                                  // ContainerSites fails
 	onSet     func(id string, st ext.ContainerState) // after each recorded state, outside the lock
 	onGet     func(id string)                        // before ContainerSite answers, outside the lock
+	getErr    error                                  // ContainerSite fails
 	onInfo    func(id string)                        // before Info answers, outside the lock
+	entries   map[string]int                         // how many files and folders Info counts, by site
+	infoGone  bool                                   // Info has no answer
+	onList    func()                                 // after ContainerSites read the sites, outside the lock
+	links     map[string]int                         // links at the top of a site's files, which SetAsideLinks takes away
+	asked     []string                               // the sites it was asked for, in order
 }
 
 func newFakeSites() *fakeSites {
-	return &fakeSites{sites: map[string]*ext.ContainerSite{}, bytes: map[string]int64{}, gitBytes: map[string]int64{}, uncounted: map[string]string{}, endpoints: map[string][]string{}}
+	return &fakeSites{sites: map[string]*ext.ContainerSite{}, bytes: map[string]int64{}, gitBytes: map[string]int64{}, entries: map[string]int{}, uncounted: map[string]string{}, endpoints: map[string][]string{}}
 }
 
 func (s *fakeSites) synced(id string) ([]string, bool) {
@@ -399,6 +487,11 @@ func (s *fakeSites) ContainerSites() ([]ext.ContainerSite, error) {
 	for _, cs := range s.sites {
 		out = append(out, asRead(*cs))
 	}
+	if onList := s.onList; onList != nil {
+		s.mu.Unlock()
+		defer s.mu.Lock() // the deferred unlock's
+		onList()
+	}
 	return out, nil
 }
 
@@ -424,11 +517,22 @@ func (s *fakeSites) ContainerSite(id string) (ext.ContainerSite, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.getErr != nil {
+		return ext.ContainerSite{}, s.getErr
+	}
 	cs, ok := s.sites[id]
 	if !ok {
 		return ext.ContainerSite{}, fmt.Errorf("%w: %s", ext.ErrSiteGone, id)
 	}
 	return asRead(*cs), nil
+}
+func (s *fakeSites) SetAsideLinks(id string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.asked = append(s.asked, id)
+	n := s.links[id]
+	delete(s.links, id)
+	return n, nil
 }
 func (s *fakeSites) PrepareVolume(id, folder string) (string, error) {
 	if !store.ValidVolumeFolder(folder) {
@@ -507,7 +611,7 @@ func (s *fakeSites) Info(id string) (ext.SiteInfo, bool) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return ext.SiteInfo{ViewID: id, Bytes: s.bytes[id], GitBytes: s.gitBytes[id], Uncounted: s.uncounted[id]}, true
+	return ext.SiteInfo{ViewID: id, Bytes: s.bytes[id], GitBytes: s.gitBytes[id], Entries: s.entries[id], Uncounted: s.uncounted[id]}, !s.infoGone
 }
 func (s *fakeSites) All() ([]ext.SiteInfo, error)              { return nil, nil }
 func (s *fakeSites) SetExpiry(string, *time.Time) error        { return nil }
@@ -521,7 +625,7 @@ func (s *fakeSites) ForceDelete(string) error                 { return nil }
 func (s *fakeSites) SetLock(string, *ext.SiteLock) error      { return nil }
 func (s *fakeSites) ReleaseLock(string, string) (bool, error) { return false, nil }
 func (s *fakeSites) SetHold(string, *ext.LockHold) error      { return nil }
-func (s *fakeSites) ClearFindings(string) error               { return nil }
+func (s *fakeSites) ClearFindings(string, string) error       { return nil }
 func (s *fakeSites) Reports() ([]ext.AbuseReport, error)      { return nil, nil }
 func (s *fakeSites) ApplyQuota(string, ext.CreateGrant) error { return nil }
 func (s *fakeSites) CustomDomainCount() (int, error)          { return 0, nil }
@@ -1064,6 +1168,36 @@ func TestUnmountedDataPathIsATmpfs(t *testing.T) {
 	}
 }
 
+// A folder mounted above the data path leaves that path to Docker, which would
+// keep it in a volume of its own that no storage cap sees. Such a project does
+// not start, whether or not it ran before, and no container is ever created
+// without something at the path itself.
+func TestAFolderAboveTheDataPathDoesNotCoverIt(t *testing.T) {
+	r := newRig(t)
+	const file = "services:\n  db:\n    image: mysql-8.4\n    volumes: [\"x:/var/lib\"]\n"
+	for _, ran := range []bool{false, true} {
+		cs := r.sites.add(siteA, "acct", file)
+		if ran {
+			cs.Observed.RanHash = fileHash(*cs)
+		}
+		r.reconcile(t, siteA, true)
+		st := r.sites.get(siteA).Observed
+		if st.Status != store.ContainerError || !strings.Contains(st.Message, "(e.g. x-data:/var/lib/mysql)") || r.eng.created != 0 {
+			t.Errorf("ran before %v: %+v, %d containers", ran, st, r.eng.created)
+		}
+	}
+	img, _ := Lookup("mysql-8.4")
+	for target, want := range map[string]bool{"/var/lib": true, "/var/lib/mysql": false} {
+		body, err := r.m.createBody(siteA, Service{Name: "db", Image: img, Volumes: []Volume{{Folder: "x", Target: target}}}, r.m.mount, ext.ContainerLimits{MemoryMB: 512, CPUs: 1, Pids: 10}, "net")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, got := body.HostConfig.Tmpfs["/var/lib/mysql"]; got != want {
+			t.Errorf("x:%s: a tmpfs at the data path: %v, want %v", target, got, want)
+		}
+	}
+}
+
 func TestNamedVolumeUsesSubpath(t *testing.T) {
 	r := newRig(t)
 	r.eng.mounts[0].Type, r.eng.mounts[0].Name = "volume", "sitebin_data"
@@ -1161,6 +1295,159 @@ func TestBrokenComposeIsReportedOnce(t *testing.T) {
 	r.reconcile(t, siteA, false)
 	if msg := r.sites.get(siteA).Observed.Message; !strings.Contains(msg, "missing") {
 		t.Errorf("missing file: %q", msg)
+	}
+}
+
+// Projects of one account that start at the same time are counted one after the
+// other: each sees the ones that got a place before it.
+func TestPlanCapHoldsForProjectsStartedAtOnce(t *testing.T) {
+	r := newRig(t)
+	r.caps["acct"], r.caps["other"] = 5, 2
+	var ids []string
+	for c := 'a'; c <= 'h'; c++ {
+		id := strings.Repeat(string(c), 26)
+		r.sites.add(id, "acct", example) // 2 services each
+		ids = append(ids, id)
+	}
+	const others = "zzzzzzzzzzzzzzzzzzzzzzzzzz"
+	r.sites.add(others, "other", example)
+	ids = append(ids, others)
+	r.sites.onList = func() { time.Sleep(5 * time.Millisecond) } // all have read the sites before one is recorded
+	var wg sync.WaitGroup
+	for _, id := range ids {
+		wg.Go(func() { r.m.reconcileID(context.Background(), id, true) })
+	}
+	wg.Wait()
+	running := 0
+	for _, id := range ids[:8] {
+		switch st := r.sites.get(id).Observed; {
+		case st.Status == store.ContainerRunning:
+			running++
+		case !strings.Contains(st.Message, "allows 5 container(s)"):
+			t.Errorf("%s: %+v", id, st)
+		}
+	}
+	if running != 2 || r.eng.created != 6 {
+		t.Errorf("%d projects of 2 containers run on a plan of 5, and %d containers were created", running, r.eng.created)
+	}
+	if st := r.sites.get(others).Observed; st.Status != store.ContainerRunning {
+		t.Errorf("another account's project: %+v", st)
+	}
+}
+
+// Of projects that ran before and are started at once, the plan refuses only
+// what is too much: each has its services on record as starting, and one that is
+// refused no longer takes a place.
+func TestTheRoomLeftGoesToOneOfTheProjectsStartedAtOnce(t *testing.T) {
+	r := newRig(t)
+	ids := []string{siteA, siteB, strings.Repeat("c", 26), strings.Repeat("d", 26)}
+	r.caps["acct"] = 2 * len(ids)
+	for _, id := range ids {
+		r.sites.add(id, "acct", example)
+		r.reconcile(t, id, true)
+		r.sites.update(id, press)
+	}
+	r.caps["acct"] = 5
+	r.eng.stopHook = func(context.Context, string) { time.Sleep(20 * time.Millisecond) } // an app takes a while to end
+	var wg sync.WaitGroup
+	for _, id := range ids {
+		wg.Go(func() { r.m.reconcileID(context.Background(), id, true) })
+	}
+	wg.Wait()
+	running := 0
+	for _, id := range ids {
+		switch st := r.sites.get(id).Observed; {
+		case st.Status == store.ContainerRunning:
+			running++
+		case !strings.Contains(st.Message, "allows 5 container(s)") || len(r.ids(id)) != 0:
+			t.Errorf("%s: %+v, containers %v", id, st, r.ids(id))
+		}
+	}
+	if running != 2 {
+		t.Errorf("%d projects of 2 containers run on a plan of 5, want 2", running)
+	}
+}
+
+// A project that was refused has no containers: the full scan removes what an
+// ending of Sitebin, or Docker, left of it.
+func TestARefusedProjectKeepsNoContainers(t *testing.T) {
+	r := newRig(t)
+	r.sites.add(siteA, "acct", example)
+	r.reconcile(t, siteA, true)
+	r.sites.update(siteA, press)
+	r.caps["acct"] = 1
+	for name := range r.ids(siteA) {
+		r.eng.removeErr[containerName(siteA, name)] = errors.New("docker is busy")
+	}
+	r.reconcile(t, siteA, true)
+	st := r.sites.get(siteA).Observed
+	if st.Status != store.ContainerError || len(r.ids(siteA)) == 0 {
+		t.Fatalf("%+v, containers %v; want a refused project with containers left", st, r.ids(siteA))
+	}
+	clear(r.eng.removeErr)
+	r.m.fullScan(context.Background())
+	if now := r.sites.get(siteA).Observed; len(r.ids(siteA)) != 0 || now.Message != st.Message {
+		t.Errorf("%+v, containers %v", now, r.ids(siteA))
+	}
+}
+
+// A scan that waits for an app to end holds up nobody else's project.
+func TestTheLoopGoesOnDuringAFullScan(t *testing.T) {
+	oldTick, oldScan := tickEvery, scanEvery
+	tickEvery, scanEvery = 5*time.Millisecond, 20*time.Millisecond
+	r := newRig(t)
+	r.sites.add(siteA, "acct", example)
+	r.sites.add(siteB, "other", example)
+	r.sites.update(siteB, func(cs *ext.ContainerSite) { cs.Enabled = false })
+	const first = "cccccccccccccccccccccccccc"
+	r.sites.add(first, "other", example)
+	r.sites.update(first, func(cs *ext.ContainerSite) { cs.Enabled = false })
+	r.caps["other"] = 4
+	r.reconcile(t, siteA, true)
+	stopping, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	r.eng.removeHook = func(_ context.Context, name string) error {
+		if strings.Contains(name, siteA) {
+			once.Do(func() { close(stopping) })
+			<-release
+		}
+		return nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); r.m.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+		tickEvery, scanEvery = oldTick, oldScan
+	})
+	start := func(id string) bool {
+		r.sites.update(id, func(cs *ext.ContainerSite) { cs.Enabled = true; cs.RestartSeq++ })
+		r.m.Kick(id)
+		for range 500 {
+			if r.sites.get(id).Observed.Status == store.ContainerRunning {
+				return true
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		return false
+	}
+	if !start(first) {
+		t.Fatal("the loop does not run")
+	}
+	r.mu.Lock()
+	r.caps["acct"] = 0 // the next scan stops siteA
+	r.mu.Unlock()
+	select {
+	case <-stopping:
+	case <-time.After(10 * time.Second):
+		close(release)
+		t.Fatal("the scan did not stop the project over its plan")
+	}
+	started := start(siteB)
+	close(release)
+	if !started {
+		t.Error("a project was not started while a scan waited for another one's app to end")
 	}
 }
 
@@ -1449,6 +1736,184 @@ func TestEnforceStorageCountsTheAccount(t *testing.T) {
 	}
 }
 
+// An owner whose plan has ended keeps that plan's storage while its grace
+// runs, so the smaller caps the sites already carry stop nothing.
+func TestEnforceStorageLeavesAnEndedPlanItsOwn(t *testing.T) {
+	r := newRig(t)
+	cs := r.sites.add(siteA, "acct", example)
+	r.reconcile(t, siteA, true)
+	r.sites.mu.Lock()
+	cs.MaxBytes, cs.AccountCap, cs.AccountOthers = 100, 100, 50
+	r.sites.mu.Unlock()
+	r.sites.bytes[siteA] = 900
+	siteCap, accountCap, ok := int64(1000), int64(1000), true
+	r.m.KeepStorage(func(owner string) (int64, int64, bool) { return siteCap, accountCap, ok && owner == "acct" })
+	for _, caps := range [][2]int64{{1000, 1000}, {0, 1000}, {1000, 0}} {
+		siteCap, accountCap = caps[0], caps[1]
+		r.m.enforceStorage(context.Background())
+		if st := r.sites.get(siteA).Observed; st.Status != store.ContainerRunning {
+			t.Fatalf("kept caps %v: %+v", caps, st)
+		}
+	}
+	// A start asks for the storage too, and goes by the same caps.
+	siteCap, accountCap = 1000, 1000
+	restart := func() { r.sites.update(siteA, func(cs *ext.ContainerSite) { cs.RestartSeq++ }) }
+	created := r.eng.created
+	restart()
+	r.reconcile(t, siteA, true)
+	if st := r.sites.get(siteA).Observed; st.Status != store.ContainerRunning || r.eng.created == created {
+		t.Fatalf("a restart in the grace: %+v, %d containers created", st, r.eng.created-created)
+	}
+	siteCap, accountCap = 1000, 949
+	r.m.enforceStorage(context.Background())
+	if st := r.sites.get(siteA).Observed; st.Status != store.ContainerStopped || !strings.Contains(st.Message, "950 B of the 949 B") {
+		t.Errorf("over the ended plan's cap: %+v", st)
+	}
+	restart()
+	r.reconcile(t, siteA, true)
+	if st := r.sites.get(siteA).Observed; runs(st) || !strings.Contains(st.Message, "950 B of the 949 B") {
+		t.Errorf("a restart over the ended plan's cap: %+v", st)
+	}
+	accountCap = 1000
+	restart()
+	r.reconcile(t, siteA, true)
+	if st := r.sites.get(siteA).Observed; st.Status != store.ContainerRunning {
+		t.Fatalf("a restart with room again: %+v", st)
+	}
+	ok = false
+	r.m.enforceStorage(context.Background())
+	if st := r.sites.get(siteA).Observed; st.Status != store.ContainerStopped {
+		t.Errorf("after the grace: %+v", st)
+	}
+}
+
+// What a measurement would stop is not started either: neither by its owner,
+// nor by a changed file, nor because its containers are gone. Its files are
+// measured again at each start, so freeing space is all it takes.
+func TestAProjectOverItsStorageIsNotStarted(t *testing.T) {
+	over := map[string]struct {
+		set  func(r *rig)
+		says string
+	}{
+		"its own": {func(r *rig) { r.sites.bytes[siteA] = 2 << 30 }, "the project uses 2.0 GB of its 1.0 GB storage"},
+		"the account's": {func(r *rig) {
+			r.sites.bytes[siteA] = 401
+			r.sites.update(siteA, func(cs *ext.ContainerSite) { cs.AccountCap, cs.AccountOthers = 1000, 600 })
+		}, "your sites use 1001 B of the 1000 B storage"},
+		"empty files": {func(r *rig) { r.sites.entries[siteA] = 500_001 }, "the project holds 500001 files and folders, of the 500000 its storage has room for"},
+	}
+	ways := map[string]func(r *rig){
+		"start": func(r *rig) {
+			r.m.enforceStorage(context.Background())
+			if st := r.sites.get(siteA).Observed; st.Status != store.ContainerStopped {
+				t.Fatalf("over its storage: %+v", st)
+			}
+			r.sites.update(siteA, func(cs *ext.ContainerSite) { cs.RestartSeq++ })
+			r.reconcile(t, siteA, true)
+		},
+		"restart": func(r *rig) {
+			r.sites.update(siteA, func(cs *ext.ContainerSite) { cs.RestartSeq++ })
+			r.reconcile(t, siteA, true)
+		},
+		"a changed file": func(r *rig) {
+			r.sites.update(siteA, func(cs *ext.ContainerSite) { cs.Compose = append(cs.Compose, "\n# more\n"...) })
+			r.reconcile(t, siteA, false)
+		},
+		"its containers gone": func(r *rig) {
+			r.eng.mu.Lock()
+			clear(r.eng.containers)
+			r.eng.mu.Unlock()
+			r.m.lastQuota = r.m.now() // the scan itself does not measure
+			r.m.fullScan(context.Background())
+		},
+	}
+	for name, o := range over {
+		for way, do := range ways {
+			t.Run(name+"/"+way, func(t *testing.T) {
+				r := newRig(t)
+				r.sites.add(siteA, "acct", example)
+				r.reconcile(t, siteA, true)
+				o.set(r)
+				created := r.eng.created
+				do(r)
+				st := r.sites.get(siteA).Observed
+				if r.eng.created != created || len(r.eng.containers) != 0 || runs(st) {
+					t.Fatalf("%d containers were created, %d are left: %+v", r.eng.created-created, len(r.eng.containers), st)
+				}
+				if !strings.Contains(st.Message, o.says) || !strings.Contains(st.Message, "press Start") {
+					t.Errorf("the owner is told %q", st.Message)
+				}
+				// It is no error that is tried again.
+				later := time.Now().Add(time.Hour)
+				r.m.now = func() time.Time { return later }
+				r.reconcile(t, siteA, false)
+				if r.eng.created != created {
+					t.Error("started again by itself")
+				}
+				// With space again, Start starts it.
+				r.sites.bytes[siteA], r.sites.entries[siteA] = 1, 1
+				r.sites.update(siteA, func(cs *ext.ContainerSite) { cs.RestartSeq++ })
+				r.reconcile(t, siteA, true)
+				if st := r.sites.get(siteA).Observed; st.Status != store.ContainerRunning {
+					t.Errorf("with space again: %+v", st)
+				}
+			})
+		}
+	}
+}
+
+// Files and folders take a place on the disk whatever is in them. How many a
+// project may hold grows with its storage, from what no ordinary project needs.
+func TestHowManyFilesAProjectMayHold(t *testing.T) {
+	const mb, gb = 1 << 20, 1 << 30
+	for _, c := range []struct {
+		site, account int64
+		want          int
+	}{
+		{100 * mb, 0, 500_000},
+		{1 * gb, 0, 500_000},
+		{100 * gb, 0, 6_553_600},
+		{0, 100 * gb, 6_553_600},
+		{100 * gb, 10 * gb, 655_360}, // the smaller of the two
+		{10 * gb, 100 * gb, 655_360},
+	} {
+		cs := ext.ContainerSite{MaxBytes: c.site, AccountCap: c.account}
+		if over := overStorage(cs, ext.SiteInfo{Entries: c.want}); over != "" {
+			t.Errorf("%+v: %q", c, over)
+		}
+		if over := overStorage(cs, ext.SiteInfo{Entries: c.want + 1}); over == "" {
+			t.Errorf("%+v: one more is allowed", c)
+		}
+	}
+}
+
+// A project whose storage cannot be counted may start: its app is who can open
+// the folder again. And one nobody can look at right now is tried again later.
+func TestAStartWithoutAMeasurement(t *testing.T) {
+	r := newRig(t)
+	r.sites.add(siteA, "acct", example)
+	r.sites.uncounted[siteA] = "this folder cannot be read: app/secret"
+	r.reconcile(t, siteA, true)
+	if st := r.sites.get(siteA).Observed; st.Status != store.ContainerRunning {
+		t.Errorf("a folder nobody can read: %+v", st)
+	}
+
+	r = newRig(t)
+	r.sites.add(siteA, "acct", example)
+	r.sites.infoGone = true
+	r.reconcile(t, siteA, true)
+	if st := r.sites.get(siteA).Observed; st.Status != store.ContainerError || r.eng.created != 0 {
+		t.Errorf("no answer: %+v", st)
+	}
+	r.sites.infoGone = false
+	later := time.Now().Add(2 * retryAfter)
+	r.m.now = func() time.Time { return later }
+	r.reconcile(t, siteA, false)
+	if st := r.sites.get(siteA).Observed; st.Status != store.ContainerRunning {
+		t.Errorf("an answer again: %+v", st)
+	}
+}
+
 // The one deliberate exception to "files and repository share one cap": a
 // push must never stop a running app, so the stop rule counts files only.
 func TestEnforceStorageIgnoresRepository(t *testing.T) {
@@ -1529,6 +1994,81 @@ func TestFullScanStartsNothingThatWasStoppedMeanwhile(t *testing.T) {
 		}
 		if st := r.sites.get(siteA).Observed.Status; st != store.ContainerStopped {
 			t.Errorf("left container mode %v: status %s", leaves, st)
+		}
+	}
+}
+
+// Nor does it remove a project that was started since it read the sites.
+func TestFullScanLeavesAProjectStartedMeanwhile(t *testing.T) {
+	r := newRig(t)
+	r.sites.add(siteA, "acct", example)
+	r.sites.update(siteA, func(cs *ext.ContainerSite) { cs.Enabled = false })
+	r.eng.listHook = func() {
+		r.eng.mu.Lock()
+		r.eng.listHook = nil
+		r.eng.mu.Unlock()
+		r.sites.update(siteA, func(cs *ext.ContainerSite) { cs.Enabled = true; cs.RestartSeq++ })
+		r.reconcile(t, siteA, true)
+	}
+	r.m.fullScan(context.Background())
+	if len(r.eng.containers) != 2 || r.eng.created != 2 {
+		t.Errorf("%d containers are left of 2, %d were created", len(r.eng.containers), r.eng.created)
+	}
+
+	// What it cannot ask about stays until it can.
+	r.sites.update(siteA, func(cs *ext.ContainerSite) { cs.Enabled = false })
+	r.sites.getErr = errors.New("disk trouble")
+	r.m.fullScan(context.Background())
+	if len(r.eng.containers) != 2 {
+		t.Errorf("a site that could not be read lost its containers: %d are left", len(r.eng.containers))
+	}
+	r.sites.getErr = nil
+	r.m.fullScan(context.Background())
+	if len(r.eng.containers) != 0 {
+		t.Errorf("a stopped project keeps %d containers", len(r.eng.containers))
+	}
+}
+
+// A project the plan or its storage stops is the one that was looked at: one
+// its owner stopped or started since keeps its own state.
+func TestHoldOffLeavesAProjectThatMovedOn(t *testing.T) {
+	for name, move := range map[string]func(r *rig){
+		"stopped": func(r *rig) {
+			r.sites.update(siteA, func(cs *ext.ContainerSite) { cs.Enabled = false })
+			if err := r.m.Stop(siteA); err != nil {
+				t.Error(err)
+			}
+		},
+		"started anew": func(r *rig) {
+			r.sites.mu.Lock()
+			r.sites.bytes[siteA] = 1
+			r.sites.mu.Unlock()
+			r.sites.update(siteA, func(cs *ext.ContainerSite) { cs.RestartSeq++ })
+			r.reconcile(t, siteA, true)
+		},
+	} {
+		r := newRig(t)
+		r.sites.add(siteA, "acct", example)
+		r.reconcile(t, siteA, true)
+		r.sites.bytes[siteA] = 2 << 30
+		var want ext.ContainerSite
+		left := 0
+		r.sites.onList = func() {
+			r.sites.mu.Lock()
+			r.sites.onList = nil
+			r.sites.mu.Unlock()
+			r.sites.onInfo = func(string) {
+				r.sites.mu.Lock()
+				r.sites.onInfo = nil
+				r.sites.mu.Unlock()
+				defer func() { r.sites.mu.Lock(); r.sites.bytes[siteA] = 2 << 30; r.sites.mu.Unlock() }()
+				move(r)
+				want, left = r.sites.get(siteA), len(r.eng.containers)
+			}
+		}
+		r.m.enforceStorage(context.Background())
+		if got := r.sites.get(siteA); !reflect.DeepEqual(got, want) || len(r.eng.containers) != left {
+			t.Errorf("%s: %+v with %d containers, want %+v with %d", name, got.Observed, len(r.eng.containers), want.Observed, left)
 		}
 	}
 }

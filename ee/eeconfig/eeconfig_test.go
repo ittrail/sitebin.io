@@ -588,11 +588,12 @@ func TestBillingBackendIsCaseInsensitive(t *testing.T) {
 	// this one used to compare as typed, so "Stripe" was a hard boot failure.
 	for _, v := range []string{"stripe", "Stripe", "STRIPE", " stripe "} {
 		cfg, err := Load(env(map[string]string{
-			"SITEBIN_ACCOUNT_MODE":      "tiers",
-			"SITEBIN_TIERS":             twoTiers,
-			"SITEBIN_DEFAULT_TIER":      "free",
-			"SITEBIN_BILLING":           v,
-			"SITEBIN_STRIPE_SECRET_KEY": "sk_test",
+			"SITEBIN_ACCOUNT_MODE":          "tiers",
+			"SITEBIN_TIERS":                 twoTiers,
+			"SITEBIN_DEFAULT_TIER":          "free",
+			"SITEBIN_BILLING":               v,
+			"SITEBIN_STRIPE_SECRET_KEY":     "sk_test",
+			"SITEBIN_STRIPE_WEBHOOK_SECRET": "whsec_test",
 		}), noFile)
 		if err != nil {
 			t.Fatalf("SITEBIN_BILLING=%q: %v", v, err)
@@ -600,6 +601,43 @@ func TestBillingBackendIsCaseInsensitive(t *testing.T) {
 		if cfg.BillingBackend != BackendStripe {
 			t.Errorf("SITEBIN_BILLING=%q gave backend %q", v, cfg.BillingBackend)
 		}
+	}
+}
+
+// The backend that sells must be able to tell its provider's events from
+// anybody else's. One that is configured but not selected mounts no webhook
+// and needs nothing.
+func TestActiveDirectBackendNeedsAWebhookSecret(t *testing.T) {
+	load := func(extra map[string]string) error {
+		m := map[string]string{
+			"SITEBIN_ACCOUNT_MODE": "tiers",
+			"SITEBIN_TIERS":        `[{"id":"free"}]`,
+			"SITEBIN_DEFAULT_TIER": "free",
+		}
+		for k, v := range extra {
+			m[k] = v
+		}
+		_, err := Load(env(m), noFile)
+		return err
+	}
+	for _, c := range []struct{ key, secret string }{
+		{"SITEBIN_STRIPE_SECRET_KEY", "SITEBIN_STRIPE_WEBHOOK_SECRET"},
+		{"SITEBIN_PADDLE_API_KEY", "SITEBIN_PADDLE_WEBHOOK_SECRET"},
+	} {
+		for _, v := range []string{"", "  "} {
+			if err := load(map[string]string{c.key: "k", c.secret: v}); err == nil || !strings.Contains(err.Error(), c.secret) {
+				t.Errorf("%s=%q: err = %v, want one that names it", c.secret, v, err)
+			}
+		}
+		if err := load(map[string]string{c.key: "k", c.secret: "s"}); err != nil {
+			t.Errorf("%s set: %v", c.secret, err)
+		}
+	}
+	if err := load(map[string]string{
+		"SITEBIN_STRIPE_SECRET_KEY": "k", "SITEBIN_BILLING": "paygate",
+		"SITEBIN_PAYGATE_URL": "https://pg.example", "SITEBIN_PAYGATE_APP_ID": "a", "SITEBIN_PAYGATE_API_KEY": "k",
+	}); err != nil {
+		t.Errorf("an unselected backend needs no webhook secret: %v", err)
 	}
 }
 
@@ -626,16 +664,18 @@ func TestSellableTierMustCarryTheActiveBackendsPriceID(t *testing.T) {
 	}
 
 	_, err := Load(env(with(map[string]string{
-		"SITEBIN_TIERS":             noStripeID,
-		"SITEBIN_STRIPE_SECRET_KEY": "sk_test",
+		"SITEBIN_TIERS":                 noStripeID,
+		"SITEBIN_STRIPE_SECRET_KEY":     "sk_test",
+		"SITEBIN_STRIPE_WEBHOOK_SECRET": "whsec_test",
 	})), noFile)
 	if err == nil || !strings.Contains(err.Error(), "price.stripe") {
 		t.Fatalf("a stripe instance with an unsellable paid tier must refuse to start, got %v", err)
 	}
 
 	_, err = Load(env(with(map[string]string{
-		"SITEBIN_TIERS":          noStripeID,
-		"SITEBIN_PADDLE_API_KEY": "pk_test",
+		"SITEBIN_TIERS":                 noStripeID,
+		"SITEBIN_PADDLE_API_KEY":        "pk_test",
+		"SITEBIN_PADDLE_WEBHOOK_SECRET": "pdl_test",
 	})), noFile)
 	if err == nil || !strings.Contains(err.Error(), "price.paddle") {
 		t.Fatalf("a paddle instance with an unsellable paid tier must refuse to start, got %v", err)
@@ -654,8 +694,9 @@ func TestSellableTierMustCarryTheActiveBackendsPriceID(t *testing.T) {
 
 	// And the ids that ARE there still start.
 	if _, err := Load(env(with(map[string]string{
-		"SITEBIN_TIERS":             twoTiers,
-		"SITEBIN_STRIPE_SECRET_KEY": "sk_test",
+		"SITEBIN_TIERS":                 twoTiers,
+		"SITEBIN_STRIPE_SECRET_KEY":     "sk_test",
+		"SITEBIN_STRIPE_WEBHOOK_SECRET": "whsec_test",
 	})), noFile); err != nil {
 		t.Fatalf("a fully priced catalogue must start: %v", err)
 	}

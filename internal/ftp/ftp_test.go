@@ -92,8 +92,11 @@ func TestFTPWriteRefusedAfterFreeze(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := os.Mkdir(filepath.Join(site.ContentDir(), "empty"), 0o755); err != nil {
-		t.Fatal(err)
+	// tmp/ is the node's own; what the early transfer leaves in it would show.
+	for _, d := range []string{filepath.Join(site.ContentDir(), "empty"), filepath.Join(dir, "tmp")} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
 	m := &marks{}
 	st.OnUnitChanged(m.observe)

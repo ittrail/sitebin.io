@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/spf13/afero"
@@ -36,6 +37,35 @@ type quotaFs struct {
 	usedOutside func() int64
 	// guard, when set, stages writes and checks renames (see Guard).
 	guard Guard
+	// stands, when set, is asked before every command (see Session.Stands).
+	stands func() error
+	// writing, when set, is told of every file that is opened for writing, and
+	// done when it is closed.
+	writing func() (done func())
+}
+
+// over says why the session may do nothing any more, or nil. Every method that
+// is a client's command begins with it.
+func (q *quotaFs) over() error {
+	if q.stands == nil {
+		return nil
+	}
+	return q.stands()
+}
+
+// Open and Stat are rootFs's, for a session that still stands.
+func (q *quotaFs) Open(name string) (afero.File, error) {
+	if err := q.over(); err != nil {
+		return nil, err
+	}
+	return q.Fs.Open(name)
+}
+
+func (q *quotaFs) Stat(name string) (os.FileInfo, error) {
+	if err := q.over(); err != nil {
+		return nil, err
+	}
+	return q.Fs.Stat(name)
 }
 
 // wrote reports a successful write to onWrite.
@@ -91,10 +121,22 @@ func (q *quotaFs) Create(name string) (afero.File, error) {
 }
 
 func (q *quotaFs) OpenFile(name string, flag int, perm os.FileMode) (afero.File, error) {
+	if err := q.over(); err != nil {
+		return nil, err
+	}
 	writing := flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_APPEND) != 0
 	if !writing {
 		return q.Fs.OpenFile(name, flag, perm)
 	}
+	done, open := func() {}, false
+	if q.writing != nil {
+		done = q.writing()
+	}
+	defer func() {
+		if !open {
+			done()
+		}
+	}()
 	rel, err := cleanName(name)
 	if err != nil || rel == "" {
 		return nil, errQuota // reject writes to the root / invalid names
@@ -117,6 +159,12 @@ func (q *quotaFs) OpenFile(name string, flag int, perm os.FileMode) (afero.File,
 	} else if count+1 > q.maxFiles {
 		return nil, errQuota
 	}
+	remaining := q.maxBytes - (used - existing)
+	if remaining < 0 && flag&os.O_TRUNC == 0 {
+		// Nothing could be written, and a resumed transfer begins with a copy
+		// of the whole file.
+		return nil, errQuota
+	}
 	var f afero.File
 	if q.guard != nil {
 		f, err = q.guard.Stage(filepath.FromSlash(rel), flag, perm)
@@ -126,11 +174,15 @@ func (q *quotaFs) OpenFile(name string, flag int, perm os.FileMode) (afero.File,
 	if err != nil {
 		return nil, err
 	}
+	open = true
 	q.wrote(provenance.ActionUpload, rel)
-	return &quotaFile{File: f, remaining: q.maxBytes - (used - existing)}, nil
+	return &quotaFile{File: f, remaining: remaining, done: sync.OnceFunc(done)}, nil
 }
 
 func (q *quotaFs) Mkdir(name string, perm os.FileMode) error {
+	if err := q.over(); err != nil {
+		return err
+	}
 	rel, err := cleanName(name)
 	if err == nil {
 		err = store.CheckFolderDepth(rel)
@@ -142,6 +194,9 @@ func (q *quotaFs) Mkdir(name string, perm os.FileMode) error {
 }
 
 func (q *quotaFs) MkdirAll(path string, perm os.FileMode) error {
+	if err := q.over(); err != nil {
+		return err
+	}
 	rel, err := cleanName(path)
 	if err == nil {
 		err = store.CheckFolderDepth(rel)
@@ -179,6 +234,9 @@ func (q *quotaFs) makeFolder(fn func() error) error {
 }
 
 func (q *quotaFs) Rename(oldname, newname string) error {
+	if err := q.over(); err != nil {
+		return err
+	}
 	o, err := cleanName(oldname)
 	if err != nil {
 		return err
@@ -198,6 +256,9 @@ func (q *quotaFs) Rename(oldname, newname string) error {
 }
 
 func (q *quotaFs) Remove(name string) error {
+	if err := q.over(); err != nil {
+		return err
+	}
 	if _, err := cleanName(name); err != nil {
 		return err
 	}
@@ -208,6 +269,9 @@ func (q *quotaFs) Remove(name string) error {
 }
 
 func (q *quotaFs) RemoveAll(path string) error {
+	if err := q.over(); err != nil {
+		return err
+	}
 	if _, err := cleanName(path); err != nil {
 		return err
 	}
@@ -221,6 +285,9 @@ func (q *quotaFs) RemoveAll(path string) error {
 // tree, so they report like any write; the trail shows them as a property
 // change, as WebDAV's do.
 func (q *quotaFs) Chmod(name string, mode os.FileMode) error {
+	if err := q.over(); err != nil {
+		return err
+	}
 	if _, err := cleanName(name); err != nil {
 		return err
 	}
@@ -228,6 +295,9 @@ func (q *quotaFs) Chmod(name string, mode os.FileMode) error {
 }
 
 func (q *quotaFs) Chown(name string, uid, gid int) error {
+	if err := q.over(); err != nil {
+		return err
+	}
 	if _, err := cleanName(name); err != nil {
 		return err
 	}
@@ -235,6 +305,9 @@ func (q *quotaFs) Chown(name string, uid, gid int) error {
 }
 
 func (q *quotaFs) Chtimes(name string, atime, mtime time.Time) error {
+	if err := q.over(); err != nil {
+		return err
+	}
 	if _, err := cleanName(name); err != nil {
 		return err
 	}
@@ -254,13 +327,39 @@ func (q *quotaFs) done(action, path string, err error) error {
 type quotaFile struct {
 	afero.File
 	remaining int64
+	done      func()
+	wrote     bool
+}
+
+// refuse has the file discarded and answers why: part of it is not what the
+// client sent, and the file it was to replace stays as it is.
+func (f *quotaFile) refuse(why error) error {
+	if a, ok := f.File.(interface{ Abandon(error) }); ok {
+		a.Abandon(why)
+	}
+	return why
+}
+
+// TransferError implements ftpserver.FileTransferError. A connection that broke
+// leaves what arrived, for the client to go on with; one that sent nothing, or
+// never came, changes nothing.
+func (f *quotaFile) TransferError(err error) {
+	if !f.wrote {
+		f.refuse(err)
+	}
+}
+
+func (f *quotaFile) Close() error {
+	defer f.done()
+	return f.File.Close()
 }
 
 func (f *quotaFile) Write(p []byte) (int, error) {
 	if int64(len(p)) > f.remaining {
-		return 0, errQuota
+		return 0, f.refuse(errQuota)
 	}
 	n, err := f.File.Write(p)
+	f.wrote = f.wrote || n > 0
 	f.remaining -= int64(n)
 	return n, err
 }
@@ -269,9 +368,10 @@ func (f *quotaFile) WriteString(s string) (int, error) { return f.Write([]byte(s
 
 func (f *quotaFile) WriteAt(p []byte, off int64) (int, error) {
 	if int64(len(p)) > f.remaining {
-		return 0, errQuota
+		return 0, f.refuse(errQuota)
 	}
 	n, err := f.File.WriteAt(p, off)
+	f.wrote = f.wrote || n > 0
 	f.remaining -= int64(n)
 	return n, err
 }

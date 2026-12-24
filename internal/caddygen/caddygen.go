@@ -392,7 +392,7 @@ func writePathViewRoutes(b *strings.Builder, dataDir, untrusted string, o routeO
 	writeSecurityHeaders(b, "\t\t\t", untrusted, false, true)
 	writeCacheHeader(b, "\t\t\t")
 	writeTypeHeader(b, "\t\t\t")
-	writeFileServing(b, "\t\t\t")
+	writeFileServing(b, "\t\t\t", dataDir+"/sites/{re.view.1}/files")
 	b.WriteString("\t\t}\n")
 	b.WriteString("\t}\n")
 }
@@ -456,11 +456,12 @@ func writeContentRoutes(b *strings.Builder, root, untrusted string, mounts bool,
 		fmt.Fprintf(b, "\t\t\t@proxiedmount {\n\t\t\t\theader %s *\n\t\t\t\theader %s *\n\t\t\t}\n", upstreamHeader, mountHeader)
 		fmt.Fprintf(b, "\t\t\treverse_proxy @proxiedmount {http.request.header.%s} {\n\t\t\t\theader_up X-Forwarded-Prefix {http.request.header.%s}\n", upstreamHeader, mountHeader)
 		writeAppHeaders(b, o)
+		writeAppTransport(b)
 		b.WriteString("\t\t\t}\n")
 	}
 	fmt.Fprintf(b, "\t\t\t@proxied header %s *\n", upstreamHeader)
 	writeUpstreamProxy(b, "@proxied", o)
-	writeFileServing(b, "\t\t\t")
+	writeFileServing(b, "\t\t\t", root)
 	b.WriteString("\t\t}\n\t}\n")
 }
 
@@ -505,14 +506,17 @@ func writeBackendProxy(b *strings.Builder, ind string) {
 // writeUpstreamProxy proxies a request matched by matcher to the upstream
 // authz named, inside a route, with the app headers of writeAppHeaders.
 func writeUpstreamProxy(b *strings.Builder, matcher string, o routeOpts) {
-	fmt.Fprintf(b, "\t\t\treverse_proxy %s {http.request.header.%s}", matcher, upstreamHeader)
-	if !o.cluster {
-		b.WriteString("\n")
-		return
-	}
-	b.WriteString(" {\n")
+	fmt.Fprintf(b, "\t\t\treverse_proxy %s {http.request.header.%s} {\n", matcher, upstreamHeader)
 	writeAppHeaders(b, o)
+	writeAppTransport(b)
 	b.WriteString("\t\t\t}\n")
+}
+
+// writeAppTransport bounds the headers of an app's answer. Caddy parses some
+// of them (the Content-Type of every answer), and what an app sends is its
+// owner's choice; one that sends more answers 502.
+func writeAppTransport(b *strings.Builder) {
+	b.WriteString("\t\t\t\ttransport http {\n\t\t\t\t\tmax_response_header 64KB\n\t\t\t\t}\n")
 }
 
 // writeAppHeaders emits what a proxy to an app's upstream changes in a
@@ -534,14 +538,19 @@ func writeAppHeaders(b *strings.Builder, o routeOpts) {
 // to /index.html; otherwise normal serving. Never a directory listing: a folder
 // without an index is a 404 error like a missing file, which writeNotFound
 // answers with a page.
-func writeFileServing(b *strings.Builder, ind string) {
+//
+// root is the folder served. The compose file in it, which holds a container
+// project's secrets, is hidden beside the markers, and so is the File viewer's
+// copy: authz refuses both, and here the path is the one that is opened.
+func writeFileServing(b *strings.Builder, ind, root string) {
+	hide := strings.Join([]string{spaMarkerName, trustedMarkerName, root + "/" + composeFile, root + "/_raw/" + composeFile}, " ")
 	fmt.Fprintf(b, "%s@spa file /%s\n", ind, spaMarkerName)
 	fmt.Fprintf(b, "%shandle @spa {\n", ind)
 	fmt.Fprintf(b, "%s\ttry_files {path} /index.html\n", ind)
-	fmt.Fprintf(b, "%s\tfile_server {\n%s\t\thide %s %s\n%s\t}\n", ind, ind, spaMarkerName, trustedMarkerName, ind)
+	fmt.Fprintf(b, "%s\tfile_server {\n%s\t\thide %s\n%s\t}\n", ind, ind, hide, ind)
 	fmt.Fprintf(b, "%s}\n", ind)
 	fmt.Fprintf(b, "%shandle {\n", ind)
-	fmt.Fprintf(b, "%s\tfile_server {\n%s\t\thide %s %s\n%s\t}\n", ind, ind, spaMarkerName, trustedMarkerName, ind)
+	fmt.Fprintf(b, "%s\tfile_server {\n%s\t\thide %s\n%s\t}\n", ind, ind, hide, ind)
 	fmt.Fprintf(b, "%s}\n", ind)
 }
 
@@ -647,3 +656,6 @@ func writeTypeHeader(b *strings.Builder, ind string) {
 // spaMarkerName mirrors store.SPAMarker (kept local to avoid an import cycle
 // risk; asserted equal by a test).
 const spaMarkerName = ".sitebin-spa"
+
+// composeFile mirrors store.ComposeFile, as spaMarkerName does its marker.
+const composeFile = "sitebin-container-compose.yaml"

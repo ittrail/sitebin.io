@@ -56,6 +56,13 @@ func (l *Limiter) Allow(key string) bool {
 	return false
 }
 
+// Reset forgets key, which gives it a full bucket again.
+func (l *Limiter) Reset(key string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.m, key)
+}
+
 // prune drops buckets that have fully refilled (indistinguishable from new).
 func (l *Limiter) prune(now time.Time) {
 	for k, b := range l.m {

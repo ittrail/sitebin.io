@@ -45,7 +45,7 @@ func (m *Mailer) Send(to, subject, body string) error {
 func (m *Mailer) SendVerification(to, link string) error {
 	return m.Send(to, "Verify your Sitebin account",
 		"Welcome to Sitebin.\n\nConfirm your email address by opening this link:\n\n"+link+
-			"\n\nIf you did not create an account, you can ignore this email.")
+			"\n\nIf you did not create an account, ignore this email: without the link the address stays unconfirmed.")
 }
 
 // SendPasswordReset emails a password-reset link.

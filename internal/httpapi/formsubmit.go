@@ -103,7 +103,7 @@ func (a *API) submitForm(w http.ResponseWriter, r *http.Request) {
 	// The per-IP bucket is spent first, before any body is read. The per-form
 	// one is spent only on a message about to be mailed (below): otherwise a
 	// botnet's honeypot hits and failed captchas would lock out real people.
-	if !a.forms.perIP.Allow(clientIP(r)) {
+	if !a.forms.perIP.Allow(clientNet(clientIP(r))) {
 		fail(429, tooManyMessages)
 		return
 	}
@@ -262,7 +262,7 @@ func (a *API) formChallenge(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if !a.forms.challenges.Allow(clientIP(r)) {
+	if !a.forms.challenges.Allow(clientNet(clientIP(r))) {
 		writeError(w, 429, "too many captcha requests, try again later")
 		return
 	}

@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -71,11 +72,13 @@ func TestGitOAuthInfoFromDiscovery(t *testing.T) {
 		ClientID:          "sitebin-git",
 		AuthorizeEndpoint: iss.srv.URL + "/gate/authorize",
 		TokenEndpoint:     iss.srv.URL + "/realms/x/token",
-		DeviceEndpoint:    iss.srv.URL + "/realms/x/device",
 		Scopes:            []string{"openid", "offline_access", "sitebin:sites:read", "sitebin:sites:write"},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("info = %+v, want %+v", got, want)
+	}
+	if b, err := json.Marshal(got); err != nil || strings.Contains(string(b), "device") {
+		t.Errorf("the Git tab gets %s (%v), want no device sign-in", b, err)
 	}
 	e.api.gitOAuthInfo(context.Background())
 	if n := iss.hits.Load(); n != 1 {
@@ -159,9 +162,12 @@ func TestGitOAuthInfoEndpointSchemes(t *testing.T) {
 		{"https issuer, an http token endpoint", true, func(base string) string {
 			return strings.Replace(keycloakDoc(base), `"token_endpoint":"https://`, `"token_endpoint":"http://`, 1)
 		}, false},
-		{"https issuer, no device endpoint", true, func(base string) string {
-			return strings.Replace(keycloakDoc(base), `"device_authorization_endpoint":"`+base+`/realms/x/device"`, `"device_authorization_endpoint":"/device"`, 1)
+		{"https issuer, a relative token endpoint", true, func(base string) string {
+			return strings.Replace(keycloakDoc(base), `"token_endpoint":"`+base+`/realms/x/token"`, `"token_endpoint":"/token"`, 1)
 		}, false},
+		{"https issuer, no device endpoint", true, func(base string) string {
+			return strings.Replace(keycloakDoc(base), "device_authorization_endpoint", "unused", 1)
+		}, true},
 		{"http issuer, http endpoints", false, keycloakDoc, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {

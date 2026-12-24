@@ -165,9 +165,11 @@ Sitebin starts each container site's project through the Docker Engine, and whoe
 the Docker socket controls the host. The mode is off by default. Customer containers run as
 Sitebin's own uid with no capabilities, a read-only root file system, fixed memory, CPU and
 process limits, and no published port. A link, a named pipe or a socket a container makes in
-its folders is never followed out of the site, waited for or served. Run container sites on a
-server that does nothing else, prefer a socket proxy
-(`SITEBIN_CONTAINERS_DOCKER_HOST`), and consider gVisor (`SITEBIN_CONTAINERS_RUNTIME=runsc`).
+its folders is never followed out of the site, waited for or served. A project's storage cap is
+checked at each start and every five minutes, not by the disk itself, so give `/data` a file
+system of its own and watch its free space. Run container sites on a server that does nothing
+else, prefer a socket proxy (`SITEBIN_CONTAINERS_DOCKER_HOST`), and consider gVisor
+(`SITEBIN_CONTAINERS_RUNTIME=runsc`).
 The [security notes](https://sitebin.io/docs/operations/#security) cover this in full, with the
 firewall rules for containers that may reach the internet.
 
@@ -191,7 +193,7 @@ docker run -d --name sitebin \
   -e SITEBIN_DNS_TOKEN=<your-dns-api-token> \
   -e SITEBIN_ACME_EMAIL=you@example.com \
   --restart unless-stopped \
-  ghcr.io/ittrail/sitebin.io:1.2.1
+  ghcr.io/ittrail/sitebin.io:1.2.2
 ```
 
 Open `https://sitebin.example.com` and drop files. Everything durable (sites, indexes,
@@ -211,7 +213,7 @@ The [quickstart](https://sitebin.io/docs/quickstart/) covers path mode, the vari
 first steps; [Configuration](https://sitebin.io/docs/configuration/) lists every setting.
 
 **Which tag.** `latest` (and `latest-ee`) is the head of `main`, rebuilt every week so that
-it picks up the base image's security fixes. A version tag pins a release: `1.2.1` never
+it picks up the base image's security fixes. A version tag pins a release: `1.2.2` never
 changes; `1.0` moves to the newest 1.0.x. Each has an `-ee` twin. Pin one in production and
 read the [changelog](CHANGELOG.md) before you move on. The images are built for `linux/amd64` and
 `linux/arm64`; [Development](docs/development.md) shows how to build them yourself.
@@ -219,7 +221,7 @@ read the [changelog](CHANGELOG.md) before you move on. The images are built for 
 ## Editions and licences
 
 - **Community**: everything outside `ee/`, under the [MIT licence](LICENSE). Its images
-  (`1.2.1`, `latest`) contain no `ee/` code at all. No accounts, no feature gates, no
+  (`1.2.2`, `latest`) contain no `ee/` code at all. No accounts, no feature gates, no
   licence key.
 - **Enterprise**: the `ee/` directory, under the [Elastic License 2.0](ee/LICENSE). It is
   source-available: you may read, self-host, modify and use it, commercially too, but not
@@ -251,7 +253,7 @@ read the [changelog](CHANGELOG.md) before you move on. The images are built for 
 
 ## Status
 
-Version 1.2.1; the first versioned release was 1.0.0. In production at app.sitebin.io since
+Version 1.2.2; the first versioned release was 1.0.0. In production at app.sitebin.io since
 September 2026. Versions follow Semantic Versioning, and [`CHANGELOG.md`](CHANGELOG.md) says
 what each one changed.
 

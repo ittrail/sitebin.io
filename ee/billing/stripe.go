@@ -78,6 +78,9 @@ var errBadSignature = errors.New("invalid webhook signature")
 // returns the parsed event, following Stripe's signing scheme:
 // signed_payload = timestamp + "." + body, compared to the v1 hex HMAC.
 func (s *Stripe) VerifyWebhook(sigHeader string, body []byte, now time.Time) (Update, error) {
+	if s.cfg.WebhookSecret == "" {
+		return Update{}, errBadSignature // no secret, no proof of origin
+	}
 	var ts string
 	var v1s []string
 	for _, part := range strings.Split(sigHeader, ",") {
@@ -184,12 +187,16 @@ func parseStripeEvent(body []byte) (Update, error) {
 			Metadata struct {
 				Account string `json:"account"`
 			} `json:"metadata"`
+			CancellationDetails struct {
+				Reason string `json:"reason"`
+			} `json:"cancellation_details"`
 		}
 		json.Unmarshal(ev.Data.Object, &o)
 		u.AccountID = o.Metadata.Account
 		u.Customer = o.Customer
 		u.Status = "canceled"
 		u.Canceled = true
+		u.Disputed = o.CancellationDetails.Reason == "payment_disputed"
 	default:
 		return Update{}, errIgnoredEvent
 	}

@@ -1,7 +1,10 @@
 package store
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -40,6 +43,9 @@ const LockByScanner = "scanner"
 // served. Surfaces answer it like any lock (403), with HeldError's message.
 var ErrHeld = errors.New("the site is held for review")
 
+// ErrFindingsChanged refuses to dismiss findings other than those shown.
+var ErrFindingsChanged = errors.New("the site's findings changed since they were shown")
+
 // HeldError is ErrHeld with the lock the guard placed.
 type HeldError struct{ Lock *SiteLock }
 
@@ -74,6 +80,19 @@ type AbuseState struct {
 	// dismissed as a flag in notes.txt is still held as index.html. Any other
 	// content is scanned as usual.
 	Reviewed []string `json:"reviewed,omitempty"`
+}
+
+// Key names the findings as they are now: rule, severity, file and bytes of
+// each. "" is none. A dismissal carries the key of what the operator was shown.
+func (a *AbuseState) Key() string {
+	if a == nil || len(a.Findings) == 0 {
+		return ""
+	}
+	h := sha256.New()
+	for _, f := range a.Findings {
+		fmt.Fprintf(h, "%q %q %q %q\n", f.Rule, f.Severity, f.Path, f.SHA256)
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // Finding is one rule that matched one file.
@@ -350,10 +369,15 @@ func reviewMeta(m *Meta) bool {
 }
 
 // ClearFindings is the operator dismissing a site's findings without
-// unlocking it: their fingerprints become reviewed. It reports whether there
-// was anything to clear.
-func (s *Store) ClearFindings(site *Site) (cleared bool, err error) {
+// unlocking it: their fingerprints become reviewed. shown is the Key of the
+// findings the operator looked at: content that came after it was never
+// reviewed, so with other findings nothing changes (ErrFindingsChanged). It
+// reports whether there was anything to clear.
+func (s *Store) ClearFindings(site *Site, shown string) (cleared bool, err error) {
 	err = s.Update(site, func(m *Meta) error {
+		if m.Abuse.Key() != shown {
+			return ErrFindingsChanged
+		}
 		cleared = reviewMeta(m)
 		return nil
 	})
@@ -480,7 +504,7 @@ func (s *Store) walkContent(site *Site, rs *abuse.RuleSet, maxFiles int, maxByte
 	}
 	errStop := errors.New("stop")
 	err = fsx.WalkAll(root, func(rel string, fi fs.FileInfo, _ func() (string, error)) error {
-		if !fi.Mode().IsRegular() || fi.Name() == SPAMarker || fi.Name() == TrustedMarker {
+		if !fi.Mode().IsRegular() || isMarker(rel) {
 			return nil
 		}
 		if maxFiles > 0 && files >= maxFiles || maxBytes > 0 && total >= maxBytes {
@@ -746,16 +770,24 @@ func (s *Store) RecheckWarning(site *Site) (lifted bool, err error) {
 // (ErrNotFound for one that is gone): the check a file surface makes before
 // a change it does not route through the store — a WebDAV or FTP delete or
 // mkdir — so a session that began before the lock cannot touch the evidence.
+// It also asks what the handle requires (Site.Require), so a session that
+// began before the site changed hands cannot either.
 func (s *Store) CheckUnlocked(site *Site) error {
+	_, err := unlockedMeta(site)
+	return err
+}
+
+// unlockedMeta is CheckUnlocked with the settings it read.
+func unlockedMeta(site *Site) (Meta, error) {
 	meta, err := readMeta(site.dir)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return ErrNotFound
+			return Meta{}, ErrNotFound
 		}
-		return err
+		return Meta{}, err
 	}
 	if meta.Locked != nil {
-		return ErrLocked
+		return Meta{}, ErrLocked
 	}
-	return nil
+	return meta, site.allows(meta)
 }

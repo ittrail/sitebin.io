@@ -72,6 +72,9 @@ func (p *Paddle) sessionURL(ctx context.Context, priceID, accountID, tierID, suc
 // VerifyWebhook validates a Paddle-Signature header ("ts=...;h1=...") against
 // the raw body: signed_payload = ts + ":" + body, compared to the h1 hex HMAC.
 func (p *Paddle) VerifyWebhook(sigHeader string, body []byte, now time.Time) (Update, error) {
+	if p.cfg.WebhookSecret == "" {
+		return Update{}, errBadSignature // no secret, no proof of origin
+	}
 	var ts, h1 string
 	for _, part := range strings.Split(sigHeader, ";") {
 		k, v, ok := strings.Cut(strings.TrimSpace(part), "=")

@@ -192,6 +192,8 @@ try {
         $link = ""
         if ($m.Count -ge 1) { $link = [regex]::Match((MailText $m[0].ID), "http://\S+/account/verify\?token=\S+").Value }
         $r = Req "GET" $link
+        Assert "$($acc.n): without a session the verify link asks for the password" ($link -ne "" -and $r.code -eq 200 -and $r.body -match 'name="password"' -and $r.body -notmatch "Email verified") "link '$link' got $($r.code)"
+        $r = Req "GET" $link @("-b", $acc.j)
         Assert "$($acc.n): the verify link confirms the address" ($link -ne "" -and $r.code -eq 200 -and $r.body -match "Email verified") "link '$link' got $($r.code)"
     }
     foreach ($acc in @(@{ n = "A"; j = $jarA }, @{ n = "B"; j = $jarB })) {

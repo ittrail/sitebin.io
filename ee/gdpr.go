@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/ittrail/sitebin.io/ee/account"
@@ -172,6 +173,7 @@ type gdprAccount struct {
 	Tier          string           `json:"tier,omitempty"`
 	QuotaOverride *int64           `json:"quota_override,omitempty"`
 	Billing       *account.Billing `json:"billing,omitempty"`
+	Plan          *account.Plan    `json:"plan,omitempty"`
 	// A suspension is data held about the subject too.
 	SuspendedAt     *time.Time `json:"suspended_at,omitempty"`
 	SuspendedReason string     `json:"suspended_reason,omitempty"`
@@ -261,7 +263,7 @@ func (p *provider) handleGDPRExport(w http.ResponseWriter, r *http.Request) {
 		out.Account = &gdprAccount{
 			ID: acc.ID, Provider: acc.Provider, Email: acc.Email, EmailVerified: acc.EmailVerified,
 			OAuthSubject: acc.OAuthSubject, Tier: acc.Tier, QuotaOverride: acc.QuotaOverride,
-			Billing: acc.Billing, SuspendedAt: acc.SuspendedAt, SuspendedReason: acc.SuspendedReason,
+			Billing: acc.Billing, Plan: acc.Plan, SuspendedAt: acc.SuspendedAt, SuspendedReason: acc.SuspendedReason,
 			CreatedAt: acc.CreatedAt, UpdatedAt: acc.UpdatedAt,
 		}
 		infos, err := p.ownedSiteInfos(acc)
@@ -308,6 +310,46 @@ func (p *provider) handleGDPRExport(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(out)
 }
 
+// erasedFor is how long an erased person's access tokens create no account.
+// It only has to outlast the tokens issued before the erasure (minutes). The
+// person's own sign-in in the browser is not held to it.
+const erasedFor = 24 * time.Hour
+
+var errErased = errors.New("the stack had this person's data erased a short while ago")
+
+// erasures remembers whose erasure the stack ordered, by the hash of the
+// subject and in memory only: a record on disk would keep what the order asks
+// to remove. Whoever creates an account from a token holds mu across the
+// question and the creation, so an order never misses one in between.
+type erasures struct {
+	mu      sync.Mutex
+	at      map[[sha256.Size]byte]time.Time
+	onErase func(subject string) // drops what else is remembered; may be nil
+}
+
+func (e *erasures) add(subject string, now time.Time) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.at == nil {
+		e.at = map[[sha256.Size]byte]time.Time{}
+	}
+	for k, t := range e.at {
+		if now.Sub(t) >= erasedFor {
+			delete(e.at, k)
+		}
+	}
+	e.at[sha256.Sum256([]byte(subject))] = now
+	if e.onErase != nil {
+		e.onErase(subject)
+	}
+}
+
+// holds is asked with mu held.
+func (e *erasures) holds(subject string, now time.Time) bool {
+	t, ok := e.at[sha256.Sum256([]byte(subject))]
+	return ok && now.Sub(t) < erasedFor
+}
+
 // handleGDPRDelete erases the account, its sites, its ownership markers, its
 // API tokens and — by removing the record every cookie is validated against —
 // its sessions. It is idempotent: a user with no account here is already in
@@ -323,6 +365,7 @@ func (p *provider) handleGDPRDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
+	p.erased.add(order.UserID, time.Now())
 	acc, err := p.accounts.ByOAuth(account.OIDCProv, order.UserID)
 	switch {
 	case errors.Is(err, account.ErrNotFound):

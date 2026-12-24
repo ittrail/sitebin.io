@@ -32,7 +32,6 @@ type gitOAuth struct {
 	ClientID          string   `json:"client_id"`
 	AuthorizeEndpoint string   `json:"authorize_endpoint"`
 	TokenEndpoint     string   `json:"token_endpoint"`
-	DeviceEndpoint    string   `json:"device_endpoint"`
 	Scopes            []string `json:"scopes"`
 }
 
@@ -148,7 +147,6 @@ func discoverGitOAuth(ctx context.Context, client *http.Client, issuer, clientID
 		Issuer    string `json:"issuer"`
 		Authorize string `json:"authorization_endpoint"`
 		Token     string `json:"token_endpoint"`
-		Device    string `json:"device_authorization_endpoint"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, gitOAuthMaxBody)).Decode(&md); err != nil {
 		return nil, err
@@ -156,10 +154,10 @@ func discoverGitOAuth(ctx context.Context, client *http.Client, issuer, clientID
 	if strings.TrimRight(md.Issuer, "/") != strings.TrimRight(issuer, "/") {
 		return nil, fmt.Errorf("discovery names the issuer %q, not the configured %q", md.Issuer, issuer)
 	}
-	for _, e := range []string{md.Authorize, md.Token, md.Device} {
+	for _, e := range []string{md.Authorize, md.Token} {
 		eu, err := url.Parse(e)
 		if err != nil || (eu.Scheme != "https" && eu.Scheme != "http") || eu.Host == "" {
-			return nil, errors.New("discovery lacks an authorization, token or device endpoint")
+			return nil, errors.New("discovery lacks an authorization or token endpoint")
 		}
 		if eu.Scheme != "https" && u.Scheme == "https" {
 			return nil, fmt.Errorf("discovery names a plain http endpoint %q for an https issuer", e)
@@ -169,7 +167,6 @@ func discoverGitOAuth(ctx context.Context, client *http.Client, issuer, clientID
 		ClientID:          clientID,
 		AuthorizeEndpoint: md.Authorize,
 		TokenEndpoint:     md.Token,
-		DeviceEndpoint:    md.Device,
 		Scopes:            gitOAuthScopes(),
 	}, nil
 }

@@ -1394,3 +1394,28 @@ func TestTakeoverTellsTheRecipientWhatTravels(t *testing.T) {
 		t.Error("the result page shows a plan's lifetime as the sender's date")
 	}
 }
+
+func TestATakeoverResultShowsOnlyWhatIsStillTheAccounts(t *testing.T) {
+	e := newTakeEnv(t, "pro", true)
+	const id = "aaaaaaaaaaaaaaaaaaaaaaaacc"
+	e.site(id, "example.com")
+	o := e.offer(id)
+	if w := e.accept(o); w.Code != http.StatusOK {
+		t.Fatalf("accept = %d", w.Code)
+	}
+	_, next := e.other("next@example.com")
+	info := e.fs.infos[id]
+	info.Owner, info.Domains, info.EditURL = next.ID, []string{"private.example.com"}, "https://edit.example/secret"
+	info.ViewPassword = true
+	e.fs.infos[id] = info
+	d := getAs(e.mux, "/account/transfer/"+o.ID+"/done", e.toCookie)
+	body := d.Body.String()
+	if d.Code != http.StatusOK || !strings.Contains(body, id) || !strings.Contains(body, "no longer in your account") {
+		t.Errorf("done = %d:\n%s", d.Code, body)
+	}
+	for _, s := range []string{"private.example.com", "edit.example", "view password", "submissions"} {
+		if strings.Contains(body, s) {
+			t.Errorf("the page shows %q of a site that moved on", s)
+		}
+	}
+}

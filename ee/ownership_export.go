@@ -111,23 +111,35 @@ func (p *provider) gdprOwnership(acc *account.Account, ownedIDs []string) *gdprO
 			})
 		}
 	}
-	if acc.Email != "" {
-		if os, err := p.owner.OffersByEmail(acc.Email); err != nil {
+	// What others sent to the address is the account's only once it proved
+	// the address, as on its dashboard. What it accepted stays its own when
+	// the address changes.
+	received, err := p.owner.OffersAcceptedBy(acc.ID)
+	if err != nil {
+		fail("the offers the account accepted", err)
+	}
+	if acc.EmailVerified && acc.Email != "" {
+		os, err := p.owner.OffersByEmail(acc.Email)
+		if err != nil {
 			fail("the offers made to the account", err)
-		} else {
-			for _, o := range os {
-				r := gdprOfferReceived{
-					ID: o.ID, Sites: o.Sites, AvailableFrom: o.AvailableFrom,
-					AcceptBy: o.AcceptBy, Created: o.Created, State: o.State,
-				}
-				// The sender is known to the account only if the offer
-				// reached it: it was mailed, or the account accepted it.
-				if o.NotifiedAt != nil || o.AcceptedBy == acc.ID {
-					r.FromEmail = p.emailOf(o.From)
-				}
-				out.OffersReceived = append(out.OffersReceived, r)
+		}
+		for _, o := range os {
+			if o.AcceptedBy != acc.ID {
+				received = append(received, o)
 			}
 		}
+	}
+	for _, o := range received {
+		r := gdprOfferReceived{
+			ID: o.ID, Sites: o.Sites, AvailableFrom: o.AvailableFrom,
+			AcceptBy: o.AcceptBy, Created: o.Created, State: o.State,
+		}
+		// The sender is known to the account only if the offer reached it:
+		// it was mailed, or the account accepted it.
+		if o.NotifiedAt != nil || o.AcceptedBy == acc.ID {
+			r.FromEmail = p.emailOf(o.From)
+		}
+		out.OffersReceived = append(out.OffersReceived, r)
 	}
 
 	if is, err := p.owner.InvitesBySender(acc.ID); err != nil {
@@ -140,7 +152,7 @@ func (p *provider) gdprOwnership(acc *account.Account, ownedIDs []string) *gdprO
 		}
 	}
 	var invRecv []ownership.Invite
-	if acc.Email != "" {
+	if acc.EmailVerified && acc.Email != "" {
 		if is, err := p.owner.InvitesByEmail(acc.Email); err != nil {
 			fail("the invitations made to the account", err)
 		} else {

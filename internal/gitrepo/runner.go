@@ -10,6 +10,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"sync"
 	"time"
 )
 
@@ -62,7 +64,14 @@ type Options struct {
 type Runner struct {
 	bin   string
 	state string
-	slots chan struct{}
+
+	// The process slots: how many there are and how many are taken, those of
+	// each owner (WithSlotOwner), and who waits for one, the longest first.
+	slotMu  sync.Mutex
+	max     int
+	running int
+	held    map[string]int
+	queue   []*slotWaiter
 
 	responseIdle time.Duration
 	responseMax  time.Duration
@@ -97,7 +106,7 @@ func New(o Options) (*Runner, error) {
 		o.ResponseMax = DefaultResponseMax
 	}
 	return &Runner{
-		bin: bin, state: o.StateDir, slots: make(chan struct{}, o.MaxProcesses),
+		bin: bin, state: o.StateDir, max: o.MaxProcesses, held: make(map[string]int),
 		responseIdle: o.ResponseIdle, responseMax: o.ResponseMax, now: time.Now,
 	}, nil
 }
@@ -174,6 +183,66 @@ func WithSlotWait(ctx context.Context, d time.Duration) context.Context {
 	return context.WithValue(ctx, slotWaitKey{}, d)
 }
 
+// slotOwnerKey carries whose request a git call belongs to (WithSlotOwner).
+type slotOwnerKey struct{}
+
+// WithSlotOwner counts the git calls made with ctx as owner's. One owner holds
+// every slot but one as long as nobody else waits for one, and gets none beyond
+// half of them while somebody does, so that no one's requests, however slowly
+// they are answered, leave none for the others.
+func WithSlotOwner(ctx context.Context, owner string) context.Context {
+	return context.WithValue(ctx, slotOwnerKey{}, owner)
+}
+
+// slotWaiter is a call that waits for a slot.
+type slotWaiter struct {
+	owner string        // "" is nobody's: bound by nothing but the slots
+	ready chan struct{} // closed once it has one
+}
+
+// admits reports whether w may have a slot now. The caller holds slotMu.
+func (r *Runner) admits(w *slotWaiter) bool {
+	if r.running >= r.max {
+		return false
+	}
+	n := r.held[w.owner]
+	if w.owner == "" || n < (r.max+1)/2 {
+		return true
+	}
+	return n < r.max-1 && !slices.ContainsFunc(r.queue, func(o *slotWaiter) bool { return o.owner != w.owner })
+}
+
+// admit gives the free slots to those who may have one, the longest waiting
+// first. The caller holds slotMu.
+func (r *Runner) admit() {
+	for {
+		i := slices.IndexFunc(r.queue, r.admits)
+		if i < 0 {
+			return
+		}
+		w := r.queue[i]
+		r.queue = slices.Delete(r.queue, i, i+1)
+		r.running++
+		if w.owner != "" {
+			r.held[w.owner]++
+		}
+		close(w.ready)
+	}
+}
+
+// release gives back the slot w has.
+func (r *Runner) release(w *slotWaiter) {
+	r.slotMu.Lock()
+	defer r.slotMu.Unlock()
+	r.running--
+	if w.owner != "" {
+		if r.held[w.owner]--; r.held[w.owner] == 0 {
+			delete(r.held, w.owner)
+		}
+	}
+	r.admit()
+}
+
 // acquire takes a process slot, waiting at most five seconds (or what
 // WithSlotWait set, or until ctx ends) before it gives up with ErrBusy.
 func (r *Runner) acquire(ctx context.Context) (release func(), err error) {
@@ -181,16 +250,32 @@ func (r *Runner) acquire(ctx context.Context) (release func(), err error) {
 	if d, ok := ctx.Value(slotWaitKey{}).(time.Duration); ok && d > 0 {
 		wait = d
 	}
+	w := &slotWaiter{ready: make(chan struct{})}
+	w.owner, _ = ctx.Value(slotOwnerKey{}).(string)
+	r.slotMu.Lock()
+	r.queue = append(r.queue, w)
+	r.admit()
+	r.slotMu.Unlock()
+
 	t := time.NewTimer(wait)
 	defer t.Stop()
 	select {
-	case r.slots <- struct{}{}:
-		return func() { <-r.slots }, nil
+	case <-w.ready:
+		return func() { r.release(w) }, nil
 	case <-t.C:
-		return nil, ErrBusy
 	case <-ctx.Done():
-		return nil, ErrBusy
 	}
+	r.slotMu.Lock()
+	i := slices.Index(r.queue, w)
+	if i >= 0 {
+		r.queue = slices.Delete(r.queue, i, i+1)
+		r.admit() // it may have held others back
+	}
+	r.slotMu.Unlock()
+	if i < 0 {
+		r.release(w) // it got one just now
+	}
+	return nil, ErrBusy
 }
 
 // Exists reports whether dir holds a git repository.

@@ -7,6 +7,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -69,6 +70,16 @@ func TestStripeSubscriptionDeletedCancels(t *testing.T) {
 	}
 	if !u.Canceled || u.AccountID != "acct-9" {
 		t.Errorf("cancel update wrong: %+v", u)
+	}
+}
+
+// Stripe says when it was a charge-back that ended the subscription.
+func TestStripeSubscriptionEndedByADispute(t *testing.T) {
+	for reason, want := range map[string]bool{"payment_disputed": true, "cancellation_requested": false, "payment_failed": false} {
+		u, err := parseStripeEvent([]byte(`{"type":"customer.subscription.deleted","data":{"object":{"customer":"cus_9","cancellation_details":{"reason":"` + reason + `"}}}}`))
+		if err != nil || !u.Canceled || u.Disputed != want {
+			t.Errorf("%s: %+v (%v), want disputed %v", reason, u, err, want)
+		}
 	}
 }
 
@@ -220,6 +231,19 @@ func TestWebhookTimestampWindowAndEventID(t *testing.T) {
 	}
 	if _, err := p.VerifyWebhook(psign(now.Add(10*time.Minute)), []byte(pbody), now); err == nil {
 		t.Error("paddle: a timestamp ten minutes in the future was accepted")
+	}
+}
+
+// Without a secret nothing is authentic, whatever it is signed with.
+func TestWebhookNeedsASecret(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	ts := fmt.Sprintf("%d", now.Unix())
+	body := `{"id":"evt_1","event_id":"evt_1"}`
+	if _, err := NewStripe(eeconfig.StripeConfig{}).VerifyWebhook("t="+ts+",v1="+sign("", ts+"."+body), []byte(body), now); !errors.Is(err, errBadSignature) {
+		t.Errorf("stripe without a secret: err = %v, want a refused signature", err)
+	}
+	if _, err := NewPaddle(eeconfig.PaddleConfig{}).VerifyWebhook("ts="+ts+";h1="+sign("", ts+":"+body), []byte(body), now); !errors.Is(err, errBadSignature) {
+		t.Errorf("paddle without a secret: err = %v, want a refused signature", err)
 	}
 }
 

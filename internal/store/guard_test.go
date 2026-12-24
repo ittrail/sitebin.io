@@ -3,11 +3,13 @@ package store
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/ittrail/sitebin.io/internal/abuse"
 )
@@ -234,19 +236,44 @@ func TestAccountReleaseReviewsNothing(t *testing.T) {
 	}
 }
 
+// shown is the key of the findings an operator looking now is shown.
+func shown(t *testing.T, s *Store, site *Site) string {
+	t.Helper()
+	return reload(t, s, site).Meta.Abuse.Key()
+}
+
+// A dismissal is about the content the operator saw: a file replaced after
+// that keeps its finding and the visitors' warning.
+func TestADismissalIsAboutWhatWasShown(t *testing.T) {
+	s, _ := guardedStore(t)
+	site, _, _ := s.Create()
+	s.SaveFile(site, "index.html", strings.NewReader(asksPassword))
+	seen := shown(t, s, site)
+	s.SaveFile(site, "index.html", strings.NewReader(asksPassword+"<p>another page</p>"))
+	if cleared, err := s.ClearFindings(site, seen); !errors.Is(err, ErrFindingsChanged) || cleared {
+		t.Errorf("the dismissal took what it was never about: %v %v", cleared, err)
+	}
+	if got := reload(t, s, site); got.Meta.VisitorWarning == nil || len(got.Meta.Abuse.Findings) != 1 || len(got.Meta.Abuse.Reviewed) != 0 {
+		t.Errorf("warning %v, abuse %+v", got.Meta.VisitorWarning, got.Meta.Abuse)
+	}
+	if cleared, err := s.ClearFindings(site, shown(t, s, site)); err != nil || !cleared {
+		t.Errorf("the dismissal of what is there = %v %v", cleared, err)
+	}
+}
+
 func TestClearFindingsReviews(t *testing.T) {
 	s, _ := guardedStore(t)
 	site, _, _ := s.Create()
 	s.SetTrusted(site, true)
 	s.SaveFile(site, "index.html", strings.NewReader(kit))
-	if cleared, err := s.ClearFindings(site); err != nil || !cleared {
+	if cleared, err := s.ClearFindings(site, shown(t, s, site)); err != nil || !cleared {
 		t.Fatal(cleared, err)
 	}
 	got := reload(t, s, site)
 	if len(got.Meta.Abuse.Findings) != 0 || len(got.Meta.Abuse.Reviewed) != 1 {
 		t.Fatalf("abuse %+v", got.Meta.Abuse)
 	}
-	if cleared, _ := s.ClearFindings(site); cleared {
+	if cleared, _ := s.ClearFindings(site, shown(t, s, site)); cleared {
 		t.Error("nothing left to clear")
 	}
 }
@@ -381,12 +408,15 @@ func TestStagedFileIsSettledOnClose(t *testing.T) {
 
 func assertNoTemp(t *testing.T, site *Site) {
 	t.Helper()
-	filepath.WalkDir(site.ContentDir(), func(p string, d os.DirEntry, err error) error {
-		if err == nil && strings.Contains(d.Name(), ".sbtmp") {
-			t.Errorf("temp file left behind: %s", p)
-		}
-		return nil
-	})
+	root := filepath.Dir(filepath.Dir(site.Dir()))
+	for _, dir := range []string{site.FilesDir(), filepath.Join(root, tmpDirName)} {
+		filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+			if err == nil && !d.IsDir() && (dir != site.FilesDir() || strings.Contains(d.Name(), ".sbtmp")) {
+				t.Errorf("temp file left behind: %s", p)
+			}
+			return nil
+		})
+	}
 }
 
 func TestStagedFileAppendsAndResumes(t *testing.T) {
@@ -434,6 +464,114 @@ func TestStagedFileRefusedWhenLockedMidTransfer(t *testing.T) {
 		t.Error("a write into a site locked mid-transfer went in")
 	}
 	assertNoTemp(t, site)
+}
+
+// What a client is still writing is no file of the site yet: none of it lies
+// among them, whatever becomes of the folder it goes to, and nothing of it is
+// left where that folder went away meanwhile.
+func TestAnUnfinishedUploadIsNotAmongTheFiles(t *testing.T) {
+	s, _ := guardedStore(t)
+	site, _, _ := s.Create()
+	if err := s.SaveFile(site, "d/keep.txt", strings.NewReader("x")); err != nil {
+		t.Fatal(err)
+	}
+	files := func(want string) {
+		t.Helper()
+		var got []string
+		filepath.WalkDir(site.FilesDir(), func(p string, d os.DirEntry, err error) error {
+			if err == nil && !d.IsDir() {
+				rel, _ := filepath.Rel(site.FilesDir(), p)
+				got = append(got, filepath.ToSlash(rel))
+			}
+			return nil
+		})
+		if strings.Join(got, " ") != want {
+			t.Errorf("the site's folder holds %v, want %s", got, want)
+		}
+	}
+	var open []*StagedFile
+	for i := range 3 {
+		f, err := s.OpenStaged(site, filepath.FromSlash(fmt.Sprintf("d/%d.html", i)), os.O_WRONLY|os.O_CREATE, 0o644, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.Write([]byte(kit))
+		open = append(open, f)
+	}
+	files("d/keep.txt")
+	if err := s.RenameChecked(site, "d", "e", false); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range open {
+		if err := f.Close(); !os.IsNotExist(err) {
+			t.Errorf("an upload into a folder that went away: %v, want not there", err)
+		}
+	}
+	files("e/keep.txt")
+	assertNoTemp(t, site)
+	if got := reload(t, s, site); got.Meta.Locked != nil {
+		t.Errorf("held for what no one can open: %+v", got.Meta.Locked)
+	}
+}
+
+// What a crash left of an upload, of whatever kind, goes once no process can
+// still be writing to it. What this one has open stays, however old it is.
+func TestAnAbandonedUploadIsSwept(t *testing.T) {
+	s := newTestStore(t)
+	site, _, _ := s.Create()
+	slow := stage(t, s, site, "slow.bin", 5)
+	rep, err := s.BeginMerge(site)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rep.SaveFile("slow.txt", strings.NewReader("x")); err != nil {
+		t.Fatal(err)
+	}
+	age := func(p string, d time.Duration) {
+		if err := os.Chtimes(p, time.Now(), time.Now().Add(-d)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	age(slow.Name(), 2*time.Hour)
+	age(rep.dir, 2*time.Hour)
+	stays := map[string]bool{}
+	for name, d := range map[string]time.Duration{
+		stagedPrefix + site.ViewID + "-0":     2 * time.Hour,
+		stagedPrefix + site.ViewID + "-1":     time.Minute,
+		replaceTmpPrefix + site.ViewID + "-0": 2 * time.Hour,
+		replaceTmpPrefix + site.ViewID + "-1": time.Minute,
+		"sitebin-zip-0":                       2 * time.Hour,
+		"sitebin-zip-1":                       time.Minute,
+		"something-else":                      2 * time.Hour,
+	} {
+		p := filepath.Join(s.tmpDir(), name)
+		if strings.HasPrefix(name, replaceTmpPrefix) {
+			if err := os.MkdirAll(filepath.Join(p, "sub"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		age(p, d)
+		stays[p] = d < time.Hour || name == "something-else"
+	}
+	s.SweepTmp(time.Now())
+	for p, want := range stays {
+		if _, err := os.Stat(p); (err == nil) != want {
+			t.Errorf("%s is there: %v, want %v", filepath.Base(p), err == nil, want)
+		}
+	}
+	if err := slow.Close(); err != nil {
+		t.Errorf("an upload that was only slow: %v", err)
+	}
+	if err := rep.Commit(); err != nil {
+		t.Errorf("an upload of several files that was only slow: %v", err)
+	}
+	left := 0
+	s.staging.Range(func(any, any) bool { left++; return true })
+	if left != 0 {
+		t.Errorf("%d uploads are open once all have ended", left)
+	}
 }
 
 func TestRenameToAnActiveNameIsChecked(t *testing.T) {
@@ -631,7 +769,7 @@ func TestAFlagReviewDoesNotReleaseABlock(t *testing.T) {
 	if err := s.SaveFile(site, "notes.txt", strings.NewReader(kit)); err != nil {
 		t.Fatal(err)
 	}
-	s.ClearFindings(site)
+	s.ClearFindings(site, shown(t, s, site))
 	if err := s.SaveFile(site, "notes2.txt", strings.NewReader(kit)); err != nil {
 		t.Fatal(err)
 	}

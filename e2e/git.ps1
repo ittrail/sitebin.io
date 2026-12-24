@@ -134,6 +134,7 @@ Assert "panel skeleton has the file browser" ($r.body.Contains('id="git-tree"') 
 Assert "edit page loads the Git tab script" ($r.body.Contains('edit-git.js'))
 $js = Req "GET" "$origin/_sitebin/assets/static/edit-git.js"
 Assert "the Git tab script is served" ($js.code -eq 200) "code $($js.code)"
+Assert "the Git tab offers no device sign-in" (-not $js.body.Contains('oauthDeviceEndpoint'))
 
 $hdr = @("-H", "X-Edit-Password: $pw")
 $api = "$origin/api/sites/$editId"

@@ -216,11 +216,18 @@ func (p *provider) uiOf(acc *account.Account) string {
 	return uiClassic
 }
 
-// withUI marks every account route's writer: frame for an account that sees
-// the workspace, json for a request that sent uiHeader. A request with
-// neither passes untouched — the classic pages are exactly what they were.
+// accountBodyLimit is the most any account route reads of a request's body.
+// It is above every limit a route sets itself (the billing webhooks and the
+// stack's orders: 1 MiB), so those answer first.
+const accountBodyLimit = 2 << 20
+
+// withUI bounds every account route's body and marks its writer: frame for an
+// account that sees the workspace, json for a request that sent uiHeader. A
+// request with neither gets the plain writer — the classic pages are exactly
+// what they were.
 func (p *provider) withUI(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Body = http.MaxBytesReader(w, r.Body, accountBodyLimit)
 		js := r.Header.Get(uiHeader) == "json"
 		frame := false
 		if acc, ok := p.currentAccount(r); ok && p.uiOf(acc) == uiWorkspace {

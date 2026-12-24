@@ -52,13 +52,15 @@ func containerModeAllowed(site *store.Site) error {
 }
 
 // enterContainerMode is the side effect of switching a site INTO container
-// mode: the project is enabled, and the runtime told to start it.
+// mode: the project is enabled, and the runtime told to start it. Like every
+// write that wants a project running it bumps restart_seq (stoppedProject).
 func (a *API) enterContainerMode(site *store.Site) error {
 	err := a.st.Update(site, func(m *store.Meta) error {
 		if m.Container == nil {
 			m.Container = &store.ContainerMeta{}
 		}
 		m.Container.Enabled = true
+		m.Container.RestartSeq++
 		m.Container.Status = store.ContainerStarting
 		m.Container.Message = ""
 		return nil
@@ -72,6 +74,45 @@ func (a *API) enterContainerMode(site *store.Site) error {
 	return nil
 }
 
+// notStopped is what a request answers when the runtime did not stop a site's
+// project: its reason for one it left running, or else msg.
+func (a *API) notStopped(site *store.Site, err error, msg string) *apiError {
+	var on *ext.StopRefused
+	if errors.As(err, &on) {
+		a.log.Info("containers not stopped", "id", site.ViewID, "reason", on.Reason)
+		return &apiError{409, on.Reason}
+	}
+	a.log.Error("stop containers", "id", site.ViewID, "err", err)
+	return &apiError{503, msg}
+}
+
+// stoppedProject is a container project that a mode change stopped, and how it
+// can tell that the project is still stopped. Every write that wants a project
+// running bumps restart_seq, so with the same number nobody started it since:
+// not even somebody who stopped it again.
+type stoppedProject struct {
+	a    *API
+	site *store.Site
+	was  bool // it was wanted before
+	seq  int  // restart_seq when it was no longer wanted
+}
+
+// still reports whether the project of a site with the settings m has stayed
+// stopped. A request that stopped none (nil) knows of no project that has.
+func (p *stoppedProject) still(m *store.Meta) bool {
+	switch {
+	case p == nil:
+		return false
+	case m.Container == nil:
+		return p.seq == 0
+	}
+	return !m.Container.Enabled && m.Container.RestartSeq == p.seq
+}
+
+// errProjectStarted refuses a mode change when the site has a project that the
+// request did not stop, or that was started since.
+var errProjectStarted = &apiError{409, "the site's containers were started while its mode was being changed, so nothing was changed; try again"}
+
 // leaveContainerMode is the side effect of switching a site OUT of container
 // mode, and runs before the mode is written. The site first stops wanting its
 // containers, so that the runtime starts none again; then they are removed,
@@ -79,64 +120,74 @@ func (a *API) enterContainerMode(site *store.Site) error {
 // tree: Caddy's file server follows links and would hang on a pipe, and a
 // container still running could make another after the purge.
 //
-// When one of these steps fails the site stays in container mode, and a
-// project that was wanted before is wanted again.
-func (a *API) leaveContainerMode(site *store.Site) (err error) {
-	was := site.Meta.Container != nil && site.Meta.Container.Enabled
+// The mode may be written only while the project it answers is still stopped
+// (writeSettings asks under the site lock). When a step here fails the site
+// stays in container mode, and the project is wanted again; when a later one
+// does, that is the caller's to do (wantAgain).
+func (a *API) leaveContainerMode(site *store.Site) (_ *stoppedProject, err error) {
+	p := &stoppedProject{a: a, site: site}
 	if err := a.st.Update(site, func(m *store.Meta) error {
 		if m.Container != nil {
+			p.was, p.seq = m.Container.Enabled, m.Container.RestartSeq
 			m.Container.Enabled = false
 		}
 		return nil
 	}); err != nil {
-		return err
+		return nil, err
 	}
 	defer func() {
-		if err != nil && was {
-			a.wantContainersAgain(site)
+		if err != nil {
+			p.wantAgain()
 		}
 	}()
 	if rt, ok := containerRuntime(); ok {
 		if err := rt.Stop(site.ViewID); err != nil {
-			a.log.Error("stop containers on mode change", "id", site.ViewID, "err", err)
-			return &apiError{503, "the site's containers could not be stopped, so its mode was not changed; try again in a moment"}
+			return nil, a.notStopped(site, err, "the site's containers could not be stopped, so its mode was not changed; try again in a moment")
 		}
 	}
 	if n, err := a.st.PurgeSpecials(site); err != nil {
-		return err
+		return nil, err
 	} else if n > 0 {
 		a.log.Info("removed links, pipes and sockets left by containers", "id", site.ViewID, "count", n)
 	}
 	if err := a.st.Update(site, func(m *store.Meta) error {
+		if !p.still(m) {
+			return errProjectStarted
+		}
 		if m.Container != nil {
-			m.Container.Enabled = false
 			m.Container.Status = store.ContainerStopped
 			m.Container.Services = nil
 		}
 		return nil
 	}); err != nil {
-		return err
+		return nil, err
 	}
-	// The ports' generated addresses go with the containers; the custom
-	// domains stay, and serve the files.
-	return a.st.ClearAddresses(site)
+	return p, nil
 }
 
-// wantContainersAgain is the way back from a mode change that failed. Some or
-// all of the project has stopped by then, so it starts afresh.
-func (a *API) wantContainersAgain(site *store.Site) {
-	if err := a.st.Update(site, func(m *store.Meta) error {
-		if m.Container != nil {
-			m.Container.Enabled = true
+// wantAgain is the way back from a mode change that failed. Some or all of the
+// project has stopped by then, so it starts afresh. One that was started
+// meanwhile is wanted, whatever it was before.
+func (p *stoppedProject) wantAgain() {
+	wanted := false
+	if err := p.a.st.Update(p.site, func(m *store.Meta) error {
+		wanted = false
+		if m.Container == nil || m.Mode != store.ModeContainer {
+			return nil
+		}
+		if p.still(m) {
+			m.Container.Enabled = p.was
+		}
+		if wanted = m.Container.Enabled; wanted {
 			m.Container.RestartSeq++
 		}
 		return nil
 	}); err != nil {
-		a.log.Error("want the containers again after a failed mode change", "id", site.ViewID, "err", err)
+		p.a.log.Error("want the containers again after a failed mode change", "id", p.site.ViewID, "err", err)
 		return
 	}
-	if rt, ok := containerRuntime(); ok {
-		rt.Kick(site.ViewID)
+	if rt, ok := containerRuntime(); ok && wanted {
+		rt.Kick(p.site.ViewID)
 	}
 }
 
@@ -157,6 +208,10 @@ func (a *API) stopContainersBeforeDelete(site *store.Site) {
 
 // ---- API: /api/sites/{editID}/containers/... ----
 
+// errNotContainerSite is the answer to a request about the containers of a
+// site that has none.
+var errNotContainerSite = &apiError{409, `this site is not in container mode; set "mode": "container" first`}
+
 func (a *API) requireContainerSite(w http.ResponseWriter, site *store.Site) (ext.ContainerRuntime, bool) {
 	rt, ok := containerRuntime()
 	if !ok {
@@ -164,7 +219,7 @@ func (a *API) requireContainerSite(w http.ResponseWriter, site *store.Site) (ext
 		return nil, false
 	}
 	if site.Meta.Mode != store.ModeContainer {
-		writeError(w, 409, `this site is not in container mode; set "mode": "container" first`)
+		writeError(w, errNotContainerSite.code, errNotContainerSite.msg)
 		return nil, false
 	}
 	return rt, true
@@ -192,6 +247,9 @@ func (a *API) containerAction(w http.ResponseWriter, r *http.Request, site *stor
 		return
 	}
 	err := a.st.Update(site, func(m *store.Meta) error {
+		if m.Mode != store.ModeContainer {
+			return errNotContainerSite // it left the mode since the request read it
+		}
 		if m.Container == nil {
 			m.Container = &store.ContainerMeta{}
 		}
@@ -215,8 +273,19 @@ func (a *API) containerAction(w http.ResponseWriter, r *http.Request, site *stor
 	}
 	if action == "stop" {
 		if err := rt.Stop(site.ViewID); err != nil {
-			a.log.Error("stop containers", "id", site.ViewID, "err", err)
-			writeError(w, 503, "the containers could not be stopped; the runtime will retry")
+			ae := a.notStopped(site, err, "the containers could not be stopped; the runtime will retry")
+			if ae.code == 409 {
+				// It runs on, so it is wanted, as what it is: nothing starts it again.
+				if err := a.st.Update(site, func(m *store.Meta) error {
+					if m.Container != nil && m.Mode == store.ModeContainer {
+						m.Container.Enabled = true
+					}
+					return nil
+				}); err != nil {
+					a.log.Error("want the containers again after a refused stop", "id", site.ViewID, "err", err)
+				}
+			}
+			writeError(w, ae.code, ae.msg)
 			return
 		}
 	} else {
@@ -387,7 +456,28 @@ func (s siteService) PrepareVolume(viewID, folder string) (string, error) {
 	if err != nil {
 		return "", mapSiteGone(err, viewID)
 	}
+	if _, err := s.setAsideLinks(site); err != nil {
+		return "", err
+	}
 	return s.a.st.PrepareVolume(site, folder)
+}
+
+func (s siteService) SetAsideLinks(viewID string) (int, error) {
+	site, err := s.a.st.ByViewID(viewID)
+	if err != nil {
+		return 0, mapSiteGone(err, viewID)
+	}
+	return s.setAsideLinks(site)
+}
+
+func (s siteService) setAsideLinks(site *store.Site) (int, error) {
+	links, err := s.a.st.SetAsideLinks(site)
+	for _, l := range links {
+		// No app can have made one there. For the operator this line is the
+		// sign that somebody led the runtime out of the site, or tried to.
+		s.a.log.Warn("containers: a link at the top of a site's files was set aside", "id", site.ViewID, "name", l.Name, "target", l.Target)
+	}
+	return len(links), err
 }
 
 func (s siteService) SetContainerState(viewID string, st ext.ContainerState) error {

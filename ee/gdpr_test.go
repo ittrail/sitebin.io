@@ -426,6 +426,43 @@ func TestGDPRDeleteErasesEverythingAndIsIdempotent(t *testing.T) {
 // A site that cannot be deleted stops the order: the account stays, the
 // stack gets a 5xx, keeps the identity, and the operator retries. What was
 // deleted before the failure stays deleted and the retry steps over it.
+// A token issued before the erasure is valid until it expires. It must not
+// bring the account back.
+func TestGDPRDeleteIsNotUndoneByAToken(t *testing.T) {
+	p, host, mux := setupStackInstance(t, testGDPRSecret)
+	const erased, unknown = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
+	stackUser(t, p, host, erased, "subject@example.com")
+	consent := &stackConsent{passed: map[string]time.Time{erased: time.Now().Add(time.Hour)}, now: time.Now}
+	p.erased.onErase = consent.forget
+	for _, sub := range []string{erased, unknown} {
+		if w := serve(mux, stackOrder(gdprDeletePath, testGDPRSecret, time.Now(), `{"userId":"`+sub+`"}`)); w.Code != http.StatusOK {
+			t.Fatalf("delete %s = %d (%s)", sub, w.Code, w.Body)
+		}
+		if _, err := p.provisionFromToken(sub, "subject@example.com", true); !errors.Is(err, errErased) {
+			t.Errorf("%s: err = %v, want errErased", sub, err)
+		}
+		if _, err := p.accounts.ByOAuth(account.OIDCProv, sub); !errors.Is(err, account.ErrNotFound) {
+			t.Errorf("%s has an account again (%v)", sub, err)
+		}
+	}
+	if consent.cached(erased) {
+		t.Error("the person's consent is still remembered")
+	}
+	// Everybody else's first token still creates the account, and so does one
+	// long after the erasure.
+	if _, err := p.provisionFromToken("33333333-3333-4333-8333-333333333333", "new@example.com", true); err != nil {
+		t.Error(err)
+	}
+	p.erased.mu.Lock()
+	for k := range p.erased.at {
+		p.erased.at[k] = time.Now().Add(-erasedFor)
+	}
+	p.erased.mu.Unlock()
+	if _, err := p.provisionFromToken(erased, "subject@example.com", true); err != nil {
+		t.Error(err)
+	}
+}
+
 func TestGDPRDeleteStopsOnAnUndeletableSite(t *testing.T) {
 	p, host, mux := setupStackInstance(t, testGDPRSecret)
 	acc, _ := stackUser(t, p, host, "11111111-1111-4111-8111-111111111111", "subject@example.com")

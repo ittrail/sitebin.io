@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -25,31 +26,74 @@ const shownFindings = 3
 // it is the operator's cue to act, because after it lapses the sweep deletes.
 const expiringSoon = 7 * 24 * time.Hour
 
-// isAdmin reports whether acc may reach the admin console. BOTH conditions
+// isOperator reports whether acc is the instance's operator. BOTH conditions
 // must hold: the account's resolved tier carries the admin flag, and its email
 // is in SITEBIN_ADMIN_ACCOUNTS. The tier lets a plan source nominate an
 // account; the allowlist lets the operator of the container confirm it.
+//
+// It does not ask whether the address is proven. The operator gave both the
+// tier and the list, and what rests on this answer alone — the names in an
+// operator zone and the scanner's exemption of the operator's own sites —
+// must not come and go with what a sign-in provider says about an address at
+// the moment: a name whose proof is gone for three days is detached. The
+// console asks for the proof (isAdmin).
 //
 // The tier is read with the ordinary effectiveTier, which falls open to the
 // stored tier when PayGate cannot be reached. That is safe precisely because
 // the allowlist is the hard gate: degrading to a stored tier cannot promote
 // anyone the operator has not already named.
-func (p *provider) isAdmin(acc *account.Account) bool {
-	if acc == nil || len(p.cfg.AdminAccounts) == 0 {
+func (p *provider) isOperator(acc *account.Account) bool {
+	if acc == nil {
 		return false
 	}
 	// The allowlist first: it is a string compare, and the tier can be a
 	// PayGate call — which the abuse guard's operator check, asked for every
 	// account whose upload trips a rule, should not make for strangers.
-	email := strings.ToLower(strings.TrimSpace(acc.Email))
-	listed := false
-	for _, allowed := range p.cfg.AdminAccounts {
-		if allowed == email {
-			listed = true
-			break
-		}
+	return p.listedOperator(acc.Email) && p.effectiveTier(acc).Admin
+}
+
+// listedOperator reports whether SITEBIN_ADMIN_ACCOUNTS names the address.
+func (p *provider) listedOperator(email string) bool {
+	return slices.Contains(p.cfg.AdminAccounts, strings.ToLower(strings.TrimSpace(email)))
+}
+
+// isAdmin reports whether acc may reach the admin console: it is the
+// operator's account (isOperator), and its address is proven to be the
+// account's own (addressProven).
+func (p *provider) isAdmin(acc *account.Account) bool {
+	if !p.isOperator(acc) {
+		return false
 	}
-	return listed && p.effectiveTier(acc).Admin
+	if !p.addressProven(acc) {
+		if _, told := p.adminUnproven.LoadOrStore(acc.ID, true); !told {
+			slog.Warn("admin console refused: the account's address is in SITEBIN_ADMIN_ACCOUNTS but was never verified",
+				"account", acc.ID, "provider", acc.Provider)
+		}
+		return false
+	}
+	return true
+}
+
+// addressProven reports whether the address of acc is known to be that
+// person's, which is what the allowlist rests on: an identity provider's
+// unverified address is stored for display only, and several accounts can
+// carry the same one. Two addresses count without the verified mark, because
+// nothing could ever set it:
+//
+//   - a password account's on an instance that sends no mail. The address is
+//     that account's alone (CreateLocal claims it), and only the operator can
+//     have put the account on an admin tier;
+//   - a Microsoft account's of the one tenant the operator named. Microsoft
+//     sends no email_verified, and the tenant's administrator sets the address.
+func (p *provider) addressProven(acc *account.Account) bool {
+	switch {
+	case acc.EmailVerified:
+		return true
+	case acc.Provider == account.Local:
+		return p.mailer == nil
+	default:
+		return p.oidc.OneTenant(acc.Provider)
+	}
 }
 
 // adminAccount resolves the request to an admin account. Callers that get

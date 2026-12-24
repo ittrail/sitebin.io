@@ -50,6 +50,7 @@ func (s siteService) infoOf(site *store.Site) ext.SiteInfo {
 		Bytes:          u.FileBytes,
 		GitBytes:       u.GitBytes,
 		Files:          u.Files,
+		Entries:        u.Entries,
 		Forms:          len(site.Meta.Forms),
 		ViewURL:        s.a.cfg.ViewURL(site.ViewID),
 		EditURL:        s.a.cfg.EditURL(site.Meta.EditID),
@@ -59,6 +60,7 @@ func (s siteService) infoOf(site *store.Site) ext.SiteInfo {
 		ViewPassword:   site.Meta.ViewPasswordProtected,
 		Locked:         s.a.extLock(site.Meta.Locked),
 		Findings:       extFindings(site.Meta.Abuse),
+		FindingsKey:    site.Meta.Abuse.Key(),
 		UpdatedAt:      site.Meta.UpdatedAt,
 	}
 	if errors.Is(uerr, store.ErrUnreadable) {
@@ -325,12 +327,15 @@ func (s siteService) ReleaseLock(viewID, by string) (bool, error) {
 	return released, nil
 }
 
-func (s siteService) ClearFindings(viewID string) error {
+func (s siteService) ClearFindings(viewID, shown string) error {
 	site, err := s.a.st.ByViewID(viewID)
 	if err != nil {
 		return mapSiteGone(err, viewID)
 	}
-	_, err = s.a.st.ClearFindings(site)
+	_, err = s.a.st.ClearFindings(site, shown)
+	if errors.Is(err, store.ErrFindingsChanged) {
+		return ext.ErrFindingsChanged
+	}
 	return mapSiteGone(err, viewID)
 }
 

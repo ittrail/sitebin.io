@@ -308,14 +308,12 @@ func TestWebDAVRequestTheSwitchoverCutAnswers503(t *testing.T) {
 }
 
 // TestWebDAVNewFoldersAreMarkedOrNeverMade: the folders a PUT into a new
-// folder makes (siteFS.parentFolders) are a change of their own, made
-// outside the request's site lock. Made before the switchover, they are
-// marked at once, and SetFollower(true) does not wait for the body still
-// streaming: it returns once the shortened drain gave up on the request.
-// The file is then refused with the gate's 503. Tried once the barrier is
-// closing, no folder is made at all.
+// folder makes (siteFS.parentFolders) are a change of their own. While the
+// body is on its way nothing is made, and SetFollower(true) does not wait for
+// it: the request is then refused with the gate's 503 and has changed
+// nothing. Tried once the barrier is closing, no folder is made either.
 func TestWebDAVNewFoldersAreMarkedOrNeverMade(t *testing.T) {
-	t.Run("made before the switchover", func(t *testing.T) {
+	t.Run("the body on its way", func(t *testing.T) {
 		e := newEnv(t, nil)
 		s := e.createSite(t, map[string]string{"webdav": "true"}, map[string]string{"index.html": "x"})
 		edit := editIDFrom(t, s.EditURL)
@@ -325,8 +323,7 @@ func TestWebDAVNewFoldersAreMarkedOrNeverMade(t *testing.T) {
 		}
 		m := &unitMarks{}
 		e.st.OnUnitChanged(m.observe)
-		const drain = 300 * time.Millisecond
-		t.Cleanup(store.UseFollowerHooksForTesting(store.FollowerHooks{DrainMax: drain}))
+		t.Cleanup(store.UseFollowerHooksForTesting(store.FollowerHooks{DrainMax: time.Minute}))
 
 		pr, pw := io.Pipe()
 		defer pw.Close()
@@ -336,56 +333,29 @@ func TestWebDAVNewFoldersAreMarkedOrNeverMade(t *testing.T) {
 			req.SetBasicAuth("u", s.EditPassword)
 			answered <- e.public(t, req)
 		}()
-		// Once the handler read the first bytes, its folders are made and
-		// its body streams, inside its site lock.
 		wrote := make(chan error, 1)
 		go func() {
 			_, err := pw.Write([]byte("<p>"))
 			wrote <- err
 		}()
-		select {
-		case err := <-wrote:
-			if err != nil {
-				t.Fatal(err)
-			}
-		case w := <-answered:
-			t.Fatalf("the PUT answered %d before it streamed:\n%s", w.Code, w.Body)
-		case <-time.After(20 * time.Second):
-			t.Fatal("the PUT did not stream within 20 s")
-		}
-		if fi, err := os.Stat(filepath.Join(site.ContentDir(), "new", "deeper")); err != nil || !fi.IsDir() {
-			t.Fatalf("the PUT streams, but its folder is not there: %v", err)
+		if err := waitDAV(t, "the body's first bytes", wrote); err != nil {
+			t.Fatal(err)
 		}
 
-		start := time.Now()
-		returned := make(chan time.Duration, 1)
+		returned := make(chan struct{})
 		go func() {
 			e.st.SetFollower(true)
-			returned <- time.Since(start)
+			close(returned)
 		}()
-		var took time.Duration
-		select {
-		case took = <-returned:
-		case <-time.After(10 * time.Second):
-			pw.Close()
-			waitDAV(t, "SetFollower once the stream ended", returned)
-			t.Fatal("SetFollower(true) waited for the PUT's stream: the new folders pinned the freeze")
-		}
-		marks := m.take()
-		if took < drain {
-			t.Errorf("SetFollower returned after %v, before the drain's %v: the PUT was not in flight", took, drain)
-		}
-		if !slices.Contains(marks, store.SiteUnit(s.ID)) {
-			t.Errorf("when SetFollower returned, the new folders were not marked: marks %v", marks)
-		}
+		waitDAV(t, "SetFollower with a body on its way", returned)
 
 		pw.Close()
-		wantUnavailable(t, "the PUT whose stream outlived the freeze", waitDAV(t, "the PUT's answer", answered))
-		if _, err := os.Stat(filepath.Join(site.ContentDir(), "new", "deeper", "page.html")); !os.IsNotExist(err) {
-			t.Errorf("the refused file is there: %v", err)
+		wantUnavailable(t, "the PUT whose body arrived after the freeze", waitDAV(t, "the PUT's answer", answered))
+		if _, err := os.Stat(filepath.Join(site.ContentDir(), "new")); !os.IsNotExist(err) {
+			t.Errorf("the refused PUT made its folder: %v", err)
 		}
-		if late := m.take(); len(late) != 0 {
-			t.Errorf("marked after SetFollower returned: %v", late)
+		if marks := m.take(); len(marks) != 0 {
+			t.Errorf("a refused PUT marked %v", marks)
 		}
 	})
 

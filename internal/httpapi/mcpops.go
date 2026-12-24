@@ -177,6 +177,7 @@ func (o mcpOps) openSiteEvenLocked(auth mcp.Auth, ref mcp.SiteRef) (*store.Site,
 		return nil, standNone, o.mcpError(err)
 	}
 	if st != standNone {
+		requireStanding(site, actor{account: auth.AccountID, role: st.role()})
 		return site, st, nil
 	}
 	if ref.EditPassword == "" {
@@ -193,6 +194,7 @@ func (o mcpOps) openSiteEvenLocked(auth mcp.Auth, ref mcp.SiteRef) (*store.Site,
 		if o.a.gatedAnonymous(site) {
 			return nil, standNone, errors.New("this site was created without an account, so it cannot be managed by a script or an agent — create it with an account API token at " + o.a.apiAccountHint() + " to automate it")
 		}
+		requireStanding(site, actor{role: rolePassword})
 		return site, standNone, nil
 	case verifyThrottled:
 		return nil, standNone, errors.New("too many password attempts for this site, slow down")
@@ -322,7 +324,7 @@ func settingsToUpdateSet(s mcp.Settings) updateSet {
 // ---- tools ----
 
 func (o mcpOps) CreateSite(_ context.Context, auth mcp.Auth, in mcp.CreateInput) (*mcp.SiteResult, error) {
-	if !o.a.createLimiter.Allow(auth.ClientIP) {
+	if !o.a.createLimiter.Allow(clientNet(auth.ClientIP)) {
 		return nil, errors.New("site creation rate limit reached, try again later")
 	}
 	// The MCP request is handed to createSiteWith so the extension resolves the
@@ -579,12 +581,12 @@ func (o mcpOps) DeleteSite(_ context.Context, auth mcp.Auth, ref mcp.SiteRef) er
 	return nil
 }
 
-func (o mcpOps) AddDomain(_ context.Context, auth mcp.Auth, ref mcp.SiteRef, domain, target string) (*mcp.SiteResult, error) {
+func (o mcpOps) AddDomain(ctx context.Context, auth mcp.Auth, ref mcp.SiteRef, domain, target string) (*mcp.SiteResult, error) {
 	site, st, err := o.openSiteAs(auth, ref)
 	if err != nil {
 		return nil, err
 	}
-	pending, err := o.a.claimDomain(site, domain, target)
+	pending, err := o.a.claimDomain(ctx, site, domain, target, st.role())
 	if err != nil {
 		return nil, o.mcpError(err)
 	}

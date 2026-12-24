@@ -83,11 +83,12 @@ func TestRegisterShowsScannerFindingsAndDismisses(t *testing.T) {
 			Excerpt: "fetch(`https://api.telegram.org/bot${t}/sendmessage`)", Source: "upload", At: time.Now()})
 	}
 	info.Locked = &ext.SiteLock{At: time.Now(), By: ext.LockByScanner, Reason: "held for review: telegram-bot-api in p4.html"}
+	info.FindingsKey = "shown-key"
 	host.sites.infos[siteC] = info
 
 	body := getAs(mux, "/account/admin", cookie).Body.String()
 	for _, want := range []string{"telegram-bot-api (block) · p4.html", "and 2 more", "by the scanner", "held for review",
-		`action="/account/admin/sites/` + siteC + `/review"`, "?lock=" + siteC, `<span class="k">Scanner hits</span><span class="v">1</span>`} {
+		`action="/account/admin/sites/` + siteC + `/review"`, `name="findings" value="shown-key"`, "?lock=" + siteC, `<span class="k">Scanner hits</span><span class="v">1</span>`} {
 		if !strings.Contains(body, want) {
 			t.Errorf("register lacks %q", want)
 		}
@@ -109,7 +110,13 @@ func TestRegisterShowsScannerFindingsAndDismisses(t *testing.T) {
 	if w := postAs(mux, "/account/admin/sites/"+siteC+"/review", cookie, url.Values{}); w.Code != http.StatusForbidden {
 		t.Errorf("dismiss without CSRF = %d", w.Code)
 	}
-	w := postAs(mux, "/account/admin/sites/"+siteC+"/review", cookie, url.Values{"csrf": {p.csrf(acc)}})
+	// what came after the page was loaded is not dismissed with it
+	for _, v := range []url.Values{{"csrf": {p.csrf(acc)}}, {"csrf": {p.csrf(acc)}, "findings": {"older-key"}}} {
+		if w := postAs(mux, "/account/admin/sites/"+siteC+"/review", cookie, v); w.Code != http.StatusConflict || len(host.sites.cleared) != 0 {
+			t.Errorf("dismiss of %q = %d, cleared %v", v.Get("findings"), w.Code, host.sites.cleared)
+		}
+	}
+	w := postAs(mux, "/account/admin/sites/"+siteC+"/review", cookie, url.Values{"csrf": {p.csrf(acc)}, "findings": {"shown-key"}})
 	if w.Code != http.StatusSeeOther || !strings.Contains(w.Header().Get("Location"), "flash=reviewed") {
 		t.Fatalf("dismiss = %d %q", w.Code, w.Header().Get("Location"))
 	}

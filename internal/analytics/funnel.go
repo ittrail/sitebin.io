@@ -2,7 +2,6 @@ package analytics
 
 import (
 	"cmp"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -51,6 +50,7 @@ func (e *Engine) Funnels(siteDir string, q Query, fs []store.AnalyticsFunnel) ([
 	if err != nil {
 		return nil, err
 	}
+	c.ended = q.ended()
 	accs := make([]*funnelAcc, len(fs))
 	for i := range fs {
 		accs[i] = newFunnelAcc(&fs[i])
@@ -84,6 +84,7 @@ func (e *Engine) Goals(siteDir string, q Query, gs []store.AnalyticsGoal) ([]Goa
 	if err != nil {
 		return nil, err
 	}
+	c.ended = q.ended()
 	out := make([]GoalResult, len(gs))
 	targets := make([]target, len(gs))
 	for i, g := range gs {
@@ -136,9 +137,9 @@ func (e *Engine) Goals(siteDir string, q Query, gs []store.AnalyticsGoal) ([]Goa
 // without "*" is the one path. This is not store.CompileGlob, whose "*"
 // stays within one segment: that is for a site's excluded paths.
 type target struct {
-	kind  string         // the record kind it matches, "p" or "e"; "" matches nothing
-	value string         // the path without "*", or the event name
-	re    *regexp.Regexp // a path with "*"
+	kind  string   // the record kind it matches, "p" or "e"; "" matches nothing
+	value string   // the path without "*", or the event name
+	parts []string // of a path with "*": the texts around the stars
 }
 
 func newTarget(typ, value string) target {
@@ -150,13 +151,7 @@ func newTarget(typ, value string) target {
 		if !strings.Contains(value, "*") {
 			return target{kind: "p", value: value}
 		}
-		parts := strings.Split(value, "*")
-		for i, p := range parts {
-			parts[i] = regexp.QuoteMeta(p)
-		}
-		if re, err := regexp.Compile(`(?s)^` + strings.Join(parts, ".*") + `$`); err == nil {
-			return target{kind: "p", re: re}
-		}
+		return target{kind: "p", parts: strings.Split(value, "*")}
 	case "event":
 		if value != "" {
 			return target{kind: "e", value: value}
@@ -169,12 +164,33 @@ func (t *target) matches(r *Record) bool {
 	switch {
 	case t.kind == "" || r.K != t.kind:
 		return false
-	case t.re != nil:
-		return t.re.MatchString(r.P)
+	case t.parts != nil:
+		return hasInOrder(r.P, t.parts)
 	case t.kind == "p":
 		return r.P == t.value
 	}
 	return r.N == t.value
+}
+
+// hasInOrder reports whether path is the parts, two at least, with anything
+// between them. Each is taken where it first comes, which leaves the most for
+// those after it; so nothing is tried twice, however many there are. This runs
+// for every page view of a query, and the parts are an owner's to choose.
+func hasInOrder(path string, parts []string) bool {
+	last := len(parts) - 1
+	rest, ok := strings.CutPrefix(path, parts[0])
+	if !ok {
+		return false
+	}
+	if rest, ok = strings.CutSuffix(rest, parts[last]); !ok {
+		return false
+	}
+	for _, part := range parts[1:last] {
+		if _, rest, ok = strings.Cut(rest, part); !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // visitorRuns is a day's kept records grouped by visitor: the records'

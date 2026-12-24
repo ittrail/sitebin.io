@@ -181,6 +181,21 @@ var resetReqTmpl = twin("resetreq", nil, `
 </div></div></main>
 `)
 
+var verifyTmpl = twin("verify", nil, `
+<main class="acct"><div class="authwrap"><div class="card">
+  <h1>Confirm your email address</h1>
+  <p class="muted">Enter the password of the Sitebin account for {{.Email}}.</p>
+  <form method="post" action="/account/verify">
+    <input type="hidden" name="token" value="{{.Token}}">
+    <label class="f" for="password">Password</label>
+    <input type="password" id="password" name="password" required autocomplete="current-password" autofocus>
+    {{if .Error}}<div class="inline-status err" style="margin-top:10px">{{.Error}}</div>{{end}}
+    <div style="margin-top:16px"><button class="btn primary" type="submit">Confirm address</button></div>
+  </form>
+  <p class="muted" style="margin-top:16px">You did not create this account? Then somebody else used your address. Close this page, or <a href="/account/reset">set a password of your own</a> to take the account over.</p>
+</div></div></main>
+`)
+
 var resetConfirmTmpl = twin("resetconfirm", nil, `
 <main class="acct"><div class="authwrap"><div class="card">
   <h1>Choose a new password</h1>
@@ -1054,7 +1069,7 @@ var adminTmpl = twin("admin", nil, adminConsoleCSS+`
     </div>
     {{else}}
     <div class="row{{if .Locked}} locked{{end}}">
-      <span class="id">{{if .Name}}<span class="nm">{{.Name}}</span>{{end}}<a href="{{.ViewURL}}" rel="noreferrer noopener" target="_blank">{{.ViewID}}</a>{{if .DomainsText}}<span class="dom">{{.DomainsText}}</span>{{end}}{{range .ShareLines}}<span class="dom">{{.}}</span>{{end}}{{if .LockText}}<span class="lock"><b>LOCKED</b>{{.LockText}}</span><span class="ret{{if .Held}} held{{end}}">{{.RetentionText}}</span>{{end}}{{if .FindingLines}}<span class="hits">{{range .FindingLines}}<span class="hit">&#9873; {{.}}</span>{{end}}{{if .MoreFindings}}<span class="hit">… and {{.MoreFindings}} more</span>{{end}}<form method="post" action="/account/admin/sites/{{.ViewID}}/review{{if $.Params}}?{{$.ParamsQ}}{{end}}" class="inline"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button class="btn small" type="submit" title="You have looked: the same content is not flagged or held again">Dismiss</button></form></span>{{end}}{{with index $.Prov .ViewID}}<span class="prov">{{if .CreatedIP}}from <a href="/account/admin?q={{.CreatedIP}}" title="{{.CreatedUA}}">{{.CreatedIP}}</a> · {{.CreatedText}}{{end}}{{if .LastText}}{{if .CreatedIP}}<br>{{end}}last {{.LastText}}{{if .LastIP}} · <a href="/account/admin?q={{.LastIP}}" title="{{.LastUA}}">{{.LastIP}}</a>{{end}}{{end}} · <a href="{{.Trail}}">trail &rarr;</a></span>{{end}}</span>
+      <span class="id">{{if .Name}}<span class="nm">{{.Name}}</span>{{end}}<a href="{{.ViewURL}}" rel="noreferrer noopener" target="_blank">{{.ViewID}}</a>{{if .DomainsText}}<span class="dom">{{.DomainsText}}</span>{{end}}{{range .ShareLines}}<span class="dom">{{.}}</span>{{end}}{{if .LockText}}<span class="lock"><b>LOCKED</b>{{.LockText}}</span><span class="ret{{if .Held}} held{{end}}">{{.RetentionText}}</span>{{end}}{{if .FindingLines}}<span class="hits">{{range .FindingLines}}<span class="hit">&#9873; {{.}}</span>{{end}}{{if .MoreFindings}}<span class="hit">… and {{.MoreFindings}} more</span>{{end}}<form method="post" action="/account/admin/sites/{{.ViewID}}/review{{if $.Params}}?{{$.ParamsQ}}{{end}}" class="inline"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="findings" value="{{.FindingsKey}}"><button class="btn small" type="submit" title="You have looked: the same content is not flagged or held again">Dismiss</button></form></span>{{end}}{{with index $.Prov .ViewID}}<span class="prov">{{if .CreatedIP}}from <a href="/account/admin?q={{.CreatedIP}}" title="{{.CreatedUA}}">{{.CreatedIP}}</a> · {{.CreatedText}}{{end}}{{if .LastText}}{{if .CreatedIP}}<br>{{end}}last {{.LastText}}{{if .LastIP}} · <a href="/account/admin?q={{.LastIP}}" title="{{.LastUA}}">{{.LastIP}}</a>{{end}}{{end}} · <a href="{{.Trail}}">trail &rarr;</a></span>{{end}}</span>
       <span class="own{{if not .Owner}} anon{{end}}">{{.OwnerLabel}}{{if .OwnerSuspended}}<span class="susp" title="{{.OwnerSuspended}}">Suspended</span>{{end}}{{if .Violations}}<span class="flag" title="{{.BlockedText}}">&#9888; {{.Violations}} blocked{{if .Reporters}} &middot; {{.Reporters}} source{{if ne .Reporters 1}}s{{end}}{{end}}</span>{{end}}</span>
       <span class="num orig">{{if .Origin}}{{.Origin}}{{else}}&mdash;{{end}}</span>
       <span class="num">{{.Mode}}</span>
@@ -1277,7 +1292,7 @@ var takeoverResultTmpl = twin("takeoverresult", nil, `
   {{range .Sites}}
   <div class="sitecard"><div class="grow">
     <span class="sname">{{.Label}}</span>
-    {{if .Password}}<div class="secretout"><span class="muted">New edit password</span> <code class="val">{{.Password}}</code></div>{{else}}<div class="u">{{$.NoPassword}}</div>{{end}}
+    {{if .Password}}<div class="secretout"><span class="muted">New edit password</span> <code class="val">{{.Password}}</code></div>{{else if .Gone}}<div class="u">This site is no longer in your account.</div>{{else}}<div class="u">{{$.NoPassword}}</div>{{end}}
     {{if .Expires}}<div class="u">Expires on {{.Expires}} (set by the sender). <a href="{{.EditURL}}">Change or remove the date</a></div>{{end}}
     {{if .ViewPassword}}<div class="u">It is behind the sender's view password, which they still know. <a href="{{.EditURL}}">Set a new view password</a></div>{{end}}
     {{if .Forms}}<div class="u">Its forms send their submissions to {{range $i, $f := .Forms}}{{if $i}}, {{end}}{{$f}}{{end}}. <a href="{{.EditURL}}">Change the recipients</a></div>{{end}}

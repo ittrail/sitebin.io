@@ -111,6 +111,7 @@ type Update struct {
 	TierID       string // tier to activate; "" when only status changed / canceled
 	Status       string // the provider's status: active | incomplete | past_due | canceled …
 	Canceled     bool   // true → revert account to the default tier
+	Disputed     bool   // with Canceled: a charge-back ended the subscription
 }
 
 // webhookMaxSkew is the signature window, in EITHER direction. A timestamp

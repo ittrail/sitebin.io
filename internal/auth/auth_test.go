@@ -127,6 +127,10 @@ func TestLimiter(t *testing.T) {
 	if l.Allow("ip1") {
 		t.Error("second request after single refill allowed")
 	}
+	l.Reset("ip1")
+	if !l.Allow("ip1") {
+		t.Error("request after a reset denied")
+	}
 }
 
 func TestLoadSecretNeverCreates(t *testing.T) {
@@ -151,5 +155,47 @@ func TestLoadSecretNeverCreates(t *testing.T) {
 	got, err := LoadSecret(p)
 	if err != nil || !bytes.Equal(got, want) {
 		t.Fatalf("got %v, %v", got, err)
+	}
+}
+
+func TestClientNet(t *testing.T) {
+	for _, c := range []struct{ in, want string }{
+		{"203.0.113.7", "203.0.113.7"},
+		{"::ffff:203.0.113.7", "203.0.113.7"},
+		{"2001:db8:a:b:1:2:3:4", "2001:db8:a:b::/64"},
+		{"2001:db8:a:b::ffff", "2001:db8:a:b::/64"},
+		{"not an address", "not an address"},
+		{"", ""},
+	} {
+		if got := ClientNet(c.in); got != c.want {
+			t.Errorf("ClientNet(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
+// However many passwords arrive at once, only so many are hashed at a time:
+// each takes 64 MiB.
+func TestHashesRunFewAtATime(t *testing.T) {
+	hash := HashPassword("secret")
+	for range cap(hashing) {
+		hashing <- struct{}{}
+	}
+	done := make(chan bool, 2)
+	go func() { done <- VerifyPassword(hash, "secret") }()
+	go func() { done <- HashPassword("other") != "" }()
+	time.Sleep(300 * time.Millisecond)
+	if n := len(done); n != 0 {
+		t.Errorf("%d more were hashed at once", n)
+	}
+	for range cap(hashing) {
+		<-hashing
+	}
+	for range 2 {
+		if !<-done {
+			t.Error("a password that had to wait was refused")
+		}
+	}
+	if n := cap(hashing); n < 2 || n > 8 {
+		t.Errorf("%d at a time", n)
 	}
 }

@@ -379,6 +379,8 @@ func TestSetAsideWholeTreeWhenRecordsAreMissing(t *testing.T) {
 	a, _ := newSite(t, st, "<p>a</p>")
 	newSite(t, st, "<p>b</p>")
 	now := time.Now()
+	salt := "analytics/salts/" + now.UTC().Format("2006-01-02")
+	putFile(t, dir, salt, strings.Repeat("s", 32))
 	at := func(s uint64) time.Time { return now.Add(-time.Hour + time.Duration(s)*time.Second) }
 	writeSegment(t, dir, 3, 60, recs(at, 60, store.SiteUnit(a.ViewID), 61, store.SiteUnit(a.ViewID), 62, store.SiteUnit(a.ViewID)))
 	r, err := os.OpenRoot(dir)
@@ -391,8 +393,13 @@ func TestSetAsideWholeTreeWhenRecordsAreMissing(t *testing.T) {
 		t.Fatal(err)
 	}
 	var want []string
+	if _, ok := walk.Units[store.UnitSalts]; !ok {
+		t.Fatal("the tree holds no salts")
+	}
 	for n := range walk.Units {
-		want = append(want, n)
+		if n != store.UnitSalts {
+			want = append(want, n)
+		}
 	}
 	slices.Sort(want)
 	if _, err := setAside(dir, takenFrom(4, 3, 42), "node-w-id", now, quietLogger(), nil); err != nil {
@@ -408,6 +415,74 @@ func TestSetAsideWholeTreeWhenRecordsAreMissing(t *testing.T) {
 				sameRoot(t, dir, abs(dir, DivergedDir+"/"+name+"/units"), root)
 			}
 		}
+	}
+	noSalts(t, dir)
+}
+
+// noSalts checks that no set-aside holds an analytics salt.
+func noSalts(t *testing.T, dir string) {
+	t.Helper()
+	got, err := filepath.Glob(filepath.Join(dir, filepath.FromSlash(DivergedDir), "*", "units", "analytics", "salts"))
+	if err != nil || len(got) != 0 {
+		t.Errorf("set-asides hold salts: %v, %v", got, err)
+	}
+}
+
+func putFile(t *testing.T, dir, rel, body string) {
+	t.Helper()
+	p := abs(dir, rel)
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A visitor id can be tied to a person while the day's salt is there, so no
+// copy keeps one: none is set aside, and those of an earlier release go.
+func TestSetAsideHoldsNoSalts(t *testing.T) {
+	t.Parallel()
+	dir, st := asideStore(t)
+	a, _ := newSite(t, st, "<p>a</p>")
+	now := time.Now()
+	putFile(t, dir, "analytics/salts/"+now.UTC().Format("2006-01-02"), strings.Repeat("s", 32))
+	at := func(s uint64) time.Time { return now.Add(-time.Hour + time.Duration(s)*time.Second) }
+	writeSegment(t, dir, 3, 40, recs(at, 40, store.SiteUnit(a.ViewID), 43, store.UnitSalts, 44, store.SiteUnit(a.ViewID)))
+	if _, err := setAside(dir, takenFrom(4, 3, 42), "node-w-id", now, quietLogger(), nil); err != nil {
+		t.Fatal(err)
+	}
+	sa, name := onlySetAside(t, dir)
+	if !slices.Equal(sa.Units, []string{store.SiteUnit(a.ViewID)}) {
+		t.Errorf("set aside %v, want the site alone", sa.Units)
+	}
+	noSalts(t, dir)
+	units := DivergedDir + "/" + name + "/units/"
+	putFile(t, dir, units+"analytics/salts/2026-12-01", "salt")
+	putFile(t, dir, units+"analytics/other", "kept")
+	if err := pruneDiverged(dir, now, quietLogger()); err != nil {
+		t.Fatal(err)
+	}
+	noSalts(t, dir)
+	for _, rel := range []string{"analytics/other", "sites/" + a.ViewID + "/meta.json"} {
+		if ok, _ := fileExists(abs(dir, units+rel)); !ok {
+			t.Errorf("%s is gone from the set-aside", rel)
+		}
+	}
+}
+
+// Salts alone are nothing to set aside.
+func TestSetAsideNothingForSaltsAlone(t *testing.T) {
+	t.Parallel()
+	dir, st := asideStore(t)
+	a, _ := newSite(t, st, "<p>a</p>")
+	now := time.Now()
+	putFile(t, dir, "analytics/salts/"+now.UTC().Format("2006-01-02"), strings.Repeat("s", 32))
+	at := func(s uint64) time.Time { return now.Add(-time.Hour + time.Duration(s)*time.Second) }
+	writeSegment(t, dir, 3, 40, recs(at, 40, store.SiteUnit(a.ViewID), 43, store.UnitSalts))
+	sums, err := setAside(dir, takenFrom(4, 3, 42), "node-w-id", now, quietLogger(), nil)
+	if err != nil || len(sums) != 0 {
+		t.Errorf("setAside = %+v, %v; want nothing", sums, err)
 	}
 }
 

@@ -171,7 +171,11 @@ Assert "service logs are readable" ($r.code -eq 200) "got $($r.code)"
 # A container on a further network of Sitebin's has the app's own name there.
 $appHost = "sb-$($site.id)-app"
 $nodeImage = "$(docker inspect -f '{{.Config.Image}}' $appHost 2>&1)".Trim()
-docker network create $other | Out-Null
+# With a subnet of its own (from the range for benchmarks, RFC 2544): Docker's
+# default pools can be used up on a machine with many projects, and without
+# this network the checks below would prove nothing.
+docker network create --subnet 198.18.77.0/24 $other | Out-Null
+Assert "the other network is there" ($LASTEXITCODE -eq 0) "docker network create failed"
 docker run -d --name $other --network $other --network-alias $appHost $nodeImage node -e "require('http').createServer((q,s)=>s.end('other-network')).listen(3000)" | Out-Null
 docker network connect $other $name
 $bare = ""; $deadline = (Get-Date).AddSeconds(30)
@@ -271,6 +275,11 @@ $paths = @(($r.body | ConvertFrom-Json).files | ForEach-Object { $_.path })
 Assert "the site answers, and its list leaves the pipes out" ($r.code -eq 200 -and $paths.Count -gt 10 -and -not ($paths -contains "app/pipe")) "got $($r.code), $($paths.Count) files"
 $r = Req "GET" "$origin/api/sites/$edit/content/app/pipe" @("-H", "X-Edit-Password: $pw")
 Assert "the API answers a pipe like a missing file" ($r.code -eq 404) "got $($r.code): $($r.body)"
+# WebDAV is off until the site turns it on, and answers 404 to everything then.
+$r = Api "PUT" "" '{"webdav_enabled":true}'
+Assert "WebDAV is turned on for the site" ($r.code -eq 200) "got $($r.code): $($r.body)"
+$r = Req "GET" "$origin/dav/$edit/app/server.js" @("-u", "x:$pw")
+Assert "WebDAV serves the app's own file" ($r.code -eq 200 -and $r.body.Contains("createServer")) "got $($r.code)"
 $r = Req "GET" "$origin/dav/$edit/app/pipe" @("-u", "x:$pw")
 Assert "so does WebDAV" ($r.code -eq 404) "got $($r.code): $($r.body)"
 $r = Req "PROPFIND" "$origin/dav/$edit/app/" @("-u", "x:$pw", "-H", "Depth: 1")

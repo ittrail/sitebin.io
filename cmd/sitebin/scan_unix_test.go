@@ -42,7 +42,7 @@ func TestCLIScanGoesOnPastAClosedFolder(t *testing.T) {
 	o := out.String()
 	for _, want := range []string{
 		kit.ViewID, "not scanned, it cannot be read: aaa\n", "would be HELD", "1 would be held",
-		clean.ViewID, `not scanned, it cannot be read: "a\x1b[2Jb"`, "c18\n", "and 3 more",
+		clean.ViewID, `not scanned, it cannot be read: a\x1b[2Jb`, "c18\n", "and 3 more",
 		"3 site(s) scanned",
 		"2 site(s) were scanned only in part: 14 folders or files cannot be read (named above).",
 	} {

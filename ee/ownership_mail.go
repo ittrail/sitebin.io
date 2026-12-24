@@ -97,10 +97,10 @@ func (p *provider) notifyOfferAt(o ownership.Offer, now time.Time) {
 	if p.mailer == nil {
 		return // nothing to send: do not walk the sites for a body
 	}
-	senderEmail := "an account on this instance"
+	senderEmail := unnamedAccount
 	if p.accounts != nil {
-		if s, err := p.accounts.ByID(cur.From); err == nil && s.Email != "" {
-			senderEmail = s.Email
+		if s, err := p.accounts.ByID(cur.From); err == nil {
+			senderEmail = senderName(s)
 		}
 	}
 	subject, body := p.offerMail(cur, senderEmail)

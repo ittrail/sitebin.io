@@ -164,6 +164,9 @@ func (p *provider) handleAdoptPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Held to the marker (8), so that no other site takes the slot counted here.
+	defer p.holdSiteSlots(acc.ID)()
+
 	// 6. Does it fit the account's plan? Only now: the password is proven, so
 	// the person already knows the drop and may be told what stands in the way.
 	lines, err := p.limitsCheck(acc, []string{viewID})
@@ -212,6 +215,8 @@ func (p *provider) handleAdoptPost(w http.ResponseWriter, r *http.Request) {
 			"account", acc.ID, "site", viewID, "err", err)
 	}
 
+	p.lockIfSuspended(acc.ID, viewID)
+
 	// 9. The account's own log.
 	e := accountEntry(r, provenance.ActionAdopt, provenance.SurfaceDashboard, provenance.AuthSession)
 	e.Account = acc.ID
@@ -219,11 +224,7 @@ func (p *provider) handleAdoptPost(w http.ResponseWriter, r *http.Request) {
 	e.Detail = "adopted an anonymous drop"
 	p.RecordAccountProvenance(acc.ID, e)
 
-	http.SetCookie(w, &http.Cookie{
-		Name: noticeCookie, Value: p.signer("notice").Sign(viewID, time.Now(), noticeTTL),
-		Path: "/account", MaxAge: int(noticeTTL / time.Second),
-		HttpOnly: true, Secure: !p.host.HTTPOnly(), SameSite: http.SameSiteLaxMode,
-	})
+	p.setCookie(w, noticeCookie, p.signer("notice").Sign(viewID, time.Now(), noticeTTL), noticeTTL)
 	p.redirect(w, r, "/account")
 }
 
@@ -236,11 +237,7 @@ func (p *provider) setReturn(w http.ResponseWriter, site string) {
 	if site == "" || len(site) > maxAdoptReturn {
 		return
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name: returnCookie, Value: p.signer("return").Sign(site, time.Now(), returnTTL),
-		Path: "/account", MaxAge: int(returnTTL / time.Second),
-		HttpOnly: true, Secure: !p.host.HTTPOnly(), SameSite: http.SameSiteLaxMode,
-	})
+	p.setCookie(w, returnCookie, p.signer("return").Sign(site, time.Now(), returnTTL), returnTTL)
 }
 
 // landing is where a completed sign-in goes: back to the adopt page with the
@@ -249,9 +246,8 @@ func (p *provider) setReturn(w http.ResponseWriter, site string) {
 // redirect to that the visitor chose.
 func (p *provider) landing(w http.ResponseWriter, r *http.Request) {
 	dest := "/account"
-	if c, err := r.Cookie(returnCookie); err == nil {
-		http.SetCookie(w, &http.Cookie{Name: returnCookie, Value: "", Path: "/account", MaxAge: -1})
-		if site, ok := p.signer("return").Parse(c.Value, time.Now()); ok && site != "" {
+	if v, ok := p.takeCookie(w, r, returnCookie); ok {
+		if site, ok := p.signer("return").Parse(v, time.Now()); ok && site != "" {
 			dest = adoptSitePath + "?site=" + url.QueryEscape(site)
 		}
 	}
@@ -261,12 +257,11 @@ func (p *provider) landing(w http.ResponseWriter, r *http.Request) {
 // takeNotice returns the dashboard's one-time notice, if the visitor carries
 // a signed one for a site this account owns, and clears the cookie either way.
 func (p *provider) takeNotice(w http.ResponseWriter, r *http.Request, acc *account.Account) string {
-	c, err := r.Cookie(noticeCookie)
-	if err != nil {
+	v, ok := p.takeCookie(w, r, noticeCookie)
+	if !ok {
 		return ""
 	}
-	http.SetCookie(w, &http.Cookie{Name: noticeCookie, Value: "", Path: "/account", MaxAge: -1})
-	viewID, ok := p.signer("notice").Parse(c.Value, time.Now())
+	viewID, ok := p.signer("notice").Parse(v, time.Now())
 	if !ok {
 		return ""
 	}

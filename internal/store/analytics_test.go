@@ -1,8 +1,11 @@
 package store
 
 import (
+	"math/rand/v2"
+	"regexp"
 	"strings"
 	"testing"
+	"time"
 )
 
 func validAnalytics() Analytics {
@@ -185,6 +188,73 @@ func TestMetaAnalyticsZone(t *testing.T) {
 	} {
 		if got := (Meta{Analytics: tc.a}).AnalyticsZone(tc.def).String(); got != tc.want {
 			t.Errorf("%s: zone = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+// The matcher answers what the pattern's regular expression answers.
+func TestGlobIsItsRegularExpression(t *testing.T) {
+	rng := rand.New(rand.NewPCG(1, 2))
+	pick := func(from string, n int) string {
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = from[rng.IntN(len(from))]
+		}
+		return string(b)
+	}
+	matched := 0
+	for range 40_000 {
+		pat := "/" + pick("ab/***", rng.IntN(12))
+		if rng.IntN(20) == 0 {
+			pat = "/" + pick("ab*", 60+rng.IntN(20)) + "**" + pick("ab", 3) // over a word's 64 places
+		}
+		path := "/" + pick("aab/.\n", rng.IntN(14))
+		if rng.IntN(2) == 0 {
+			// one that has a chance: the pattern with its stars filled in
+			path = regexp.MustCompile(`\*+`).ReplaceAllStringFunc(pat, func(stars string) string {
+				if len(stars) > 1 {
+					return pick("ab/", rng.IntN(4))
+				}
+				return pick("ab", rng.IntN(4))
+			})
+		}
+		re := regexp.QuoteMeta(pat)
+		re = regexp.MustCompile(`(\\\*){2,}`).ReplaceAllString(re, "\x00")
+		re = strings.ReplaceAll(strings.ReplaceAll(re, `\*`, "[^/]*"), "\x00", ".*")
+		want := regexp.MustCompile(`(?s)^` + re + `$`).MatchString(path)
+		g, ok := CompileGlob(pat)
+		if !ok {
+			t.Fatalf("CompileGlob(%q) refused", pat)
+		}
+		if got := g.Match(path); got != want {
+			t.Fatalf("%q against %q = %v, want %v", pat, path, got, want)
+		}
+		if want {
+			matched++
+		}
+	}
+	if matched < 5000 {
+		t.Errorf("only %d of the pairs match: the test says little", matched)
+	}
+}
+
+// What a pattern holds does not decide what a page view costs.
+func TestGlobCostsTheSameForEveryPattern(t *testing.T) {
+	path := "/" + strings.Repeat("a", 1<<20)
+	for _, pat := range []string{
+		"/" + strings.Repeat("*a", 149) + "b",
+		"/" + strings.Repeat("**a", 99) + "b",
+	} {
+		g, ok := CompileGlob(pat)
+		if !ok {
+			t.Fatalf("CompileGlob refused a pattern of %d bytes", len(pat))
+		}
+		start := time.Now()
+		if g.Match(path) {
+			t.Error("matched a path without its last letter")
+		}
+		if d := time.Since(start); d > 2*time.Second {
+			t.Errorf("%.12q… took %v for a path of 1 MiB", pat, d)
 		}
 	}
 }

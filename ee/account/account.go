@@ -34,6 +34,16 @@ type Billing struct {
 	Status       string `json:"status,omitempty"` // active | canceled | past_due
 }
 
+// Plan is the last paid plan of an account and its end. Tier is what the
+// account is on now; Plan says what it was on, which is needed for a while
+// after the end: the plan's containers run on for a grace.
+type Plan struct {
+	Tier    string     `json:"tier"`
+	EndedAt *time.Time `json:"ended_at,omitempty"` // when the end was seen; nil while the plan runs
+	// MoneyBack is an end by refund or charge-back: nothing runs on.
+	MoneyBack bool `json:"money_back,omitempty"`
+}
+
 // Account is one user record, stored as accounts/<id>/account.json.
 type Account struct {
 	ID            string   `json:"id"`
@@ -45,6 +55,7 @@ type Account struct {
 	Tier          string   `json:"tier,omitempty"`
 	QuotaOverride *int64   `json:"quota_override,omitempty"`
 	Billing       *Billing `json:"billing,omitempty"`
+	Plan          *Plan    `json:"plan,omitempty"`
 	TokenVersion  int      `json:"token_version"`
 	// SuspendedAt is set while the stack has the account suspended (see
 	// ee/suspend.go): every way in is refused and its sites are locked.

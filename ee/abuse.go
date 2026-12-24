@@ -3,6 +3,7 @@
 package ee
 
 import (
+	"errors"
 	"log/slog"
 	"net/http"
 
@@ -111,7 +112,8 @@ func (p *provider) handleAdminReports(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleAdminReview dismisses a site's abuse-guard findings: the operator has
-// looked, and the same content is not flagged or held again. It changes no
+// looked, and the same content is not flagged or held again. What came after
+// the page the operator decided by is not dismissed with it. It changes no
 // lock.
 func (p *provider) handleAdminReview(w http.ResponseWriter, r *http.Request) {
 	acc, ok := p.adminAccount(r)
@@ -124,7 +126,12 @@ func (p *provider) handleAdminReview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	viewID := r.PathValue("id")
-	if err := p.host.Sites().ClearFindings(viewID); err != nil {
+	err := p.host.Sites().ClearFindings(viewID, r.PostFormValue("findings"))
+	if errors.Is(err, ext.ErrFindingsChanged) {
+		http.Error(w, "the site's content changed since this page was loaded, so nothing was dismissed: reload, look at the site again, then dismiss", http.StatusConflict)
+		return
+	}
+	if err != nil {
 		slog.Error("admin could not dismiss findings", "admin", acc.ID, "site", viewID, "err", err)
 		http.Error(w, "could not dismiss the findings", http.StatusInternalServerError)
 		return

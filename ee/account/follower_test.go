@@ -67,6 +67,9 @@ var followerWrites = map[string]func(s *Store, a *Account, tok Token) error{
 	"Update": func(s *Store, a *Account, _ Token) error {
 		return s.Update(a, func(c *Account) error { c.Tier = "pro"; return nil })
 	},
+	"RefreshEmail": func(s *Store, a *Account, _ Token) error {
+		return s.RefreshEmail(a, "moved@example.test", true)
+	},
 	"LinkSite":    func(s *Store, a *Account, _ Token) error { return s.LinkSite(a, ids.New()) },
 	"UnlinkSite":  func(s *Store, a *Account, _ Token) error { return s.UnlinkSite(a, ids.New()) },
 	"LinkBilling": func(s *Store, a *Account, _ Token) error { return s.LinkBilling(a, "stripe", "cus_2") },
@@ -414,6 +417,22 @@ func TestWithLockRefusesABadID(t *testing.T) {
 	if n != 0 {
 		t.Fatalf("%d lock entries for a bad id", n)
 	}
+}
+
+func TestChangesNamedOnRefreshEmail(t *testing.T) {
+	s := newStore(t)
+	b, err := s.CreateOAuth(OIDCProv, "sub-move", "from@example.test", true, "free")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &marks{}
+	s.OnChange(m.fn)
+	if err := s.RefreshEmail(b, "to@example.test", true); err != nil {
+		t.Fatal(err)
+	}
+	wantMarks(t, "RefreshEmail", m.take(), units.AccountName(b.ID),
+		units.AccountIndexName("email", hashKey("from@example.test")),
+		units.AccountIndexName("email", hashKey("to@example.test")))
 }
 
 func TestChangesNamedOnOAuthDelete(t *testing.T) {

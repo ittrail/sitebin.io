@@ -81,6 +81,29 @@ func underMount(reqPath, mount string) string {
 	return rest
 }
 
+// pathInSite is the path within the site a file site's request names, as
+// requestPath cleans it, and whether that is the file Caddy serves. prefix is
+// what Caddy strips: the mount or a path view's /v/<id>, "" for none. It strips
+// it from the path as it came, where %2e%2e is no dot segment and %2F no slash,
+// so a path that only decodes to one under the prefix is another file there.
+func pathInSite(forwardedURI, prefix string) (string, bool) {
+	p := requestPath(forwardedURI)
+	if prefix == "" {
+		return p, true
+	}
+	p = underMount(p, prefix)
+	u, err := url.ParseRequestURI(forwardedURI)
+	if err != nil {
+		return p, false
+	}
+	came, err := url.PathUnescape(path.Clean(u.EscapedPath()))
+	if err != nil {
+		return p, false
+	}
+	rest, ok := strings.CutPrefix(came, prefix)
+	return p, ok && path.Clean("/"+rest) == path.Clean(p)
+}
+
 // forwardedQuery is the raw query of a forwarded request URI.
 func forwardedQuery(forwardedURI string) string {
 	if u, err := url.ParseRequestURI(forwardedURI); err == nil {

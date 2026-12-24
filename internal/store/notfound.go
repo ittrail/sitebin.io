@@ -3,6 +3,7 @@ package store
 import (
 	"errors"
 	"io/fs"
+	"net/url"
 	"path"
 	"strings"
 
@@ -20,7 +21,7 @@ const DefaultNotFoundPage = "404.html"
 
 // ErrBadNotFoundPage is a page CleanNotFoundPage refused; its message is the
 // rule.
-var ErrBadNotFoundPage = errors.New("not_found_page must be the path of an .html file inside the site, e.g. 404.html")
+var ErrBadNotFoundPage = errors.New("not_found_page must be the path of an .html file inside the site, e.g. 404.html, with no ?, #, { or } in it and nothing percent-encoded")
 
 // startPageNames are the files a folder is served by: Caddy's file_server
 // default index names (index.html, then index.txt). The "no start page"
@@ -44,20 +45,38 @@ func CleanNotFoundPage(s string) (string, error) {
 	}
 	switch strings.ToLower(path.Ext(c)) {
 	case ".html", ".htm":
-		return c, nil
+		if rewritesToItself(c) {
+			return c, nil
+		}
 	}
 	return "", ErrBadNotFoundPage
+}
+
+// rewritesToItself reports whether Caddy serves the page of this name when it
+// is told the name: it takes it as part of an address, in which ? and # end the
+// path, a pair of braces can be a placeholder and %2F is a slash. Any other name
+// would be looked for as one file and served as another.
+func rewritesToItself(name string) bool {
+	if strings.ContainsAny(name, "?#{}") {
+		return false
+	}
+	plain, err := url.PathUnescape(name)
+	return err != nil || plain == name // one that is no escape stays as it is
 }
 
 // NotFoundTarget is the path, from the served root and with a leading slash,
 // Caddy tries for a 404 of this site; "" when the site has no page of its
 // own to try: viewer and container sites, and the SPA fallback, which never
-// answers 404 for a path.
+// answers 404 for a path. A page named before CleanNotFoundPage refused its name
+// is like one that does not exist.
 func (m Meta) NotFoundTarget() string {
 	if m.Mode != ModeWebserver || m.SPAFallback {
 		return ""
 	}
 	if m.NotFoundPage != "" {
+		if !rewritesToItself(m.NotFoundPage) {
+			return ""
+		}
 		return "/" + m.NotFoundPage
 	}
 	return "/" + DefaultNotFoundPage

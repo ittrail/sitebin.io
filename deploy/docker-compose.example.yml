@@ -26,7 +26,7 @@
 #                                       publish 80/443, base domain without a port
 #
 # The enterprise features need the -ee image, the twin of the community image
-# below: ghcr.io/ittrail/sitebin.io:1.2.1-ee, or build it yourself with
+# below: ghcr.io/ittrail/sitebin.io:1.2.2-ee, or build it yourself with
 #   docker build --build-arg EDITION=enterprise -t sitebin:latest-ee .
 # A community image silently ignores every SITEBIN_ACCOUNT_MODE / tier /
 # billing / license setting below.
@@ -37,10 +37,10 @@ services:
     # The community image (pure MIT), a fixed release; `latest` is the head of
     # main instead. For the enterprise features (accounts, tiers, OAuth, SMTP,
     # billing, licensing) use its -ee twin:
-    #   image: ghcr.io/ittrail/sitebin.io:1.2.1-ee
+    #   image: ghcr.io/ittrail/sitebin.io:1.2.2-ee
     # To run an image built from a checkout (docker build -t sitebin:latest .):
     #   image: sitebin:latest                       # or sitebin:latest-ee
-    image: ghcr.io/ittrail/sitebin.io:1.2.1
+    image: ghcr.io/ittrail/sitebin.io:1.2.2
 
     container_name: sitebin
 
@@ -149,6 +149,9 @@ services:
       # SITEBIN_MAX_FILES:             "1000"           # files per site
       # SITEBIN_MAX_EXPIRY_DAYS:       "0"              # 0 = no maximum
       # SITEBIN_WEBDAV_ENABLED:        "true"           # allow WebDAV instance-wide
+      # Git processes at once. One account may use all of them but one while nobody
+      # else waits for one, and at most half of them while somebody does.
+      # SITEBIN_GIT_MAX_PROCESSES:     "4"
 
       # --- FTP (optional, OFF by default) ---
       # Per-site login: username = edit UUID, password = edit password.
@@ -193,7 +196,7 @@ services:
 
       # =======================================================================
       # ENTERPRISE (only effective with an -ee image)
-      # Set the -ee image above (ghcr.io/ittrail/sitebin.io:1.2.1-ee).
+      # Set the -ee image above (ghcr.io/ittrail/sitebin.io:1.2.2-ee).
       # =======================================================================
 
       # Access model for creating sites:
@@ -213,6 +216,17 @@ services:
       # Emails allowed to reach the instance register at /account/admin. Gated
       # twice: the account's plan must ALSO carry "admin": true, so neither the
       # plan source nor the environment can grant it alone. Unset = no console.
+      # For the console the account's address must be verified: by the sign-in
+      # provider, or by Sitebin's own mail when SITEBIN_SMTP_HOST is set (a
+      # password reset verifies it too). Without SMTP a password account counts
+      # as it is, and so does a Microsoft account when
+      # SITEBIN_OAUTH_MICROSOFT_TENANT names one tenant. Users cannot pick a
+      # plan with "admin": true themselves.
+      # The same account's sites may use the names under
+      # SITEBIN_OPERATOR_DOMAINS and are not locked by the upload scanner;
+      # that needs this list and the plan, not a verified address. If the
+      # address changes at the sign-in provider, change it here too, or the
+      # console closes and those names are detached after three days.
       # SITEBIN_ADMIN_ACCOUNTS: "ops@example.com"
       # false = SSO only: no email/password form, signup and reset disabled.
       # Recommended on a SaaS-Stack instance, where a local account has no
@@ -279,7 +293,10 @@ services:
       # itself, which is where the stack's CONSENT GATE lives -- the page that
       # asks a user to accept the platform's terms and Sitebin's own. Point
       # Sitebin straight at the identity provider instead and the gate is
-      # skipped silently: sign-in works and nobody is ever asked anything.
+      # skipped: nobody is asked anything, and with SITEBIN_STACK_* set, whoever
+      # has not accepted the documents elsewhere gets no new account. At the
+      # gateway the sign-in is also completed there, so the address has to end
+      # in /api/v1/<SITEBIN_STACK_APP_ID>, and this container has to reach it.
       # The document's `issuer` must still equal _ISSUER, so this cannot be
       # used to trust another realm by accident.
       # SITEBIN_OAUTH_OIDC_DISCOVERY_URL: "https://auth-gw.saas-stack.example.com/api/v1/sitebin"
@@ -360,6 +377,8 @@ services:
       #   (a plan is granted only once its checkout is paid).
       # Paddle events: subscription.created, .activated, .updated, .paused,
       #   .resumed, .canceled.
+      # The webhook secret is REQUIRED with the key: without it the instance
+      # refuses to start.
       # SITEBIN_STRIPE_SECRET_KEY:     "sk_live_..."
       # SITEBIN_STRIPE_WEBHOOK_SECRET: "whsec_..."
       # SITEBIN_PADDLE_API_KEY:        "..."

@@ -3,6 +3,7 @@ package httpapi
 import (
 	"net/http"
 	"reflect"
+	"slices"
 
 	"github.com/ittrail/sitebin.io/internal/ext"
 	"github.com/ittrail/sitebin.io/internal/store"
@@ -145,6 +146,30 @@ func ownerEmail(site *store.Site) (string, bool) {
 	return email, ok && email != ""
 }
 
+// hideDependents keeps the addresses of the owner's other sites out of the
+// domain_dependents in p. domain_dependents_hidden names the domains it took
+// some from: whoever removes one still learns that others depend on it.
+func hideDependents(site *store.Site, p map[string]any) {
+	deps, _ := p["domain_dependents"].(map[string][]string)
+	hidden := []string{}
+	for d, addrs := range deps {
+		own := slices.DeleteFunc(slices.Clone(addrs), func(addr string) bool { return !slices.Contains(site.Meta.CustomDomains, addr) })
+		if len(own) < len(addrs) {
+			hidden = append(hidden, d)
+		}
+		if deps[d] = own; len(own) == 0 {
+			delete(deps, d)
+		}
+	}
+	if len(deps) == 0 {
+		delete(p, "domain_dependents")
+	}
+	if len(hidden) > 0 {
+		slices.Sort(hidden)
+		p["domain_dependents_hidden"] = hidden
+	}
+}
+
 // payloadFor is sitePayload for the caller the gate let in: plus "role"
 // (owner, admin or password; absent where no gate ran), for the owner the
 // account's storage (usage.account_bytes / account_max_bytes, when the plan
@@ -182,6 +207,9 @@ func (a *API) payloadFor(r *http.Request, site *store.Site) map[string]any {
 				}
 			}
 		}
+	}
+	if act.role != roleOwner {
+		hideDependents(site, p)
 	}
 	if act.role == roleAdmin {
 		p["tags"] = a.tagsFor(site, act.role, act.account)

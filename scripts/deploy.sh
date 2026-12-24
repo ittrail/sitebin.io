@@ -10,7 +10,10 @@
 #   SITEBIN_EDIT_PASSWORD=... \
 #   scripts/deploy.sh ./dist
 #
-# On create it prints the JSON response (view_url, edit_url, edit_password).
+# On create it prints the JSON response (view_url, edit_url, edit_password):
+# in CI, send that to a file, never to a log that others can read.
+#
+# A .git folder is never part of the upload.
 set -eu
 
 FOLDER="${1:-}"
@@ -23,7 +26,7 @@ command -v curl >/dev/null 2>&1 || { echo "error: 'curl' is required" >&2; exit 
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
-( cd "$FOLDER" && zip -qr "$TMP/site.zip" . )
+( cd "$FOLDER" && zip -qr "$TMP/site.zip" . -x '.git' '.git/*' '*/.git' '*/.git/*' )
 
 if [ -n "${SITEBIN_EDIT_URL:-}" ]; then
   # ---- update mode ----
@@ -40,11 +43,10 @@ if [ -n "${SITEBIN_EDIT_URL:-}" ]; then
 else
   # ---- create mode ----
   : "${SITEBIN_BASE:?set SITEBIN_BASE (create) or SITEBIN_EDIT_URL (update)}"
-  ARGS="-F zip=@$TMP/site.zip"
-  [ -n "${SITEBIN_MODE:-}" ] && ARGS="$ARGS -F mode=$SITEBIN_MODE"
-  [ -n "${SITEBIN_VIEW_PASSWORD:-}" ] && ARGS="$ARGS -F view_password=$SITEBIN_VIEW_PASSWORD"
+  set -- -F "zip=@$TMP/site.zip"
+  [ -n "${SITEBIN_MODE:-}" ] && set -- "$@" --form-string "mode=$SITEBIN_MODE"
+  [ -n "${SITEBIN_VIEW_PASSWORD:-}" ] && set -- "$@" --form-string "view_password=$SITEBIN_VIEW_PASSWORD"
   echo "Creating a new site on $SITEBIN_BASE …" >&2
-  # shellcheck disable=SC2086
-  curl -fsS -X POST $ARGS "$SITEBIN_BASE/api/sites"
+  curl -fsS -X POST "$@" "$SITEBIN_BASE/api/sites"
   echo
 fi

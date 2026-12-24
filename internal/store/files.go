@@ -121,28 +121,36 @@ func cutPath(p string) string {
 	return p
 }
 
+// isMarker reports whether p, relative to the content root, is one of
+// Sitebin's own markers. They lie at its top alone: a file of the same name in
+// a folder is a file of the site like any other.
+func isMarker(p string) bool { return p == SPAMarker || p == TrustedMarker }
+
 // usage returns the current byte and file count under dir (0s if missing).
 // Only regular files count: a symlink or a socket a container left behind is
-// not content anyone uploaded, and nothing Sitebin serves.
+// not content anyone uploaded, and nothing Sitebin serves. entries counts
+// those too, and folders: each takes a place on the disk.
 //
 // A container may be writing all the while. A file that vanishes during the
 // count is not counted, and nothing else is lost with it. Behind a folder
 // that cannot be read there may be any number of bytes: the count goes on
 // with the rest, and returns it with ErrUnreadable, never as if it were all.
-func usage(dir string) (bytes int64, files int, err error) {
+func usage(dir string) (bytes int64, files, entries int, err error) {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return 0, 0, nil
+			return 0, 0, 0, nil
 		}
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 	defer root.Close()
 	var unreadable error
-	err = fsx.WalkAll(root, func(_ string, fi fs.FileInfo, _ func() (string, error)) error {
+	err = fsx.WalkAll(root, func(p string, fi fs.FileInfo, _ func() (string, error)) error {
+		entries++
 		// Sitebin's own markers are not the user's files and must not eat into
 		// the quota they paid for: a 200-file tier would otherwise allow 199.
-		if !fi.Mode().IsRegular() || fi.Name() == SPAMarker || fi.Name() == TrustedMarker {
+		// They are empty: one that is not is what a container wrote there.
+		if !fi.Mode().IsRegular() || isMarker(p) && fi.Size() == 0 {
 			return nil
 		}
 		bytes += fi.Size()
@@ -160,13 +168,14 @@ func usage(dir string) (bytes int64, files int, err error) {
 	if err == nil {
 		err = unreadable
 	}
-	return bytes, files, err
+	return bytes, files, entries, err
 }
 
 // Usage reports the site's current content size and file count. With
 // ErrUnreadable the figures are those of the folders that can be read.
 func (s *Store) Usage(site *Site) (int64, int, error) {
-	return usage(site.ContentDir())
+	b, n, _, err := usage(site.ContentDir())
+	return b, n, err
 }
 
 // EffMaxBytes returns the site's effective storage cap: its stamped per-site
@@ -180,7 +189,7 @@ func (s *Store) EffMaxBytes(site *Site) int64 {
 
 // EffMaxFiles returns the site's effective file-count cap. A container site
 // has none: installing a project's dependencies writes tens of thousands of
-// files, and the byte cap already bounds what the count would protect.
+// files. The container runtime has a far higher bound of its own.
 func (s *Store) EffMaxFiles(site *Site) int {
 	if site.Meta.Mode == ModeContainer {
 		return math.MaxInt
@@ -213,9 +222,13 @@ func (s *Store) saveFileLocked(o *op, site *Site, rel string, r io.Reader) error
 	// The gate let the request in before it took the site lock; a hold (or
 	// the operator's lock) placed since then — by a parallel upload, say —
 	// freezes the content this write would change.
-	if err := s.CheckUnlocked(site); err != nil {
+	meta, err := unlockedMeta(site)
+	if err != nil {
 		return err
 	}
+	// The mode decides where the content lives, and it may have changed while
+	// the request waited too (as in Replacement.Commit).
+	site.Meta = meta
 	// Files and repository share the byte cap (SiteUsage); the owner's
 	// account cap may leave less (ByteCap).
 	u, err := s.SiteUsage(site)
@@ -363,7 +376,7 @@ func writeFileIn(root *os.Root, rel string, r io.Reader, used int64, count int, 
 				held = err
 			}
 		}
-		if err := root.Rename(tmp, dst); err != nil {
+		if err := renameBeside(root, tmp, dst); err != nil {
 			return fmt.Errorf("commit file: %w", err)
 		}
 		return nil
@@ -408,9 +421,11 @@ func (s *Store) DeleteFile(site *Site, relPath string) error {
 	l := o.lockSite(site.ViewID)
 	l.Lock()
 	defer l.Unlock()
-	if err := s.CheckUnlocked(site); err != nil {
+	meta, err := unlockedMeta(site)
+	if err != nil {
 		return err
 	}
+	site.Meta = meta // where the content lives, as it is now
 
 	root, err := s.openContent(site)
 	if err != nil {
@@ -605,7 +620,7 @@ func (s *Store) ListFiles(site *Site) ([]FileInfo, error) {
 		if !fi.Mode().IsRegular() {
 			return nil // directories, and links or sockets a container left
 		}
-		if fi.Name() == SPAMarker || fi.Name() == TrustedMarker {
+		if isMarker(p) {
 			return nil // internal marker, not a user file
 		}
 		out = append(out, FileInfo{Path: p, Size: fi.Size()})

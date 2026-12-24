@@ -182,9 +182,14 @@ func (p *provider) applyBillingUpdate(u billing.Update) error {
 		}
 		switch {
 		case u.Canceled:
+			if cur.Tier != "" && cur.Tier != p.cfg.DefaultTier {
+				now := time.Now().UTC()
+				cur.Plan = &account.Plan{Tier: cur.Tier, EndedAt: &now, MoneyBack: u.Disputed}
+			}
 			cur.Tier = p.cfg.DefaultTier // downgrade to default on cancellation
 		case u.TierID != "":
 			cur.Tier = u.TierID
+			cur.Plan = &account.Plan{Tier: u.TierID}
 		}
 		return nil
 	}); err != nil {

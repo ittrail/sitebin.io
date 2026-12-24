@@ -74,6 +74,22 @@ func (s *Store) vouchFor(site *Site, addr string) hostVouch {
 	return v
 }
 
+// vouchForClaim is vouchFor for a claim that is to be attached. One that needs
+// a proof of its own (OwnProof) is held only by a host that is this site's
+// alone: whoever asked for it manages this site, and no other of the account.
+func (s *Store) vouchForClaim(site *Site, c DomainClaim) hostVouch {
+	if c.OwnProof && s.hostElsewhere(site, hostOf(c.Domain)) {
+		return hostVouch{}
+	}
+	return s.vouchFor(site, c.Domain)
+}
+
+// hostElsewhere reports whether a site other than site holds an attached
+// address on host.
+func (s *Store) hostElsewhere(site *Site, host string) bool {
+	return slices.ContainsFunc(s.HostAddresses(host), func(ha HostAddress) bool { return ha.Site.ViewID != site.ViewID })
+}
+
 // Dependents are the addresses of the site's owner on addr's host that are
 // held through the host and would have nothing to hold them if addr went:
 // empty unless addr is the host's only address held by its own proof. The

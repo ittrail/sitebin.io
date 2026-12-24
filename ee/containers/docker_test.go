@@ -9,8 +9,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestContainerUpdateAndInfo(t *testing.T) {
@@ -102,5 +104,30 @@ func TestContainerStats(t *testing.T) {
 	c.NetworkConnect(context.Background(), "sb-x", "self", "")
 	if ec, _ := connect["EndpointConfig"].(map[string]any); ec["DriverOpts"] != nil {
 		t.Errorf("an unnamed connect sent driver options: %v", connect)
+	}
+}
+
+func TestContainerStop(t *testing.T) {
+	var asked []string
+	answer := 204
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked = append(asked, r.Method+" "+r.URL.String())
+		w.WriteHeader(answer)
+	}))
+	defer srv.Close()
+	c, err := NewClient("tcp://" + srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ContainerStop(context.Background(), "c1", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	answer = 304 // stopped already
+	if err := c.ContainerStop(context.Background(), "c1", 10*time.Second); err != nil {
+		t.Errorf("a stopped container: %v", err)
+	}
+	want := []string{"POST /" + apiVersion + "/containers/c1/stop?t=60", "POST /" + apiVersion + "/containers/c1/stop?t=10"}
+	if !slices.Equal(asked, want) {
+		t.Errorf("asked %v, want %v", asked, want)
 	}
 }

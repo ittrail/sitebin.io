@@ -3,9 +3,9 @@ package main
 import (
 	"fmt"
 	"io"
-	"strconv"
 
 	"github.com/ittrail/sitebin.io/internal/store"
+	"github.com/ittrail/sitebin.io/internal/termtext"
 )
 
 // scanSites runs the abuse rules over sites already on disk (`sitebin scan`):
@@ -41,7 +41,7 @@ func scanSites(st *store.Store, out io.Writer, key string, all, lock bool) error
 		results, unread, err := st.ScanSite(site)
 		if err != nil {
 			failed++
-			fmt.Fprintf(out, "%s  error: %v\n", site.ViewID, err)
+			fmt.Fprintf(out, "%s  error: %s\n", site.ViewID, termtext.Line(err.Error()))
 			continue
 		}
 		if unread.Count > 0 {
@@ -72,7 +72,7 @@ func scanSites(st *store.Store, out io.Writer, key string, all, lock bool) error
 		}
 		fmt.Fprintf(out, "%s  owner=%s  %s  mode=%s\n", site.ViewID, owner, trust, site.Meta.Mode)
 		for _, p := range unread.First {
-			fmt.Fprintf(out, "    not scanned, it cannot be read: %s\n", printable(p))
+			fmt.Fprintf(out, "    not scanned, it cannot be read: %s\n", termtext.Line(p))
 		}
 		if n := unread.Count - len(unread.First); n > 0 {
 			fmt.Fprintf(out, "    and %d more\n", n)
@@ -83,11 +83,11 @@ func scanSites(st *store.Store, out io.Writer, key string, all, lock bool) error
 		hit++
 		for _, r := range results {
 			for _, h := range r.Hits {
-				fmt.Fprintf(out, "    %-24s %-5s %s\n        %s\n", h.Rule, h.Severity, printable(r.Path), h.Excerpt)
+				fmt.Fprintf(out, "    %-24s %-5s %s\n        %s\n", h.Rule, h.Severity, termtext.Line(r.Path), termtext.Line(h.Excerpt))
 			}
 		}
 		if err != nil {
-			fmt.Fprintf(out, "    error: %v\n", err)
+			fmt.Fprintf(out, "    error: %s\n", termtext.Line(err.Error()))
 			continue
 		}
 		verb := "would be"
@@ -119,13 +119,4 @@ func scanSites(st *store.Store, out io.Writer, key string, all, lock bool) error
 		fmt.Fprintf(out, "%d site(s) could not be scanned (errors above).\n", failed)
 	}
 	return nil
-}
-
-// printable is a path for the terminal: a name an app chose may hold what
-// moves the cursor.
-func printable(p string) string {
-	if q := strconv.Quote(p); q != `"`+p+`"` {
-		return q
-	}
-	return p
 }

@@ -33,10 +33,18 @@ type Session struct {
 	Dir      string
 	MaxBytes int64
 	MaxFiles int
+	// Holder is whom the session counts for (maxSessions): what its login
+	// opens, so that nobody who has one login takes the connections of another.
+	Holder string
 	// UsedOutside, when set, is the bytes the site holds against MaxBytes
 	// outside Dir (its Git repository). It is asked at every byte check, so
 	// a push between two transfers is counted.
 	UsedOutside func() int64
+	// Stands, when set, says why the session may do nothing any more: the
+	// login it began with would not be let in now (Over), or nobody can tell at
+	// the moment (any other error). It is asked before every command that reads
+	// or changes something, and in between (standsEvery).
+	Stands func() error
 	// Guard stages every write and checks every rename, so the abuse guard
 	// settles its verdict before a transferred file is visible. Nil writes
 	// straight into Dir (tests of the quota rules alone).
@@ -54,9 +62,8 @@ type Guard interface {
 	Stage(rel string, flag int, perm os.FileMode) (File, error)
 	// Rename renames within the site, checking a file whose kind changes.
 	Rename(oldRel, newRel string) error
-	// Check refuses a delete once the site is locked: FTP asks about the
-	// lock only at login, and the evidence must not change under a session
-	// that began before it.
+	// Check refuses a delete once the site is locked: the evidence must not
+	// change under a session that began before it.
 	Check() error
 	// MakeFolder is Check and Change for fn, which makes folders, with no
 	// rename in between: one that moved a folder fn is in would take the
@@ -80,11 +87,12 @@ type Recorder interface {
 // Server wraps the FTP server for one instance.
 type Server struct {
 	srv *ftpserver.FtpServer
+	d   *driver
 }
 
 // New builds an FTP server from config, authenticating via auth.
 func New(cfg config.Config, auth Authenticator) (*Server, error) {
-	d := &driver{cfg: cfg, auth: auth}
+	d := &driver{cfg: cfg, auth: auth, sessions: sessions{every: standsEvery}}
 	if cfg.FTPTLSCert != "" {
 		cert, err := tls.LoadX509KeyPair(cfg.FTPTLSCert, cfg.FTPTLSKey)
 		if err != nil {
@@ -92,7 +100,7 @@ func New(cfg config.Config, auth Authenticator) (*Server, error) {
 		}
 		d.tlsConfig = &tls.Config{Certificates: []tls.Certificate{cert}}
 	}
-	return &Server{srv: ftpserver.NewFtpServer(d)}, nil
+	return &Server{srv: ftpserver.NewFtpServer(d), d: d}, nil
 }
 
 // ListenAndServe runs the FTP server until Stop is called.
@@ -106,7 +114,10 @@ type driver struct {
 	cfg       config.Config
 	auth      Authenticator
 	tlsConfig *tls.Config
+	sessions  sessions
 }
+
+var _ ftpserver.MainDriverExtensionPassiveWrapper = (*driver)(nil)
 
 func (d *driver) GetSettings() (*ftpserver.Settings, error) {
 	s := &ftpserver.Settings{
@@ -132,7 +143,7 @@ func (d *driver) ClientConnected(cc ftpserver.ClientContext) (string, error) {
 	return "Sitebin FTP — log in with your site's edit UUID and edit password", nil
 }
 
-func (d *driver) ClientDisconnected(cc ftpserver.ClientContext) {}
+func (d *driver) ClientDisconnected(cc ftpserver.ClientContext) { d.sessions.leave(cc.ID()) }
 
 func (d *driver) AuthUser(cc ftpserver.ClientContext, user, pass string) (ftpserver.ClientDriver, error) {
 	ip := ""
@@ -147,9 +158,18 @@ func (d *driver) AuthUser(cc ftpserver.ClientContext, user, pass string) (ftpser
 	if err != nil {
 		return nil, err
 	}
+	n := &session{holder: sess.Holder, stands: sess.Stands, hangUp: func() { cc.Close() }}
+	if !d.sessions.enter(cc.ID(), n) {
+		return nil, fmt.Errorf("%d connections to this site are open already: close one, or let your client use fewer at a time", maxSessions)
+	}
 	q := newQuotaFs(sess.Dir, sess.MaxBytes, sess.MaxFiles)
 	q.guard = sess.Guard
 	q.usedOutside = sess.UsedOutside
+	q.stands = sess.Stands
+	q.writing = func() (done func()) {
+		d.sessions.opened(cc.ID(), n)
+		return func() { d.sessions.closed(cc.ID(), n) }
+	}
 	if rec, ok := d.auth.(Recorder); ok {
 		q.onWrite = func(action, path string) { rec.FTPWrote(user, ip, action, path) }
 	}

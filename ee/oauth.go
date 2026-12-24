@@ -3,6 +3,7 @@
 package ee
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -12,11 +13,49 @@ import (
 	"github.com/ittrail/sitebin.io/ee/account"
 	"github.com/ittrail/sitebin.io/ee/authn"
 	"github.com/ittrail/sitebin.io/internal/auth"
+	"github.com/ittrail/sitebin.io/internal/ext"
 	"github.com/ittrail/sitebin.io/internal/ids"
 	"github.com/ittrail/sitebin.io/internal/provenance"
 )
 
 const oauthCookie = "sitebin_oauth"
+
+// cookieName is the name one of the account pages' own short-lived cookies
+// (the sign-in state, the way back, the notice) has on this instance. Over
+// TLS it carries the __Host- prefix, like the session (session.Manager.Name)
+// and for the same reason: the signature says that this instance issued the
+// value, not to which browser, and without the prefix a site on a sibling
+// host could set it.
+func (p *provider) cookieName(name string) string {
+	if p.host.HTTPOnly() {
+		return name
+	}
+	return "__Host-" + name
+}
+
+// setCookie sets one of those cookies, and with ttl 0 clears it. The path is
+// always /: the prefix asks for it.
+func (p *provider) setCookie(w http.ResponseWriter, name, value string, ttl time.Duration) {
+	maxAge := int(ttl / time.Second)
+	if ttl == 0 {
+		maxAge = -1
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name: p.cookieName(name), Value: value, Path: "/", MaxAge: maxAge,
+		HttpOnly: true, Secure: !p.host.HTTPOnly(), SameSite: http.SameSiteLaxMode,
+	})
+}
+
+// takeCookie returns the value of one of those cookies and clears it: each is
+// good for one use.
+func (p *provider) takeCookie(w http.ResponseWriter, r *http.Request, name string) (string, bool) {
+	c, err := r.Cookie(p.cookieName(name))
+	if err != nil {
+		return "", false
+	}
+	p.setCookie(w, name, "", 0)
+	return c.Value, true
+}
 
 // oauthStateTTL is how long a started sign-in may take to come back. It has
 // to outlive everything that runs while a person sits on the identity
@@ -55,11 +94,12 @@ func (p *provider) handleOAuthStart(w http.ResponseWriter, r *http.Request) {
 	}
 	state, nonce := ids.New(), ids.New()
 	// Bind state+nonce in a signed cookie to defeat CSRF/replay.
-	token := p.oauthSigner().Sign(string(prov)+"|"+state+"|"+nonce, time.Now(), oauthStateTTL)
-	http.SetCookie(w, &http.Cookie{
-		Name: oauthCookie, Value: token, Path: "/account/auth", MaxAge: int(oauthStateTTL / time.Second),
-		HttpOnly: true, Secure: !p.host.HTTPOnly(), SameSite: http.SameSiteLaxMode,
-	})
+	subject := string(prov) + "|" + state + "|" + nonce
+	if r.URL.Query().Get("again") == "1" {
+		subject += "|again" // sent back once already, see askConsent
+	}
+	token := p.oauthSigner().Sign(subject, time.Now(), oauthStateTTL)
+	p.setCookie(w, oauthCookie, token, oauthStateTTL)
 	url, err := p.oidc.AuthCodeURL(r.Context(), prov, state, nonce, r.URL.Query().Get("fresh") == "1")
 	if err != nil {
 		p.renderMessage(w, msgView{Title: "Sign-in unavailable", Body: "This provider is temporarily unavailable. Try again shortly.", Back: "/account/login?stay=1"})
@@ -74,19 +114,18 @@ func (p *provider) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	c, err := r.Cookie(oauthCookie)
-	if err != nil {
+	token, ok := p.takeCookie(w, r, oauthCookie)
+	if !ok {
 		p.oauthError(w, "The sign-in session expired. Please try again.")
 		return
 	}
-	subject, ok := p.oauthSigner().Parse(c.Value, time.Now())
-	http.SetCookie(w, &http.Cookie{Name: oauthCookie, Value: "", Path: "/account/auth", MaxAge: -1})
+	subject, ok := p.oauthSigner().Parse(token, time.Now())
 	if !ok {
 		p.oauthError(w, "Invalid sign-in session. Please try again.")
 		return
 	}
-	parts := strings.SplitN(subject, "|", 3)
-	if len(parts) != 3 || parts[0] != string(prov) || r.URL.Query().Get("state") != parts[1] {
+	parts := strings.SplitN(subject, "|", 4)
+	if len(parts) < 3 || parts[0] != string(prov) || r.URL.Query().Get("state") != parts[1] {
 		p.oauthError(w, "Sign-in verification failed. Please try again.")
 		return
 	}
@@ -94,8 +133,17 @@ func (p *provider) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
 		p.oauthError(w, "The provider reported an error: "+e)
 		return
 	}
+	again := len(parts) == 4
 	id, err := p.oidc.Exchange(r.Context(), prov, r.URL.Query().Get("code"), parts[2])
-	if err != nil {
+	switch {
+	case errors.Is(err, authn.ErrConsentRequired):
+		p.askConsent(w, r, prov, again)
+		return
+	case errors.Is(err, authn.ErrNotAdmitted):
+		slog.Info("oauth: the stack refused the sign-in", "provider", prov, "err", err)
+		p.oauthError(w, "This account cannot sign in here right now. New sign-ups may be closed.")
+		return
+	case err != nil:
 		// The visitor gets a generic line; the operator needs the reason. An
 		// unreachable token endpoint and a failed signature look identical
 		// from the browser, and on 2026-09-23 the first was invisible here.
@@ -104,6 +152,20 @@ func (p *provider) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, lookupErr := p.accounts.ByOAuth(id.Provider, id.Subject)
+	// A new account of the stack's sign-in needs the person's consent, and the
+	// stack is asked for it: the sign-in may have come past the consent page.
+	// An account that exists does not depend on the stack's answer.
+	if lookupErr != nil && prov == account.OIDCProv && p.consent != nil {
+		ctx := ext.WithRefusalNote(r.Context())
+		if !p.consent.complete(ctx, id.Subject) {
+			if ext.RefusalFrom(ctx) == ext.RefusalConsent {
+				p.askConsent(w, r, prov, again)
+			} else {
+				p.oauthError(w, "Your account could not be opened, because the sign-in service did not confirm it. Please try again shortly.")
+			}
+			return
+		}
+	}
 	acc, err := p.linkOrCreateOAuth(id)
 	if err != nil {
 		slog.Warn("oauth: could not link or create the account", "provider", prov, "err", err)
@@ -131,15 +193,37 @@ func (p *provider) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
 	p.landing(w, r)
 }
 
+// askConsent sends a person whose consent is outstanding through the sign-in
+// again: the stack's gateway shows the documents on the way. Only once,
+// because an instance whose sign-in does not go through the gateway would send
+// them round and round.
+func (p *provider) askConsent(w http.ResponseWriter, r *http.Request, prov account.Provider, again bool) {
+	if !again {
+		http.Redirect(w, r, "/account/auth/"+string(prov)+"?again=1", http.StatusSeeOther)
+		return
+	}
+	slog.Warn("oauth: consent is still outstanding after a second sign-in. If this happens to everybody, SITEBIN_OAUTH_OIDC_DISCOVERY_URL is not the stack's gateway, which asks for it", "provider", prov)
+	p.oauthError(w, "You have to accept the required documents before you can sign in. Please try again and accept them when you are asked.")
+}
+
 func (p *provider) oauthError(w http.ResponseWriter, msg string) {
 	p.renderMessage(w, msgView{Title: "Sign-in failed", Body: msg, Back: "/account/login?stay=1"})
 }
 
 // linkOrCreateOAuth resolves an OAuth identity to an account: an existing
-// linked identity logs in; otherwise a new account is created. A collision
-// with an existing email is reported rather than silently linked.
+// linked identity logs in, with the address the provider names now; otherwise
+// a new account is created. A collision with an existing email is reported
+// rather than silently linked.
 func (p *provider) linkOrCreateOAuth(id authn.Identity) (*account.Account, error) {
 	if acc, err := p.accounts.ByOAuth(id.Provider, id.Subject); err == nil {
+		before := acc.Email
+		if err := p.accounts.RefreshEmail(acc, id.Email, id.EmailVerified); err != nil {
+			slog.Error("oauth: could not update the account's address", "account", acc.ID, "err", err)
+		}
+		if p.listedOperator(before) && !p.listedOperator(acc.Email) {
+			slog.Warn("the address of an account in SITEBIN_ADMIN_ACCOUNTS changed at its sign-in provider, and the list does not name the new one. Put it there and restart: until then the admin console stays closed to the account, and its names under SITEBIN_OPERATOR_DOMAINS are detached after three days",
+				"account", acc.ID, "provider", acc.Provider)
+		}
 		return acc, nil
 	}
 	acc, err := p.accounts.CreateOAuth(id.Provider, id.Subject, id.Email, id.EmailVerified, p.tierForNewAccount())

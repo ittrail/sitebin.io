@@ -33,13 +33,14 @@ func (a *API) report(w http.ResponseWriter, r *http.Request) {
 }
 
 // fileReport is every report's one path. It is rate-limited per source and
-// instance-wide, writes the report to /data/reports (`sitebin reports`, the
+// instance-wide, where only a report that can be kept counts and one that names
+// no site here takes nothing from the others; it writes the report to /data/reports (`sitebin reports`, the
 // register's Reports tab) and mails the operator. The same source reporting
 // the same target again within a day is acknowledged and not stored: one
 // report is one report, however many times the button is pressed.
 func (a *API) fileReport(r *http.Request, target, reason, details, contact, via string) error {
-	if !a.reportLimiter.Allow(clientIP(r)) || !a.reportGlobal.Allow("all") {
-		return &apiError{429, "too many reports, please try again later"}
+	if !a.reportLimiter.Allow(clientNet(clientIP(r))) {
+		return a.tooManyReports()
 	}
 	target = strings.TrimSpace(target)
 	reason = strings.TrimSpace(reason)
@@ -64,8 +65,17 @@ func (a *API) fileReport(r *http.Request, target, reason, details, contact, via 
 		Contact: contact,
 		Via:     via,
 	}
+	budget := a.reportStray
 	if site := a.resolveTarget(target); site != nil {
 		rep.ViewID = site.ViewID
+		budget = a.reportGlobal
+	}
+	if !budget.Allow("all") {
+		if a.reportsRefused.Allow("all") {
+			a.log.Warn("abuse reports are being refused: the hourly limit is reached", "target", target, "site", rep.ViewID)
+			a.alerts.notify(a.reportsRefusedAlert(rep))
+		}
+		return a.tooManyReports()
 	}
 	if !a.reportDedupe.Allow(strings.ToLower(rep.Target) + "|" + rep.Source) {
 		return nil
@@ -77,6 +87,16 @@ func (a *API) fileReport(r *http.Request, target, reason, details, contact, via 
 	a.log.Warn("abuse report", "target", target, "site", rep.ViewID, "reason", reason, "via", via)
 	a.alerts.notify(a.reportAlert(rep))
 	return nil
+}
+
+// tooManyReports is the answer to a report over a limit. A report must have
+// somewhere to go, so it names the abuse address where there is one.
+func (a *API) tooManyReports() error {
+	msg := "too many reports, please try again later"
+	if a.cfg.AbuseContact != "" {
+		msg += " or write to " + a.cfg.AbuseContact
+	}
+	return &apiError{429, msg}
 }
 
 // resolveTarget best-effort maps a reported URL / domain / id to a site.

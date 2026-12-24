@@ -351,6 +351,8 @@ if ($wsite) {
     $davURL = "$origin/dav/$wedit/"
     $r = Req "PROPFIND" $davURL @("-u", "e2e:$($wsite.edit_password)", "-H", "Depth: 1")
     Assert "PROPFIND lists files (207)" ($r.code -eq 207 -and $r.body -match "index.html") "got $($r.code)"
+    $r = Req "GET" "${davURL}index.html" @("-u", "e2e:$($wsite.edit_password)")
+    Assert "a page read over DAV is a download, never a page of the app" ($r.code -eq 200 -and $r.headers -match "(?im)^content-type: application/octet-stream" -and $r.headers -match "(?im)^content-disposition: attachment" -and $r.headers -match "(?im)^content-security-policy: sandbox") "got $($r.code): $($r.headers)"
     $r = Req "PUT" "${davURL}dav-upload.txt" @("-u", "e2e:$($wsite.edit_password)", "--data", "via-webdav")
     Assert "PUT creates file (201)" ($r.code -eq 201) "got $($r.code)"
     $r = Req "GET" "$($wsite.view_url)/dav-upload.txt"

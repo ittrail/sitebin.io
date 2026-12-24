@@ -536,6 +536,7 @@ func (p *provider) moveSite(run *acceptRun, viewID string, from, to *account.Acc
 		return fmt.Errorf("transfer %s: %w", viewID, err)
 	}
 	run.Moved = append(run.Moved, movedSite{viewID, pw})
+	p.lockIfSuspended(to.ID, viewID)
 	p.afterMove(run.Offer.ID, viewID, from, to, admins, by)
 	cur, err := p.markDone(run.Offer.ID, viewID)
 	if err != nil {
@@ -631,11 +632,32 @@ func (p *provider) accountOrStub(id string) *account.Account {
 }
 
 // emailOf is an account's address, "" when it cannot be read.
+// emailOf is shownEmail of the account id, "" also for one that is gone.
 func (p *provider) emailOf(id string) string {
 	if acc, err := p.accounts.ByID(id); err == nil {
-		return acc.Email
+		return shownEmail(acc)
 	}
 	return ""
+}
+
+// shownEmail is the address other people are told an account by: the one it
+// proved, and "" otherwise. An address somebody only typed at sign-up may be
+// another person's, and a mail or a card that names it would speak for them.
+func shownEmail(acc *account.Account) string {
+	if !acc.EmailVerified {
+		return ""
+	}
+	return acc.Email
+}
+
+// unnamedAccount stands for an account whose address is not shown.
+const unnamedAccount = "an account on this instance"
+
+func senderName(acc *account.Account) string {
+	if e := shownEmail(acc); e != "" {
+		return e
+	}
+	return unnamedAccount
 }
 
 // ---- the card ----
@@ -831,6 +853,8 @@ func (p *provider) handleTakeoverAccept(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	defer release()
+	// The sites are counted in acceptCheck and join in the run below.
+	defer p.holdSiteSlots(acc.ID)()
 	ref, err := p.acceptCheck(o, acc)
 	if err != nil {
 		slog.Error("transfer: could not check an offer; refusing the accept", "offer", o.ID, "account", acc.ID, "err", err)
@@ -879,7 +903,7 @@ func (p *provider) handleTakeoverAccept(w http.ResponseWriter, r *http.Request) 
 	if run.Offer.ID == "" {
 		run.Offer = started // the run could not read the offer back
 	}
-	p.renderTakeoverResult(w, run.Offer, run.Moved)
+	p.renderTakeoverResult(w, acc, run.Offer, run.Moved, true)
 }
 
 // refuseTakeover answers a failed acceptCheck. A host conflict also pauses
@@ -977,13 +1001,15 @@ func (p *provider) handleTakeoverDone(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	p.renderTakeoverResult(w, o, nil)
+	p.renderTakeoverResult(w, acc, o, nil, false)
 }
 
 // ---- the result ----
 
 type takeoverResultSite struct {
-	Label    string
+	Label string
+	// Gone: the site is not the account's any more, so only its id is shown.
+	Gone     bool
 	Password string
 	EditURL  string
 	Forms    []string
@@ -1005,8 +1031,11 @@ type takeoverResultView struct {
 // renderTakeoverResult is the result page: every site the offer moved, with
 // its new edit password when this response moved it (moved), else the hint
 // to rotate; the sites still moving or left with the sender; and each site's
-// form recipients with a link to change them.
-func (p *provider) renderTakeoverResult(w http.ResponseWriter, o ownership.Offer, moved []movedSite) {
+// form recipients with a link to change them. The page can be opened again
+// long after the accept, so a site's data is shown only while it is acc's; one
+// that stayed with the sender is named only by its id, except in the accept's
+// own answer (fresh).
+func (p *provider) renderTakeoverResult(w http.ResponseWriter, acc *account.Account, o ownership.Offer, moved []movedSite, fresh bool) {
 	v := takeoverResultView{NoPassword: rotateHint}
 	forms, _ := p.host.Sites().(formRecipientReader)
 	done := slices.Clone(o.Done)
@@ -1019,13 +1048,17 @@ func (p *provider) renderTakeoverResult(w http.ResponseWriter, o ownership.Offer
 		if !slices.Contains(done, id) {
 			if o.State == ownership.StateAccepting {
 				v.Pending = append(v.Pending, p.labelOf(id))
-			} else {
+			} else if fresh {
 				v.Stayed = append(v.Stayed, p.labelOf(id))
+			} else {
+				v.Stayed = append(v.Stayed, id)
 			}
 			continue
 		}
 		s := takeoverResultSite{Label: id, EditURL: "/account"}
-		if info, ok := p.host.Sites().Info(id); ok {
+		if info, ok := p.host.Sites().Info(id); !ok || info.Owner != acc.ID {
+			s.Gone = true
+		} else {
 			s.Label = siteLabel(info)
 			if info.EditURL != "" {
 				s.EditURL = info.EditURL
@@ -1037,7 +1070,7 @@ func (p *provider) renderTakeoverResult(w http.ResponseWriter, o ownership.Offer
 				s.Password = m.Password
 			}
 		}
-		if forms != nil {
+		if forms != nil && !s.Gone {
 			s.Forms = forms.FormRecipients(id)
 		}
 		v.Sites = append(v.Sites, s)

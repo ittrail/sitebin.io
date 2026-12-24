@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -759,7 +760,10 @@ func TestSiteServiceShowsFindingsAndReports(t *testing.T) {
 	if len(info.Findings) == 0 || info.Findings[0].Path != "index.html" || info.Findings[0].Rule == "" {
 		t.Fatalf("findings %+v", info.Findings)
 	}
-	if err := svc.ClearFindings(id); err != nil {
+	if err := svc.ClearFindings(id, "older"); !errors.Is(err, ext.ErrFindingsChanged) {
+		t.Fatalf("a dismissal of other findings = %v", err)
+	}
+	if err := svc.ClearFindings(id, info.FindingsKey); err != nil {
 		t.Fatal(err)
 	}
 	if info, _ := svc.Info(id); len(info.Findings) != 0 {
@@ -1007,5 +1011,54 @@ func TestMailOperatorCommunityPath(t *testing.T) {
 				t.Error("a mail was sent")
 			}
 		})
+	}
+}
+
+// The instance's budget of reports is spent by reports that are kept, and
+// those naming no site here leave the others theirs. Once it is spent, the
+// answer names the abuse address, and the operator is told.
+func TestReportBudgetIsSpentByReportsThatAreKept(t *testing.T) {
+	e := newEnv(t, map[string]string{
+		"SITEBIN_FORMS_SMTP_HOST": "smtp.test", "SITEBIN_FORMS_SMTP_FROM": "noreply@sitebin.example",
+		"SITEBIN_ABUSE_ALERTS_TO": "office@operator.example", "SITEBIN_ABUSE_CONTACT": "abuse@sitebin.example",
+	})
+	rs := &recSender{}
+	e.api.alerts.send = rs
+	n := 0
+	report := func(target, reason string) *httptest.ResponseRecorder {
+		n++
+		b, _ := json.Marshal(map[string]string{"target": target, "reason": reason})
+		req := httptest.NewRequest("POST", "/api/report", bytes.NewReader(b))
+		req.Header.Set("X-Forwarded-For", fmt.Sprintf("10.%d.%d.1", n/256, n%256))
+		return e.public(t, req)
+	}
+	for range 300 {
+		if w := report("", ""); w.Code != 400 {
+			t.Fatalf("an empty report = %d %s, want 400", w.Code, w.Body)
+		}
+	}
+	var full *httptest.ResponseRecorder
+	for i := 0; i < 300 && full == nil; i++ {
+		if w := report(fmt.Sprintf("https://elsewhere.example/%d", i), "phishing"); w.Code != 202 {
+			full = w
+		}
+	}
+	if full == nil || full.Code != 429 || !strings.Contains(full.Body.String(), "abuse@sitebin.example") {
+		t.Fatalf("a spent budget = %v, want 429 with the abuse address", full)
+	}
+	report("https://elsewhere.example/again", "phishing")
+	c := e.createSite(t, nil, map[string]string{"index.html": "x"})
+	if w := report(c.ViewURL, "phishing"); w.Code != 202 {
+		t.Errorf("a report about a site here = %d %s, want 202", w.Code, w.Body)
+	}
+	e.api.alerts.wg.Wait()
+	told := 0
+	for _, m := range rs.sent {
+		if strings.Contains(mailText(t, m), "Abuse reports are being refused") {
+			told++
+		}
+	}
+	if told != 1 {
+		t.Errorf("the operator is told %d times that reports are refused, want once", told)
 	}
 }

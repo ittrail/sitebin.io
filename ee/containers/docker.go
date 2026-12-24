@@ -196,13 +196,29 @@ func (c *Client) ContainerStart(ctx context.Context, id string) error {
 	return c.do(ctx, "POST", "/containers/"+id+"/start", nil, nil, nil)
 }
 
+// ContainerStop stops a container and waits for it, up to grace; then the
+// Engine kills it. One that is stopped already is no error.
+func (c *Client) ContainerStop(ctx context.Context, id string, grace time.Duration) error {
+	return c.do(ctx, "POST", "/containers/"+id+"/stop", url.Values{"t": {strconv.Itoa(int(grace.Seconds()))}}, nil, nil)
+}
+
 // ContainerRemove stops (with a grace period) and removes a container, and
 // any anonymous volume it had.
 func (c *Client) ContainerRemove(ctx context.Context, id string) error {
+	return c.remove(ctx, id, "1")
+}
+
+// ContainerRemoveKeepingVolumes is ContainerRemove that leaves the anonymous
+// volumes there.
+func (c *Client) ContainerRemoveKeepingVolumes(ctx context.Context, id string) error {
+	return c.remove(ctx, id, "0")
+}
+
+func (c *Client) remove(ctx context.Context, id, volumes string) error {
 	// A container that will not stop is removed by force below, so the
 	// stop's own error changes nothing.
 	_ = c.do(ctx, "POST", "/containers/"+id+"/stop", url.Values{"t": {"10"}}, nil, nil)
-	err := c.do(ctx, "DELETE", "/containers/"+id, url.Values{"force": {"1"}, "v": {"1"}}, nil, nil)
+	err := c.do(ctx, "DELETE", "/containers/"+id, url.Values{"force": {"1"}, "v": {volumes}}, nil, nil)
 	if errors.Is(err, errNotFound) {
 		return nil
 	}
@@ -239,8 +255,16 @@ func (c *Client) Info(ctx context.Context) (EngineInfo, error) {
 
 // Inspect is the part of a container inspection the runtime reads.
 type Inspect struct {
-	ID     string `json:"Id"`
-	Name   string `json:"Name"`
+	ID    string `json:"Id"`
+	Name  string `json:"Name"`
+	State struct {
+		ExitCode int `json:"ExitCode"`
+	} `json:"State"`
+	// Config.Env has the image's own environment too.
+	Config struct {
+		Image string   `json:"Image"`
+		Env   []string `json:"Env"`
+	} `json:"Config"`
 	Mounts []struct {
 		Type        string `json:"Type"`
 		Name        string `json:"Name"`

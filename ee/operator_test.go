@@ -4,8 +4,8 @@ package ee
 
 import "testing"
 
-// The operator of operator zones is exactly who may open the admin console:
-// the admin tier AND the allowlist.
+// The operator of operator zones is who holds the admin tier AND is on the
+// allowlist.
 func TestIsOperatorNeedsTierAndAllowlist(t *testing.T) {
 	p, _, mux := setupAdmin(t, "boss@example.com")
 	_, boss := adminUser(t, p, mux, "boss@example.com", "admin")

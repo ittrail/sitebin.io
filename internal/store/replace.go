@@ -33,10 +33,10 @@ const (
 	replaceCommitPrefix  = ".replace-commit-"
 )
 
-// staleStagingAge is how old a staging directory must be before BeginReplace
-// treats it as left behind by a crash; an upload still writing into one is
-// younger than that (one request must finish within the public server's
-// 10-minute read timeout).
+// staleStagingAge is how old an upload's temp file or staging directory must be
+// before SweepTmp treats it as left behind by a crash; one that another process
+// still writes into is younger than that (one request must finish within the
+// public server's 10-minute read timeout).
 const staleStagingAge = time.Hour
 
 // ErrReplaceBusy is BeginReplace refusing a second replacement of a site while
@@ -186,7 +186,7 @@ func (s *Store) beginStaged(site *Site, merge bool) (*Replacement, error) {
 	if err := os.MkdirAll(tmp, 0o755); err != nil {
 		return nil, err
 	}
-	removeStaleStaging(tmp, replaceTmpPrefix, time.Now())
+	s.SweepTmp(time.Now())
 	// A site's own .replace-* directories — a crashed or failed commit's —
 	// count toward no quota. The claim above proves no commit of this site is
 	// running, so every one of them goes now, whatever its age: failed
@@ -201,6 +201,7 @@ func (s *Store) beginStaged(site *Site, merge bool) (*Replacement, error) {
 		os.RemoveAll(dir)
 		return nil, err
 	}
+	s.staging.Store(filepath.Base(dir), nil)
 	// A merge's staged files are bounded the same way while they stream —
 	// none can be larger than the whole cap — and checked against the live
 	// content, and the account as it is then, in Commit.
@@ -218,25 +219,6 @@ func (s *Store) beginStaged(site *Site, merge bool) (*Replacement, error) {
 // commitRename is os.Rename, swappable so a test can make one of Commit's
 // renames fail.
 var commitRename = os.Rename
-
-// removeStaleStaging deletes the staging directories named prefix* in dir that
-// are older than staleStagingAge: under tmp/, the uploads crashes left, of any
-// site — a younger one may be another site's upload still streaming. They
-// count toward no quota, so nothing else would ever notice them.
-func removeStaleStaging(dir, prefix string, now time.Time) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return
-	}
-	for _, e := range entries {
-		if !e.IsDir() || !strings.HasPrefix(e.Name(), prefix) {
-			continue
-		}
-		if fi, err := e.Info(); err == nil && now.Sub(fi.ModTime()) > staleStagingAge {
-			os.RemoveAll(filepath.Join(dir, e.Name()))
-		}
-	}
-}
 
 // removeCommitLeftovers deletes every .replace-* directory in a site folder.
 // The caller holds the site's one-replace claim.
@@ -301,7 +283,9 @@ func (r *Replacement) SetMode(relPath string, mode fs.FileMode) error {
 // stay inside the content tree once resolved from the link's folder (else
 // ErrBadPath): a container site's restore keeps the links its app made
 // (node_modules/.bin). A link carries no bytes to scan; every file surface
-// already refuses to follow one out of a site.
+// already refuses to follow one out of a site. None is staged at the top of the
+// tree (ErrLinkMove), where the runtime mounts folders and no app can have made
+// one.
 func (r *Replacement) Symlink(relPath, target string) error {
 	if r.finished {
 		return errReplaceFinished
@@ -320,12 +304,24 @@ func (r *Replacement) Symlink(relPath, target string) error {
 	if res := path.Clean(path.Join(path.Dir(filepath.ToSlash(rel)), t)); res == ".." || strings.HasPrefix(res, "../") {
 		return ErrBadPath
 	}
-	if d := filepath.Dir(rel); d != "." {
+	d := filepath.Dir(rel)
+	if d != "." {
 		if err := r.root.MkdirAll(d, 0o755); err != nil {
 			return err
 		}
 	}
-	return r.root.Symlink(target, rel)
+	dir, err := r.root.OpenRoot(d)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	// By the folder, not by the path: a link staged before can lead to the top.
+	if top, err := sameFolder(r.root, dir); err != nil {
+		return err
+	} else if top {
+		return ErrLinkMove
+	}
+	return dir.Symlink(target, filepath.Base(rel))
 }
 
 // Mkdir stages an empty folder (one a container's app expects to find).
@@ -394,6 +390,7 @@ func (r *Replacement) Commit() error {
 	r.root.Close()
 	// Whatever happens below, the staging directory does not outlive Commit;
 	// once it has been moved this is a no-op.
+	defer r.s.staging.Delete(filepath.Base(r.dir))
 	defer os.RemoveAll(r.dir)
 
 	// The commit is an op of its own: the upload streamed outside any.
@@ -425,6 +422,9 @@ func (r *Replacement) Commit() error {
 		if err := r.guard(meta); err != nil {
 			return err
 		}
+	}
+	if err := r.site.allows(meta); err != nil {
+		return err
 	}
 	// The mode decides where the content lives; take it as it is now, not as
 	// it was when the upload began.
@@ -642,5 +642,6 @@ func (r *Replacement) Abort() {
 	r.finished = true
 	r.root.Close()
 	os.RemoveAll(r.dir)
+	r.s.staging.Delete(filepath.Base(r.dir))
 	r.s.releaseReplace(r.site.ViewID)
 }

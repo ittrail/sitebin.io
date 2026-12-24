@@ -712,8 +712,10 @@ func (s *Store) zoneNameAllowed(accountID string, now time.Time) error {
 
 // refuseForeignZone is AddDomain's gate for zones of either kind. It returns
 // viaZone=true when d attaches through the site owner's own account zone:
-// no DNS proof, exempt from the per-site cap, throttled per hour.
-func (s *Store) refuseForeignZone(site *Site, d string, now time.Time) (viaZone bool, err error) {
+// no DNS proof, exempt from the per-site cap, throttled per hour. The zone is
+// the owner's to use: asked for by anyone else (byOwner false), d is an
+// ordinary domain that proves itself.
+func (s *Store) refuseForeignZone(site *Site, d string, now time.Time, byOwner bool) (viaZone bool, err error) {
 	if err := s.refuseOperatorZone(site, d); err != nil {
 		return false, err
 	}
@@ -725,7 +727,10 @@ func (s *Store) refuseForeignZone(site *Site, d string, now time.Time) (viaZone 
 	if owner == "" || owner != z.AccountID {
 		return false, fmt.Errorf("%w: %s is reserved for the owner of the zone %s", ErrBadDomain, d, z.Zone)
 	}
-	if slices.Contains(site.Meta.CustomDomains, d) || claimIndex(&site.Meta, d) >= 0 {
+	if !byOwner {
+		return false, nil
+	}
+	if c, ok := claimOf(site.Meta, d); slices.Contains(site.Meta.CustomDomains, d) || ok && !c.OwnProof {
 		return true, nil // already this site's; a re-check, not a new name
 	}
 	max, err := s.zonesAllowed(owner)
@@ -743,12 +748,13 @@ func (s *Store) refuseForeignZone(site *Site, d string, now time.Time) (viaZone 
 
 // countedClaims is the number of the site's domains that count against its
 // per-site cap: every claim and claimless domain except names held through
-// the owner's own zone, which are unlimited.
+// the owner's own zone, which are unlimited. A claim that waits for a proof of
+// its own does not go through the zone.
 func (s *Store) countedClaims(site *Site) int {
 	owner := site.Meta.OwnerAccountID
 	n := 0
 	for _, c := range site.Meta.DomainClaims {
-		if s.ZoneOf(c.Domain, owner) == "" {
+		if c.mustProve() || s.ZoneOf(c.Domain, owner) == "" {
 			n++
 		}
 	}

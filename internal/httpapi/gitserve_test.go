@@ -14,7 +14,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -400,7 +402,8 @@ func TestGitInstanceBusyIsReadable(t *testing.T) {
 	// locked-site test shows refusals print under protocol v0 and v2 alike.)
 	out := cl.failGit(wd, "ls-remote", remote)
 	wantOutput(t, out, "remote error: instance busy, try again in a minute", "ls-remote with every slot taken")
-	// An RPC cannot carry a remote error: a plain 503.
+	// So does an RPC, in the shape git reads its result in, and no bare status,
+	// which git shows as "RPC failed".
 	req, _ := http.NewRequest("POST", g.url("/git/"+edit+".git/git-upload-pack"), strings.NewReader("0000"))
 	req.SetBasicAuth("drop", pw)
 	req.Header.Set("Content-Type", "application/x-git-upload-pack-request")
@@ -410,8 +413,8 @@ func TestGitInstanceBusyIsReadable(t *testing.T) {
 	}
 	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(body), "instance busy") {
-		t.Errorf("upload-pack with every slot taken: %d %q, want 503 instance busy", resp.StatusCode, body)
+	if resp.StatusCode != http.StatusOK || !strings.HasSuffix(string(body), "ERR instance busy, try again in a minute\n") {
+		t.Errorf("upload-pack with every slot taken: %d %q, want an ERR line git prints", resp.StatusCode, body)
 	}
 
 	close(bw.release)
@@ -643,7 +646,18 @@ func (r *throttled) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-// A delete that lands while a push streams cancels the push, waits for its
+// trickle is the whole of body as the client sends it; the push that brings it
+// has git read it as body's gate allows.
+func (r *throttled) trickle(e *env) io.Reader {
+	var once sync.Once
+	e.api.gitInput = func(in io.Reader) io.Reader {
+		once.Do(func() { in = r })
+		return in
+	}
+	return bytes.NewReader(slices.Concat(r.head, r.rest))
+}
+
+// A delete that lands while git reads a push cancels the push, waits for its
 // git process and removes the whole site: no folder comes back.
 func TestGitDeleteDuringPush(t *testing.T) {
 	e := newEnv(t, nil)
@@ -659,11 +673,12 @@ func TestGitDeleteDuringPush(t *testing.T) {
 	pack := packOf(t, cl, wd, sha)
 	cmds := pktLine(zeroSHA+" "+sha+" refs/heads/main\x00report-status\n") + "0000"
 	body := &throttled{head: append([]byte(cmds), pack[:64<<10]...), rest: pack[64<<10:], gate: make(chan struct{})}
+	sent := body.trickle(e)
 
 	pushDone := make(chan struct{})
 	go func() {
 		defer close(pushDone)
-		req, _ := http.NewRequest("POST", g.url("/git/"+edit+".git/git-receive-pack"), body)
+		req, _ := http.NewRequest("POST", g.url("/git/"+edit+".git/git-receive-pack"), sent)
 		req.SetBasicAuth("drop", pw)
 		req.Header.Set("Content-Type", "application/x-git-receive-pack-request")
 		if resp, err := http.DefaultClient.Do(req); err == nil {
@@ -935,13 +950,9 @@ func TestRefsChangedAndPushDetail(t *testing.T) {
 	}
 }
 
-// The wire bound is crossed while git is still answering: upload-pack with
-// multi_ack_detailed acknowledges each have as it reads it. The bound's
-// reader runs on ServeRPC's stdin goroutine, beside git's output going to
-// the client, so it must never touch the ResponseWriter (http.MaxBytesReader
-// does, when its limit is passed). Under -race this is a data race; without
-// it, the connection must still be served cleanly and the next request work.
-func TestGitFetchWireBoundWhileGitWrites(t *testing.T) {
+// A body over the bound is refused before git sees any of it, and the
+// connection's next request works.
+func TestGitFetchOverTheWireBound(t *testing.T) {
 	e := newEnv(t, nil)
 	g := newGitServer(t, e)
 	edit, pw := gitSite(t, e, nil)
@@ -956,42 +967,23 @@ func TestGitFetchWireBoundWhileGitWrites(t *testing.T) {
 		raw.WriteString(have)
 	}
 	code, out := postRPC(t, g, edit, pw, "git-upload-pack", strings.NewReader(raw.String()), nil)
-	if code != 200 || !strings.Contains(out, "ACK "+sha+" common") {
-		t.Fatalf("fetch over the wire bound = %d, %d bytes, want git's ACKs streaming", code, len(out))
+	if code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("fetch over the wire bound = %d %.200q, want 413", code, out)
 	}
-	// The connection the body was cut on is closed, cleanly: the next
-	// request goes through.
 	cl.mustGit(t.TempDir(), "ls-remote", g.remote(edit, pw))
 }
 
-// The bounds hold with no ResponseWriter in reach: fetchBody is given only
-// the request, so whatever goroutine reads it can never touch the writer
-// (http.MaxBytesReader would, through the server's own one).
-func TestGitBodyBoundsHoldNoWriter(t *testing.T) {
-	big := strings.Repeat("h", gitFetchBodyMax+1)
-	var gz bytes.Buffer
-	zw := gzip.NewWriter(&gz)
-	_, _ = io.WriteString(zw, big)
-	_ = zw.Close()
-	for name, req := range map[string]*http.Request{
-		"plain": httptest.NewRequest("POST", "/git/x.git/git-upload-pack", strings.NewReader(big)),
-		"gzip":  httptest.NewRequest("POST", "/git/x.git/git-upload-pack", bytes.NewReader(gz.Bytes())),
-	} {
-		if name == "gzip" {
-			req.Header.Set("Content-Encoding", "gzip")
-		}
-		body, err := fetchBody(req)
-		if err != nil {
-			t.Fatal(err)
-		}
+func TestBoundedBody(t *testing.T) {
+	big := strings.Repeat("h", 1000)
+	for left, over := range map[int64]bool{10: true, 999: true, 1000: false, 2000: false} {
+		body := &boundedBody{r: strings.NewReader(big), left: left}
 		n, err := io.Copy(io.Discard, body)
-		if !errors.Is(err, errBodyTooLarge) || n != gitFetchBodyMax || !body.over.Load() || body.failed.Load() {
-			t.Errorf("%s: read %d, %v, over %v, failed %v; want the bound at %d", name, n, err, body.over.Load(), body.failed.Load(), gitFetchBodyMax)
+		if n != min(left, 1000) || errors.Is(err, errBodyTooLarge) != over || body.over.Load() != over || body.failed.Load() {
+			t.Errorf("bound %d: read %d, %v, over %v, failed %v", left, n, err, body.over.Load(), body.failed.Load())
 		}
 	}
-	// A wire bound under a decoder shows as the decoder's own.
-	wire := &boundedBody{r: strings.NewReader(big), left: 10}
-	outer := &boundedBody{r: wire, left: 100}
+	// A bound beneath it shows as its own.
+	outer := &boundedBody{r: &boundedBody{r: strings.NewReader(big), left: 10}, left: 100}
 	if _, err := io.Copy(io.Discard, outer); !errors.Is(err, errBodyTooLarge) || !outer.over.Load() || outer.failed.Load() {
 		t.Errorf("a bound beneath: %v, over %v, failed %v", err, outer.over.Load(), outer.failed.Load())
 	}

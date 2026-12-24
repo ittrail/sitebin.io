@@ -38,14 +38,15 @@ type adoptCall struct {
 	By         ext.ChangeBy
 }
 
+// ad makes the part at its first use, which can be in several requests at once.
 func (s *fakeSites) ad() *adoptFake {
-	if s.adopt == nil {
+	s.adoptOnce.Do(func() {
 		s.adopt = &adoptFake{
 			passwords: map[string]string{}, bytes: map[string]int64{}, files: map[string]int{},
 			byteErr: map[string]error{}, throttled: map[string]bool{}, notMove: map[string][]string{}, forms: map[string][]string{},
 			trusted: map[string]bool{},
 		}
-	}
+	})
 	return s.adopt
 }
 

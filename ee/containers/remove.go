@@ -49,7 +49,7 @@ func removeNode(ctx context.Context, eng engine, node string, unlabelled bool, s
 		if !ownObject(c.Labels, node, unlabelled) {
 			continue
 		}
-		if err := eng.ContainerRemove(ctx, c.ID); err != nil {
+		if err := removeContainer(ctx, eng, c, func() bool { return false }); err != nil {
 			errs = append(errs, fmt.Errorf("containers: remove container %s: %w", summaryName(c), err))
 			continue
 		}

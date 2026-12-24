@@ -8,6 +8,165 @@ edition) and a GitHub release carrying this section as its notes.
 
 ## [Unreleased]
 
+## [1.2.2] - 2026-12-24
+
+A security release. Update soon if people you do not know well can sign up,
+upload, push with Git or run containers on your instance. There is no new
+setting and the data needs no migration. Read "Before you update" first: some
+accounts, projects and settings need a look.
+
+### Before you update
+
+- **Deploy action.** Did you copy `.github/actions/deploy` into a repository,
+  or pin it to a tag or a commit? Then update it yourself; only
+  `...deploy@main` updates by itself. **Change the edit password of every site
+  the action created**: the password stood in the job's log, which in a public
+  repository others can read. The owner does it in the account (**Reset edit
+  password**). A site without an account cannot get a new one: publish it
+  again as a new site and delete the old one.
+- *(Enterprise)* **Stripe and Paddle.** The webhook secret
+  (`SITEBIN_STRIPE_WEBHOOK_SECRET`, `SITEBIN_PADDLE_WEBHOOK_SECRET`) is
+  required with the key. Without it the instance no longer starts.
+- *(Enterprise)* **Operators.** The address in `SITEBIN_ADMIN_ACCOUNTS` must be
+  verified before it opens the admin console: by the sign-in provider, by
+  Sitebin's mail or by a password reset. Without SMTP a password account
+  counts as it is. A Microsoft account counts only when
+  `SITEBIN_OAUTH_MICROSOFT_TENANT` names one tenant.
+- *(Enterprise)* **SaaS Stack.** `SITEBIN_OAUTH_OIDC_DISCOVERY_URL` should end
+  in `/api/v1/<SITEBIN_STACK_APP_ID>`, and the container must reach that
+  address: the sign-in is now completed there. With another address, people
+  who have not accepted the required documents get no new account.
+- *(Enterprise)* **Accounts whose plan ended.** A paid plan that the SaaS Stack
+  reports as ended, refunded or charged back drops to the default plan at the
+  first check after the update, also when it ended long ago. Expiry dates and
+  running containers have 30 days of grace from that check, the containers
+  with the storage of the old plan; Git, analytics and the account's storage
+  follow the new plan at once. After a full refund or a charge-back the
+  containers stop at once. A project that stopped is started again by its
+  owner once there is a plan.
+- *(Enterprise)* **Container projects restart once.** Every running project
+  with a volume is created again after the update, one after another. The app
+  is away for a moment; a database gets up to a minute to end. A project with
+  more than 500,000 files and folders (or one for every 16 KB of its storage,
+  if that is more) is stopped. If the log says `a database has its data only in
+  a volume of Docker's`, its owner has to export the data, and you must not
+  prune Docker's volumes until then.
+- *(Enterprise)* **Former container sites.** If a site left container mode and
+  has a domain with a path, or views by path are on, change the passwords in
+  its compose file.
+- **Clusters.** Update every node, the followers first and the writer last. A
+  node on an older version keeps the old behaviour.
+
+### Security
+
+- **Files read over WebDAV are never shown as a page by a browser.** They
+  arrive as downloads, and a `/dav/` address opened in a browser says that it
+  is a network drive. WebDAV clients work as before.
+- **The storage limits hold for every upload**, also for uploads that run side
+  by side, WebDAV copies and resumed FTP transfers. A file is counted when it
+  is finished, and refused then if there is no room.
+- **An FTP session ends with the login that opened it**: after a new edit
+  password, a transfer, a lock, or when FTP is switched off for the site. A
+  site can have eight FTP connections at a time, so that nobody takes them
+  all.
+- **Slow uploads and Git requests no longer hold up others.** A request takes
+  its turn once it has arrived. One account can use all Git processes but one
+  while nobody else waits, and at most half of them while somebody does
+  (`SITEBIN_GIT_MAX_PROCESSES`).
+- **Oversized or specially built input is refused early**: archives, commits,
+  settings, headers, form bodies and patterns in analytics settings.
+- **An address on a host or in a zone that you use for another site needs your
+  consent.** If an admin of a shared site, or somebody with its edit password,
+  adds one, it waits until you confirm it or its own DNS record is there.
+- **Changes that were still running when a site changed hands, a share ended or
+  the edit password was renewed are no longer applied.**
+- **The deploy action keeps a new site's edit password out of the log.** The
+  action and `scripts/deploy.sh` also leave out `.git`.
+- **Limits per client count an IPv6 network (/64) as one client**, not each of
+  its addresses.
+- **Empty abuse reports no longer use up the limit for real ones.** When a
+  limit is reached, the operator gets a mail.
+- **The command line shows what strangers wrote as text.** Reports, file names
+  and errors can no longer send control characters to your terminal.
+- *(Enterprise)* **A container project can no longer place a link where Sitebin
+  mounts a folder or serves a file.** A link that is already there is set
+  aside before the project starts, and the log says `a link at the top of a
+  site's files was set aside`. No app can put one there by itself, so look at
+  what that site did.
+- *(Enterprise)* **The compose file of a site that left container mode is never
+  served**, and a site leaves container mode only while its project is stopped.
+- *(Enterprise)* **A project keeps to its plan and its storage at every
+  start**, not only at the regular check, and the number of its files and
+  folders is bounded. A folder mounted above a database's data path is refused,
+  with the right path in the message.
+- *(Enterprise)* **A paid plan that has ended, was refunded or charged back
+  ends on Sitebin too**, and nobody can pick a plan with admin rights.
+- *(Enterprise)* **A sign-in through the SaaS Stack goes through its gateway to
+  the end**, and a new account is created only after the required documents
+  were accepted. After the stack has a person's data erased, an older access
+  token no longer brings the account back.
+- *(Enterprise)* **An address counts for an account only once it is
+  verified**, in offers, invitations, exports and deletions. A verification
+  link asks for the account's password when you are not signed in. A password
+  reset also ends the account's API tokens.
+- *(Enterprise)* **A site belongs to its account before its files arrive**, so
+  the plan's number of sites and a suspension also hold for uploads that are
+  still running.
+- *(Enterprise)* **Sign-in, sign-up and reset forms are accepted only from the
+  instance's own pages**, their cookies belong to the app's own host, and one
+  source can no longer use up the sign-in attempts of somebody else's address.
+- *(Enterprise)* **Admins of a shared site no longer see figures or addresses
+  of your other sites**, and dismissing a site's findings covers only what you
+  were shown.
+- **An earlier version of a site is given out only to the owner whose time it
+  is from**, also after the whole instance was restored to an earlier day.
+- No copy of the data that Sitebin keeps itself holds an analytics salt past
+  its days.
+- Built with Go 1.27.5 and golang.org/x/net 0.64.0, in Sitebin and in its
+  Caddy. The DNS plugins have fixed versions.
+
+### Changed
+
+- **Community edition: custom domains given when a site is created are no
+  longer attached.** They are part of the Enterprise edition; a warning in the
+  answer says so. Attached domains stay. In both editions a creation takes at
+  most 50.
+- **Uploads and pushes over 256 KB are refused (503) while less than 256 MB is
+  free on the data volume.** Large ones need their space twice for a short
+  time.
+- **The edit password is no longer usable as an output of a job**, because
+  GitHub does not hand a masked value to another job. Store it in a later step
+  of the same job.
+- *(Enterprise)* An app whose response headers are larger than 64 KB gets a
+  502.
+- *(Enterprise)* The Git tab no longer offers a sign-in with a device code. On
+  a machine without a browser, use an API token.
+- WebDAV answers "507 Insufficient Storage" with the reason when a site has no
+  room.
+- Files named like Sitebin's own markers count toward a site's storage when
+  they lie in a folder. Nothing is deleted, but a site can turn out to be full.
+- A commit with more than 200,000 files and folders shows no file list, and its
+  ZIP is refused.
+- Page views with a path over 2 KB are not counted on a site with exclude
+  patterns.
+- A not-found page's name cannot hold `?`, `#`, `{`, `}` or a percent-encoded
+  character. One that was set before counts as missing.
+
+### Fixed
+
+- An upload over WebDAV that breaks off, or that is larger than the room left,
+  leaves the file it was to replace as it was.
+- Switching a site to the File viewer or back happens in full or not at all,
+  also when the disk is full or Sitebin ends in the middle.
+- What a crash left of an upload in the data folder's `tmp/` is cleared after an
+  hour.
+- When Git is busy, a push or a clone names the reason instead of "RPC failed".
+- An update through the deploy action no longer ends with an error after it
+  went through, and view passwords with `;` or spaces arrive unchanged.
+- An instance restore that lacks space names the snapshot's largest site.
+- *(Enterprise)* A failed connection to the sign-in provider is tried again
+  instead of staying until the restart.
+
 ## [1.2.1] - 2026-12-23
 
 A security and hardening release. The problems under Security are in every

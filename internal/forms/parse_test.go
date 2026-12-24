@@ -248,3 +248,10 @@ func TestSizeLabel(t *testing.T) {
 		}
 	}
 }
+
+func TestParseRefusesAnEndlessContentType(t *testing.T) {
+	r := httptest.NewRequest("POST", "/", strings.NewReader("a=1"))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded; "+strings.Repeat("a", 16<<10)+"=1")
+	_, err := Parse(r, Limits{})
+	wantRefusal(t, err, 415)
+}

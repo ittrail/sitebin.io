@@ -35,6 +35,7 @@ const (
 	msgGitNotFound = "not found"
 	msgGitReadBusy = "busy, try again in a moment"
 	msgGitInternal = "could not read the repository"
+	msgGitTooMany  = "this commit holds too many files for a ZIP; clone the repository instead"
 )
 
 type gitLastPush struct {
@@ -83,6 +84,8 @@ func (a *API) gitReadError(w http.ResponseWriter, site *store.Site, err error) {
 		writeError(w, 404, msgGitNotFound)
 	case errors.Is(err, gitrepo.ErrBusy):
 		writeError(w, 503, msgGitReadBusy)
+	case errors.Is(err, gitrepo.ErrTooManyFiles):
+		writeError(w, 413, msgGitTooMany)
 	default:
 		a.log.Error("git: read failed", slog.String("id", site.ViewID), slog.Any("err", err))
 		writeError(w, 500, msgGitInternal)

@@ -166,6 +166,9 @@ func (x *xferEnv) offers() []ownership.Offer {
 
 func TestTransferAnswerIsIdenticalForEveryAddress(t *testing.T) {
 	x := newXferEnv(t, "pro")
+	if err := x.p.accounts.Update(x.acc, func(a *account.Account) error { a.EmailVerified = true; return nil }); err != nil {
+		t.Fatal(err)
+	}
 	x.person("known@example.com", true)
 	x.person("unverified@example.com", false)
 	for i := 1; i <= 3; i++ {

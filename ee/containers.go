@@ -41,6 +41,7 @@ func (p *provider) initContainers() error {
 	if err != nil {
 		return err
 	}
+	m.KeepStorage(p.keptStorage)
 	p.containers = m
 	p.containerLimits = m.Limits()
 	p.containerUsage = m.Usage
@@ -192,9 +193,10 @@ func (p *provider) restartContainersIfDue() {
 	slog.Info(fmt.Sprintf("cluster: this node starts as the writer; %d container project(s) start again", n))
 }
 
-// containerCap is an account's max_containers. It resolves the tier strictly:
-// the runtime starts and stops projects on this answer, so an unknown plan
-// is an error, never a guess.
+// containerCap is an account's max_containers, or for a while after a plan
+// ended that plan's (keptPlan). It resolves the tier strictly: the runtime
+// starts and stops projects on this answer, so an unknown plan is an error,
+// never a guess.
 func (p *provider) containerCap(owner string) (int, error) {
 	acc, err := p.accounts.ByID(owner)
 	if errors.Is(err, account.ErrNotFound) {
@@ -203,9 +205,19 @@ func (p *provider) containerCap(owner string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	t, err := p.effectiveTierStrict(acc)
+	t, end, err := p.strictPlan(acc)
 	if err != nil {
 		return 0, err
+	}
+	if err := p.trackPlan(acc, t, end); err != nil {
+		return 0, err
+	}
+	kept, ok, err := p.keptPlan(acc)
+	if err != nil {
+		return 0, err
+	}
+	if ok {
+		return max(t.MaxContainers, kept.MaxContainers), nil
 	}
 	return t.MaxContainers, nil
 }

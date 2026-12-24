@@ -28,11 +28,12 @@ func TestGitInterruptedPushIsMarked(t *testing.T) {
 	pack := packOf(t, cl, wd, sha)
 	cmds := pktLine(zeroSHA+" "+sha+" refs/heads/main\x00report-status\n") + "0000"
 	body := &throttled{head: append([]byte(cmds), pack[:64<<10]...), rest: pack[64<<10:], gate: make(chan struct{})}
+	sent := body.trickle(e)
 	ctx, hangUp := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		req, _ := http.NewRequestWithContext(ctx, "POST", g.url("/git/"+edit+".git/git-receive-pack"), body)
+		req, _ := http.NewRequestWithContext(ctx, "POST", g.url("/git/"+edit+".git/git-receive-pack"), sent)
 		req.SetBasicAuth("drop", pw)
 		req.Header.Set("Content-Type", "application/x-git-receive-pack-request")
 		if resp, err := http.DefaultClient.Do(req); err == nil {
@@ -52,8 +53,7 @@ func TestGitInterruptedPushIsMarked(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	// The server is done with it; let the client's body writer, still
-	// waiting on the gate, run out against the closed connection.
+	// The server is done with it; let what still waits on the gate go.
 	close(body.gate)
 	select {
 	case <-done:

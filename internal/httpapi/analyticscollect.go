@@ -214,7 +214,12 @@ var (
 	analyticsGlobCount atomic.Int64
 )
 
-const maxCachedGlobs = 4096
+const (
+	maxCachedGlobs = 4096
+	// maxExcludePath is the longest path exclude globs are matched against.
+	// The longest one analytics stores is far shorter.
+	maxExcludePath = 2048
+)
 
 func analyticsGlob(pattern string) *store.Glob {
 	if g, ok := analyticsGlobs.Load(pattern); ok {
@@ -232,8 +237,21 @@ func analyticsGlob(pattern string) *store.Glob {
 // analyticsExcluded reports whether an exclude glob matches one of the
 // decoded paths: the one the visitor asked for and, below a mount or a path
 // view, the site's own. An exclusion is a promise not to count, so either
-// spelling of the page keeps it.
+// spelling of the page keeps it, and a path too long to be compared
+// (maxExcludePath) counts as excluded.
 func analyticsExcluded(patterns []string, paths ...string) bool {
+	if len(patterns) == 0 {
+		return false
+	}
+	for i, s := range paths {
+		if len(s) > maxExcludePath {
+			return true
+		}
+		if slices.Contains(paths[:i], s) {
+			paths = paths[:i] // the last: at the root both spellings are one
+			break
+		}
+	}
 	for _, p := range patterns {
 		if g := analyticsGlob(p); g != nil {
 			for _, s := range paths {

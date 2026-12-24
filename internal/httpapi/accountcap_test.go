@@ -121,15 +121,22 @@ func TestGitAllowanceCountsTheAccount(t *testing.T) {
 	e := newEnv(t, nil)
 	c := twoSitesOneAccount(t, e, nil)
 	site, _ := e.st.ByEditID(editIDFrom(t, c.EditURL))
-	allowance, refusal, err := e.api.gitAllowance(site)
+	owner := actor{role: roleOwner}
+	allowance, refusal, err := e.api.gitAllowance(site, owner)
 	if err != nil || refusal != "" || allowance != 49 {
 		t.Fatalf("allowance %d, refusal %q, err %v; want the account's 49 left", allowance, refusal, err)
 	}
 	other := e.createSite(t, nil, map[string]string{"fill.bin": strings.Repeat("f", 49)})
 	ownAs(t, e, editIDFrom(t, other.EditURL), "acct-1", 200)
-	_, refusal, _ = e.api.gitAllowance(site)
+	_, refusal, _ = e.api.gitAllowance(site, owner)
 	if !strings.Contains(refusal, "your sites hold 200 B of the 200 B") {
 		t.Fatalf("refusal %q, want the account's figures", refusal)
+	}
+	// Whoever else may push learns nothing about the owner's other sites.
+	for _, role := range []string{roleAdmin, rolePassword, ""} {
+		if _, refusal, _ = e.api.gitAllowance(site, actor{role: role}); refusal != msgGitAccountFull {
+			t.Errorf("role %q is told %q", role, refusal)
+		}
 	}
 }
 

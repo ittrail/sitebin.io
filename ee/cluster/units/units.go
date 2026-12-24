@@ -308,15 +308,16 @@ func isNodeLocal(rel string) bool {
 // The places where users choose names have NO temp rule beyond the writer's
 // exact shape: the four index folders (their writer is a bare symlink), the
 // zone files, the refs and paths of a Git repository, and a site's files/.
-// The one name left that a user could choose is files/<name>.sbtmp-<8 hex>
-// (WebDAV and FTP's staged write; ".sbtmp-" plus 8 hex digits). The other
+// The one name left that a user could choose is files/<name>.sbtmp-<8 hex>:
+// up to 1.2.1 WebDAV and FTP's staged write had its temp file there (it is in
+// tmp/ now), and a node of a cluster may still run that. The other
 // writer, files.go's "<name>.sbtmp", runs under the site lock, which a
 // manifest also takes, so a manifest never sees one in flight, and a crash
 // leftover is an ordinary file. Below caddy/, only the certstore's own temp
 // counts: a whole segment CaddyTempPrefix + 16 lowercase hex,
 // which ValidCaddyKey refuses in any key, so no key is ever hidden by it.
 var (
-	sbtmpRe     = regexp.MustCompile(`\.sbtmp-[0-9a-f]{8}$`)                                // staged.go: rel + ".sbtmp-" + 8 hex
+	sbtmpRe     = regexp.MustCompile(`\.sbtmp-[0-9a-f]{8}$`)                                // up to 1.2.1: rel + ".sbtmp-" + 8 hex
 	importedTmp = regexp.MustCompile(`^imported\.json\.tmp\d*$`)                            // os.CreateTemp(dir, "imported.json.tmp*")
 	eventTmp    = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}\.(jsonl|sum\.json|over)\.tmp\d*$`) // analytics' day files
 	saltTmp     = regexp.MustCompile(`^\.tmp-\d*$`)                                         // os.CreateTemp(dir, ".tmp-")

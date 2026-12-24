@@ -8,10 +8,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc"
 	"golang.org/x/oauth2"
@@ -53,9 +55,12 @@ type oidcProvider struct {
 	// discoveryURL is where the document is fetched, when that is not the
 	// issuer. Empty = fetch it from issuer.
 	discoveryURL string
-	clientID     string
-	secret       string
-	redirectURL  string
+	// tokenURL is where the code is redeemed, when that is not the endpoint
+	// the discovery document names (see gatewayTokenURL).
+	tokenURL    string
+	clientID    string
+	secret      string
+	redirectURL string
 	// rpLogout says a sign-out ends this provider's own session too (OpenID
 	// Connect RP-Initiated Logout). Only the operator's generic issuer: for
 	// Google or Microsoft signed in directly it would end the person's whole
@@ -67,8 +72,13 @@ type oidcProvider struct {
 	// knows no `login` in that sense, Keycloak no useful `select_account`.
 	freshPrompt string
 
-	once     sync.Once
-	initErr  error
+	// mu guards what follows. oauthCfg, verifier and endSession are written
+	// once, by the first discovery that succeeds, and only read after an
+	// init that returned nil.
+	mu       sync.Mutex
+	lastTry  time.Time
+	lastErr  error
+	now      func() time.Time // nil = time.Now; a test's clock
 	oauthCfg *oauth2.Config
 	verifier *oidc.IDTokenVerifier
 	// endSession is the discovery document's end_session_endpoint, kept only
@@ -85,65 +95,103 @@ func (p *oidcProvider) discoveryBase() string {
 	return p.discoveryURL
 }
 
+const (
+	// discoveryTimeout bounds one discovery on its own clock, never the
+	// request's that happened to start it.
+	discoveryTimeout = 10 * time.Second
+	// discoveryRetry is the least time between two attempts after a failure,
+	// so a provider that is restarting is not asked again by every visitor.
+	discoveryRetry = 10 * time.Second
+)
+
+// init resolves the provider's metadata on first use and keeps it. A failure
+// is not kept: it is answered for discoveryRetry and then tried again. The
+// discovery takes values from ctx but not its end, because it is made for
+// everybody: a visitor who hangs up must not decide whether the next one can
+// sign in. Callers wait while one runs.
 func (p *oidcProvider) init(ctx context.Context) error {
-	p.once.Do(func() {
-		base := p.discoveryBase()
-		if base != p.issuer {
-			// The issuer split, in one call: fetch the document from `base`,
-			// but require and record the issuer as p.issuer.
-			//
-			// go-oidc refuses a document whose `issuer` is not the URL it was
-			// fetched from, and calls the escape hatch "insecure". The rule it
-			// disables is the URL-equality one, which the SaaS Stack's Auth
-			// Gateway deliberately breaks: it serves Keycloak's document —
-			// Keycloak's `issuer`, Keycloak's token and JWKS endpoints — with
-			// `authorization_endpoint` pointed at itself, because that is
-			// where the consent gate lives.
-			//
-			// So the check is TIGHTENED rather than skipped: the document's
-			// issuer is re-checked against the configured one below, and the
-			// verifier built from it still enforces `iss` on every ID token.
-			// What is given up is only "the document lived at the issuer's
-			// URL", which was never the thing protecting anything here.
-			ctx = oidc.InsecureIssuerURLContext(ctx, p.issuer)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.verifier != nil {
+		return nil
+	}
+	now := time.Now
+	if p.now != nil {
+		now = p.now
+	}
+	if t := now(); p.lastErr == nil || t.Sub(p.lastTry) >= discoveryRetry {
+		p.lastTry = t
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), discoveryTimeout)
+		defer cancel()
+		if p.lastErr = p.discover(ctx); p.lastErr != nil {
+			slog.Error("sign-in provider unavailable; retrying on a request at least 10s from now", "provider", p.name, "err", p.lastErr)
 		}
-		prov, err := oidc.NewProvider(ctx, base)
-		if err != nil {
-			p.initErr = fmt.Errorf("oidc discovery for %s at %s: %w", p.name, base, err)
-			return
-		}
-		var doc struct {
-			Issuer     string `json:"issuer"`
-			EndSession string `json:"end_session_endpoint"`
-		}
-		if err := prov.Claims(&doc); err != nil {
-			p.initErr = fmt.Errorf("oidc discovery for %s at %s: unusable document: %w", p.name, base, err)
-			return
-		}
-		if doc.Issuer != p.issuer {
-			p.initErr = fmt.Errorf("oidc discovery for %s at %s advertises issuer %q, but this instance is configured for %q",
-				p.name, base, doc.Issuer, p.issuer)
-			return
-		}
-		if p.rpLogout && httpURL(doc.EndSession) {
-			p.endSession = doc.EndSession
-		}
-		vcfg := &oidc.Config{ClientID: p.clientID}
-		if p.issuerPattern != nil {
-			// go-oidc can only compare `iss` for equality. The check is not
-			// dropped but moved: Exchange matches it against the pattern.
-			vcfg.SkipIssuerCheck = true
-		}
-		p.verifier = prov.Verifier(vcfg)
-		p.oauthCfg = &oauth2.Config{
-			ClientID:     p.clientID,
-			ClientSecret: p.secret,
-			Endpoint:     prov.Endpoint(),
-			RedirectURL:  p.redirectURL,
-			Scopes:       []string{oidc.ScopeOpenID, "email", "profile"},
-		}
-	})
-	return p.initErr
+	}
+	return p.lastErr
+}
+
+// discover fetches the provider's metadata and builds the sign-in from it.
+func (p *oidcProvider) discover(ctx context.Context) error {
+	base := p.discoveryBase()
+	if base != p.issuer {
+		// The issuer split, in one call: fetch the document from `base`,
+		// but require and record the issuer as p.issuer.
+		//
+		// go-oidc refuses a document whose `issuer` is not the URL it was
+		// fetched from, and calls the escape hatch "insecure". The rule it
+		// disables is the URL-equality one, which the SaaS Stack's Auth
+		// Gateway deliberately breaks: it serves Keycloak's document —
+		// Keycloak's `issuer`, Keycloak's token and JWKS endpoints — with
+		// `authorization_endpoint` pointed at itself, because that is
+		// where the consent gate lives.
+		//
+		// So the check is TIGHTENED rather than skipped: the document's
+		// issuer is re-checked against the configured one below, and the
+		// verifier built from it still enforces `iss` on every ID token.
+		// What is given up is only "the document lived at the issuer's
+		// URL", which was never the thing protecting anything here.
+		ctx = oidc.InsecureIssuerURLContext(ctx, p.issuer)
+	}
+	prov, err := oidc.NewProvider(ctx, base)
+	if err != nil {
+		return fmt.Errorf("oidc discovery for %s at %s: %w", p.name, base, err)
+	}
+	var doc struct {
+		Issuer     string `json:"issuer"`
+		EndSession string `json:"end_session_endpoint"`
+	}
+	if err := prov.Claims(&doc); err != nil {
+		return fmt.Errorf("oidc discovery for %s at %s: unusable document: %w", p.name, base, err)
+	}
+	if doc.Issuer != p.issuer {
+		return fmt.Errorf("oidc discovery for %s at %s advertises issuer %q, but this instance is configured for %q",
+			p.name, base, doc.Issuer, p.issuer)
+	}
+	if p.rpLogout && httpURL(doc.EndSession) {
+		p.endSession = doc.EndSession
+	}
+	vcfg := &oidc.Config{ClientID: p.clientID}
+	if p.issuerPattern != nil {
+		// go-oidc can only compare `iss` for equality. The check is not
+		// dropped but moved: Exchange matches it against the pattern.
+		vcfg.SkipIssuerCheck = true
+	}
+	endpoint := prov.Endpoint()
+	if p.tokenURL != "" {
+		endpoint.TokenURL = p.tokenURL
+		// Named, because the library otherwise finds out by asking twice, and
+		// the second answer (the code is used up) would hide the first.
+		endpoint.AuthStyle = oauth2.AuthStyleInParams
+	}
+	p.verifier = prov.Verifier(vcfg)
+	p.oauthCfg = &oauth2.Config{
+		ClientID:     p.clientID,
+		ClientSecret: p.secret,
+		Endpoint:     endpoint,
+		RedirectURL:  p.redirectURL,
+		Scopes:       []string{oidc.ScopeOpenID, "email", "profile"},
+	}
+	return nil
 }
 
 // issuerAccepted reports whether iss is an issuer this provider trusts: the
@@ -216,13 +264,54 @@ func NewOIDC(cfg eeconfig.Config, redirectBase string) *OIDC {
 			clientID: g.ClientID, secret: g.ClientSecret,
 			redirectURL: redirectBase + "/account/auth/oidc/callback",
 			rpLogout:    true, freshPrompt: "login",
+			tokenURL: gatewayTokenURL(cfg),
 		}
 	}
 	return m
 }
 
+// gatewayTokenURL is the token endpoint of the stack's gateway, "" when the
+// sign-in does not go through it. The gateway's discovery document names
+// Keycloak's, which gives tokens to whoever signed in there; the gateway's own
+// hands them out only for a person who accepted the required documents and
+// whom the app takes in. It is the gateway when the document is fetched from
+// the address the stack has for this instance's app.
+func gatewayTokenURL(cfg eeconfig.Config) string {
+	g, reg := cfg.OIDC, cfg.StackRegistration
+	if g == nil || reg == nil || !strings.HasSuffix(g.DiscoveryURL, "/api/v1/"+reg.AppID) {
+		return ""
+	}
+	return g.DiscoveryURL + "/protocol/openid-connect/token"
+}
+
+// What the stack's gateway answers instead of tokens.
+var (
+	ErrConsentRequired = errors.New("the person has not accepted the documents the stack requires")
+	ErrNotAdmitted     = errors.New("the stack does not let the person into this app")
+)
+
+// refusal names the gateway's refusals among the errors of a code exchange.
+func (p *oidcProvider) refusal(err error) error {
+	var re *oauth2.RetrieveError
+	if p.tokenURL == "" || !errors.As(err, &re) || re.ErrorCode != "access_denied" {
+		return err
+	}
+	if re.ErrorDescription == "consent_required" {
+		return ErrConsentRequired
+	}
+	return fmt.Errorf("%w: %s", ErrNotAdmitted, re.ErrorDescription)
+}
+
 // Configured reports whether a given provider is set up.
 func (m *OIDC) Configured(p account.Provider) bool { _, ok := m.providers[p]; return ok }
+
+// OneTenant reports whether provider signs in only the people of one
+// directory the operator chose: Microsoft with an explicit tenant, whose
+// administrator sets the addresses of everybody in it.
+func (m *OIDC) OneTenant(provider account.Provider) bool {
+	p, ok := m.providers[provider]
+	return ok && provider == account.Microsoft && p.issuerPattern == nil
+}
 
 // Providers lists the configured provider names.
 func (m *OIDC) Providers() []account.Provider {
@@ -342,7 +431,8 @@ func httpURL(s string) bool {
 }
 
 // Exchange completes the callback: swaps code for tokens, verifies the ID
-// token and nonce, and returns the verified Identity.
+// token and nonce, and returns the verified Identity. The stack's gateway may
+// refuse: ErrConsentRequired, ErrNotAdmitted.
 func (m *OIDC) Exchange(ctx context.Context, provider account.Provider, code, nonce string) (Identity, error) {
 	p, ok := m.providers[provider]
 	if !ok {
@@ -353,7 +443,7 @@ func (m *OIDC) Exchange(ctx context.Context, provider account.Provider, code, no
 	}
 	tok, err := p.oauthCfg.Exchange(ctx, code)
 	if err != nil {
-		return Identity{}, fmt.Errorf("code exchange: %w", err)
+		return Identity{}, fmt.Errorf("code exchange: %w", p.refusal(err))
 	}
 	rawID, ok := tok.Extra("id_token").(string)
 	if !ok {

@@ -257,6 +257,7 @@ func TestReadsMarkNothing(t *testing.T) {
 		"ByDomain":              func() { s.ByDomain("client.example.org") },
 		"ByEditID":              func() { s.ByEditID(site.EditID) },
 		"ByViewID":              func() { s.ByViewID(site.ViewID) },
+		"CheckCopy":             func() { s.CheckCopy(site, "index.html", "copy.html", false) },
 		"CheckMove":             func() { s.CheckMove(site, "index.html", "sub/moved.html", true) },
 		"CheckUnlocked":         func() { s.CheckUnlocked(site) },
 		"CountDomains":          func() { s.CountDomains() },

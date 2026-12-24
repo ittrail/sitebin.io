@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"mime"
 	"net/http"
 	"path"
 	"strings"
@@ -15,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ittrail/sitebin.io/internal/gitrepo"
+	"github.com/ittrail/sitebin.io/internal/mediatype"
 	"github.com/ittrail/sitebin.io/internal/store"
 )
 
@@ -39,15 +39,15 @@ import (
 // gitrepo caps at 1 MiB; git itself refuses a pack over the allowance
 // (receive.maxInputSize) first.
 //
-// The bounds are boundedBody, never http.MaxBytesReader: the body is read on
-// ServeRPC's stdin goroutine, beside git's output going to the client, and
-// MaxBytesReader past its limit writes to the server's ResponseWriter (its
-// header map, its close flag) from there — a concurrent map write can end
-// the process. Closing the connection is gitBody.stop's, on the handler's
-// goroutine, once every read has stopped.
+// Either body is taken in whole before git starts (receive): git's processes
+// are few, and a client sends as slowly as it likes. That also leaves nothing
+// of the request to read once git answers.
 const (
 	gitFetchBodyMax = 10 << 20
 	gitPushSlack    = 2 << 20
+	// gitPushSlotWait is how long a push that has arrived waits for a git
+	// process.
+	gitPushSlotWait = 30 * time.Second
 )
 
 // Refusals. The placeholders are the instance's account page
@@ -64,6 +64,7 @@ const (
 	msgGitTooLarge        = "request too large"
 	msgGitUnreadable      = "a folder of this site cannot be read, so its storage cannot be counted; restore the folder's permissions or delete it, then push again"
 	msgGitBadRequest      = "bad git request"
+	msgGitAccountFull     = "storage full: the account this site belongs to has no storage left on its plan"
 	msgGitContentType     = "not a git request"
 	// msgGitStandingGone: the credential's standing on the site ended
 	// between the gate and the push's registration (gitStandingHolds).
@@ -138,6 +139,7 @@ func (a *API) serveGit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	r = gitOwnedRequest(r, site)
 	switch {
 	case info:
 		a.gitAdvertise(w, r, site, svc, st, act)
@@ -148,11 +150,28 @@ func (a *API) serveGit(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// gitOwnedRequest is r with its git calls counted as the site's account's, or
+// the site's own where it has none (gitrepo.WithSlotOwner).
+func gitOwnedRequest(r *http.Request, site *store.Site) *http.Request {
+	owner := "account " + site.Meta.OwnerAccountID
+	if site.Meta.OwnerAccountID == "" {
+		owner = "site " + site.ViewID
+	}
+	return r.WithContext(gitrepo.WithSlotOwner(r.Context(), owner))
+}
+
+// gitOwned is h with gitOwnedRequest's request.
+func gitOwned(h func(http.ResponseWriter, *http.Request, *store.Site)) func(http.ResponseWriter, *http.Request, *store.Site) {
+	return func(w http.ResponseWriter, r *http.Request, site *store.Site) {
+		h(w, gitOwnedRequest(r, site), site)
+	}
+}
+
 // gitRequestType reports whether r carries the content type of an RPC of
 // svc: application/x-git-upload-pack-request or
 // application/x-git-receive-pack-request.
 func gitRequestType(r *http.Request, svc gitrepo.Service) bool {
-	mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	mt, _, err := mediatype.Parse(r.Header.Get("Content-Type"))
 	return err == nil && mt == "application/x-"+string(svc)+"-request"
 }
 
@@ -194,11 +213,7 @@ func gitRefuseReadable(w http.ResponseWriter, svc gitrepo.Service, info bool, ms
 
 // gitStandingHolds checks, inside a push registration (BeginGitWrite), that
 // the standing act was let in with on site — the site as gitAuth read it —
-// still holds in meta.json as it is now:
-//   - an owner: the site still has that owner;
-//   - an admin: the site has the same owner, and still lists the admin with
-//     no end date or one ahead (store.Meta.LiveAdmin);
-//   - the edit password: its hash has not changed (a rotation, a transfer).
+// still holds in meta.json as it is now (standingHolds).
 //
 // A push takes no site lock, so a transfer, a share ending or a rotation
 // that lands between the gate and the registration would otherwise let it
@@ -212,17 +227,7 @@ func (a *API) gitStandingHolds(site *store.Site, act actor) error {
 	if err != nil {
 		return err
 	}
-	was, now := site.Meta, fresh.Meta
-	var holds bool
-	switch act.role {
-	case roleOwner:
-		holds = act.account != "" && now.OwnerAccountID == act.account
-	case roleAdmin:
-		holds = now.OwnerAccountID == was.OwnerAccountID && now.LiveAdmin(act.account, time.Now())
-	case rolePassword:
-		holds = now.EditPasswordHash == was.EditPasswordHash
-	}
-	if !holds {
+	if !standingHolds(act, site.Meta, fresh.Meta) {
 		return errGitStandingGone
 	}
 	return nil
@@ -255,7 +260,8 @@ func (a *API) gitStateRefusal(site *store.Site, st gitState, write bool, act act
 // gitAllowance is how many bytes a push to site may bring: what is left of
 // its byte cap (files and repository share it), at most the instance's per
 // push ceiling. refusal is set when nothing is left: git never runs for it.
-func (a *API) gitAllowance(site *store.Site) (allowance int64, refusal string, err error) {
+// The account's figures in it are for the owner alone.
+func (a *API) gitAllowance(site *store.Site, act actor) (allowance int64, refusal string, err error) {
 	u, err := a.st.SiteUsage(site)
 	if errors.Is(err, store.ErrUnreadable) {
 		return 0, msgGitUnreadable, nil
@@ -266,6 +272,9 @@ func (a *API) gitAllowance(site *store.Site) (allowance int64, refusal string, e
 	limit, account := a.st.ByteCap(site) // the owner's account may leave less
 	allowance = min(limit-u.Bytes(), a.cfg.GitMaxPushBytes)
 	if allowance <= 0 {
+		if account && act.role != roleOwner {
+			return 0, msgGitAccountFull, nil
+		}
 		if account {
 			cap, others := a.st.AccountUsage(site)
 			return 0, fmt.Sprintf("storage full: your sites hold %s of the %s your plan allows in total", store.HumanBytes(others+u.Bytes()), store.HumanBytes(cap)), nil
@@ -309,7 +318,7 @@ func (a *API) gitRepoReady(site *store.Site, writable bool, act actor) error {
 func (a *API) gitFail(w http.ResponseWriter, r *http.Request, site *store.Site, svc gitrepo.Service, info bool, err error) {
 	switch {
 	case errors.Is(err, gitrepo.ErrBusy):
-		gitRefuse(w, svc, info, http.StatusServiceUnavailable, msgGitBusy)
+		gitRefuseReadable(w, svc, info, msgGitBusy)
 	case errors.Is(err, store.ErrGitBusy):
 		// The registration is held — by a push, a first clone creating the
 		// repository or the sweep; this request cannot tell which.
@@ -366,7 +375,7 @@ func (a *API) gitAdvertise(w http.ResponseWriter, r *http.Request, site *store.S
 		}
 		// A full site is told so before the push sends its pack, and
 		// before git runs at all.
-		_, refusal, err := a.gitAllowance(site)
+		_, refusal, err := a.gitAllowance(site, act)
 		if err != nil {
 			a.gitFail(w, r, site, svc, true, err)
 			return
@@ -402,45 +411,43 @@ func (a *API) gitFetch(w http.ResponseWriter, r *http.Request, site *store.Site,
 		a.gitFail(w, r, site, svc, false, err)
 		return
 	}
-	body, err := fetchBody(r)
+	wire := &boundedBody{r: r.Body, left: gitFetchBodyMax}
+	in, err := a.receive(site, wire, math.MaxInt64)
 	if err != nil {
-		http.Error(w, msgGitBadRequest, http.StatusBadRequest)
+		a.gitBodyFail(w, r, site, svc, wire, err)
 		return
 	}
-	guard := newGitBody(body)
-	defer guard.stop(w)
+	defer in.Close()
+	body := &boundedBody{r: in, left: gitFetchBodyMax}
+	if isGzip(r) {
+		if body.r, err = gzip.NewReader(in); err != nil {
+			http.Error(w, msgGitBadRequest, http.StatusBadRequest)
+			return
+		}
+	}
 	tw := &gitWriter{ResponseWriter: w}
-	_, err = a.git.ServeRPC(r.Context(), site.GitDir(), svc, guard, tw, gitrepo.RPCOptions{
+	_, err = a.git.ServeRPC(r.Context(), site.GitDir(), svc, body, tw, gitrepo.RPCOptions{
 		Protocol: gitrepo.ProtocolFromHeader(r.Header.Get("Git-Protocol")),
 	})
-	if err == nil || tw.wrote.Load() || r.Context().Err() != nil {
-		return
+	if err != nil && !tw.wrote.Load() && r.Context().Err() == nil {
+		a.gitBodyFail(w, r, site, svc, body, err)
 	}
+}
+
+// gitBodyFail answers err, which ended a request before git wrote anything,
+// by what became of its body.
+func (a *API) gitBodyFail(w http.ResponseWriter, r *http.Request, site *store.Site, svc gitrepo.Service, body *boundedBody, err error) {
+	var refused *apiError
 	switch {
 	case body.over.Load():
 		http.Error(w, msgGitTooLarge, http.StatusRequestEntityTooLarge)
 	case body.failed.Load():
 		http.Error(w, msgGitBadRequest, http.StatusBadRequest)
+	case asAPIError(err, &refused):
+		gitRefuseReadable(w, svc, false, refused.msg)
 	default:
 		a.gitFail(w, r, site, svc, false, err)
 	}
-}
-
-// fetchBody is a fetch's body as git reads it: bounded on the wire and,
-// when gzip, decoded here and bounded again, so the bound applies to what
-// git reads and not just to what crossed the wire. A bound passed on either
-// side shows as the returned reader's over. It is given no ResponseWriter,
-// and must never be: see the bounds above.
-func fetchBody(r *http.Request) (*boundedBody, error) {
-	wire := &boundedBody{r: r.Body, left: gitFetchBodyMax}
-	if !isGzip(r) {
-		return wire, nil
-	}
-	zr, err := gzip.NewReader(wire)
-	if err != nil {
-		return nil, err
-	}
-	return &boundedBody{r: zr, left: gitFetchBodyMax}, nil
 }
 
 // gitPush answers POST git-receive-pack. It holds the site's push
@@ -452,7 +459,7 @@ func fetchBody(r *http.Request) (*boundedBody, error) {
 // (gitStandingHolds).
 func (a *API) gitPush(w http.ResponseWriter, r *http.Request, site *store.Site, act actor) {
 	svc := gitrepo.ReceivePack
-	allowance, refusal, err := a.gitAllowance(site)
+	allowance, refusal, err := a.gitAllowance(site, act)
 	if err != nil {
 		a.gitFail(w, r, site, svc, false, err)
 		return
@@ -481,6 +488,29 @@ func (a *API) gitPush(w http.ResponseWriter, r *http.Request, site *store.Site, 
 		return
 	}
 
+	bodyMax := allowance + gitPushSlack
+	if bodyMax < allowance { // an allowance near the int64 limit
+		bodyMax = math.MaxInt64
+	}
+	wire := &boundedBody{r: r.Body, left: bodyMax}
+	// The registry's cancel ends the read, too.
+	unwatch := context.AfterFunc(ctx, func() { _ = http.NewResponseController(w).SetReadDeadline(time.Now()) })
+	in, err := a.receive(site, wire, math.MaxInt64)
+	unwatch()
+	if err != nil {
+		if ctx.Err() != nil {
+			http.Error(w, msgGitStopped, http.StatusConflict)
+			return
+		}
+		a.gitBodyFail(w, r, site, svc, wire, err)
+		return
+	}
+	defer in.Close()
+	var body io.Reader = in
+	if a.gitInput != nil {
+		body = a.gitInput(in)
+	}
+
 	dir := site.GitDir()
 	if err := a.git.Init(dir); err != nil {
 		a.gitFail(w, r, site, svc, false, err)
@@ -492,29 +522,18 @@ func (a *API) gitPush(w http.ResponseWriter, r *http.Request, site *store.Site, 
 		return
 	}
 
-	bodyMax := allowance + gitPushSlack
-	if bodyMax < allowance { // an allowance near the int64 limit
-		bodyMax = math.MaxInt64
-	}
-	wire := &boundedBody{r: r.Body, left: bodyMax}
-	guard := newGitBody(wire)
-	defer guard.stop(w)
 	tw := &gitWriter{ResponseWriter: w}
-	res, err := a.git.ServeRPC(ctx, dir, svc, guard, tw, gitrepo.RPCOptions{
+	// "Busy" would throw away what has just been sent, so it comes late.
+	res, err := a.git.ServeRPC(gitrepo.WithSlotWait(ctx, gitPushSlotWait), dir, svc, body, tw, gitrepo.RPCOptions{
 		Protocol:     gitrepo.ProtocolFromHeader(r.Header.Get("Git-Protocol")),
 		Gzip:         isGzip(r),
 		MaxInputSize: allowance,
 	})
 	if err != nil && !tw.wrote.Load() && r.Context().Err() == nil {
-		switch {
-		case ctx.Err() != nil:
+		if ctx.Err() != nil {
 			// The registry cancelled it: a delete or a lock.
 			http.Error(w, msgGitStopped, http.StatusConflict)
-		case wire.over.Load():
-			http.Error(w, msgGitTooLarge, http.StatusRequestEntityTooLarge)
-		case wire.failed.Load():
-			http.Error(w, msgGitBadRequest, http.StatusBadRequest)
-		default:
+		} else {
 			a.gitFail(w, r, site, svc, false, err)
 		}
 	}
@@ -553,102 +572,10 @@ func (g *gitWriter) Write(p []byte) (int, error) {
 }
 
 // Unwrap lets http.ResponseController reach the connection beneath: git's
-// output is flushed as it comes, and a push needs full duplex.
+// output is flushed as it comes.
 func (g *gitWriter) Unwrap() http.ResponseWriter { return g.ResponseWriter }
 
-// gitBodyStopWait bounds how long stop waits for a read it interrupted.
-const gitBodyStopWait = 5 * time.Second
-
-// errGitBodyClosed ends a read of a request body whose handler is done.
-var errGitBodyClosed = errors.New("git request body read after its handler ended")
-
-// gitBody is a request body as git's stdin copier reads it, and what the
-// handler does about the body when it is done.
-//
-// ServeRPC can return while its copier still reads the body: git exited
-// early (a refusal, the size limit), and the copier is abandoned until its
-// next write to the dead stdin fails — or for as long as a stalled client
-// keeps its read waiting. net/http forbids reading a body once the handler
-// has returned: the server reads the connection's next request by then, and
-// two reads at once panic ("invalid concurrent Body.Read call").
-//
-// A body left part read has a second trap. ServeRPC enables full duplex,
-// and in that mode net/http reads the rest of such a body (up to 256 KiB)
-// only after the handler, once it has stopped watching the connection: a
-// rest that reaches its end there starts a background read nobody stops,
-// and the connection's next request panics the same way (reproduced on
-// go1.25; TestGitCutOffBodyKeepsServing). So a body not read to its end
-// closes its connection after the response, and a read deadline in the past
-// keeps that last read from waiting on a stalled client. The deadline never
-// goes without the close: on a connection kept open, the server would read
-// the rest of the body as the next request.
-type gitBody struct {
-	r      io.Reader
-	sem    chan struct{} // held during a read
-	closed atomic.Bool
-	eof    atomic.Bool
-}
-
-func newGitBody(r io.Reader) *gitBody { return &gitBody{r: r, sem: make(chan struct{}, 1)} }
-
-func (b *gitBody) Read(p []byte) (int, error) {
-	b.sem <- struct{}{}
-	defer func() { <-b.sem }()
-	if b.closed.Load() {
-		return 0, errGitBodyClosed
-	}
-	n, err := b.r.Read(p)
-	if err == io.EOF {
-		b.eof.Store(true)
-	}
-	return n, err
-}
-
-// stop returns once no read of the body runs and none can start. Deferred
-// by the handler that handed the body to ServeRPC.
-func (b *gitBody) stop(w http.ResponseWriter) {
-	b.closed.Store(true)
-	rc := http.NewResponseController(w)
-	select {
-	case b.sem <- struct{}{}:
-	default:
-		// A read is running; if it waits on the client, a deadline in the
-		// past ends it. Unless that read reached the body's end (and left
-		// nothing to misread), the connection is closed below.
-		_ = rc.SetReadDeadline(time.Now())
-		select {
-		case b.sem <- struct{}{}:
-		case <-time.After(gitBodyStopWait):
-			// Only a writer that cannot set deadlines — never a server's
-			// connection — gets here.
-			return
-		}
-	}
-	<-b.sem
-	if !b.eof.Load() {
-		_ = rc.SetReadDeadline(time.Now())
-		closeAfterResponse(w)
-	}
-}
-
-// closeAfterResponse has the server close the connection once this response
-// is written. http.MaxBytesReader does that, as documented, for a body past
-// its limit, through the server's own writer — so it is handed that writer,
-// from beneath every wrapper, and a one-byte reader with a limit of zero.
-// Elsewhere (HTTP/2, a test recorder) it does nothing.
-func closeAfterResponse(w http.ResponseWriter) {
-	for {
-		u, ok := w.(interface{ Unwrap() http.ResponseWriter })
-		if !ok {
-			break
-		}
-		w = u.Unwrap()
-	}
-	var one [1]byte
-	_, _ = http.MaxBytesReader(w, io.NopCloser(strings.NewReader("x")), 0).Read(one[:])
-}
-
-// errBodyTooLarge ends a fetch body read past gitFetchBodyMax.
+// errBodyTooLarge ends a body read past its bound.
 var errBodyTooLarge = errors.New("git request body too large")
 
 // boundedBody reads at most left bytes of r and fails after them, noting

@@ -26,7 +26,8 @@ import (
 // endpoint and come back with a token the person never passed the gate for.
 // So the resource server asks the stack itself, before it honours a token,
 // whether the person has accepted every document the platform and Sitebin
-// currently require.
+// currently require. The sign-in in the browser asks the same before it
+// creates an account (oauth.go).
 //
 // It exists only where stack registration is configured — the instance that
 // has a gate to ask about. A self-hosted instance pointed at another issuer
@@ -99,7 +100,7 @@ func newStackConsent(reg *eeconfig.StackConfig) *stackConsent {
 // neither the person's to fix nor transient, and notes nothing.
 func (c *stackConsent) complete(ctx context.Context, subject string) bool {
 	if !stackUserID.MatchString(subject) {
-		slog.Warn("mcp oauth: consent: the token's subject is not a stack user id; refused", "subject", subject)
+		slog.Warn("stack consent: the token's subject is not a stack user id; refused", "subject", subject)
 		return false
 	}
 	if c.cached(subject) {
@@ -111,20 +112,20 @@ func (c *stackConsent) complete(ctx context.Context, subject string) bool {
 	u := c.base + "/api/v1/apps/" + url.PathEscape(c.appID) + "/users/" + subject + "/consent/status"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		slog.Warn("mcp oauth: consent: cannot build the request; refused", "err", err)
+		slog.Warn("stack consent: cannot build the request; refused", "err", err)
 		return false
 	}
 	req.Header.Set("Authorization", "Bearer "+c.adminKey)
 	req.Header.Set("Accept", "application/json")
 	res, err := c.client.Do(req)
 	if err != nil {
-		slog.Warn("mcp oauth: consent: the stack did not answer; refused", "subject", subject, "err", err)
+		slog.Warn("stack consent: the stack did not answer; refused", "subject", subject, "err", err)
 		ext.NoteRefusal(ctx, ext.RefusalUnavailable)
 		return false
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
-		slog.Warn("mcp oauth: consent: the stack refused the question; refused", "subject", subject, "status", res.StatusCode)
+		slog.Warn("stack consent: the stack refused the question; refused", "subject", subject, "status", res.StatusCode)
 		ext.NoteRefusal(ctx, ext.RefusalUnavailable)
 		return false
 	}
@@ -139,7 +140,7 @@ func (c *stackConsent) complete(ctx context.Context, subject string) bool {
 		} `json:"outstanding"`
 	}
 	if err := json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(&status); err != nil || status.Complete == nil {
-		slog.Warn("mcp oauth: consent: the stack's answer has no verdict; refused", "subject", subject, "err", err)
+		slog.Warn("stack consent: the stack's answer has no verdict; refused", "subject", subject, "err", err)
 		ext.NoteRefusal(ctx, ext.RefusalUnavailable)
 		return false
 	}
@@ -148,13 +149,20 @@ func (c *stackConsent) complete(ctx context.Context, subject string) bool {
 		for _, o := range status.Outstanding {
 			keys = append(keys, o.Scope+":"+o.Key+"@"+o.Version)
 		}
-		slog.Info("mcp oauth: consent outstanding; token refused until it is accepted",
+		slog.Info("stack consent: outstanding; refused until it is accepted",
 			"subject", subject, "outstanding", strings.Join(keys, ","))
 		ext.NoteRefusal(ctx, ext.RefusalConsent)
 		return false
 	}
 	c.remember(subject)
 	return true
+}
+
+// forget drops what is remembered about the person.
+func (c *stackConsent) forget(subject string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.passed, subject)
 }
 
 func (c *stackConsent) cached(subject string) bool {

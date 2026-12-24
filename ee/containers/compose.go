@@ -171,6 +171,31 @@ func (s *Spec) checkNames(taken map[string]bool) error {
 	return nil
 }
 
+// checkDataPaths refuses a folder mounted above a path where the image keeps
+// data, unless the data really is in a folder of the site: a service can have
+// a path of its own (Image.DataPathEnv). The image's path does not belong to
+// the folder above it, and what is written there is lost at the next start.
+// Like checkNames it is asked where a project starts, and also of a file that
+// has run.
+func (s *Spec) checkDataPaths() error {
+	for _, sv := range s.Services {
+		dir := sv.Image.dataDir(sv.Env)
+		var folders []string
+		for _, v := range sv.Volumes {
+			folders = append(folders, v.Target)
+		}
+		at := deepest(dir, append(slices.Clone(folders), sv.Image.DataPaths...))
+		above := deepest(at, folders)
+		if at == "" || above == "" || above == at {
+			continue
+		}
+		v := sv.Volumes[slices.Index(folders, above)]
+		return fieldErr("services."+sv.Name+".volumes", "%q: %s keeps its data in %s, which this folder does not hold; mount a new, empty folder there (e.g. %s-data:%s), not %s, which is no data folder",
+			v.String(), sv.Image.Name, at, v.Folder, at, v.Folder)
+	}
+	return nil
+}
+
 func parseService(at, name string, n *yaml.Node) (Service, error) {
 	sv := Service{Name: name}
 	if n.Kind != yaml.MappingNode {

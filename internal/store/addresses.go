@@ -168,7 +168,8 @@ func (s *Store) freeLabel(taken []Address) (string, error) {
 }
 
 // ClearAddresses forgets a site's generated addresses and domain targets, for
-// a site leaving container mode: its domains stay, and serve its files.
+// a site that left container mode: its domains stay, and serve its files. One
+// that is a container site again by now keeps them.
 func (s *Store) ClearAddresses(site *Site) error {
 	o, err := s.begin()
 	if err != nil {
@@ -177,6 +178,10 @@ func (s *Store) ClearAddresses(site *Site) error {
 	defer o.done()
 	var old Meta
 	err = s.Update(site, func(m *Meta) error {
+		old = Meta{}
+		if m.Mode == ModeContainer {
+			return nil
+		}
 		old = *m
 		m.Addresses = nil
 		m.DomainTargets = nil

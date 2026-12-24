@@ -78,11 +78,16 @@ func (a *API) unlock(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pw := r.PostFormValue("password")
-	if !a.authLimiter.Allow(clientIP(r)+"|view:"+site.ViewID) || !a.targetLimiter.Allow("view:"+site.ViewID) {
+	if pw == "" {
+		// Not an attempt: the site's own budget is every visitor's.
+		a.gatePage(w, 401, redirect, "Wrong password, please try again.", gateSite, mount)
+		return
+	}
+	if !a.authLimiter.Allow(clientNet(clientIP(r))+"|view:"+site.ViewID) || !a.targetLimiter.Allow("view:"+site.ViewID) {
 		a.gatePage(w, 429, redirect, "Too many attempts — please wait a moment and try again.", gateSite, mount)
 		return
 	}
-	if pw == "" || !auth.VerifyPassword(site.Meta.ViewPasswordHash, pw) {
+	if !auth.VerifyPassword(site.Meta.ViewPasswordHash, pw) {
 		a.gatePage(w, 401, redirect, "Wrong password, please try again.", gateSite, mount)
 		return
 	}

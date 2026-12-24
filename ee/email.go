@@ -22,6 +22,7 @@ func (p *provider) emailRoutes(routes map[string]http.Handler) {
 		return
 	}
 	routes["GET /account/verify"] = http.HandlerFunc(p.handleVerify)
+	routes["POST /account/verify"] = http.HandlerFunc(p.handleVerifyPost)
 	routes["GET /account/reset"] = http.HandlerFunc(p.handleResetGet)
 	routes["POST /account/reset"] = http.HandlerFunc(p.handleResetPost)
 	routes["GET /account/reset/confirm"] = http.HandlerFunc(p.handleResetConfirmGet)
@@ -62,21 +63,76 @@ func (p *provider) sendVerification(acc *account.Account) {
 	}
 }
 
-func (p *provider) handleVerify(w http.ResponseWriter, r *http.Request) {
-	id, _, ok := p.parseToken("verify", r.URL.Query().Get("token"))
+// verifyAccount is the account a verification token names. ok=false means the
+// answer is already written.
+func (p *provider) verifyAccount(w http.ResponseWriter, token string) (acc *account.Account, ok bool) {
+	id, _, ok := p.parseToken("verify", token)
 	if !ok {
 		p.renderMessage(w, msgView{Title: "Verification failed", Body: "This link is invalid or has expired.", Back: "/account"})
-		return
+		return nil, false
 	}
 	acc, err := p.accounts.ByID(id)
 	if err != nil {
 		p.renderMessage(w, msgView{Title: "Verification failed", Body: "Account not found.", Back: "/account"})
-		return
+		return nil, false
 	}
+	return acc, true
+}
+
+// markVerified records that acc's address is the account holder's own, and
+// answers the request.
+func (p *provider) markVerified(w http.ResponseWriter, acc *account.Account) {
 	if !acc.EmailVerified {
-		p.accounts.Update(acc, func(cur *account.Account) error { cur.EmailVerified = true; return nil })
+		if err := p.accounts.Update(acc, func(cur *account.Account) error { cur.EmailVerified = true; return nil }); err != nil {
+			slog.Error("verify email", "account", acc.ID, "err", err)
+			p.renderMessage(w, msgView{Title: "Verification failed", Body: "Your address could not be confirmed. Please open the link again.", Back: "/account"})
+			return
+		}
 	}
 	p.renderMessage(w, msgView{Title: "Email verified", Body: "Your email address is confirmed.", Back: "/account"})
+}
+
+// handleVerify opens the mailed link. The link proves that its reader gets
+// the address's mail, not that the account is theirs: anybody can sign up
+// with an address. So the address is confirmed at once only for the browser
+// that is signed in to this account; everybody else -- a mail scanner that
+// follows links included -- is asked for the account's password.
+func (p *provider) handleVerify(w http.ResponseWriter, r *http.Request) {
+	token := r.URL.Query().Get("token")
+	acc, ok := p.verifyAccount(w, token)
+	if !ok {
+		return
+	}
+	if cur, in := p.currentAccount(r); acc.EmailVerified || in && cur.ID == acc.ID {
+		p.markVerified(w, acc)
+		return
+	}
+	p.renderVerify(w, http.StatusOK, token, acc.Email, "")
+}
+
+func (p *provider) handleVerifyPost(w http.ResponseWriter, r *http.Request) {
+	token := r.PostFormValue("token")
+	acc, ok := p.verifyAccount(w, token)
+	if !ok {
+		return
+	}
+	// The same budget as a sign-in: it is the same guess at the same password.
+	if !p.limits.allowLogin(r, acc.Email) {
+		w.Header().Set("Retry-After", "60")
+		p.renderVerify(w, http.StatusTooManyRequests, token, acc.Email, tooManyAttempts)
+		return
+	}
+	if in, err := p.local.Login(acc.Email, r.PostFormValue("password")); err != nil || in.ID != acc.ID {
+		p.renderVerify(w, http.StatusOK, token, acc.Email, "Incorrect password.")
+		return
+	}
+	p.markVerified(w, acc)
+}
+
+func (p *provider) renderVerify(w http.ResponseWriter, code int, token, email, msg string) {
+	p.securityHeaders(w)
+	w.WriteHeader(code)
+	verifyTmpl.Execute(w, map[string]string{"Token": token, "Email": email, "Error": msg})
 }
 
 func (p *provider) handleResetGet(w http.ResponseWriter, r *http.Request) {
@@ -153,5 +209,27 @@ func (p *provider) handleResetConfirmPost(w http.ResponseWriter, r *http.Request
 		resetConfirmTmpl.Execute(w, map[string]string{"Token": token, "Error": msg})
 		return
 	}
-	p.renderMessage(w, msgView{Title: "Password updated", Body: "You can now sign in with your new password.", Back: "/account/login"})
+	// The link was mailed to the address, and whoever holds it has just made
+	// the account theirs: that proves the address, and it ends every other
+	// credential. ChangePassword ended the sessions; the API tokens do not
+	// follow the password, and whoever made them may not be this person.
+	if err := p.accounts.Update(acc, func(cur *account.Account) error { cur.EmailVerified = true; return nil }); err != nil {
+		slog.Error("password reset: could not record the verified address", "account", acc.ID, "err", err)
+	}
+	p.limits.clearLogin(acc.Email)
+	if err := p.revokeTokens(acc); err != nil {
+		slog.Error("password reset: could not revoke the API tokens", "account", acc.ID, "err", err)
+		p.renderMessage(w, msgView{Title: "Password updated", Body: "You can now sign in with your new password. The account's API tokens could not be revoked: sign in and delete them on your account page.", Back: "/account/login"})
+		return
+	}
+	p.renderMessage(w, msgView{Title: "Password updated", Body: "You can now sign in with your new password. Every session and API token of the account has ended.", Back: "/account/login"})
+}
+
+// revokeTokens deletes every API token of acc.
+func (p *provider) revokeTokens(acc *account.Account) error {
+	toks, err := p.accounts.ListTokens(acc)
+	for _, t := range toks {
+		err = errors.Join(err, p.accounts.DeleteToken(acc, t.ID))
+	}
+	return err
 }

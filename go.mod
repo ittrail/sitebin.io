@@ -1,6 +1,6 @@
 module github.com/ittrail/sitebin.io
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/altcha-org/altcha-lib-go/v2 v2.0.0-20260923082747-352eeeca913a
@@ -10,8 +10,8 @@ require (
 	github.com/modelcontextprotocol/go-sdk v1.7.0
 	github.com/oschwald/maxminddb-golang/v2 v2.6.0
 	github.com/spf13/afero v1.15.0
-	golang.org/x/crypto v0.59.0
-	golang.org/x/net v0.63.0
+	golang.org/x/crypto v0.60.0
+	golang.org/x/net v0.64.0
 	golang.org/x/oauth2 v0.38.0
 	golang.org/x/sys v0.50.0
 	golang.org/x/text v0.44.0

@@ -36,6 +36,9 @@ var ErrSiteLocked = errors.New("ext: site is locked by the operator")
 // there would be nothing for it to hold.
 var ErrSiteNotLocked = errors.New("ext: site is not locked")
 
+// ErrFindingsChanged refuses to dismiss findings other than those shown.
+var ErrFindingsChanged = errors.New("ext: the site's findings changed since they were shown")
+
 // ErrNotOwner: the account named as the site's current owner is not it (a
 // transfer), or the recipient is empty.
 var ErrNotOwner = errors.New("ext: account does not own the site")
@@ -143,8 +146,11 @@ type Provider interface {
 	// one is not.
 	QuotaFor(ownerAccountID string) (CreateGrant, bool, error)
 
-	// OnSiteCreated records ownership after a site is created (no-op for
-	// anonymous owners). Errors are logged, not surfaced to the client.
+	// OnSiteCreated records ownership of a new site (no-op for anonymous
+	// owners). The core calls it once meta.json names the owner and before it
+	// reads the site's content, so the account's site list, and with it a
+	// suspension or a deletion of the account, holds a site from its first
+	// byte. An error refuses the creation, a *CreateError in its own words.
 	OnSiteCreated(ownerAccountID, viewID string) error
 
 	// AccountSiteIDs returns the view ids of the sites an account owns, for
@@ -476,9 +482,11 @@ type SiteService interface {
 	// ClearFindings dismisses the abuse guard's findings on a site without
 	// unlocking it: the operator has looked, and the content they were about
 	// becomes reviewed, so the same bytes are not flagged or held again. (An
-	// operator unlock through SetLock(nil) does the same.) A site that no
-	// longer exists is ErrSiteGone.
-	ClearFindings(viewID string) error
+	// operator unlock through SetLock(nil) does the same.) shown is the
+	// SiteInfo.FindingsKey the operator decided by: with other findings by
+	// now, nothing is dismissed (ErrFindingsChanged). A site that no longer
+	// exists is ErrSiteGone.
+	ClearFindings(viewID, shown string) error
 	// Reports lists the stored abuse reports, newest first, for the
 	// register. They are purged after 14 days.
 	Reports() ([]AbuseReport, error)
@@ -510,6 +518,11 @@ type SiteService interface {
 	// directory, slash-separated. The core owns the layout; the runtime only
 	// turns the answer into a mount.
 	PrepareVolume(viewID, folder string) (string, error)
+	// SetAsideLinks takes every link at the top of the site's files out of the
+	// way of a mount, logs each with the site, and returns how many there were.
+	// The core lets none in, so one is left from an earlier version, and a
+	// container of the site may have been restarted into where it led.
+	SetAsideLinks(viewID string) (int, error)
 	// SetContainerState records what the runtime observed. It never touches
 	// the desired half (enabled, restart_seq), which is the core's.
 	SetContainerState(viewID string, st ContainerState) error
@@ -723,7 +736,8 @@ type ContainerRuntime interface {
 	Kick(viewID string)
 	// Stop removes the site's containers and networks and returns when they
 	// are gone. Leaving container mode and deleting a site call it before
-	// they touch the files the containers were writing.
+	// they touch the files the containers were writing. A project that must
+	// run on is left alone, with a StopRefused.
 	Stop(viewID string) error
 	// Logs returns the recent output of one service.
 	Logs(ctx context.Context, viewID, service string, tail int) (string, error)
@@ -731,6 +745,12 @@ type ContainerRuntime interface {
 	// ok=false when there is no recent measurement.
 	Usage(viewID string) (u ContainerUsage, ok bool)
 }
+
+// StopRefused is ContainerRuntime.Stop's answer for a project it left running,
+// because its owner would lose data with it. The reason is for the owner.
+type StopRefused struct{ Reason string }
+
+func (e *StopRefused) Error() string { return e.Reason }
 
 // ContainerUsage is what a container site's running services use right now.
 type ContainerUsage struct {
@@ -890,6 +910,9 @@ type SiteInfo struct {
 	Bytes    int64
 	GitBytes int64
 	Files    int
+	// Entries is how many files, folders and links the files are, empty ones
+	// too: the container runtime's bound on what holds no bytes.
+	Entries int
 	// Uncounted says why Bytes is not all the site holds, naming the folder
 	// that cannot be read; "" when everything was counted. A container can
 	// make a folder Sitebin cannot read, and so can an FTP client (SITE CHMOD).
@@ -934,6 +957,9 @@ type SiteInfo struct {
 	// Findings are the abuse guard's hits not yet reviewed, newest last. The
 	// register shows them; the owner never sees them.
 	Findings []ScanFinding
+	// FindingsKey names Findings and the bytes they are about; "" without
+	// any. ClearFindings takes it back.
+	FindingsKey string
 	// UpdatedAt is the site's last content or settings change, as meta.json
 	// records it. The workspace list sorts and shows by it.
 	UpdatedAt time.Time

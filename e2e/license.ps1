@@ -1,6 +1,11 @@
 ﻿# Sitebin Enterprise -- licensing E2E against a real enterprise image.
 #
-#   powershell -File e2e\license.ps1 [-Image sitebin:e2e-license] [-Port 8090] [-SkipBuild]
+#   powershell -File e2e\license.ps1 [-Image sitebin:e2e-license] [-Port 8090] [-FromImage sitebin:dev-ee]
+#
+# With -FromImage only the binary is built, from this source and with the test root,
+# and put into that enterprise image: minutes instead of a full image build,
+# for an image whose own build has just run the suites. -SkipBuild works only
+# for an image that already trusts the root minted here, so never on its own.
 #
 # Self-contained: no SaaS Stack, no network, no secrets. `e2e/mintlicense`
 # generates a THROWAWAY root, mints certificates and licences under it, and the
@@ -29,6 +34,7 @@
 param(
     [string]$Image = "sitebin:e2e-license",
     [int]$Port = 8090,
+    [string]$FromImage = "",
     [switch]$SkipBuild,
     [switch]$KeepUp
 )
@@ -122,7 +128,26 @@ Assert "the untrusted licence uses a different root" ($untrusted.ROOT_PUBLIC -ne
 
 # ---------- the image ----------
 
-if (-not $SkipBuild) {
+if ($FromImage) {
+    Write-Host "== putting a binary with the test root into $FromImage" -ForegroundColor Cyan
+    $ctx = Join-Path $work "license-image"
+    New-Item -ItemType Directory -Force $ctx | Out-Null
+    [IO.File]::WriteAllText((Join-Path $ctx "Dockerfile"), "FROM $FromImage`nCOPY --chmod=755 sitebin /usr/bin/sitebin`n")
+    $buildLog = Join-Path $work "license-build.log"
+    $arch = "$(docker image inspect -f '{{.Architecture}}' $FromImage)".Trim()
+    Push-Location $repo
+    $env:CGO_ENABLED = "0"; $env:GOOS = "linux"; $env:GOARCH = $arch
+    & go build -tags ee -trimpath -ldflags "-s -w -X main.version=e2e-license -X github.com/ittrail/sitebin.io/ee/licensing.trustedRootsB64=$root" -o (Join-Path $ctx "sitebin") ./cmd/sitebin *> $buildLog
+    $built = ($LASTEXITCODE -eq 0)
+    Remove-Item Env:CGO_ENABLED, Env:GOOS, Env:GOARCH
+    Pop-Location
+    if ($built) { & docker build -t $Image $ctx *>> $buildLog; $built = ($LASTEXITCODE -eq 0) }
+    Remove-Item (Join-Path $ctx "sitebin") -ErrorAction SilentlyContinue
+    if (-not $built) { Get-Content $buildLog | Select-Object -Last 40 | ForEach-Object { Write-Host $_ } }
+    Assert "enterprise image made from $FromImage with the test root" $built "see $buildLog"
+    if (-not $built) { exit 1 }
+}
+elseif (-not $SkipBuild) {
     Write-Host "== building $Image with the test root baked in (go vet + both suites run inside)" -ForegroundColor Cyan
     $buildLog = Join-Path $work "license-build.log"
     & docker build --build-arg EDITION=enterprise --build-arg "LICENSE_ROOTS=$root" -t $Image $repo *> $buildLog

@@ -14,6 +14,9 @@ func TestCleanNotFoundPage(t *testing.T) {
 		" errors/Missing.HTM ": "errors/Missing.HTM",
 		"":                     "",
 		"errors/./gone.html":   "errors/gone.html",
+		"nicht gefunden.html":  "nicht gefunden.html",
+		"\u00fc&=+;.html":      "\u00fc&=+;.html",
+		"100%.html":            "100%.html",
 	}
 	for in, want := range ok {
 		got, err := CleanNotFoundPage(in)
@@ -22,7 +25,8 @@ func TestCleanNotFoundPage(t *testing.T) {
 		}
 	}
 	for _, in := range []string{"../x.html", "//x.html", "x.txt", "_sitebin/x.html", "_raw/x.html",
-		".sitebin-trusted", "dir/", "a\\b.html", "x.html/..", "x"} {
+		".sitebin-trusted", "dir/", "a\\b.html", "x.html/..", "x",
+		"x?y.html", "x.txt?.html", "x#y.html", "x{y.html", "x}.html", "{y}.html", "a/{x}/y.html", "x%2Ehtml.html", "a%2Fb.html", "a%20b.html"} {
 		if got, err := CleanNotFoundPage(in); !errors.Is(err, ErrBadNotFoundPage) {
 			t.Errorf("CleanNotFoundPage(%q) = %q, %v; want ErrBadNotFoundPage", in, got, err)
 		}
@@ -38,6 +42,8 @@ func TestNotFoundTarget(t *testing.T) {
 		{"web server, the convention", Meta{Mode: ModeWebserver}, "/404.html"},
 		{"web server, a named page", Meta{Mode: ModeWebserver, NotFoundPage: "e/m.html"}, "/e/m.html"},
 		{"SPA fallback never 404s", Meta{Mode: ModeWebserver, SPAFallback: true}, ""},
+		{"a name from before it was refused", Meta{Mode: ModeWebserver, NotFoundPage: "x.txt?.html"}, ""},
+		{"and one that names another file", Meta{Mode: ModeWebserver, NotFoundPage: "a%2Fb.html"}, ""},
 		{"viewer", Meta{Mode: ModeViewer, NotFoundPage: "e/m.html"}, ""},
 		{"container", Meta{Mode: ModeContainer}, ""},
 	}

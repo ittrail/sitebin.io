@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"strings"
 	"time"
@@ -179,25 +178,6 @@ func beaconPage(raw, host, mount string) (rawPath, rawQuery string, ok bool) {
 // below it. Every path is within the root ("").
 func withinMount(p, mount string) bool {
 	return mount == "" || p == mount || strings.HasPrefix(p, mount+"/")
-}
-
-// clientNet is the network a client address counts as for the send rate:
-// an IPv4 address itself, an IPv6 address its /64 (one subscriber's usual
-// allocation, so rotating addresses within it buys nothing). Anything that
-// does not parse is its own key.
-func clientNet(ip string) string {
-	addr, err := netip.ParseAddr(ip)
-	if err != nil {
-		return ip
-	}
-	if addr = addr.Unmap(); addr.Is4() {
-		return addr.String()
-	}
-	p, err := addr.Prefix(64)
-	if err != nil {
-		return ip
-	}
-	return p.String()
 }
 
 // analyticsOptOutPage is GET /_sitebin/analytics/opt-out: the visitor's

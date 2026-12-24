@@ -570,7 +570,8 @@ function render() {
         toast("Removed " + d);
       } catch (err) { toast(err.message, true); }
     };
-    const deps = (site.domain_dependents || {})[d] || [];
+    const deps = ((site.domain_dependents || {})[d] || [])
+      .concat((site.domain_dependents_hidden || []).includes(d) ? ["another site of the owner"] : []);
     // Other projects on this host hold it through this one: a second click,
     // and the note below says what removing it means for them.
     const rm = deps.length ? armedButton("Remove", "Click again to remove", remove) : smallButton("Remove", remove);

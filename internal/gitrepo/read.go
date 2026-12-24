@@ -24,6 +24,11 @@ const (
 	MaxTextBytes = 512 << 10
 	// MaxTreeEntries caps the entries listed for one folder.
 	MaxTreeEntries = 5000
+	// MaxTreeFiles and maxTreeNames bound a commit's tree, its folders
+	// counted and all paths spelled out, for git to compare it or pack it as
+	// a ZIP. See tooManyFiles.
+	MaxTreeFiles = 200_000
+	maxTreeNames = 32 << 20
 	// ReadTimeout bounds every read command.
 	ReadTimeout = 15 * time.Second
 	// StreamTimeout bounds a file or ZIP download, which a slow client may
@@ -41,6 +46,8 @@ var (
 	ErrBadRef = errors.New("gitrepo: bad ref")
 	// ErrNotFound means a path does not exist in the commit.
 	ErrNotFound = errors.New("gitrepo: not found")
+	// ErrTooManyFiles means a commit's tree is past MaxTreeFiles.
+	ErrTooManyFiles = errors.New("gitrepo: the commit holds too many files")
 )
 
 // CommitSummary is one line of history.
@@ -423,7 +430,8 @@ func (r *Runner) Commit(ctx context.Context, dir, sha string) (CommitDetail, err
 	if err := checkSHA(sha); err != nil {
 		return d, err
 	}
-	out, _, err := r.run(ctx, dir, 4<<20, "show", "-s", "--format=%H%x00%an%x00%ae%x00%aI%x00%cn%x00%cI%x00%P%x00%s%x00%B", "--end-of-options", sha)
+	// Not "show -s": that compares the trees too, and only leaves out the result.
+	out, _, err := r.run(ctx, dir, 4<<20, "log", "-1", "--format=%H%x00%an%x00%ae%x00%aI%x00%cn%x00%cI%x00%P%x00%s%x00%B", "--end-of-options", sha)
 	if err != nil {
 		if exitFailure(errors.Unwrap(err)) {
 			return d, ErrNotFound
@@ -439,6 +447,18 @@ func (r *Runner) Commit(ctx context.Context, dir, sha string) (CommitDetail, err
 	d.Parents = strings.Fields(t[6])
 	d.Subject = t[7]
 	d.Message = strings.TrimRight(t[8], "\n")
+
+	// Git compares two trees in memory, every path spelled out.
+	for _, tree := range append([]string{sha}, d.Parents[:min(1, len(d.Parents))]...) {
+		many, err := r.tooManyFiles(ctx, dir, tree)
+		if err != nil {
+			return d, err
+		}
+		if many {
+			d.Files, d.FilesTruncated = []ChangedFile{}, true
+			return d, nil
+		}
+	}
 
 	diff := []string{"show", "-m", "--first-parent", "--no-renames", "-z", "--format="}
 	nums, numsOver, err := r.run(ctx, dir, maxOutput, append(append([]string{}, diff...), "--numstat", "--end-of-options", sha)...)
@@ -617,10 +637,27 @@ func (r *Runner) WriteBlob(ctx context.Context, dir, sha, path string, w io.Writ
 	return r.stream(ctx, dir, w, "cat-file", "blob", obj)
 }
 
-// Archive streams the commit's tree as a ZIP file.
+// tooManyFiles reports whether the tree of the commit sha is past
+// MaxTreeFiles or maxTreeNames. Folders of one tree may share their content,
+// so a pack of a few kilobytes can name billions of files. ls-tree prints
+// them as it walks, in constant memory, and is stopped at the bound.
+func (r *Runner) tooManyFiles(ctx context.Context, dir, sha string) (bool, error) {
+	out, over, err := r.run(ctx, dir, maxTreeNames, "ls-tree", "-r", "-t", "-z", "--name-only", "--end-of-options", sha)
+	return over || bytes.Count(out, []byte{0}) > MaxTreeFiles, err
+}
+
+// Archive streams the commit's tree as a ZIP file; one with too many files is
+// ErrTooManyFiles.
 func (r *Runner) Archive(ctx context.Context, dir, sha string, w io.Writer) error {
 	if err := checkSHA(sha); err != nil {
 		return err
+	}
+	many, err := r.tooManyFiles(ctx, dir, sha)
+	if err != nil {
+		return err
+	}
+	if many {
+		return ErrTooManyFiles
 	}
 	return r.stream(ctx, dir, w, "archive", "--format=zip", sha)
 }

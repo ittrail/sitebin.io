@@ -3,8 +3,11 @@ package httpapi
 import (
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/ittrail/sitebin.io/internal/gitrepo"
 )
 
 // An RPC is answered only with git's own request type; anything else is a
@@ -76,5 +79,13 @@ func TestGitRPCNeedsGitsContentType(t *testing.T) {
 		resp := do("GET", "/info/refs?service=git-receive-pack", "", true)
 		end()
 		marked("refusal", resp.Header)
+	}
+}
+
+func TestGitRequestTypeOfAnEndlessHeader(t *testing.T) {
+	r := httptest.NewRequest("POST", "/", nil)
+	r.Header.Set("Content-Type", "application/x-git-upload-pack-request; "+strings.Repeat("a", 16<<10)+"=1")
+	if gitRequestType(r, gitrepo.UploadPack) {
+		t.Error("a content type of 16 KB was read")
 	}
 }

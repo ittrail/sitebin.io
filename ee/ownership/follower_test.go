@@ -71,7 +71,7 @@ var followerWrites = map[string]func(s *Store, o Offer, i Invite) error{
 // notWriting: WithLock takes the lock and writes nothing itself.
 var notWriting = []string{
 	"DailyCount", "GetInvite", "GetOffer", "InvitesByEmail", "InvitesBySender", "InvitesBySite",
-	"Follower", "OffersByEmail", "OffersBySender", "OffersBySite", "OnChange", "OpenInvites", "OpenOffers", "SetFollower",
+	"Follower", "OffersAcceptedBy", "OffersByEmail", "OffersBySender", "OffersBySite", "OnChange", "OpenInvites", "OpenOffers", "SetFollower",
 	"ShareMarkers", "SharedSites", "SharingAccounts", "WithLock",
 }
 

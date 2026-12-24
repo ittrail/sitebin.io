@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"errors"
+	"math"
 	"net/http"
 	"net/url"
 	"path/filepath"
@@ -42,13 +43,36 @@ var davMutating = map[string]bool{
 	"PROPPATCH": true,
 }
 
+// msgDAVNoPage answers a browser that opens a /dav/ address.
+const msgDAVNoPage = "this address is a network drive: connect a WebDAV client to it, and open the site itself at its own address"
+
+// davInert makes an answer of the network drive nothing a browser would show
+// or run. The drive answers on the app's own origin, beside the account's
+// session, with files a site's owner wrote. A WebDAV client reads none of
+// these headers, and takes a file's type from the listing.
+func davInert(h http.Header) {
+	h.Set("Content-Security-Policy", "sandbox; default-src 'none'; frame-ancestors 'none'")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Content-Disposition", "attachment")
+}
+
+// maxDAVProps bounds the properties a PROPPATCH sets: a few dates and flags.
+const maxDAVProps = 1 << 20
+
 // webdav serves /dav/{editID}/... — a network-drive view of the site's own
 // files, gated by the edit password over HTTP Basic auth, or by an upload
 // token from open_upload. Write access equals full edit rights, exactly like
 // the API.
 func (a *API) webdav(w http.ResponseWriter, r *http.Request) {
+	davInert(w.Header())
 	if !a.cfg.WebDAVAllowed {
 		writeError(w, 404, "WebDAV is disabled on this instance")
+		return
+	}
+	// A page or a frame of a browser is no client of the drive. It is told so
+	// before anything asks it for a password, which it would keep.
+	if r.Header.Get("Sec-Fetch-Mode") == "navigate" {
+		writeError(w, 403, msgDAVNoPage)
 		return
 	}
 	rest := strings.TrimPrefix(r.URL.Path, "/dav/")
@@ -124,6 +148,7 @@ func (a *API) webdav(w http.ResponseWriter, r *http.Request) {
 	if refuseLocked(w, site, act) {
 		return
 	}
+	requireStanding(site, act)
 
 	// A readable refusal for the common cases. siteFS below is the guarantee
 	// -- it validates every name on every method -- but a 400 with a reason
@@ -140,6 +165,7 @@ func (a *API) webdav(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	full := store.ErrTooLarge
 	if r.Method == "PUT" {
 		// Files and repository share the byte cap; the file count is the
 		// files'.
@@ -156,25 +182,45 @@ func (a *API) webdav(w http.ResponseWriter, r *http.Request) {
 		}
 		count := u.Files
 		maxBytes, account := a.st.ByteCap(site) // the owner's account may leave less
+		if account {
+			full = store.ErrAccountFull
+		}
 		remaining := maxBytes - u.Bytes()
 		if r.ContentLength > remaining || remaining <= 0 {
-			msg := "site size limit exceeded"
-			if account {
-				msg = msgAccountFull
-			}
-			http.Error(w, msg, http.StatusInsufficientStorage)
+			davRefused(w, full, act)
 			return
 		}
 		// Only a NEW file counts against the cap; overwriting an existing
 		// one at the cap is a change, not an addition.
 		if count >= a.st.EffMaxFiles(site) && !a.davExists(site, sub) {
-			http.Error(w, "file count limit exceeded", http.StatusInsufficientStorage)
+			davRefused(w, store.ErrTooManyFiles, act)
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, remaining)
 	}
+	// Both read their body under the site's lock, so it has to be here first.
+	if r.Method == "PUT" || r.Method == "PROPPATCH" {
+		if r.Method == "PROPPATCH" {
+			r.Body = http.MaxBytesReader(w, r.Body, maxDAVProps)
+		}
+		in, err := a.receive(site, bodyReader{r.Body}, math.MaxInt64)
+		switch {
+		case errors.As(err, new(*http.MaxBytesError)) && r.Method == "PUT":
+			davRefused(w, full, act)
+			return
+		case errors.As(err, new(*http.MaxBytesError)):
+			writeError(w, http.StatusRequestEntityTooLarge, "too many properties")
+			return
+		case err != nil:
+			respondErr(w, err)
+			return
+		}
+		defer in.Close()
+		r.Body = in
+	}
 
 	fsys := newSiteFS(a.st, site, davMutating[r.Method])
+	fsys.full = full
 	h := &webdav.Handler{
 		Prefix:     "/dav/" + editID,
 		FileSystem: fsys,
@@ -184,14 +230,26 @@ func (a *API) webdav(w http.ResponseWriter, r *http.Request) {
 	if davMutating[r.Method] {
 		// serialize with API writes / mode switches on the same site
 		sw := &statusWriter{ResponseWriter: hw, code: 200}
+		ran := false
 		if err := a.st.WithLock(site.ViewID, func() error {
-			// A COPY of depth 0 makes the folder alone, which Mkdir checks.
-			if r.Method == "MOVE" || r.Method == "COPY" && r.Header.Get("Depth") != "0" {
-				if err := fsys.checkMove(sub, davDestination(r, editID), r.Method == "COPY"); err != nil {
-					respondErr(sw, errorFor(err, act))
+			// The site as it is now: the request may have waited long for the
+			// lock, and the mode decides where the files are.
+			now, err := a.st.ByViewID(site.ViewID)
+			if err != nil {
+				respondErr(sw, err)
+				return nil
+			}
+			if refuseLocked(sw, now, act) {
+				return nil
+			}
+			site.Meta = now.Meta
+			if r.Method == "MOVE" || r.Method == "COPY" {
+				if err := fsys.checkMove(r, sub, davDestination(r, editID)); err != nil {
+					davRefused(sw, err, act)
 					return nil
 				}
 			}
+			ran = true
 			h.ServeHTTP(sw, r)
 			return nil
 		}); err != nil {
@@ -201,6 +259,9 @@ func (a *API) webdav(w http.ResponseWriter, r *http.Request) {
 			// request cut later.
 			a.unavailable(w)
 			return
+		}
+		if !ran {
+			return // refused before it began
 		}
 		if _, cut := fsys.refusal(); cut {
 			// The switchover cut the request (answered 503): the store
@@ -212,6 +273,10 @@ func (a *API) webdav(w http.ResponseWriter, r *http.Request) {
 			a.recordDAV(r, site, act, sub)
 		}
 	} else {
+		switch r.Method {
+		case "GET", "HEAD", "POST": // the methods that answer with a file
+			w.Header().Set("Content-Type", "application/octet-stream")
+		}
 		h.ServeHTTP(hw, r)
 	}
 

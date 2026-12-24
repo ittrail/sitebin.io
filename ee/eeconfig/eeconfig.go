@@ -675,11 +675,11 @@ func Load(getenv func(string) string, readFile func(string) ([]byte, error)) (Co
 
 	var billing BillingConfig
 	if k := strings.TrimSpace(getenv("SITEBIN_STRIPE_SECRET_KEY")); k != "" {
-		billing.Stripe = &StripeConfig{SecretKey: k, WebhookSecret: getenv("SITEBIN_STRIPE_WEBHOOK_SECRET")}
+		billing.Stripe = &StripeConfig{SecretKey: k, WebhookSecret: strings.TrimSpace(getenv("SITEBIN_STRIPE_WEBHOOK_SECRET"))}
 	}
 	if k := strings.TrimSpace(getenv("SITEBIN_PADDLE_API_KEY")); k != "" {
 		billing.Paddle = &PaddleConfig{
-			APIKey: k, WebhookSecret: getenv("SITEBIN_PADDLE_WEBHOOK_SECRET"),
+			APIKey: k, WebhookSecret: strings.TrimSpace(getenv("SITEBIN_PADDLE_WEBHOOK_SECRET")),
 			Sandbox: boolish(getenv("SITEBIN_PADDLE_SANDBOX")),
 		}
 	}
@@ -724,6 +724,9 @@ func Load(getenv func(string) string, readFile func(string) ([]byte, error)) (Co
 	// be compared as typed, so SITEBIN_BILLING=Stripe was a hard boot failure
 	// on an otherwise correct configuration.
 	if err := resolveBillingBackend(&cfg, strings.ToLower(strings.TrimSpace(getenv("SITEBIN_BILLING")))); err != nil {
+		return cfg, err
+	}
+	if err := requireWebhookSecret(&cfg); err != nil {
 		return cfg, err
 	}
 
@@ -994,6 +997,20 @@ func resolveBillingBackend(cfg *Config, want string) error {
 		return fmt.Errorf("%s are all configured; set SITEBIN_BILLING to the one that may charge customers",
 			strings.Join(configured, ", "))
 	}
+}
+
+// requireWebhookSecret refuses to start when the ACTIVE direct backend has no
+// webhook secret. The webhook is what grants a plan, and the secret is all
+// that tells the provider's events from anybody else's; without it no real
+// purchase would ever arrive either.
+func requireWebhookSecret(cfg *Config) error {
+	switch {
+	case cfg.BillingBackend == BackendStripe && cfg.Billing.Stripe.WebhookSecret == "":
+		return fmt.Errorf("SITEBIN_STRIPE_WEBHOOK_SECRET is required with SITEBIN_STRIPE_SECRET_KEY: it authenticates the events that grant a plan")
+	case cfg.BillingBackend == BackendPaddle && cfg.Billing.Paddle.WebhookSecret == "":
+		return fmt.Errorf("SITEBIN_PADDLE_WEBHOOK_SECRET is required with SITEBIN_PADDLE_API_KEY: it authenticates the events that grant a plan")
+	}
+	return nil
 }
 
 // validateBackendPrices refuses to start when a sellable tier is missing the

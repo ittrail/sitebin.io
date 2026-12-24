@@ -360,21 +360,6 @@ func TestSendRateLimited(t *testing.T) {
 	}
 }
 
-func TestClientNet(t *testing.T) {
-	for _, c := range []struct{ in, want string }{
-		{"203.0.113.7", "203.0.113.7"},
-		{"::ffff:203.0.113.7", "203.0.113.7"},
-		{"2001:db8:a:b:1:2:3:4", "2001:db8:a:b::/64"},
-		{"2001:db8:a:b::ffff", "2001:db8:a:b::/64"},
-		{"not an address", "not an address"},
-		{"", ""},
-	} {
-		if got := clientNet(c.in); got != c.want {
-			t.Errorf("clientNet(%q) = %q, want %q", c.in, got, c.want)
-		}
-	}
-}
-
 // scriptEnv is collectSite serving the real embedded scripts.
 func scriptEnv(t *testing.T) (*env, *store.Site) {
 	t.Helper()

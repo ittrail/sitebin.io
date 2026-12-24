@@ -51,7 +51,7 @@ if ($site) {
 
     # LIST (login = edit uuid + edit password)
     $list = & curl.exe -s --max-time 20 --user "${id}:${pw}" "$ftp/"
-    Assert "FTP login + LIST shows files" ($list -match "index.html") "list: $list"
+    Assert "FTP login + LIST shows files" ([bool]($list -match "index.html")) "list: $list"
 
     # wrong password rejected
     & curl.exe -s -o NUL --max-time 20 --user "${id}:wrongpass" "$ftp/" 2>$null

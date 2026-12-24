@@ -70,6 +70,8 @@ var barrierHelpers = map[string]string{
 	"removeUnlocked":  "removes a tree below a site's folder, for clearContentDir and the site's delete",
 	"purgeSpecials":   "removes links, pipes and sockets from a site's files, for PurgeSpecials, SweepSpecials and PurgeRestored",
 	"evictReports":    "removes the oldest reports, inside AddReport's change",
+	"renameBeside":    "a rename within one folder of a site's files, the change of a guarded write, a staged one or a rename",
+	"moveEntry":       "a rename to another folder of a site's files, RenameChecked's change",
 }
 
 // barrierExceptions write outside any change, each for its reason. A key is
@@ -80,10 +82,12 @@ var barrierExceptions = map[string]string{
 	"files.go:createTemp:Remove":                 "what lies at the guarded write's temp name, which units.IsTemp hides: a killed write's leftover, or something a container put there",
 	"files.go:writeFileIn:MkdirAll":              "the target's folders, made before the upload streams: a change there would make the whole stream wait for the freeze",
 	"files.go:writeFileIn:Remove":                "removes the guarded write's own temp file",
-	"staged.go:Store.OpenStaged:OpenFile":        "the temp file of a staged write; the commit is the change",
-	"staged.go:StagedFile.Truncate:Truncate":     "the staged write's own temp file",
-	"staged.go:StagedFile.discard:Remove":        "removes the staged write's own temp file",
-	"staged.go:Store.commitStagedLocked:Remove":  "removes the staged write's own temp file",
+	"staged.go:Store.OpenStaged:MkdirAll":        "tmp/, node-local staging",
+	"staged.go:Store.OpenStaged:OpenFile":        "the temp file of a staged write below tmp/, node-local; the commit is the change",
+	"staged.go:StagedFile.Truncate:Truncate":     "the staged write's own temp file below tmp/, node-local",
+	"staged.go:StagedFile.discard:Remove":        "the staged write's own temp file below tmp/, node-local",
+	"staged.go:Store.commitStagedLocked:Remove":  "the staged write's own temp file below tmp/, node-local",
+	"staged.go:Store.SweepTmp:RemoveAll":         "crashed uploads' temp files and staging folders below tmp/, node-local",
 	"replace.go:Store.beginStaged:MkdirAll":      "tmp/, node-local staging",
 	"replace.go:Store.beginStaged:RemoveAll":     "tmp/, node-local staging",
 	"replace.go:Replacement.Symlink:Symlink":     "into the staging folder below tmp/, node-local",
@@ -93,7 +97,10 @@ var barrierExceptions = map[string]string{
 	"replace.go:Replacement.Abort:RemoveAll":     "the staging folder below tmp/, node-local",
 	"replace.go:Replacement.Commit:RemoveAll":    "the staging folder below tmp/, node-local, once the commit moved what it keeps",
 	"replace.go:removeCommitLeftovers:RemoveAll": "a killed commit's leftovers (.replace-*), which units.IsTemp hides; the caller holds the site's one-replace claim",
-	"replace.go:removeStaleStaging:RemoveAll":    "crashed uploads' staging folders below tmp/, node-local",
+	"moving.go:Store.moving:MkdirAll":            "tmp/, node-local",
+	"moving.go:Store.moving:WriteFile":           "the note below tmp/ that a site's files are being moved, node-local",
+	"moving.go:Store.moving:Remove":              "that note, once they are",
+	"moving.go:Store.FinishMoves:Remove":         "that note, once the files are where the settings say",
 	// not a store op
 	"backupmark.go:WriteBackupMark:CreateTemp": "the backup's note: the backup command writes it, behind the CLI's gate, and observes its unit itself",
 	"backupmark.go:WriteBackupMark:Chmod":      "the backup's note's own temp file",
@@ -107,13 +114,14 @@ var barrierExceptions = map[string]string{
 	"follower.go:Store.openContent:MkdirAll":   "a writer's missing content folder, made by the open every surface reads through; empty, and made again wherever it is missing",
 
 	// the HTTP API: store ops of the same names, and what is not the tree
-	"httpapi/sites.go:API.createSiteWith:Create":     "store.Create: a store op",
-	"httpapi/sites.go:API.extractZipPart:MkdirAll":   "tmp/, the zip spool's folder, node-local",
-	"httpapi/sites.go:API.extractZipPart:CreateTemp": "the zip spool under tmp/, node-local; extracted through the store",
-	"httpapi/sites.go:API.extractZipPart:Remove":     "removes the zip spool under tmp/",
-	"httpapi/apex.go:API.securityTxt:Truncate":       "time.Time.Truncate, not a file",
-	"httpapi/backups.go:API.restoreBackup:Mkdir":     "Replacement.Mkdir: into the staging folder below tmp/, node-local; the commit is the change",
-	"httpapi/backups.go:API.restoreBackup:Symlink":   "Replacement.Symlink: into the staging folder below tmp/, node-local; the commit is the change",
+	"httpapi/sites.go:API.createSiteWith:Create":         "store.Create: a store op",
+	"httpapi/receive.go:API.newReceivingFile:MkdirAll":   "tmp/, where a request body arrives, node-local",
+	"httpapi/receive.go:API.newReceivingFile:CreateTemp": "a request body on its way in, under tmp/, node-local; handed to the store",
+	"httpapi/receive.go:API.newReceivingFile:Remove":     "takes the arriving body's name away under tmp/",
+	"httpapi/receive.go:receivingFile.end:Remove":        "removes the arrived body under tmp/",
+	"httpapi/apex.go:API.securityTxt:Truncate":           "time.Time.Truncate, not a file",
+	"httpapi/backups.go:API.restoreBackup:Mkdir":         "Replacement.Mkdir: into the staging folder below tmp/, node-local; the commit is the change",
+	"httpapi/backups.go:API.restoreBackup:Symlink":       "Replacement.Symlink: into the staging folder below tmp/, node-local; the commit is the change",
 
 	// the FTP server: the confinement layer under quotaFs, which reaches it
 	// only through quotaFs.change, Guard.Stage and Guard.Rename

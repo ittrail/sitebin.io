@@ -2,8 +2,8 @@ package httpapi
 
 import (
 	"errors"
+	"io/fs"
 	"net/http"
-	"net/url"
 	"path"
 	"strings"
 	"time"
@@ -193,14 +193,15 @@ func (a *API) admit(w http.ResponseWriter, r *http.Request, site *store.Site, pa
 	}
 	// The compose file holds a container project's secrets and stays in the
 	// site's root when the site leaves Container mode: no file mode ever
-	// serves it, as if it did not exist.
-	if composeRequested(r.Header.Get("X-Forwarded-Uri"), prefix) {
+	// serves it, as if it did not exist. A path that Caddy would take for
+	// another file than authz does names nothing either.
+	if p, ok := pathInSite(r.Header.Get("X-Forwarded-Uri"), prefix); !ok || namesCompose(p) {
 		a.msgPage(w, 404, "Page not found", "There is no page at this address. Check the link for typos.")
 		return
 	}
-	// Nor is a pipe or a socket a container left behind: the file server
-	// would open it, and the request would never end. For a path with no file
-	// the SPA fallback opens the start page.
+	// Nor is a link, a pipe or a socket a container left behind: the file server
+	// would follow the link, or open the pipe, and the request would never end.
+	// For a path with no file the SPA fallback opens the start page.
 	file := a.servedFile(site, r.Header.Get("X-Forwarded-Uri"), prefix)
 	if leadsToSpecial(site, file.path) || site.Meta.SPAFallback && !file.isFile && leadsToSpecial(site, "/") {
 		a.msgPage(w, 404, "Page not found", "There is no page at this address. Check the link for typos.")
@@ -231,35 +232,58 @@ func (a *API) admit(w http.ResponseWriter, r *http.Request, site *store.Site, pa
 	w.WriteHeader(200)
 }
 
-// leadsToSpecial reports whether Caddy's file server would open a named pipe,
-// a socket or a device for p, a decoded path within the site: p itself, or
-// the index file of the folder p names. Only a container can have made one,
-// so a site that never was a container site costs no look at its files.
-// Leaving container mode removes them, and so does the sweep; this is for
-// a site that has not been through either yet, and for one whose files a
-// former writer of a cluster kept.
+// leadsToSpecial reports whether Caddy's file server would go through a link
+// for p, a decoded path within the site, or open a named pipe, a socket or a
+// device: on the way to p, at p itself, or as the index file of the folder p
+// names. A link it follows wherever that leads, out of the site too, and opening
+// a pipe never ends. Only a container can have made one, so a site that never
+// was a container site costs no look at its files. Leaving container mode
+// removes them, and so does the sweep; this is for a site that has not been
+// through either yet, and for one whose files a former writer of a cluster kept.
+//
+// What cannot be looked at counts as one, but for what is not there: Caddy may
+// open a file in a folder that nobody may list.
 func leadsToSpecial(site *store.Site, p string) bool {
 	if site.Meta.Container == nil {
 		return false
 	}
 	root, err := store.OpenServedRoot(site)
 	if err != nil {
-		return false
+		return !errors.Is(err, fs.ErrNotExist)
 	}
 	defer root.Close()
-	rel := path.Clean(strings.TrimPrefix(path.Clean("/"+p), "/"))
-	fi, err := root.Stat(rel)
-	if err != nil {
-		return false
+	// look is what is at rel, nil when nothing is.
+	look := func(rel string) (fi fs.FileInfo, special bool) {
+		fi, err := root.Lstat(rel)
+		if err != nil {
+			return nil, !errors.Is(err, fs.ErrNotExist)
+		}
+		return fi, fi.Mode()&fs.ModeSymlink != 0 || fsx.Special(fi.Mode())
 	}
-	if fi.IsDir() {
-		for _, name := range indexNames {
-			if index, err := root.Stat(path.Join(rel, name)); err == nil {
-				return fsx.Special(index.Mode())
-			}
+	rel := "."
+	fi, special := look(rel)
+	for name := range strings.SplitSeq(path.Clean("/"+p), "/") {
+		if name == "" {
+			continue
+		}
+		if special || fi == nil {
+			return special
+		}
+		if !fi.IsDir() {
+			return false // a file has nothing below it
+		}
+		rel = path.Join(rel, name)
+		fi, special = look(rel)
+	}
+	if special || fi == nil || !fi.IsDir() {
+		return special
+	}
+	for _, name := range indexNames {
+		if index, special := look(path.Join(rel, name)); special || index != nil {
+			return special
 		}
 	}
-	return fsx.Special(fi.Mode())
+	return false
 }
 
 // forwardListener answers authz for a path view (site nil) or a container
@@ -302,20 +326,11 @@ func (a *API) authzAdmitted(w http.ResponseWriter, adm ext.Admission, site *stor
 	return false
 }
 
-// composeRequested reports whether a file site's request names its compose
-// file, on the path the file server will see (as cacheValue derives it: the
-// URI decoded and cleaned, the mount or path-view prefix removed), directly or
-// as the File viewer's /_raw/ copy.
-func composeRequested(rawURI, prefix string) bool {
-	p := "/"
-	if u, err := url.ParseRequestURI(rawURI); err == nil && u.Path != "" {
-		p = u.Path
-	}
-	if prefix != "" {
-		p = strings.TrimPrefix(p, prefix)
-	}
-	rel := strings.TrimPrefix(path.Clean("/"+p), "/")
-	return rel == store.ComposeFile || rel == "_raw/"+store.ComposeFile
+// namesCompose reports whether p, a path within a file site (pathInSite), is
+// its compose file, or the File viewer's /_raw/ copy of it. Caddy hides both
+// too (caddygen).
+func namesCompose(p string) bool {
+	return p == "/"+store.ComposeFile || p == "/_raw/"+store.ComposeFile
 }
 
 // tlsCheck is Caddy's on-demand TLS ask endpoint: 200 only for domains that

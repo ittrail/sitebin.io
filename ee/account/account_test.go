@@ -211,3 +211,97 @@ func TestConcurrentUpdate(t *testing.T) {
 
 // makeViewID mints a valid 26-char id for tests.
 func makeViewID() string { return ids.New() }
+
+func TestRefreshEmailFollowsTheProvider(t *testing.T) {
+	s := newStore(t)
+	create := func(sub, email string, verified bool) *Account {
+		t.Helper()
+		a, err := s.CreateOAuth(OIDCProv, sub, email, verified, "free")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+	refresh := func(a *Account, email string, verified bool) {
+		t.Helper()
+		if err := s.RefreshEmail(a, email, verified); err != nil {
+			t.Fatal(err)
+		}
+		cur, err := s.ByID(a.ID)
+		if err != nil || cur.Email != a.Email || cur.EmailVerified != a.EmailVerified {
+			t.Fatalf("stored %+v (%v), returned %+v", cur, err, a)
+		}
+	}
+	holds := func(email, id string) {
+		t.Helper()
+		got, err := s.ByEmail(email)
+		if id == "" && err == nil || id != "" && (err != nil || got.ID != id) {
+			t.Errorf("%s belongs to %+v (%v), want %q", email, got, err, id)
+		}
+	}
+	a := create("a", "old@example.com", true)
+
+	// Nothing said, or nothing new: nothing changes.
+	refresh(a, "", false)
+	refresh(a, "old@example.com", false)
+	if a.Email != "old@example.com" || !a.EmailVerified {
+		t.Fatalf("account = %+v", a)
+	}
+
+	// The address moved: the old one is free for its next holder.
+	refresh(a, "New@example.com", true)
+	if a.Email != "new@example.com" || !a.EmailVerified {
+		t.Fatalf("account = %+v", a)
+	}
+	holds("new@example.com", a.ID)
+	holds("old@example.com", "")
+	b := create("b", "old@example.com", true)
+
+	// An address another account holds is not taken from it, and the one
+	// given up is released all the same. Once it is free it is claimed.
+	refresh(a, "old@example.com", true)
+	if a.Email != "old@example.com" || a.EmailVerified {
+		t.Fatalf("account = %+v", a)
+	}
+	holds("old@example.com", b.ID)
+	holds("new@example.com", "")
+	refresh(b, "b@example.com", false)
+	if b.EmailVerified {
+		t.Fatal("an address the provider does not vouch for counts as verified")
+	}
+	holds("b@example.com", "")
+	refresh(a, "old@example.com", true)
+	if !a.EmailVerified {
+		t.Fatal("the free address was not claimed")
+	}
+	holds("old@example.com", a.ID)
+	if err := s.Delete(a, nil); err != nil {
+		t.Fatal(err)
+	}
+	holds("old@example.com", "")
+
+	// An account that never proved the address does not take its proof from
+	// the one whose provider vouches for it. It keeps its own sign-in by it,
+	// and the address is claimed once it is free.
+	typed, err := s.CreateLocal("shared@example.com", "hash", "free")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := create("c", "c@example.com", true)
+	refresh(c, "shared@example.com", true)
+	if c.Email != "shared@example.com" || !c.EmailVerified {
+		t.Fatalf("account = %+v, want the address its provider verified", c)
+	}
+	holds("shared@example.com", typed.ID)
+	holds("c@example.com", "")
+	at := c.UpdatedAt
+	refresh(c, "shared@example.com", true)
+	if !c.UpdatedAt.Equal(at) {
+		t.Error("a sign-in that changes nothing wrote the account")
+	}
+	if err := s.Delete(typed, nil); err != nil {
+		t.Fatal(err)
+	}
+	refresh(c, "shared@example.com", true)
+	holds("shared@example.com", c.ID)
+}

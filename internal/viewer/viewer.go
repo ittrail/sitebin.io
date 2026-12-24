@@ -25,6 +25,9 @@ import (
 // strips HTML comments.
 const wrapperMarker = `<meta name="generator" content="sitebin-viewer-wrapper">`
 
+// wrapperPage is the generated wrapper's name in files/.
+const wrapperPage = "index.html"
+
 var rendererByExt = map[string]string{
 	".pdf":      "pdf",
 	".md":       "markdown",
@@ -151,6 +154,9 @@ func Apply(site *store.Site) (string, error) {
 			continue
 		}
 		if isGeneratedWrapper(files, e.Name()) {
+			if e.Name() == wrapperPage {
+				continue // generate replaces it
+			}
 			if err := os.Remove(filepath.Join(filesDir, e.Name())); err != nil {
 				return "", err
 			}
@@ -205,7 +211,7 @@ func generate(site *store.Site) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(filepath.Join(site.FilesDir(), "index.html"), []byte(buf.String()), 0o644); err != nil {
+	if err := writePage(site, buf.String()); err != nil {
 		return "", fmt.Errorf("write wrapper: %w", err)
 	}
 	// With no visible file there is nothing to fall back to: the page shows
@@ -216,6 +222,23 @@ func generate(site *store.Site) (string, error) {
 		return site.Meta.EntryFile, nil
 	}
 	return entry, nil
+}
+
+// writePage puts the wrapper into files/ in one step: if it cannot be written in
+// full, what was there stays as it was.
+func writePage(site *store.Site, page string) error {
+	tmp := site.TmpPath()
+	if err := os.MkdirAll(filepath.Dir(tmp), 0o755); err != nil {
+		return err
+	}
+	err := os.WriteFile(tmp, []byte(page), 0o644)
+	if err == nil {
+		err = os.Rename(tmp, filepath.Join(site.FilesDir(), wrapperPage))
+	}
+	if err != nil {
+		os.Remove(tmp)
+	}
+	return err
 }
 
 // Remove restores webserver layout: wrapper artifacts deleted, _raw contents

@@ -39,17 +39,23 @@ func (a *API) FTPAuth(editID, password, clientIP string) (ftp.Session, error) {
 		if a.gatedAnonymous(site) {
 			return ftp.Session{}, errors.New("this site was created without an account, so it has no FTP access")
 		}
-		// Checked at login, which is the one moment FTP asks: a session
-		// opened before the lock can keep writing until it disconnects (FTP
-		// is off on the hosted instance; see the lock design).
 		if site.Meta.IsLocked() {
 			return ftp.Session{}, errors.New(store.LockedMessage(site.Meta.Locked))
 		}
+		// The session outlives this check: each of its changes asks whether
+		// the password it signed in with is still the site's. The guard asks
+		// before every command, reads included, and ends the session.
+		requireStanding(site, actor{surface: provenance.SurfaceFTP, auth: provenance.AuthPassword, role: rolePassword})
+		guard := ftpGuard{st: a.st, site: site, was: site.Meta}
 		return ftp.Session{
+			// The edit password opens this site alone, so the session counts
+			// for it, not for the account the site belongs to.
+			Holder:   site.ViewID,
 			Dir:      site.ContentDir(),
 			MaxBytes: a.st.EffMaxBytes(site),
 			MaxFiles: a.st.EffMaxFiles(site),
-			Guard:    ftpGuard{st: a.st, site: site},
+			Guard:    guard,
+			Stands:   guard.stands,
 			// The repository shares the byte cap, and a push can land
 			// between two transfers: asked at every check, never cached.
 			// So is the owner's account cap: what it takes from the site's
@@ -100,10 +106,41 @@ func (a *API) FTPWrote(editID, clientIP, action, path string) {
 
 // ftpGuard writes an FTP session's files the way WebDAV does: staged, and
 // visible only once the abuse guard has settled them. FTP holds no site lock
-// of its own, so each commit takes it.
+// of its own, so each commit takes it. was is the site's settings as the login
+// found them; site's own may be refreshed by the store.
 type ftpGuard struct {
 	st   *store.Store
 	site *store.Site
+	was  store.Meta
+}
+
+const errFTPSessionOver = ftp.Over("this session is over, because the site's edit password, owner, type or FTP setting changed: log in again")
+
+// stands is ftp.Session.Stands. The login is the only time a client sends the
+// edit password, and a connection can outlive what it proved by days.
+func (g ftpGuard) stands() error {
+	now, err := g.st.ByViewID(g.site.ViewID)
+	if errors.Is(err, store.ErrNotFound) {
+		return ftp.Over("the site is gone")
+	}
+	if err != nil {
+		return errors.New("the site cannot be read at the moment, try again")
+	}
+	if now.Meta.IsLocked() {
+		return ftp.Over(store.LockedMessage(now.Meta.Locked))
+	}
+	return g.admits(now.Meta)
+}
+
+// admits says why the session's login would not be let in with the settings
+// now, or would show another folder: in the File viewer the files are not where
+// they are for a website.
+func (g ftpGuard) admits(now store.Meta) error {
+	moved := (now.Mode == store.ModeViewer) != (g.was.Mode == store.ModeViewer)
+	if now.EditPasswordHash != g.was.EditPasswordHash || now.OwnerAccountID != g.was.OwnerAccountID || !now.FTPEnabled || moved {
+		return errFTPSessionOver
+	}
+	return nil
 }
 
 func (g ftpGuard) Stage(rel string, flag int, perm os.FileMode) (ftp.File, error) {
@@ -111,6 +148,7 @@ func (g ftpGuard) Stage(rel string, flag int, perm os.FileMode) (ftp.File, error
 	if err != nil {
 		return nil, err // never a typed nil in the interface
 	}
+	f.AllowedBy(g.admits) // the transfer may take as long as its client likes
 	return f, nil
 }
 

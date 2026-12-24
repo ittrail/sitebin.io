@@ -49,6 +49,7 @@ import (
 	"github.com/ittrail/sitebin.io/internal/httpapi"
 	"github.com/ittrail/sitebin.io/internal/store"
 	"github.com/ittrail/sitebin.io/internal/supervisor"
+	"github.com/ittrail/sitebin.io/internal/termtext"
 	"github.com/ittrail/sitebin.io/web"
 )
 
@@ -79,7 +80,7 @@ func main() {
 	case "healthcheck":
 		cfg := mustConfig()
 		if err := healthcheck(cfg); err != nil {
-			fmt.Fprintln(os.Stderr, "unhealthy:", err)
+			complain("unhealthy:", err)
 			os.Exit(1)
 		}
 		fmt.Println("ok")
@@ -138,23 +139,23 @@ func main() {
 			}))
 		}
 		if err := scanSites(readStore(mustConfig()), os.Stdout, key, all, false); err != nil {
-			fmt.Fprintln(os.Stderr, "scan failed:", err)
+			complain("scan failed:", err)
 			os.Exit(1)
 		}
 	case "analytics":
 		args, err := parseImportUmami(os.Args[2:])
 		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
+			complain("", err)
 			fmt.Fprintln(os.Stderr, importUmamiUsage)
 			os.Exit(2)
 		}
 		if err := importUmami(internalURL(mustConfig().InternalAddr), args, os.Stdout); err != nil {
-			fmt.Fprintln(os.Stderr, "import failed:", err)
+			complain("import failed:", err)
 			os.Exit(1)
 		}
 	case "list":
 		if err := listSites(readStore(mustConfig()), os.Stdout); err != nil {
-			fmt.Fprintln(os.Stderr, "list failed:", err)
+			complain("list failed:", err)
 			os.Exit(1)
 		}
 	case "provenance":
@@ -163,12 +164,12 @@ func main() {
 			os.Exit(2)
 		}
 		if err := showProvenance(readStore(mustConfig()), os.Stdout, os.Args[2]); err != nil {
-			fmt.Fprintln(os.Stderr, "provenance failed:", err)
+			complain("provenance failed:", err)
 			os.Exit(1)
 		}
 	case "reports":
 		if err := listReports(readStore(mustConfig()), os.Stdout); err != nil {
-			fmt.Fprintln(os.Stderr, "reports failed:", err)
+			complain("reports failed:", err)
 			os.Exit(1)
 		}
 	case "backup":
@@ -177,7 +178,7 @@ func main() {
 			out = os.Args[2]
 		}
 		if err := backup(out); err != nil {
-			fmt.Fprintln(os.Stderr, "backup failed:", err)
+			complain("backup failed:", err)
 			os.Exit(1)
 		}
 	case "restore":
@@ -186,12 +187,12 @@ func main() {
 			os.Exit(2)
 		}
 		if err := restore(os.Args[2]); err != nil {
-			fmt.Fprintln(os.Stderr, "restore failed:", err)
+			complain("restore failed:", err)
 			os.Exit(1)
 		}
 	case "agent":
 		if err := runAgent(os.Args[2:]); err != nil {
-			fmt.Fprintln(os.Stderr, "agent:", err)
+			complain("agent:", err)
 			os.Exit(1)
 		}
 	case "version", "--version", "-v":
@@ -226,7 +227,7 @@ var version = "dev" // set via -ldflags at build time
 func mustConfig() config.Config {
 	cfg, err := config.Load(os.Getenv)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "configuration error:", err)
+		complain("configuration error:", err)
 		os.Exit(1)
 	}
 	return cfg
@@ -274,7 +275,7 @@ func exitLog(err error) (level slog.Level, msg string) {
 func mustStore(cfg config.Config) *store.Store {
 	st, err := store.New(cfg.DataDir, cfg.BaseDomain, cfg.MaxSiteBytes, cfg.MaxFiles)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "data dir error:", err)
+		complain("data dir error:", err)
 		os.Exit(1)
 	}
 	configureStore(st, cfg)
@@ -314,7 +315,7 @@ func readStore(cfg config.Config) *store.Store {
 	}
 	st, err := store.NewFollower(cfg.DataDir, cfg.BaseDomain, cfg.MaxSiteBytes, cfg.MaxFiles)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "data dir error:", err)
+		complain("data dir error:", err)
 		os.Exit(1)
 	}
 	configureStore(st, cfg)
@@ -361,7 +362,7 @@ func gated(dataDir string, warn io.Writer, run func(w ext.CLIWrites) error) erro
 // that folder.
 func runWriting(cmd string, run func(w ext.CLIWrites) error) int {
 	if err := gated(dataDirFromEnv(), os.Stderr, run); err != nil {
-		fmt.Fprintln(os.Stderr, cmd+" failed:", err)
+		complain(cmd+" failed:", err)
 		return 1
 	}
 	return 0
@@ -525,6 +526,11 @@ func serve() error {
 	}
 	if p, ok := ext.Get(); len(cfg.EmbedOrigins) > 0 && (!ok || !p.EmbedOriginsAllowed()) {
 		slog.Warn("SITEBIN_EMBED_ORIGINS is set, but cross-origin embedding is an enterprise feature; ignoring it in this edition")
+	}
+
+	// Before anybody can write. A follower's files are the writer's.
+	if !st.Follower() {
+		api.FinishModeSwitches()
 	}
 
 	// The background jobs: the writer and a single instance run the sweep,
@@ -927,7 +933,7 @@ func listSites(st *store.Store, out io.Writer) error {
 		}
 		fmt.Fprintf(out, "%-26s  %-9s  %5d  %-10s  %-20s  %-15s  %-6s  %s\n",
 			site.ViewID, humanSize(bytes), files, site.Meta.Mode,
-			site.Meta.CreatedAt.Format("2006-01-02 15:04"), creatorIP(st, site), lock, strings.TrimSpace(owner))
+			site.Meta.CreatedAt.Format("2006-01-02 15:04"), creatorIP(st, site), lock, termtext.Line(strings.TrimSpace(owner)))
 		if l := site.Meta.Locked; l != nil {
 			fmt.Fprintf(out, "    locked %s by %s%s · %s\n", l.At.Format("2006-01-02 15:04"), l.By, reasonSuffix(l.Reason), retentionState(st, l))
 		}
@@ -940,10 +946,12 @@ func reasonSuffix(reason string) string {
 	if reason == "" {
 		return ""
 	}
-	return ": " + reason
+	return ": " + termtext.Line(reason)
 }
 
-// listReports prints filed abuse reports (`sitebin reports`).
+// listReports prints filed abuse reports (`sitebin reports`). Anybody can file
+// one, so all of it is shown as text; only a report's own first line starts at
+// the margin.
 func listReports(st *store.Store, out io.Writer) error {
 	reports, err := st.ListReports()
 	if err != nil {
@@ -959,16 +967,25 @@ func listReports(st *store.Store, out io.Writer) error {
 			via = store.ReportViaAPI // before the report page, the API was the only way in
 		}
 		fmt.Fprintf(out, "%s  target=%s  site=%s  source=%s  via=%s\n  reason: %s\n",
-			r.Time.Format("2006-01-02 15:04:05"), r.Target, r.ViewID, r.Source, via, r.Reason)
+			r.Time.Format("2006-01-02 15:04:05"), termtext.Line(r.Target), termtext.Line(r.ViewID), termtext.Line(r.Source), termtext.Line(via), termtext.Lines(r.Reason, "    "))
 		if r.Contact != "" {
-			fmt.Fprintf(out, "  contact: %s\n", r.Contact)
+			fmt.Fprintf(out, "  contact: %s\n", termtext.Line(r.Contact))
 		}
 		if r.Details != "" {
-			fmt.Fprintf(out, "  details: %s\n", r.Details)
+			fmt.Fprintf(out, "  details: %s\n", termtext.Lines(r.Details, "    "))
 		}
 	}
 	fmt.Fprintf(out, "\n%d report(s). Hold a site as evidence with: sitebin lock <view-id|domain> <reason>; take one down with: sitebin delete <view-id|domain>\n", len(reports))
 	return nil
+}
+
+// complain prints err on stderr, after what. An error can name a file an app
+// or a customer named.
+func complain(what string, err error) {
+	if what != "" {
+		what += " "
+	}
+	fmt.Fprintln(os.Stderr, what+termtext.Lines(err.Error(), "    "))
 }
 
 func humanSize(n int64) string { return store.HumanBytes(n) }

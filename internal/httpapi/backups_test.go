@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ittrail/sitebin.io/internal/ext"
 	"github.com/ittrail/sitebin.io/internal/snapshots"
 	"github.com/ittrail/sitebin.io/internal/store"
 )
@@ -37,13 +38,23 @@ type snapFile struct {
 // writeSnapshot writes <dir>/<id>.tar holding site view (mode) with files.
 func writeSnapshot(t *testing.T, dir, id string, at time.Time, view, mode string, files []snapFile) {
 	t.Helper()
+	writeSnapshotOf(t, dir, id, at, view, snapMeta(mode, ""), files)
+}
+
+// snapMeta is the meta.json of a site of owner ("", nobody's) in a snapshot.
+func snapMeta(mode, owner string) string {
+	return `{"mode":"` + mode + `","owner_account_id":"` + owner + `"}`
+}
+
+// writeSnapshotOf is writeSnapshot with the site's whole meta.json.
+func writeSnapshotOf(t *testing.T, dir, id string, at time.Time, view, meta string, files []snapFile) {
+	t.Helper()
 	p := filepath.Join(dir, id+".tar")
 	f, err := os.Create(p)
 	if err != nil {
 		t.Fatal(err)
 	}
 	tw := tar.NewWriter(f)
-	meta := `{"mode":"` + mode + `"}`
 	tw.WriteHeader(&tar.Header{Name: "sites/" + view + "/meta.json", Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(meta)), ModTime: at})
 	tw.Write([]byte(meta))
 	for _, x := range files {
@@ -135,7 +146,7 @@ func newBackupEnv(t *testing.T) *backupEnv {
 		at := time.Now().UTC().Truncate(time.Second).Add(time.Duration(n) * time.Second)
 		id := "hourly-now" + string(rune('0'+n))
 		s, _ := e.st.ByViewID(site.ViewID)
-		writeSnapshot(t, b.dir, id, at, site.ViewID, s.Meta.Mode, liveFiles(t, s))
+		writeSnapshotOf(t, b.dir, id, at, site.ViewID, snapMeta(s.Meta.Mode, s.Meta.OwnerAccountID), liveFiles(t, s))
 		b.agent.IndexNow(r.Context())
 		json.NewEncoder(w).Encode(snapshots.Snapshot{ID: id, At: at, Kind: "hourly"})
 	})
@@ -343,6 +354,55 @@ func TestBackupsFromBeforeTheSiteChangedHandsAreNotOffered(t *testing.T) {
 	}
 }
 
+// The time of a snapshot does not say whose it is: an instance that was
+// restored to an earlier day has later snapshots of another owner's time, and
+// a site can change hands while a backup runs. The settings in it do.
+func TestBackupsOfAnotherOwnersTimeAreNotGivenOut(t *testing.T) {
+	since, later := tOld.Add(-time.Hour), tMid.Add(time.Hour)
+	meta := func(owner string, since *time.Time) string {
+		b, err := json.Marshal(struct {
+			Mode  string     `json:"mode"`
+			Owner string     `json:"owner_account_id,omitempty"`
+			Since *time.Time `json:"owner_since,omitempty"`
+		}{"webserver", owner, since})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	for name, c := range map[string]struct {
+		meta string
+		ok   bool
+	}{
+		"the owner's": {meta("alice", &since), true},
+		"another's":   {meta("bob", &later), false},
+		"the owner's, once the site had come back":   {meta("alice", &later), false},
+		"the owner's, before the site had gone away": {meta("alice", nil), false},
+		"nobody's": {meta("", nil), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newBackupEnv(t)
+			if err := b.st.Update(b.site, func(m *store.Meta) error { m.OwnerAccountID, m.OwnerSince = "alice", &since; return nil }); err != nil {
+				t.Fatal(err)
+			}
+			writeSnapshotOf(t, b.dir, "hourly-late", later, b.site.ViewID, c.meta, []snapFile{{path: "index.html", body: "late", mtime: later}})
+			b.agent.IndexNow(context.Background())
+			d := b.call(t, "GET", "/api/sites/"+b.editID+"/backups/hourly-late/download", b.pw, nil)
+			r := b.restore(t, "hourly-late")
+			want, files := 404, "index.html=now"
+			if c.ok {
+				want, files = 200, "index.html=late"
+			}
+			if d.Code != want || r.Code != want || b.siteFiles(t) != files {
+				t.Errorf("download %d, restore %d, files %q; want %d, %q\n%s", d.Code, r.Code, b.siteFiles(t), want, files, r.Body)
+			}
+			if !c.ok && (b.backups.Load() != 0 || !strings.Contains(r.Body.String(), "another owner")) {
+				t.Errorf("%d snapshots were taken for nothing, and it says %s", b.backups.Load(), r.Body)
+			}
+		})
+	}
+}
+
 func TestRestoreOfAContainerSiteStopsTheProjectAndStartsItAgain(t *testing.T) {
 	rt := &fakeRuntime{}
 	withContainers(t, rt)
@@ -355,7 +415,7 @@ func TestRestoreOfAContainerSiteStopsTheProjectAndStartsItAgain(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	writeSnapshot(t, b.dir, "nightly-app", tOld.Add(3*time.Hour), b.site.ViewID, "container", []snapFile{
+	writeSnapshotOf(t, b.dir, "nightly-app", tOld.Add(3*time.Hour), b.site.ViewID, snapMeta("container", "acct-1"), []snapFile{
 		{path: store.ComposeFile, body: "services: {}", mtime: tOld}, {path: "data/app.db", body: "rows", mtime: tOld},
 	})
 	b.agent.IndexNow(context.Background())
@@ -369,8 +429,17 @@ func TestRestoreOfAContainerSiteStopsTheProjectAndStartsItAgain(t *testing.T) {
 	if c := s.Meta.Container; c == nil || !c.Enabled || c.RestartSeq != 5 {
 		t.Errorf("container after restore = %+v", c)
 	}
+	// one that must run on is left alone, with nothing restored
+	rt.stopErr = &ext.StopRefused{Reason: "export the data first"}
+	if w := b.restore(t, "nightly-app"); w.Code != 409 || !strings.Contains(w.Body.String(), "export the data first") {
+		t.Errorf("restore of a project that runs on: %d %s", w.Code, w.Body)
+	}
+	if s, _ = b.st.ByViewID(b.site.ViewID); !s.Meta.Container.Enabled {
+		t.Error("the project that runs on is no longer wanted")
+	}
+	rt.stopErr = nil
 	// a failed restore starts the project again too
-	writeSnapshot(t, b.dir, "broken", tOld.Add(4*time.Hour), b.site.ViewID, "container", []snapFile{{path: "a", body: "a", mtime: tOld}})
+	writeSnapshotOf(t, b.dir, "broken", tOld.Add(4*time.Hour), b.site.ViewID, snapMeta("container", "acct-1"), []snapFile{{path: "a", body: "a", mtime: tOld}})
 	b.agent.IndexNow(context.Background())
 	b.restore(t, "broken")
 	s, _ = b.st.ByViewID(b.site.ViewID)
@@ -494,7 +563,7 @@ func TestRestoreOfAContainerSiteKeepsLinksModesAndEmptyFolders(t *testing.T) {
 		m.Container = &store.ContainerMeta{Enabled: true}
 		return nil
 	})
-	writeSnapshot(t, b.dir, "nightly-app", tOld.Add(3*time.Hour), b.site.ViewID, "container", []snapFile{
+	writeSnapshotOf(t, b.dir, "nightly-app", tOld.Add(3*time.Hour), b.site.ViewID, snapMeta("container", "acct-1"), []snapFile{
 		{path: store.ComposeFile, body: "services: {}", mtime: tOld},
 		{path: "app/node_modules/next/dist/bin/next", body: "#!/usr/bin/env node", mtime: tOld, mode: 0o755},
 		{path: "app/node_modules/.bin/next", mtime: tOld, link: "../next/dist/bin/next"},
@@ -550,7 +619,11 @@ func attachBackups(t *testing.T, e *env, viewID string, files map[string]string)
 	for p, b := range files {
 		fs = append(fs, snapFile{path: p, body: b, mtime: tOld})
 	}
-	writeSnapshot(t, dir, "nightly-kit", tOld, viewID, "webserver", fs)
+	site, err := e.st.ByViewID(viewID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeSnapshotOf(t, dir, "nightly-kit", tOld, viewID, snapMeta("webserver", site.Meta.OwnerAccountID), fs)
 	ag := snapshots.NewAgent(snapshots.AgentConfig{Source: &snapshots.DirSource{Dir: dir}, SourceID: "dir",
 		StateDir: t.TempDir(), DataDir: t.TempDir(), Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	mux := http.NewServeMux()

@@ -46,27 +46,53 @@ func TestPayGateTierFor(t *testing.T) {
 		name, tier, status string
 		wantTier           string
 		wantOK             bool
+		wantErr            error
 	}{
-		{"active pro", "pro", "active", "pro", true},
-		{"trialing", "pro", "trialing", "pro", true},
-		{"past due keeps access", "pro", "past_due", "pro", true},
-		{"canceled not honored", "pro", "canceled", "", false},
-		{"expired not honored", "pro", "expired", "", false},
-		{"free user", "free", "active", "free", true},
+		{"active pro", "pro", "active", "pro", true, nil},
+		{"trialing", "pro", "trialing", "pro", true, nil},
+		{"past due keeps access", "pro", "past_due", "pro", true, nil},
+		{"canceled has ended", "pro", "canceled", "", false, ErrPlanEnded},
+		{"the stack's own cancellation", "free", "cancelled", "", false, ErrPlanEnded},
+		{"paused has ended", "pro", "paused", "", false, ErrPlanEnded},
+		{"unpaid has ended", "pro", "unpaid", "", false, ErrPlanEnded},
+		{"expired has ended", "pro", "expired", "", false, ErrPlanEnded},
+		{"free user", "free", "active", "free", true, nil},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			var hits atomic.Int32
 			srv := pgServer(t, &hits, c.tier, c.status, 200)
 			defer srv.Close()
-			tier, ok, err := pg(srv.URL, time.Minute).TierFor(context.Background(), "u-1")
-			if err != nil {
-				t.Fatal(err)
+			g := pg(srv.URL, time.Minute)
+			// A second time from the cache, which must give the same answer.
+			for range 2 {
+				tier, ok, err := g.TierFor(context.Background(), "u-1")
+				if !errors.Is(err, c.wantErr) {
+					t.Fatalf("err = %v, want %v", err, c.wantErr)
+				}
+				if tier != c.wantTier || ok != c.wantOK {
+					t.Fatalf("TierFor = (%q, %v), want (%q, %v)", tier, ok, c.wantTier, c.wantOK)
+				}
 			}
-			if tier != c.wantTier || ok != c.wantOK {
-				t.Fatalf("TierFor = (%q, %v), want (%q, %v)", tier, ok, c.wantTier, c.wantOK)
+			if hits.Load() != 1 {
+				t.Fatalf("server hits = %d, want 1: a definitive answer is cached for the normal TTL", hits.Load())
 			}
 		})
+	}
+}
+
+// An answer without a tier or a status is no statement about the plan, and
+// neither is a status that does not say it is over, like that of a checkout
+// whose first payment is open: it must not read as one that has ended.
+func TestPayGateUnusableAnswerIsNoAnswer(t *testing.T) {
+	for _, c := range [][2]string{{"", ""}, {"pro", ""}, {"", "cancelled"}, {"pro", "incomplete"}, {"pro", "incomplete_expired"}, {"pro", "new-state"}} {
+		var hits atomic.Int32
+		srv := pgServer(t, &hits, c[0], c[1], 200)
+		_, ok, err := pg(srv.URL, time.Minute).TierFor(context.Background(), "u-1")
+		srv.Close()
+		if ok || err == nil || errors.Is(err, ErrPlanEnded) {
+			t.Errorf("tier %q, status %q: ok=%v err=%v, want a failed lookup", c[0], c[1], ok, err)
+		}
 	}
 }
 
@@ -118,8 +144,8 @@ func TestPayGateFailureIsCachedBriefly(t *testing.T) {
 }
 
 func TestPayGateNotFoundNotHonored(t *testing.T) {
-	// a 404 (user unknown to PayGate) is a definitive "no subscription", not an
-	// outage: ok=false without error, cached for the normal TTL.
+	// a 404 (user unknown to PayGate) is neither an outage nor a plan that
+	// ended: ok=false without error, cached for the normal TTL.
 	var hits atomic.Int32
 	srv := pgServer(t, &hits, "", "", 404)
 	defer srv.Close()
@@ -239,6 +265,57 @@ func TestPayGateCheckoutOtherFailuresStayErrors(t *testing.T) {
 			var already *AlreadySubscribedError
 			if errors.As(err, &already) {
 				t.Fatalf("err = %v must not send anyone anywhere", err)
+			}
+		})
+	}
+}
+
+// What ended a plan is looked up in PayGate's transactions.
+func TestPayGateMoneyBack(t *testing.T) {
+	at := time.Now().UTC().Truncate(time.Second)
+	tx := func(desc, status string, when time.Time) map[string]any {
+		return map[string]any{"description": desc, "status": status, "created_at": when.Format(time.RFC3339Nano)}
+	}
+	none := map[string][]map[string]any{}
+	for name, c := range map[string]struct {
+		rows map[string][]map[string]any
+		code int
+		at   time.Time
+		want bool
+		err  bool
+	}{
+		"nothing came back":           {rows: none, code: 200, at: at},
+		"refunded in full":            {rows: map[string][]map[string]any{"refund": {tx("Payment refunded", "completed", at)}}, code: 200, at: at, want: true},
+		"refunded in part":            {rows: map[string][]map[string]any{"refund": {tx("Payment partially refunded", "completed", at)}}, code: 200, at: at},
+		"an old refund":               {rows: map[string][]map[string]any{"refund": {tx("Payment refunded", "completed", at.Add(-40*24*time.Hour))}}, code: 200, at: at},
+		"charged back":                {rows: map[string][]map[string]any{"dispute": {tx("Payment disputed (open)", "open", at)}}, code: 200, at: at, want: true},
+		"an inquiry of the bank":      {rows: map[string][]map[string]any{"dispute": {tx("Payment disputed (inquiry)", "inquiry", at)}}, code: 200, at: at},
+		"a dispute that was won":      {rows: map[string][]map[string]any{"dispute": {tx("Payment disputed (won)", "won", at)}}, code: 200, at: at},
+		"no moment, nothing is asked": {rows: none, code: 500},
+		"no such list":                {rows: none, code: 404, at: at},
+		"no permission":               {rows: none, code: 403, at: at},
+		"busy":                        {rows: none, code: 429, at: at, err: true},
+		"down":                        {rows: none, code: 502, at: at, err: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query()
+				if r.URL.Path != "/api/v1/sitebin/transactions" || q.Get("user_id") != "u-1" || r.Header.Get("Authorization") != "Bearer ssk_test_k" {
+					t.Errorf("asked %s", r.URL)
+				}
+				if since, err := time.Parse(time.RFC3339, q.Get("start_date")); err != nil || !strings.HasSuffix(q.Get("start_date"), "Z") || !since.Before(at) {
+					t.Errorf("start_date = %q", q.Get("start_date"))
+				}
+				if c.code != 200 {
+					w.WriteHeader(c.code)
+					return
+				}
+				json.NewEncoder(w).Encode(map[string]any{"data": c.rows[q.Get("type")]})
+			}))
+			defer srv.Close()
+			got, err := pg(srv.URL, time.Minute).MoneyBack(context.Background(), "u-1", &PlanEnd{Status: "cancelled", At: c.at})
+			if got != c.want || (err != nil) != c.err {
+				t.Errorf("MoneyBack = %v, %v; want %v, error %v", got, err, c.want, c.err)
 			}
 		})
 	}

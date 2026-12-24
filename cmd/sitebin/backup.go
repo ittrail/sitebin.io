@@ -19,6 +19,7 @@ import (
 	"github.com/ittrail/sitebin.io/internal/ext"
 	"github.com/ittrail/sitebin.io/internal/fsx"
 	"github.com/ittrail/sitebin.io/internal/store"
+	"github.com/ittrail/sitebin.io/internal/termtext"
 )
 
 // backup writes a gzip-compressed tar of the data directory SITEBIN_DATA_DIR
@@ -162,7 +163,7 @@ func backupData(root, outPath string) error {
 			}
 			return walkErr
 		}
-		if p == "." || p == skipRel {
+		if p == "." || p == skipRel || p == a.settings {
 			return nil
 		}
 		if inFlight(p, d.IsDir()) || isAnalyticsSalts(p) || isBackupMark(p) || clusterLeftOut(p) {
@@ -172,6 +173,15 @@ func backupData(root, outPath string) error {
 			return nil
 		}
 		if d.IsDir() && isSiteFilesDir(p) {
+			// Its settings first: the files in the archive are then of the owner
+			// they name, or of a later one, never of one before.
+			settings, n := path.Dir(p)+"/meta.json", a.count
+			if err := a.add(dataRoot, settings, settings, false); err != nil {
+				return err
+			}
+			if a.count > n {
+				a.settings = settings
+			}
 			if err := a.addSiteContent(dataRoot, p); err != nil {
 				return err
 			}
@@ -211,13 +221,21 @@ type archiver struct {
 	tw      *tar.Writer
 	count   int
 	skipped int
+
+	settings string // the meta.json that was archived before its turn
 }
 
 // skip reports an entry left out of the archive and counts it; the count is
 // on the backup's last line.
 func (a *archiver) skip(rel string, why any) {
 	a.skipped++
-	fmt.Fprintf(os.Stderr, "skipped %s: %v\n", rel, why)
+	skipped(rel, why)
+}
+
+// skipped names an entry a backup or a restore leaves out, and says why. Its
+// name is whatever a container or an archive says, and as long as they like.
+func skipped(rel string, why any) {
+	fmt.Fprintf(os.Stderr, "skipped %s: %s\n", termtext.Short(rel, 1000), termtext.Short(fmt.Sprint(why), 1000))
 }
 
 // addSiteContent archives a site's files/ — the directory rel of dataRoot —
@@ -369,7 +387,7 @@ func (a *archiver) add(r *os.Root, name, rel string, seenAsDir bool) error {
 			return fmt.Errorf("back up %s: %w", rel, err)
 		}
 		if short {
-			fmt.Fprintf(os.Stderr, "%s shrank while it was read; its entry is zero-padded\n", rel)
+			fmt.Fprintf(os.Stderr, "%s shrank while it was read; its entry is zero-padded\n", termtext.Short(rel, 1000))
 		}
 	}
 	a.count++
@@ -519,7 +537,7 @@ func restoreData(root, inPath string) error {
 	var warnings []string
 	defer func() {
 		for _, w := range warnings {
-			fmt.Fprintln(os.Stderr, w)
+			fmt.Fprintln(os.Stderr, termtext.Lines(w, ""))
 		}
 	}()
 	n, err := restoreFrom(root, f, restoreOpts{KeepCluster: member, Wrote: &wrote, Warn: func(msg string) { warnings = append(warnings, msg) }})
@@ -818,7 +836,7 @@ func restoreFrom(root string, r io.Reader, o restoreOpts) (int, error) {
 			}
 		case tar.TypeSymlink:
 			if err := linkStaysUnder(root, target, hdr.Linkname); err != nil {
-				fmt.Fprintf(os.Stderr, "skipped %s: %v\n", hdr.Name, err)
+				skipped(hdr.Name, err)
 				continue
 			}
 			wrote(rel)
@@ -841,10 +859,10 @@ func restoreFrom(root string, r io.Reader, o restoreOpts) (int, error) {
 			srcFiles, srcName := splitSiteContent(relOf(hdr.Linkname))
 			switch {
 			case srcFiles != files:
-				fmt.Fprintf(os.Stderr, "skipped %s: hard link target %q is not in the same site's content\n", hdr.Name, hdr.Linkname)
+				skipped(hdr.Name, fmt.Sprintf("hard link target %q is not in the same site's content", hdr.Linkname))
 				continue
 			case files == "" && (!strings.HasPrefix(filepath.Clean(src)+string(os.PathSeparator), rootClean) || parentStaysUnder(root, src) != nil):
-				fmt.Fprintf(os.Stderr, "skipped %s: hard link target %q leaves the data root\n", hdr.Name, hdr.Linkname)
+				skipped(hdr.Name, fmt.Sprintf("hard link target %q leaves the data root", hdr.Linkname))
 				continue
 			}
 			wrote(rel)
@@ -858,7 +876,7 @@ func restoreFrom(root string, r io.Reader, o restoreOpts) (int, error) {
 			}
 			dst.Remove(name)
 			if err := dst.Link(srcName, name); err != nil {
-				fmt.Fprintf(os.Stderr, "skipped %s: %v\n", hdr.Name, err)
+				skipped(hdr.Name, err)
 				continue
 			}
 		case tar.TypeReg:

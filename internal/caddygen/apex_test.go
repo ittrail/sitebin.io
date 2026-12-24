@@ -3,6 +3,8 @@ package caddygen
 import (
 	"strings"
 	"testing"
+
+	"github.com/ittrail/sitebin.io/internal/store"
 )
 
 // block returns the site block that starts with header, up to its closing
@@ -101,14 +103,35 @@ func TestApexNeverDuplicatesTheBaseDomain(t *testing.T) {
 	}
 }
 
-// The file server hides the two markers and nothing else, so an uploaded
-// .well-known/security.txt is served like any file.
-func TestFileServerHidesOnlyTheMarkers(t *testing.T) {
+// The file server hides the two markers and the site's compose file, where the
+// store and the File viewer keep it, and nothing else: an uploaded
+// .well-known/security.txt is served like any file, and so is a compose file in
+// another folder.
+func TestFileServerHidesOnlyTheMarkersAndTheComposeFile(t *testing.T) {
 	cfg := mustLoad(t, map[string]string{"SITEBIN_BASE_DOMAIN": "sitebin.example", "SITEBIN_HTTP_ONLY": "true", "SITEBIN_VIEW_ACCESS": "both"})
+	servers := 0
+	root := ""
 	for _, line := range strings.Split(Generate(cfg), "\n") {
 		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "hide ") && line != "hide .sitebin-spa .sitebin-trusted" {
-			t.Errorf("file_server hides more than the markers: %q", line)
+		if r, ok := strings.CutPrefix(line, "root * "); ok {
+			root = r
 		}
+		if line == "handle_errors 404 {" {
+			root = "" // it serves a page authz named, which is an .html file
+		}
+		if !strings.HasPrefix(line, "hide ") {
+			continue
+		}
+		want := "hide .sitebin-spa .sitebin-trusted"
+		if root != "" {
+			servers++
+			want += " " + root + "/" + store.ComposeFile + " " + root + "/_raw/" + store.ComposeFile
+		}
+		if line != want {
+			t.Errorf("file_server hides %q, want %q", line, want)
+		}
+	}
+	if servers != 6 {
+		t.Errorf("%d file servers of a site's files looked at, want 6", servers)
 	}
 }

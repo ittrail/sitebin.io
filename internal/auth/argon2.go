@@ -8,6 +8,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"fmt"
+	"runtime"
 	"strings"
 
 	"golang.org/x/crypto/argon2"
@@ -21,13 +22,24 @@ const (
 	argonSaltLen = 16
 )
 
+// hashing bounds the hashes computed at a time, over the whole process: each
+// holds argonMemory while it runs, and a request that waits holds almost
+// nothing.
+var hashing = make(chan struct{}, min(max(runtime.GOMAXPROCS(0), 2), 8))
+
+func idKey(pw string, salt []byte, time, memory uint32, threads uint8, keyLen uint32) []byte {
+	hashing <- struct{}{}
+	defer func() { <-hashing }()
+	return argon2.IDKey([]byte(pw), salt, time, memory, threads, keyLen)
+}
+
 // HashPassword returns a PHC-formatted Argon2id hash of pw.
 func HashPassword(pw string) string {
 	salt := make([]byte, argonSaltLen)
 	if _, err := rand.Read(salt); err != nil {
 		panic("auth: crypto/rand failed: " + err.Error())
 	}
-	key := argon2.IDKey([]byte(pw), salt, argonTime, argonMemory, argonThreads, argonKeyLen)
+	key := idKey(pw, salt, argonTime, argonMemory, argonThreads, argonKeyLen)
 	b64 := base64.RawStdEncoding.EncodeToString
 	return fmt.Sprintf("$argon2id$v=19$m=%d,t=%d,p=%d$%s$%s",
 		argonMemory, argonTime, argonThreads, b64(salt), b64(key))
@@ -58,6 +70,6 @@ func VerifyPassword(hash, pw string) bool {
 	if err != nil || len(want) == 0 {
 		return false
 	}
-	got := argon2.IDKey([]byte(pw), salt, t, m, p, uint32(len(want)))
+	got := idKey(pw, salt, t, m, p, uint32(len(want)))
 	return subtle.ConstantTimeCompare(got, want) == 1
 }

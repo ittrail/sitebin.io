@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -23,8 +24,28 @@ import (
 const failTTL = 30 * time.Second
 
 // activeStatuses are the subscription states whose tier Sitebin honors.
-// past_due keeps access during dunning; cancellation/expiry falls back.
+// past_due keeps access during dunning.
 var activeStatuses = map[string]bool{"active": true, "trialing": true, "past_due": true}
+
+// endedStatuses are the states of a plan that is over (ErrPlanEnded). A state
+// in neither list, a checkout whose first payment is open (incomplete) among
+// them, says nothing about the plan the account had: it is a failed lookup.
+var endedStatuses = map[string]bool{"cancelled": true, "canceled": true, "paused": true, "unpaid": true, "expired": true}
+
+// ErrPlanEnded is TierFor's answer for a user whose plan PayGate says is not
+// running any more: cancelled, refunded, charged back, paused, unpaid. It is
+// a definitive answer, not a failed lookup. A plan the operator gives away in
+// the stack is an active one and never gets it.
+var ErrPlanEnded = errors.New("paygate: the plan has ended")
+
+// PlanEnd is ErrPlanEnded with what PayGate says about the end.
+type PlanEnd struct {
+	Status string
+	At     time.Time // zero when PayGate names no moment
+}
+
+func (e *PlanEnd) Error() string        { return ErrPlanEnded.Error() + " (" + e.Status + ")" }
+func (e *PlanEnd) Is(target error) bool { return target == ErrPlanEnded }
 
 // PayGate resolves a user's subscription tier from a SaaS-Stack PayGate via
 // the admin-by-user-id endpoint (API key only, no user JWTs). Results are
@@ -199,10 +220,13 @@ func (e *paygateError) manageURL() string {
 	return u.String()
 }
 
-// TierFor returns the stack tier id for a user. ok=false with err=nil means
-// PayGate answered but the subscription must not be honored (canceled,
-// expired, or user unknown); err != nil means the lookup failed and the
-// caller should fall back to its stored state.
+// TierFor returns the stack tier id for a user. Three answers name none, and
+// they must not be confused:
+//
+//   - ErrPlanEnded: PayGate answered, and the user's plan is over.
+//   - ok=false with err=nil: PayGate does not know the user (404).
+//   - any other error: there was no answer. It says nothing about the plan, so
+//     the caller keeps what it has stored.
 func (g *PayGate) TierFor(ctx context.Context, userID string) (tier string, ok bool, err error) {
 	g.mu.Lock()
 	if e, hit := g.cache[userID]; hit && g.now().Before(e.until) {
@@ -225,7 +249,7 @@ func (g *PayGate) RefreshTierFor(ctx context.Context, userID string) (tier strin
 func (g *PayGate) refresh(ctx context.Context, userID string) (tier string, ok bool, err error) {
 	tier, ok, err = g.fetch(ctx, userID)
 	ttl := g.cfg.CacheTTL
-	if err != nil {
+	if err != nil && !errors.Is(err, ErrPlanEnded) {
 		ttl = failTTL
 	}
 	g.mu.Lock()
@@ -249,21 +273,91 @@ func (g *PayGate) fetch(ctx context.Context, userID string) (string, bool, error
 	defer resp.Body.Close()
 	switch {
 	case resp.StatusCode == http.StatusNotFound:
-		return "", false, nil // user unknown to PayGate → no subscription
+		// Not a plan that ended: the stack answers a user it never saw with
+		// its free tier, so this is another PayGate or a wrong address.
+		return "", false, nil
 	case resp.StatusCode != http.StatusOK:
 		return "", false, fmt.Errorf("paygate: unexpected status %d", resp.StatusCode)
 	}
 	var body struct {
 		Data struct {
-			Tier   string `json:"tier"`
-			Status string `json:"status"`
+			Tier        string    `json:"tier"`
+			Status      string    `json:"status"`
+			CancelledAt time.Time `json:"cancelledAt"`
 		} `json:"data"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
 		return "", false, fmt.Errorf("paygate: decode: %w", err)
 	}
-	if body.Data.Tier == "" || !activeStatuses[body.Data.Status] {
-		return "", false, nil
+	if body.Data.Tier == "" || body.Data.Status == "" {
+		return "", false, errors.New("paygate: the answer names no tier and status")
 	}
-	return body.Data.Tier, true, nil
+	switch {
+	case activeStatuses[body.Data.Status]:
+		return body.Data.Tier, true, nil
+	case endedStatuses[body.Data.Status]:
+		return "", false, &PlanEnd{Status: body.Data.Status, At: body.Data.CancelledAt}
+	}
+	return "", false, fmt.Errorf("paygate: the subscription's status %q says nothing about the plan", body.Data.Status)
+}
+
+// moneyBackWindow is how long before a plan's end a payment may have come
+// back and still be what ended it. PayGate records the payment first and the
+// end in the same breath, and may write the end again when the processor
+// confirms it.
+const moneyBackWindow = 24 * time.Hour
+
+// MoneyBack reports whether a refund in full or a charge-back ended the plan.
+// PayGate ends both kinds of plan with the same status, so its transactions
+// are asked. A refund in part ends nothing: it is what a customer gets back
+// for the unused rest of a year. A PayGate that does not offer the list
+// answers no; no answer at all is an error.
+func (g *PayGate) MoneyBack(ctx context.Context, userID string, end *PlanEnd) (bool, error) {
+	if end.At.IsZero() {
+		return false, nil // paused, unpaid: nothing came back
+	}
+	since := end.At.Add(-moneyBackWindow).UTC()
+	for _, kind := range []string{"refund", "dispute"} {
+		q := url.Values{"user_id": {userID}, "type": {kind}, "start_date": {since.Format(time.RFC3339)}}
+		u := fmt.Sprintf("%s/api/v1/%s/transactions?%s", g.cfg.URL, url.PathEscape(g.cfg.AppID), q.Encode())
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			return false, err
+		}
+		req.Header.Set("Authorization", "Bearer "+g.cfg.APIKey)
+		resp, err := g.http.Do(req)
+		if err != nil {
+			return false, fmt.Errorf("paygate: %w", err)
+		}
+		var body struct {
+			Data []struct {
+				Description string    `json:"description"`
+				Status      string    `json:"status"`
+				CreatedAt   time.Time `json:"created_at"`
+			} `json:"data"`
+		}
+		switch {
+		case resp.StatusCode/100 == 4 && resp.StatusCode != http.StatusTooManyRequests:
+			resp.Body.Close()
+			slog.Warn("paygate: the transactions of an ended plan could not be read; it counts as an ordinary end", "status", resp.StatusCode)
+			return false, nil
+		case resp.StatusCode != http.StatusOK:
+			resp.Body.Close()
+			return false, fmt.Errorf("paygate: transactions: unexpected status %d", resp.StatusCode)
+		}
+		err = json.NewDecoder(resp.Body).Decode(&body)
+		resp.Body.Close()
+		if err != nil {
+			return false, fmt.Errorf("paygate: transactions: decode: %w", err)
+		}
+		for _, tx := range body.Data {
+			switch {
+			case tx.CreatedAt.Before(since):
+			case kind == "refund" && !strings.Contains(tx.Description, "partially"),
+				kind == "dispute" && (tx.Status == "open" || tx.Status == "lost"):
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }

@@ -15,6 +15,7 @@ import (
 	"github.com/ittrail/sitebin.io/internal/ext"
 	"github.com/ittrail/sitebin.io/internal/forms"
 	"github.com/ittrail/sitebin.io/internal/store"
+	"github.com/ittrail/sitebin.io/internal/termtext"
 )
 
 // Abuse detection, the HTTP half: the guard's decisions become lock side
@@ -148,8 +149,8 @@ func (a *API) reportAlert(rep store.Report) alertEvent {
 	fmt.Fprintf(&b, "An abuse report was filed through %s.\n\n", via)
 	// Everything the reporter typed is defanged: the report may name a
 	// phishing URL, and an API reason is free text.
-	reason := defang(rep.Reason)
-	fmt.Fprintf(&b, "Target:    %s\n", defang(rep.Target))
+	reason, target := defang(termtext.Line(rep.Reason)), defang(termtext.Line(rep.Target))
+	fmt.Fprintf(&b, "Target:    %s\n", target)
 	fmt.Fprintf(&b, "Reason:    %s\n", reason)
 	contact := rep.Contact
 	if contact == "" {
@@ -177,8 +178,26 @@ func (a *API) reportAlert(rep store.Report) alertEvent {
 	if a.registerURL() != "" {
 		fmt.Fprintf(&b, "Reports:   %s/account/admin/reports\n", a.baseURL())
 	}
-	line := fmt.Sprintf("report  %s  %s  %s", reason, defang(rep.Target), rep.ViewID)
+	line := fmt.Sprintf("report  %s  %s  %s", reason, target, rep.ViewID)
 	return alertEvent{key: key, subject: subject, body: b.String(), line: line}
+}
+
+// reportsRefusedAlert tells the operator that reports are not being taken: a
+// site may be reported right now and not show up in the register.
+func (a *API) reportsRefusedAlert(rep store.Report) alertEvent {
+	what := "reports naming no site on this instance"
+	if rep.ViewID != "" {
+		what = "reports about sites on this instance"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Abuse reports are being refused: the hourly limit for %s is reached.\n\n", what)
+	b.WriteString("Somebody may be filing them to keep others from reporting a site.\nThis is sent at most once an hour.\n\n")
+	fmt.Fprintf(&b, "The first one refused names: %s\nFrom:                        %s\n", defang(rep.Target), rep.Source)
+	if a.registerURL() != "" {
+		fmt.Fprintf(&b, "Reports:   %s/account/admin/reports\n", a.baseURL())
+	}
+	return alertEvent{key: "reports-refused", subject: "Reports are being refused", body: b.String(),
+		line: "reports are being refused  " + what, priority: true}
 }
 
 // siteLines writes what an operator needs to know about a site to act on

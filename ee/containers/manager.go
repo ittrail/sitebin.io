@@ -20,6 +20,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ittrail/sitebin.io/internal/ext"
@@ -64,7 +65,9 @@ type engine interface {
 	ContainerList(ctx context.Context, labels ...string) ([]ContainerSummary, error)
 	ContainerCreate(ctx context.Context, name string, body CreateBody) (string, error)
 	ContainerStart(ctx context.Context, id string) error
+	ContainerStop(ctx context.Context, id string, grace time.Duration) error
 	ContainerRemove(ctx context.Context, id string) error
+	ContainerRemoveKeepingVolumes(ctx context.Context, id string) error
 	ContainerInspect(ctx context.Context, id string) (Inspect, error)
 	ContainerLogs(ctx context.Context, id string, tail int) (string, error)
 	ContainerUpdate(ctx context.Context, id string, r Resources) error
@@ -80,12 +83,15 @@ type engine interface {
 
 // Labels every object the manager creates carries. Orphan cleanup finds its
 // own objects by them and touches nothing else on the host. labelNode is set
-// in a cluster only: it names the node that created the object.
+// in a cluster only: it names the node that created the object. labelVolumes
+// says that the container's folders were looked at before they were mounted
+// (see renew).
 const (
 	labelManaged = "io.sitebin.managed"
 	labelSite    = "io.sitebin.site"
 	labelService = "io.sitebin.service"
 	labelNode    = "io.sitebin.node"
+	labelVolumes = "io.sitebin.volumes"
 )
 
 // ownObject reports whether one of Sitebin's objects, labelled so, is the
@@ -163,7 +169,7 @@ var (
 	retryAfter     = 60 * time.Second
 	setupRetry     = 30 * time.Second
 	applyTimeout   = 10 * time.Minute
-	stopTimeout    = 2 * time.Minute
+	stopTimeout    = 5 * time.Minute // a database may take dbGrace
 	maxLogTailSize = 1000
 )
 
@@ -227,6 +233,7 @@ type Manager struct {
 	eng    engine
 	sites  ext.SiteService
 	capFor func(owner string) (int, error)
+	kept   func(owner string) (site, account int64, ok bool) // see KeepStorage
 	limits *LimitBook
 	ifaces ifaceReader // Sitebin's own interfaces, for web traffic
 	usage  *usageBook
@@ -243,6 +250,7 @@ type Manager struct {
 	busy      map[string]bool
 	retryAt   map[string]time.Time
 	locks     map[string]siteMutex
+	owners    map[string]*sync.Mutex
 	cancels   map[string]context.CancelFunc // the running applies, by site
 	updateErr map[string]string             // the last failed limits update, by site
 	lastQuota time.Time
@@ -250,6 +258,10 @@ type Manager struct {
 	kick      chan string
 	suspended bool            // Suspend's: nothing applies until Unsuspend
 	stopped   map[string]bool // the projects Suspend stopped, until Unsuspend
+
+	renewals  map[string]renewal // the projects to create again, by site
+	renewing  bool               // one is being created again
+	nextRenew time.Time          // no other is before this
 }
 
 // New builds a manager. capFor answers an account's max_containers; an error
@@ -276,11 +288,18 @@ func newManager(cfg Config, eng engine, sites ext.SiteService, capFor func(strin
 		usage:     newUsageBook(),
 		setupErr:  errors.New("the container runtime is starting"),
 		known:     map[string]bool{}, busy: map[string]bool{}, retryAt: map[string]time.Time{},
-		locks: map[string]siteMutex{}, cancels: map[string]context.CancelFunc{},
-		stopped: map[string]bool{},
-		kick:    make(chan string, 64),
+		locks: map[string]siteMutex{}, owners: map[string]*sync.Mutex{}, cancels: map[string]context.CancelFunc{},
+		stopped:  map[string]bool{},
+		renewals: map[string]renewal{},
+		kick:     make(chan string, 64),
 	}
 }
+
+// KeepStorage sets who may use more storage than the site's own caps say:
+// kept answers, for an owner whose plan has ended and whose containers run on
+// for a while, that plan's caps for a site and for the account (0: none).
+// Call it before Run.
+func (m *Manager) KeepStorage(kept func(owner string) (site, account int64, ok bool)) { m.kept = kept }
 
 // Limits is the instance's default container limits, which the admin
 // console reads and changes.
@@ -330,7 +349,9 @@ func (m *Manager) Kick(viewID string) {
 
 // Stop removes the site's containers and networks and records it stopped.
 // An apply in flight for the site is cancelled first, so the caller does not
-// wait out an image pull.
+// wait out an image pull. A project whose data would be lost with it is not
+// stopped (ext.StopRefused), but for a site the operator locked or that has
+// expired.
 func (m *Manager) Stop(viewID string) error {
 	m.mu.Lock()
 	if cancel := m.cancels[viewID]; cancel != nil {
@@ -342,6 +363,15 @@ func (m *Manager) Stop(viewID string) error {
 	defer l.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), stopTimeout)
 	defer cancel()
+	if cs, err := m.sites.ContainerSite(viewID); err == nil && cs.Container && !cs.Locked && !cs.Expired {
+		only, err := m.dataOnlyInDocker(ctx, viewID)
+		if err != nil {
+			return err
+		}
+		if only {
+			return &ext.StopRefused{Reason: saveFirst}
+		}
+	}
 	if err := m.teardown(ctx, viewID); err != nil {
 		return err
 	}
@@ -581,6 +611,7 @@ func (m *Manager) Run(ctx context.Context) {
 	go m.sampleLoop(ctx)
 	tick := time.NewTicker(tickEvery)
 	scan := time.NewTicker(scanEvery)
+	var scanning atomic.Bool
 	defer tick.Stop()
 	defer scan.Stop()
 	for {
@@ -605,7 +636,14 @@ func (m *Manager) Run(ctx context.Context) {
 				m.spawn(ctx, id, false)
 			}
 		case <-scan.C:
-			m.fullScan(ctx)
+			// Beside the loop, one at a time: a scan waits for every app it
+			// stops to end, and nobody else's project waits with it.
+			if scanning.CompareAndSwap(false, true) {
+				go func() {
+					defer scanning.Store(false)
+					m.fullScan(ctx)
+				}()
+			}
 		}
 	}
 }
@@ -876,6 +914,19 @@ func (m *Manager) siteLock(id string) siteMutex {
 	return l
 }
 
+// ownerLock is an account's lock, held while one of its projects takes its
+// place in the plan. A site's lock is taken before it, never after.
+func (m *Manager) ownerLock(owner string) *sync.Mutex {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	l, ok := m.owners[owner]
+	if !ok {
+		l = new(sync.Mutex)
+		m.owners[owner] = l
+	}
+	return l
+}
+
 // ---- reconciling one site ----
 
 // composeHash is what a compose file is recorded by as applied: the start of
@@ -968,12 +1019,19 @@ func (m *Manager) reconcile(ctx context.Context, cs ext.ContainerSite, kicked bo
 	if obs.AppliedHash == hash && obs.AppliedSeq == cs.RestartSeq {
 		switch {
 		case obs.Status != store.ContainerRunning:
+			// Refused, or held off: nothing of it may run.
+			if len(present) > 0 {
+				m.teardownLogged(ctx, id)
+			}
 		case present != nil:
 			m.refresh(ctx, cs, present)
 		case obs.RanHash == hash:
 			// An older record: it runs unchanged, so this is the file.
 			obs.RanHash = fileHash(cs)
 			m.report(id, obs)
+		case m.claimRenewal(id):
+			m.renew(ctx, cs)
+			m.renewed()
 		case m.limitsStale(cs):
 			// Limits are not part of what a project is re-applied on: a
 			// running one is updated in place, on the tick.
@@ -1025,6 +1083,7 @@ func (m *Manager) forget(id string) {
 	delete(m.known, id)
 	delete(m.retryAt, id)
 	delete(m.updateErr, id)
+	delete(m.renewals, id)
 	m.mu.Unlock()
 }
 
@@ -1087,9 +1146,24 @@ func (m *Manager) apply(ctx context.Context, cs ext.ContainerSite, hash string) 
 		fail("containers are unavailable on this instance right now: "+serr.Error(), false)
 		return
 	}
-	if cs.ComposeErr != "" {
+	// refuse ends a project over its file, unless its data would be lost.
+	refuse := func(msg string) {
+		only, err := m.dataOnlyInDocker(ctx, id)
+		if err != nil {
+			fail("the project's containers could not be looked at just now; retrying", false)
+			return
+		}
+		if only {
+			obs.Status, obs.Message = store.ContainerRunning, msg+". "+saveFirst
+			obs.AppliedHash, obs.AppliedSeq = hash, cs.RestartSeq
+			m.report(id, obs)
+			return
+		}
 		m.teardownLogged(ctx, id)
-		fail(cs.ComposeErr, true)
+		fail(msg, true)
+	}
+	if cs.ComposeErr != "" {
+		refuse(cs.ComposeErr)
 		return
 	}
 	spec, err := Parse(cs.Compose)
@@ -1099,9 +1173,11 @@ func (m *Manager) apply(ctx context.Context, cs ext.ContainerSite, hash string) 
 		// and a change of the cluster's writer starts every project.
 		err = spec.checkNames(m.takenNames())
 	}
+	if err == nil {
+		err = spec.checkDataPaths()
+	}
 	if err != nil {
-		m.teardownLogged(ctx, id)
-		fail(err.Error(), true)
+		refuse(err.Error())
 		return
 	}
 	// The site's addresses follow the file as soon as it parses — before the
@@ -1115,15 +1191,19 @@ func (m *Manager) apply(ctx context.Context, cs ext.ContainerSite, hash string) 
 		fail("your plan could not be checked just now; retrying", false)
 		return
 	}
-	others, err := m.usedByOthers(cs.Owner, id)
-	if err != nil {
-		fail("could not count your other projects; retrying", false)
-		return
-	}
-	if others+len(spec.Services) > limit {
-		m.teardownLogged(ctx, id)
-		fail(capMessage(limit, len(spec.Services), others), true)
-		return
+	// A project over its storage would write on until the next measurement,
+	// after every start again.
+	if capped := m.keptCaps(cs); storageCapped(capped) {
+		info, ok := m.sites.Info(id)
+		if !ok {
+			fail("the project's storage could not be measured just now; retrying", false)
+			return
+		}
+		if over := overStorage(capped, info); over != "" {
+			m.teardownLogged(ctx, id)
+			fail(over+", so it was not started; free some space and press Start", true)
+			return
+		}
 	}
 
 	limits := map[string]ext.ContainerLimits{}
@@ -1131,7 +1211,28 @@ func (m *Manager) apply(ctx context.Context, cs ext.ContainerSite, hash string) 
 		limits[sv.Name] = m.limits.For(cs.Limits, sv.Name)
 	}
 	services := describe(spec, limits)
-	m.report(id, ext.ContainerState{Status: store.ContainerStarting, AppliedHash: obs.AppliedHash, AppliedSeq: obs.AppliedSeq, AppliedAt: obs.AppliedAt, RanHash: obs.RanHash, Services: stateless(services, "created")})
+	// Counting the account's other projects and recording whether this one is
+	// one of them is one step. So projects started at once each see the others,
+	// and none that was refused: the core records a start before it is looked at.
+	account := m.ownerLock(cs.Owner)
+	account.Lock()
+	others, err := m.usedByOthers(cs.Owner, id)
+	fits := others+len(spec.Services) <= limit
+	switch {
+	case err == nil && !fits:
+		fail(capMessage(limit, len(spec.Services), others), true)
+	case err == nil:
+		m.report(id, ext.ContainerState{Status: store.ContainerStarting, AppliedHash: obs.AppliedHash, AppliedSeq: obs.AppliedSeq, AppliedAt: obs.AppliedAt, RanHash: obs.RanHash, Services: stateless(services, "created")})
+	}
+	account.Unlock()
+	switch {
+	case err != nil:
+		fail("could not count your other projects; retrying", false)
+		return
+	case !fits:
+		m.teardownLogged(ctx, id)
+		return
+	}
 	if err := m.deploy(ctx, id, spec, limits, services); err != nil {
 		m.teardownLogged(context.Background(), id)
 		if ctx.Err() != nil {
@@ -1149,6 +1250,7 @@ func (m *Manager) apply(ctx context.Context, cs ext.ContainerSite, hash string) 
 	m.mu.Lock()
 	delete(m.retryAt, id)
 	delete(m.updateErr, id)
+	delete(m.renewals, id)
 	m.mu.Unlock()
 	slog.Info("containers: started", "site", id, "owner", cs.Owner, "services", len(spec.Services))
 }
@@ -1217,18 +1319,14 @@ func describe(spec *Spec, limits map[string]ext.ContainerLimits) []ext.Container
 // deploy replaces the project's containers with ones built from spec, each
 // with its service's limits, and writes into services where each is reached.
 func (m *Manager) deploy(ctx context.Context, id string, spec *Spec, limits map[string]ext.ContainerLimits, services []ext.ContainerService) error {
-	for _, img := range uniqueImages(spec) {
-		ok, err := m.eng.ImageExists(ctx, img.Ref())
-		if err != nil {
-			return err
-		}
-		if !ok {
-			slog.Info("containers: pulling", "image", img.Display)
-			if err := m.eng.Pull(ctx, img.Repo, img.Digest); err != nil {
-				return err
-			}
-		}
+	if err := m.pullImages(ctx, spec); err != nil {
+		return err
 	}
+	list, err := m.siteContainers(ctx, id)
+	if err != nil {
+		return err
+	}
+	m.stopContainers(ctx, id, list)
 	if err := m.removeContainers(ctx, id); err != nil {
 		return err
 	}
@@ -1282,6 +1380,23 @@ func (m *Manager) deploy(ctx context.Context, id string, spec *Spec, limits map[
 		}
 		if err := m.eng.ContainerStart(ctx, cid); err != nil {
 			return fmt.Errorf("service %s: %w", sv.Name, err)
+		}
+	}
+	return nil
+}
+
+// pullImages pulls what the Engine lacks of the project's images.
+func (m *Manager) pullImages(ctx context.Context, spec *Spec) error {
+	for _, img := range uniqueImages(spec) {
+		ok, err := m.eng.ImageExists(ctx, img.Ref())
+		if err != nil {
+			return err
+		}
+		if !ok {
+			slog.Info("containers: pulling", "image", img.Display)
+			if err := m.eng.Pull(ctx, img.Repo, img.Digest); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -1382,12 +1497,7 @@ func (m *Manager) createBody(id string, sv Service, mount dataMount, lim ext.Con
 		tmpfs[p] = o
 	}
 	for _, p := range img.DataPaths {
-		covered := slices.ContainsFunc(sv.Volumes, func(v Volume) bool {
-			return v.Target == p || strings.HasPrefix(p, v.Target+"/")
-		})
-		if !covered {
-			tmpfs[p] = img.DataTmpfs
-		}
+		tmpfs[p] = img.DataTmpfs // unless a folder is mounted at p itself
 	}
 	for _, v := range sv.Volumes {
 		delete(tmpfs, v.Target) // a folder mounted over a scratch path wins
@@ -1418,6 +1528,7 @@ func (m *Manager) createBody(id string, sv Service, mount dataMount, lim ext.Con
 	res := resources(lim)
 	labels := m.objectLabels(id)
 	labels[labelService] = sv.Name
+	labels[labelVolumes] = "checked"
 	return CreateBody{
 		Image:      img.Ref(),
 		Hostname:   sv.Name,
@@ -1448,20 +1559,61 @@ func (m *Manager) createBody(id string, sv Service, mount dataMount, lim ext.Con
 	}, nil
 }
 
+// siteContainers are the site's containers that are this node's.
+func (m *Manager) siteContainers(ctx context.Context, id string) ([]ContainerSummary, error) {
+	list, err := m.eng.ContainerList(ctx, labelManaged+"=true", labelSite+"="+id)
+	return slices.DeleteFunc(list, func(c ContainerSummary) bool { return c.Labels[labelSite] != id || !m.own(c.Labels) }), err
+}
+
+// stopContainers stops the running ones of a project's containers, one after
+// another: the databases last, and with time to write out what they hold. One
+// that does not stop is removed by force.
+func (m *Manager) stopContainers(ctx context.Context, id string, list []ContainerSummary) {
+	// The container says what it is: the project's file may be another by now,
+	// or not to be read.
+	database := map[string]bool{}
+	for _, c := range list {
+		in, err := m.eng.ContainerInspect(ctx, c.ID)
+		img, _ := imageOf(in.Config.Image)
+		database[c.ID] = err != nil || img.DataDir != ""
+	}
+	list = slices.Clone(list)
+	sort.SliceStable(list, func(i, j int) bool { return !database[list[i].ID] && database[list[j].ID] })
+	for _, c := range list {
+		if !alive(c) {
+			continue
+		}
+		grace := appGrace
+		if database[c.ID] {
+			grace = dbGrace
+		}
+		service := c.Labels[labelService]
+		if err := m.eng.ContainerStop(ctx, c.ID, grace); err != nil {
+			if ctx.Err() == nil {
+				slog.Warn("containers: stop", "site", id, "service", service, "err", err)
+			}
+			continue
+		}
+		if in, err := m.eng.ContainerInspect(ctx, c.ID); err == nil && database[c.ID] && in.State.ExitCode == killed {
+			slog.Warn("containers: a database did not end in its time and was killed", "site", id, "service", service, "after", grace)
+		}
+	}
+}
+
+// killed is the exit code of a container that the Engine killed.
+const killed = 128 + 9
+
 // removeContainers removes the site's containers: this node's, never another
 // node's. What is removed is decided here from the labels, not left to the
 // Engine's filter alone.
 func (m *Manager) removeContainers(ctx context.Context, id string) error {
-	list, err := m.eng.ContainerList(ctx, labelManaged+"=true", labelSite+"="+id)
+	list, err := m.siteContainers(ctx, id)
 	if err != nil {
 		return err
 	}
 	var errs []error
 	for _, c := range list {
-		if c.Labels[labelSite] != id || !m.own(c.Labels) {
-			continue
-		}
-		if err := m.eng.ContainerRemove(ctx, c.ID); err != nil {
+		if err := removeContainer(ctx, m.eng, c, func() bool { return m.siteGone(id) }); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -1508,6 +1660,9 @@ func (m *Manager) removeNetwork(ctx context.Context, id, name string) error {
 // containers, Sitebin's attachment, networks. The site's files are never
 // touched.
 func (m *Manager) teardown(ctx context.Context, id string) error {
+	if list, err := m.siteContainers(ctx, id); err == nil {
+		m.stopContainers(ctx, id, list)
+	}
 	if err := m.removeContainers(ctx, id); err != nil {
 		return err
 	}
@@ -1559,10 +1714,13 @@ func (m *Manager) refresh(ctx context.Context, cs ext.ContainerSite, present []C
 		if _, ok := state[sv.Name]; !ok {
 			slog.Warn("containers: a service's container is gone, starting the project again", "site", id, "service", sv.Name)
 			obs.AppliedHash = ""
-			m.apply(ctx, ext.ContainerSite{ViewID: id, Owner: cs.Owner, Container: true, Enabled: true,
-				RestartSeq: cs.RestartSeq, Compose: cs.Compose, ComposeErr: cs.ComposeErr, Limits: cs.Limits, Observed: obs}, composeHash(cs))
+			cs.Observed = obs
+			m.apply(ctx, cs, composeHash(cs))
 			return
 		}
+	}
+	if beforeVolumes(cs, present) {
+		m.queueRenewal(id, false)
 	}
 	m.mu.Lock()
 	self := m.self
@@ -1670,6 +1828,7 @@ func (m *Manager) fullScan(ctx context.Context) {
 		slog.Error("containers: list sites", "err", err)
 		return
 	}
+	m.setAsideLinks(all) // before anything starts
 	present, err := m.eng.ContainerList(ctx, labelManaged+"=true")
 	if err != nil {
 		slog.Error("containers: list containers", "err", err)
@@ -1704,10 +1863,7 @@ func (m *Manager) fullScan(ctx context.Context) {
 		}
 	}
 	for site := range orphans {
-		l := m.siteLock(site)
-		l.Lock()
-		m.teardownLogged(ctx, site)
-		l.Unlock()
+		m.removeOrphan(ctx, site)
 	}
 
 	for _, cs := range all {
@@ -1738,6 +1894,31 @@ func (m *Manager) fullScan(ctx context.Context) {
 	}
 }
 
+// removeOrphan removes what is left of a project that should not run. The site
+// is read again under its lock, since its project may have been started while
+// the scan went on. One that cannot be read waits for the next scan.
+func (m *Manager) removeOrphan(ctx context.Context, id string) {
+	l := m.siteLock(id)
+	l.Lock()
+	defer l.Unlock()
+	cs, err := m.sites.ContainerSite(id)
+	if err != nil && !errors.Is(err, ext.ErrSiteGone) {
+		slog.Error("containers: read site", "site", id, "err", err)
+		return
+	}
+	if err == nil && wanted(cs) {
+		return
+	}
+	m.teardownLogged(ctx, id)
+}
+
+// movedOn reports whether a project was stopped, started or changed since it
+// was read as was.
+func movedOn(was, now ext.ContainerSite) bool {
+	return now.Container != was.Container || now.Enabled != was.Enabled || now.RestartSeq != was.RestartSeq ||
+		now.Observed.Status != was.Observed.Status || !now.Observed.AppliedAt.Equal(was.Observed.AppliedAt)
+}
+
 // scanSite is the full scan's turn at one site, listed as it was in cs with
 // the containers present. Both can be old by now: other sites come first,
 // and someone may have held this one's lock. So the site is read again under
@@ -1759,8 +1940,7 @@ func (m *Manager) scanSite(ctx context.Context, cs ext.ContainerSite, present []
 		slog.Error("containers: read site", "site", cs.ViewID, "err", err)
 		return
 	}
-	if now.Container != cs.Container || now.Enabled != cs.Enabled || now.RestartSeq != cs.RestartSeq ||
-		now.Observed.Status != cs.Observed.Status || !now.Observed.AppliedAt.Equal(cs.Observed.AppliedAt) {
+	if movedOn(cs, now) {
 		present = nil
 	}
 	m.reconcile(ctx, now, false, present)
@@ -1775,7 +1955,8 @@ func nonNil(s []ContainerSummary) []ContainerSummary {
 
 // holdOff stops a running project for a reason only its owner can fix, and
 // records it against the current file and sequence so it is not simply
-// started again on the next tick: pressing Start is the way back.
+// started again on the next tick: pressing Start is the way back. One that
+// moved on since cs was read, or cannot be read, is left for the next look.
 func (m *Manager) holdOff(ctx context.Context, cs ext.ContainerSite, msg string) {
 	l := m.siteLock(cs.ViewID)
 	l.Lock()
@@ -1783,11 +1964,15 @@ func (m *Manager) holdOff(ctx context.Context, cs ext.ContainerSite, msg string)
 	if m.halted() {
 		return
 	}
+	now, err := m.sites.ContainerSite(cs.ViewID)
+	if err != nil || movedOn(cs, now) {
+		return
+	}
 	if err := m.teardown(ctx, cs.ViewID); err != nil {
 		slog.Error("containers: stop", "site", cs.ViewID, "err", err)
 		return
 	}
-	obs := cs.Observed
+	obs := now.Observed
 	obs.Status, obs.Message = store.ContainerStopped, msg
 	obs.AppliedHash, obs.AppliedSeq = composeHash(cs), cs.RestartSeq
 	obs.Services = stateless(obs.Services, "")
@@ -1832,17 +2017,74 @@ func (m *Manager) enforcePlans(ctx context.Context) {
 	}
 }
 
+// atLeast is the larger of two caps, where 0 is none.
+func atLeast(a, b int64) int64 {
+	if a <= 0 || b <= 0 {
+		return 0
+	}
+	return max(a, b)
+}
+
+// storageCapped reports whether a project has a storage cap to be held to.
+func storageCapped(cs ext.ContainerSite) bool { return cs.MaxBytes > 0 || cs.AccountCap > 0 }
+
+// A project may hold this many files and folders, or one for every entryBytes of
+// its storage if that is more. An empty one has no bytes to count, but the file
+// system has room for only so many: ext4 for one in 16 KB of disk, unless it was
+// made otherwise.
+const (
+	minEntries = 500_000
+	entryBytes = 16 << 10
+)
+
+// keptCaps is cs with the storage its owner keeps while an ended plan's grace
+// runs (KeepStorage). Whoever measures a project against its storage asks it
+// first: at a start and a renewal as at the regular measurement.
+func (m *Manager) keptCaps(cs ext.ContainerSite) ext.ContainerSite {
+	if m.kept != nil {
+		if site, account, ok := m.kept(cs.Owner); ok {
+			cs.MaxBytes, cs.AccountCap = atLeast(cs.MaxBytes, site), atLeast(cs.AccountCap, account)
+		}
+	}
+	return cs
+}
+
+// maxEntries is how many files and folders a project with a storage cap may
+// hold: the smaller of its own cap and the account's decides.
+func maxEntries(cs ext.ContainerSite) int {
+	storage := cs.MaxBytes
+	if storage <= 0 || cs.AccountCap > 0 && cs.AccountCap < storage {
+		storage = cs.AccountCap
+	}
+	return int(max(minEntries, storage/entryBytes))
+}
+
+// overStorage says which cap a project's files are over, or "".
+func overStorage(cs ext.ContainerSite, info ext.SiteInfo) string {
+	switch {
+	case cs.MaxBytes > 0 && info.Bytes > cs.MaxBytes:
+		return fmt.Sprintf("the project uses %s of its %s storage", store.HumanBytes(info.Bytes), store.HumanBytes(cs.MaxBytes))
+	case cs.AccountCap > 0 && info.Bytes+cs.AccountOthers > cs.AccountCap:
+		return fmt.Sprintf("your sites use %s of the %s storage your plan allows in total", store.HumanBytes(info.Bytes+cs.AccountOthers), store.HumanBytes(cs.AccountCap))
+	case info.Entries > maxEntries(cs):
+		return fmt.Sprintf("the project holds %d files and folders, of the %d its storage has room for", info.Entries, maxEntries(cs))
+	}
+	return ""
+}
+
 // enforceStorage stops running projects whose site is over its byte cap, or
 // whose files plus the owner's other sites are over the account cap
 // (ContainerSite.AccountCap). A container cannot be refused mid-write the way
-// an upload is; this is the bound. Nothing is deleted.
+// an upload is; this is the bound, and apply starts none that is over it.
+// Nothing is deleted.
 //
 // A project under a cap whose files cannot all be counted, because it made a
 // folder nobody can read, is stopped too, or the cap would bound nothing
 // there. Only the second measurement in a row does that (quotaEvery apart):
-// an app may be at work on its permissions.
+// an app may be at work on its permissions. For the same reason it may be
+// started again.
 //
-// This is the ONE place that counts a site's FILES ALONE (info.Bytes, not
+// overStorage is the ONE place that counts a site's FILES ALONE (info.Bytes, not
 // Bytes+GitBytes): a push must never stop a running app. Everywhere else the
 // repository shares the byte cap. Pinned by TestEnforceStorageIgnoresRepository.
 func (m *Manager) enforceStorage(ctx context.Context) {
@@ -1855,20 +2097,18 @@ func (m *Manager) enforceStorage(ctx context.Context) {
 	m.uncounted = uncounted
 	m.mu.Unlock()
 	for _, cs := range all {
-		if !counts(cs) || (cs.MaxBytes <= 0 && cs.AccountCap <= 0) {
+		cs = m.keptCaps(cs)
+		if !counts(cs) || !storageCapped(cs) {
 			continue
 		}
 		info, ok := m.sites.Info(cs.ViewID)
 		if !ok {
 			continue
 		}
+		over := overStorage(cs, info)
 		switch {
-		case cs.MaxBytes > 0 && info.Bytes > cs.MaxBytes:
-			m.holdOff(ctx, cs, fmt.Sprintf("the project uses %s of its %s storage, so it was stopped; free some space and press Start",
-				store.HumanBytes(info.Bytes), store.HumanBytes(cs.MaxBytes)))
-		case cs.AccountCap > 0 && info.Bytes+cs.AccountOthers > cs.AccountCap:
-			m.holdOff(ctx, cs, fmt.Sprintf("your sites use %s of the %s storage your plan allows in total, so this project was stopped; free some space and press Start",
-				store.HumanBytes(info.Bytes+cs.AccountOthers), store.HumanBytes(cs.AccountCap)))
+		case over != "":
+			m.holdOff(ctx, cs, over+", so this project was stopped; free some space and press Start")
 		case info.Uncounted != "" && before[cs.ViewID]:
 			m.holdOff(ctx, cs, fmt.Sprintf("the project's storage cannot be counted, so it was stopped (%s); restore the folder's permissions or delete it, and press Start", info.Uncounted))
 		case info.Uncounted != "":

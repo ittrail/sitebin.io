@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -747,4 +748,198 @@ func TestAccountFigureNeverDropsWithAnUnreadableFolder(t *testing.T) {
 		t.Fatal(err)
 	}
 	figure(700)
+}
+
+// linkAt makes a link at rel in the site's files.
+func linkAt(t *testing.T, site *Site, target, rel string) {
+	t.Helper()
+	if err := os.Symlink(target, filepath.Join(site.FilesDir(), filepath.FromSlash(rel))); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// project makes the site one with a container project.
+func project(t *testing.T, s *Store, site *Site) {
+	t.Helper()
+	if err := s.Update(site, func(m *Meta) error {
+		m.Mode, m.Container = ModeContainer, &ContainerMeta{Enabled: true}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The folders at the top of a site's files are what the runtime mounts, so no
+// link comes to lie there: a link keeps the folder it is in.
+func TestALinkKeepsItsFolder(t *testing.T) {
+	s := newTestStore(t)
+	site, _, err := s.Create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	project(t, s, site)
+	write(t, site, "app/index.js", "ok")
+	write(t, site, "app/sub/a.txt", "a")
+	linkAt(t, site, "index.js", "app/link")
+	linkAt(t, site, "..", "app/up") // leads to the top of the files
+	linkAt(t, site, "app", "old")   // one from an earlier version
+	at := func(rel string) string { return filepath.Join(site.FilesDir(), filepath.FromSlash(rel)) }
+	for _, to := range []string{"data", "app/up/data", "app/sub/data"} {
+		if err := s.RenameChecked(site, filepath.FromSlash("app/link"), filepath.FromSlash(to), false); !errors.Is(err, ErrLinkMove) {
+			t.Errorf("a link moved to %s: %v", to, err)
+		}
+		if err := s.CheckMove(site, filepath.FromSlash("app/link"), filepath.FromSlash(to), false); !errors.Is(err, ErrLinkMove) {
+			t.Errorf("CheckMove of a link to %s: %v", to, err)
+		}
+	}
+	for _, c := range [][2]string{{"old", "data"}, {"app/up/old", "app/up/data"}} {
+		if err := s.RenameChecked(site, filepath.FromSlash(c[0]), filepath.FromSlash(c[1]), false); !errors.Is(err, ErrLinkMove) {
+			t.Errorf("%s renamed to %s: %v", c[0], c[1], err)
+		}
+	}
+	if fi, err := os.Lstat(at("data")); !os.IsNotExist(err) {
+		t.Errorf("data is there: %v, %v", fi, err)
+	}
+	if got, err := os.Readlink(at("app/link")); got != "index.js" {
+		t.Errorf("the link leads to %q, %v", got, err)
+	}
+	if err := s.RenameChecked(site, filepath.FromSlash("app/link"), filepath.FromSlash("app/current"), false); err != nil {
+		t.Errorf("a link renamed in its folder: %v", err)
+	}
+	if got, err := os.Readlink(at("app/current")); got != "index.js" {
+		t.Errorf("the renamed link leads to %q, %v", got, err)
+	}
+	if err := s.CheckMove(site, filepath.FromSlash("app/current"), "copy", true); err != nil {
+		t.Errorf("CheckMove of a copy: %v", err) // which copies what the link leads to
+	}
+}
+
+// Files and folders of a container site move as anywhere else, and one that
+// cannot go where it should stays where it was.
+func TestMovesOnAContainerSite(t *testing.T) {
+	s := newTestStore(t)
+	site, _, err := s.Create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	project(t, s, site)
+	write(t, site, "app/index.js", "ok")
+	write(t, site, "app/sub/a.txt", "a")
+	write(t, site, "app/sub/deep/b.txt", "b")
+	write(t, site, "full/x.txt", "x")
+	write(t, site, "top.txt", "top")
+	move := func(from, to string) error {
+		return s.RenameChecked(site, filepath.FromSlash(from), filepath.FromSlash(to), false)
+	}
+	for _, c := range [][2]string{{"app/sub", "data"}, {"data/deep", "app/deep"}, {"app/index.js", "index.js"}, {"top.txt", "app/top.txt"}, {"index.js", "main.js"}, {"data", "store"}} {
+		if err := move(c[0], c[1]); err != nil {
+			t.Errorf("%s to %s: %v", c[0], c[1], err)
+		}
+	}
+	holds(t, site, "store/a.txt", "a")
+	holds(t, site, "app/deep/b.txt", "b")
+	holds(t, site, "main.js", "ok")
+	holds(t, site, "app/top.txt", "top")
+	for _, to := range []string{"full", "missing/deep"} {
+		if err := move("app/deep", to); err == nil {
+			t.Errorf("moved to %s", to)
+		}
+		holds(t, site, "app/deep/b.txt", "b")
+	}
+	holds(t, site, "full/x.txt", "x")
+	entries, err := os.ReadDir(site.FilesDir())
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	if want := "app full main.js store"; strings.Join(names, " ") != want {
+		t.Errorf("the site holds %q, %v; want %q", names, err, want)
+	}
+}
+
+// A link at the top of a container site's files, which only an earlier version
+// can have let through, is out of the runtime's way before anything is mounted.
+func TestSetAsideLinks(t *testing.T) {
+	s := newTestStore(t)
+	site, _, err := s.Create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if found, err := s.SetAsideLinks(site); len(found) != 0 || err != nil {
+		t.Errorf("a site without links: %v, %v", found, err)
+	}
+	project(t, s, site)
+	write(t, site, "app/index.js", "ok")
+	linkAt(t, site, "index.js", "app/link")
+	linkAt(t, site, "../../..", "data")
+	linkAt(t, site, "app", "old")
+	found, err := s.SetAsideLinks(site)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(found) != 2 || !slices.Contains(found, AsideLink{"data", "../../.."}) || !slices.Contains(found, AsideLink{"old", "app"}) {
+		t.Errorf("found %+v", found)
+	}
+	entries, err := os.ReadDir(site.FilesDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	aside := 0
+	for _, e := range entries {
+		if e.Type()&os.ModeSymlink == 0 {
+			continue
+		}
+		if _, err := CleanRelPath(e.Name()); err == nil || ValidVolumeFolder(e.Name()) || !strings.HasPrefix(e.Name(), asideMark) {
+			t.Errorf("a link called %q is still in the way", e.Name())
+		}
+		aside++
+	}
+	if aside != 2 {
+		t.Errorf("%d links set aside, want 2: they show the operator where they led", aside)
+	}
+	if got, err := os.Readlink(filepath.Join(site.FilesDir(), "app", "link")); got != "index.js" {
+		t.Errorf("the app's own link leads to %q, %v", got, err)
+	}
+	if _, err := s.PrepareVolume(site, "data"); err != nil {
+		t.Errorf("PrepareVolume = %v", err)
+	}
+	if fi, err := os.Lstat(filepath.Join(site.FilesDir(), "data")); err != nil || !fi.IsDir() {
+		t.Errorf("the volume is %v, %v", fi, err)
+	}
+	if found, err := s.SetAsideLinks(site); len(found) != 0 || err != nil {
+		t.Errorf("a second time: %v, %v", found, err)
+	}
+}
+
+// A restore brings back the links an app made in its folders, and none at the
+// top, however the path leads there.
+func TestReplacementLinksStayBelowTheTop(t *testing.T) {
+	s := newTestStore(t)
+	site, _, err := s.Create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	project(t, s, site)
+	rep, err := s.BeginReplace(site)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rep.Abort()
+	if err := rep.SaveFile("app/index.js", strings.NewReader("ok")); err != nil {
+		t.Fatal(err)
+	}
+	if err := rep.Symlink("app/up", ".."); err != nil {
+		t.Errorf("a link in a folder: %v", err)
+	}
+	for _, rel := range []string{"data", "app/up/data"} {
+		if err := rep.Symlink(rel, "app"); !errors.Is(err, ErrLinkMove) {
+			t.Errorf("a link at %s: %v", rel, err)
+		}
+	}
+	if err := rep.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Lstat(filepath.Join(site.FilesDir(), "data")); !os.IsNotExist(err) {
+		t.Errorf("data is there: %v, %v", fi, err)
+	}
 }

@@ -198,9 +198,13 @@ func ValidVolumeFolder(name string) bool {
 // and returns its path relative to the data root, slash-separated
 // ("sites/<id>/files/<name>"), which the runtime turns into a mount.
 //
-// It is checked to be a directory and NOT a link immediately before the
-// runtime mounts it: Docker resolves a bind source on the host, so a folder a
-// container had swapped for a link to / would mount the host's root.
+// It is checked to be a directory and NOT a link before the runtime mounts it,
+// for Docker follows one: a link to / would mount the host's root. Docker looks
+// the folder up again whenever it restarts the container by itself, with nobody
+// there to check. That it finds a folder then too rests on what the store
+// allows at the top of a site's files: no container can write there, and no
+// write, move or restore puts a link there (renameBeside, moveEntry,
+// Replacement.Symlink). SetAsideLinks is for one from before that was so.
 func (s *Store) PrepareVolume(site *Site, name string) (string, error) {
 	o, err := s.begin()
 	if err != nil {
@@ -241,6 +245,82 @@ func (s *Store) PrepareVolume(site *Site, name string) (string, error) {
 		return "", err
 	}
 	return filepath.ToSlash(rel), nil
+}
+
+// asideMark begins the name of a link SetAsideLinks set aside: one of Sitebin's
+// own names, which no volume and no upload can have.
+const asideMark = ".sitebin-link-"
+
+// AsideLink is a link SetAsideLinks found: its name at the top of the site's
+// files, and where it led.
+type AsideLink struct{ Name, Target string }
+
+// SetAsideLinks renames every link at the top of a container site's files, so
+// that none can be taken for a folder to mount, and answers what it found. No
+// container can put a link there and the store allows none, so one is left from
+// an earlier version. The runtime asks before it mounts a folder of the site.
+func (s *Store) SetAsideLinks(site *Site) ([]AsideLink, error) {
+	o, err := s.begin()
+	if err != nil {
+		return nil, err
+	}
+	defer o.done()
+	root, err := OpenServedRoot(site)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer root.Close()
+	// Without the site lock first: the runtime asks every minute, there is
+	// nothing to find, and an upload may hold the lock for a while.
+	if names, err := topLinks(root); err != nil || len(names) == 0 {
+		return nil, err
+	}
+	l := o.lockSiteIfChanged(site.ViewID)
+	l.Lock()
+	defer l.Unlock()
+	names, err := topLinks(root)
+	if err != nil {
+		return nil, err
+	}
+	var found []AsideLink
+	err = o.changeIf(func() (bool, error) {
+		for _, name := range names {
+			target, err := root.Readlink(name)
+			if err != nil {
+				return len(found) > 0, err
+			}
+			if err := root.Rename(name, asideMark+randomSuffix()[:8]); err != nil {
+				return len(found) > 0, err
+			}
+			found = append(found, AsideLink{Name: name, Target: target})
+		}
+		return len(found) > 0, nil
+	})
+	return found, err
+}
+
+// topLinks are the names of the links at the top of root that are not set
+// aside.
+func topLinks(root *os.Root) ([]string, error) {
+	dir, err := root.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	entries, err := dir.ReadDir(-1)
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, e := range entries {
+		if e.Type()&fs.ModeSymlink != 0 && !strings.HasPrefix(e.Name(), asideMark) {
+			names = append(names, e.Name())
+		}
+	}
+	return names, nil
 }
 
 // PurgeSpecials removes what only a container can have made and a file site

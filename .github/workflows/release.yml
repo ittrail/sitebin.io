@@ -37,6 +37,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: bash .github/scripts/leak-check.test.sh
       - run: bash .github/scripts/release.test.sh
+      - run: bash .github/scripts/deploy.test.sh
       - name: A release tag needs a dated CHANGELOG section
         if: github.ref_type == 'tag'
         run: bash .github/scripts/release.sh check "$GITHUB_REF_NAME"

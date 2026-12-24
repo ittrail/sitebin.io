@@ -3,7 +3,6 @@ package httpapi
 import (
 	"errors"
 	"io/fs"
-	"net/url"
 	"path"
 	"strconv"
 	"strings"
@@ -208,15 +207,9 @@ type served struct {
 // site deleted after authz loaded it must not come back as a folder without
 // meta.json.
 func (a *API) servedFile(site *store.Site, rawURI, prefix string) served {
-	p := "/"
-	if u, err := url.ParseRequestURI(rawURI); err == nil && u.Path != "" {
-		p = u.Path
-	}
-	if prefix != "" {
-		p = strings.TrimPrefix(p, prefix)
-	}
+	p, _ := pathInSite(rawURI, prefix)
 	f := served{path: p}
-	if rel := strings.TrimPrefix(path.Clean("/"+p), "/"); rel != "" && !strings.HasSuffix(p, "/") {
+	if rel := strings.TrimPrefix(p, "/"); rel != "" && !strings.HasSuffix(p, "/") {
 		f.rel = rel
 		if root, err := store.OpenServedRoot(site); err == nil {
 			if fi, err := root.Stat(rel); err == nil && fi.Mode().Type() == 0 {
