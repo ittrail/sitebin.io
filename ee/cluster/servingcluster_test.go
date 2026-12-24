@@ -223,6 +223,16 @@ func davHrefs(b []byte) string {
 
 var davHref = regexp.MustCompile(`<D:href>([^<]*)</D:href>`)
 
+// reportTicket is the report form's own time stamp: another second, another one.
+var reportTicket = regexp.MustCompile(`(name="t" value=")[^"]+"`)
+
+func withoutTicket(page []byte) string {
+	if !reportTicket.Match(page) {
+		return ""
+	}
+	return string(reportTicket.ReplaceAll(page, []byte(`$1"`)))
+}
+
 // sameAnswer fails the test unless the follower answered as the writer did:
 // status, Location, Content-Type, the cookies' names, the body of a read,
 // and every security header with its values. A security header comes at
@@ -318,7 +328,7 @@ func TestFollowerAnswersEveryRouteClassAsTheWriter(t *testing.T) {
 				{name: "an MCP initialize", method: "POST", host: base, target: "/mcp", body: mcpInit,
 					hdr: map[string]string{"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}, want: 200, fwd: true, read: true},
 				{name: "the account status", method: "GET", host: base, target: "/account/status", want: 404, fwd: true, read: true},
-				{name: "the report page", method: "GET", host: base, target: "/report", want: 200, fwd: true, read: true},
+				{name: "the report page", method: "GET", host: base, target: "/report", want: 200, fwd: true, canon: withoutTicket},
 				{name: "a form confirmation link", method: "GET", host: base, target: "/forms/confirm?t=x", want: 404, fwd: true, read: true},
 				// A site's content: the follower's own copy.
 				{name: "a subdomain", method: "GET", host: site("plain"), target: "/", want: 200, read: true},
