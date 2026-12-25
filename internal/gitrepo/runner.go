@@ -58,12 +58,17 @@ type Options struct {
 	// DefaultResponseIdle and DefaultResponseMax; tests shorten them.
 	ResponseIdle time.Duration
 	ResponseMax  time.Duration
+	// Owner is the uid and gid git runs as when this process is root: a
+	// repository's content is its users', and none of root's business. nil
+	// means this process's own. StateDir must be readable for it.
+	Owner *[2]int
 }
 
 // Runner starts git processes.
 type Runner struct {
 	bin   string
 	state string
+	owner *[2]int
 
 	// The process slots: how many there are and how many are taken, those of
 	// each owner (WithSlotOwner), and who waits for one, the longest first.
@@ -106,7 +111,7 @@ func New(o Options) (*Runner, error) {
 		o.ResponseMax = DefaultResponseMax
 	}
 	return &Runner{
-		bin: bin, state: o.StateDir, max: o.MaxProcesses, held: make(map[string]int),
+		bin: bin, state: o.StateDir, max: o.MaxProcesses, held: make(map[string]int), owner: o.Owner,
 		responseIdle: o.ResponseIdle, responseMax: o.ResponseMax, now: time.Now,
 	}, nil
 }
@@ -150,6 +155,9 @@ func (r *Runner) commandWith(ctx context.Context, dir string, extraC, extraEnv [
 	full = append(full, args...)
 	cmd := exec.CommandContext(ctx, r.bin, full...)
 	cmd.Dir = dir
+	if r.owner != nil && os.Geteuid() == 0 {
+		runAs(cmd, r.owner[0], r.owner[1])
+	}
 	// GIT_DIR names the repository outright, so git never searches the
 	// directories above dir for one (a damaged repository would otherwise
 	// send it up the data tree). cmd.Dir stays: init --bare . resolves its

@@ -439,6 +439,9 @@ func (n *Node) beginSwitch(id, target string, o SwitchOptions, fromRequest bool)
 	case !n.writerNow():
 		n.sw.mu.Unlock()
 		return nil, refuseSwitch("this node is not the writer")
+	case n.stopping.Load():
+		n.sw.mu.Unlock()
+		return nil, refuseSwitch("this node was asked to stop")
 	case !n.sw.hooksSet:
 		n.sw.mu.Unlock()
 		return nil, refuseSwitch(switchStarting)

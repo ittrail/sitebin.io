@@ -79,18 +79,24 @@ func (c Currency) clone() Currency {
 
 // Currency decides afresh, for the console, the CLI and this node's
 // reports. Its InRotation is true exactly when /serve answers 200: a node
-// whose edge does not run yet, a writer that hands over and a target that
-// drains for a switchover say they are out, though their gate still
-// serves, so that a check for a node left in rotation never counts them.
+// whose edge does not run yet, one that was asked to stop, a writer that
+// hands over and a target that drains for a switchover say they are out,
+// though their gate still serves, so that a check for a node left in
+// rotation never counts them.
 func (n *Node) Currency() Currency {
 	c := n.decide(n.o.Now(), n.cur.Load())
 	if c.InRotation && !n.servesVisitors(true) {
 		c.InRotation = false
 		why := switchoverOut
-		if !n.edgeReady.Load() {
+		switch {
+		case !n.edgeReady.Load():
 			why = edgeNotReady
+		case n.stopping.Load():
+			why = nodeStopping
 		}
-		c.Reasons = append(c.Reasons, why)
+		if !slices.Contains(c.Reasons, why) {
+			c.Reasons = append(c.Reasons, why)
+		}
 	}
 	return c
 }
@@ -162,12 +168,14 @@ const (
 )
 
 // servingOff is the reason a node's serving switch is off, which costs its
-// rotation and never its promotability. edgeNotReady and switchoverOut are
-// the reasons a node in rotation by its state is still out (Currency).
+// rotation and never its promotability. edgeNotReady, switchoverOut and
+// nodeStopping are the reasons a node in rotation by its state is still out
+// (Currency); a follower that stops is not promotable either.
 const (
 	servingOff    = "serving switch is off"
 	edgeNotReady  = "its Caddy does not listen yet"
 	switchoverOut = "out of rotation for a switchover"
+	nodeStopping  = "it was asked to stop"
 )
 
 // pendingReason reports whether reason, from a follower's report, is one
@@ -300,6 +308,9 @@ func (n *Node) decide(now time.Time, st *State) Currency {
 
 	// Promotable.
 	var promote []string
+	if n.stopping.Load() {
+		promote = append(promote, nodeStopping)
+	}
 	if silent > PromotableContact {
 		promote = append(promote, noContact+"; promotable cannot be known")
 	}

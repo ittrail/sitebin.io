@@ -53,7 +53,8 @@ import (
 //     stripped prefix; everything else is the backend's;
 //   - the view apex and its www: the backend's;
 //   - a content host (a view subdomain, or the custom-domain catch-all):
-//     /_sitebin/* is the backend's; everything else goes through authz;
+//     /_sitebin/* is the backend's; everything else goes through authz,
+//     whose answer names the folder on every host;
 //     the forward listener's upstream is proxied before any security
 //     header (the @forward route); on the catch-all the strip
 //     and the backend's upstream come next; then the security headers (by
@@ -72,7 +73,7 @@ import (
 type Edge struct {
 	API  *httpapi.API
 	Cfg  config.Config           // HTTPS mode, so HSTS is emulated; the edge itself speaks plain HTTP
-	Apps map[string]http.Handler // a container upstream ("sb-<id>-app:3000") → its app
+	Apps map[string]http.Handler // a container upstream ("sb-<id>-app.sb-<id>:3000") → its app
 
 	once                      sync.Once
 	public, internal, forward http.Handler
@@ -97,6 +98,7 @@ const (
 	mountHeader    = "X-Sitebin-Mount"
 	cacheHeader    = "X-Sitebin-Cache"
 	typeHeader     = "X-Sitebin-Type"
+	canonHeader    = "X-Sitebin-Canonical"
 	notFoundHeader = "X-Sitebin-NotFound"
 	viewHeader     = "X-Sitebin-View"
 )
@@ -129,10 +131,10 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		e.proxy(w, r, e.public, r.RequestURI)
 	case e.Cfg.SubdomainViews() && labelOf(host, e.Cfg.ViewDomain) != "":
 		e.setHSTS(w, e.cf.hstsOwn)
-		e.content(w, r, false, labelOf(host, e.Cfg.ViewDomain))
+		e.content(w, r, false)
 	default:
 		e.setHSTS(w, e.cf.hstsCustom)
-		e.content(w, r, true, "")
+		e.content(w, r, true)
 	}
 }
 
@@ -231,9 +233,9 @@ func (e *Edge) pathView(w http.ResponseWriter, r *http.Request, id string) {
 	e.files(e.deferred(w, r), w, r, root, orig)
 }
 
-// content is a content host's block: a view subdomain's (custom false,
-// label the site) or the custom-domain catch-all's.
-func (e *Edge) content(w http.ResponseWriter, r *http.Request, custom bool, label string) {
+// content is a content host's block: a view subdomain's or the custom-domain
+// catch-all's (custom).
+func (e *Edge) content(w http.ResponseWriter, r *http.Request, custom bool) {
 	if strings.HasPrefix(r.URL.Path, "/_sitebin/") {
 		e.proxy(w, r, e.public, r.RequestURI)
 		return
@@ -243,10 +245,7 @@ func (e *Edge) content(w http.ResponseWriter, r *http.Request, custom bool, labe
 		return
 	}
 	copyFrom(r, ah, e.cf.contentCopy)
-	root := e.siteFiles(label)
-	if custom {
-		root = e.siteFiles(r.Header.Get(siteHeader))
-	}
+	root := e.siteFiles(r.Header.Get(siteHeader))
 	up := r.Header.Get(upstreamHeader)
 	if up == httpapi.ForwardBackend {
 		e.proxy(w, r, e.forward, r.RequestURI)
@@ -356,11 +355,12 @@ func (e *Edge) securityHeaders(w http.ResponseWriter, root string, app bool) {
 	}
 }
 
-// deferred is the route's @cachepolicy and @filetype: Cache-Control on a
-// 2xx or 304 and Content-Type on a 2xx, from the request's copies of
-// authz's answer, set when the status is written.
+// deferred is the route's @cachepolicy, @filetype and @canonical:
+// Cache-Control on a 2xx or 304, Content-Type and Link on a 2xx, from the
+// request's copies of authz's answer, set when the status is written. A path
+// view copies no canonical address (caddyfile.pathCopy), so it sends none.
 func (e *Edge) deferred(w http.ResponseWriter, r *http.Request) http.ResponseWriter {
-	return &deferredWriter{ResponseWriter: w, cache: r.Header.Get(cacheHeader), ctype: r.Header.Get(typeHeader)}
+	return &deferredWriter{ResponseWriter: w, cache: r.Header.Get(cacheHeader), ctype: r.Header.Get(typeHeader), canon: r.Header.Get(canonHeader)}
 }
 
 func (e *Edge) siteFiles(id string) string {
@@ -623,8 +623,8 @@ func (f *finalWriter) Unwrap() http.ResponseWriter { return f.ResponseWriter }
 // written.
 type deferredWriter struct {
 	http.ResponseWriter
-	cache, ctype string
-	done         bool
+	cache, ctype, canon string
+	done                bool
 }
 
 func (d *deferredWriter) WriteHeader(code int) {
@@ -635,6 +635,9 @@ func (d *deferredWriter) WriteHeader(code int) {
 		}
 		if d.ctype != "" && code/100 == 2 {
 			d.Header().Set("Content-Type", d.ctype)
+		}
+		if d.canon != "" && code/100 == 2 {
+			d.Header().Set("Link", "<"+d.canon+`>; rel="canonical"`)
 		}
 	}
 	d.ResponseWriter.WriteHeader(code)

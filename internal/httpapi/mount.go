@@ -14,9 +14,9 @@ import (
 // before the gate, so only authz can set them):
 //
 //   - siteHeader: the site whose folder the file server serves. Caddy's root
-//     for a custom domain comes from it, never from the host: whatever spelling
-//     of a path a client sends, the files served are those of the site whose
-//     rules authz applied.
+//     comes from it, never from the host, on a generated address too: whatever
+//     spelling of a path a client sends, the files served are those of the site
+//     whose rules authz applied.
 //   - stripHeader: the prefix Caddy strips before the file server (a file
 //     site under a path) or before proxying to the backend (<mount>/_sitebin/).
 //   - mountHeader: the mount, for a container (Caddy sends it on as

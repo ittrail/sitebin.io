@@ -1113,6 +1113,92 @@ func TestGrantFromTierCopiesAnalytics(t *testing.T) {
 	}
 }
 
+func TestGrantFromTierCarriesWhetherTestsAreAllowed(t *testing.T) {
+	var tier eeconfig.Tier
+	if err := json.Unmarshal([]byte(`{"id":"pro","ab_tests":true}`), &tier); err != nil {
+		t.Fatal(err)
+	}
+	if g := grantFromTier("acct", tier); g.ABTests == nil || !*g.ABTests || *g.Analytics {
+		t.Fatalf("ABTests = %v, Analytics = %v; want true and false", g.ABTests, *g.Analytics)
+	}
+	if g := grantFromTier("acct", eeconfig.Tier{ID: "free", Analytics: true}); g.ABTests == nil || *g.ABTests {
+		t.Fatalf("ABTests = %v for a tier without ab_tests, want an explicit false", g.ABTests)
+	}
+}
+
+// Without tiers there is no plan to say no: every way a site gets a grant
+// allows tests, as it allows analytics.
+func TestAccountsModeAllowsTests(t *testing.T) {
+	p, _, _ := setupAccounts(t)
+	acc, err := p.local.Signup("tests@example.com", "password123", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	quota, ok, err := p.QuotaFor(acc.ID)
+	if err != nil || !ok {
+		t.Fatalf("QuotaFor: ok=%v err=%v", ok, err)
+	}
+	created, err := p.grantForAccount(acc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	moved, err := p.transferGrant(acc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, g := range map[string]ext.CreateGrant{"QuotaFor": quota, "grantForAccount": created, "transferGrant": moved} {
+		if g.ABTests == nil || !*g.ABTests {
+			t.Errorf("%s: ABTests = %v, want true", name, g.ABTests)
+		}
+	}
+}
+
+// An edited tier reaches the account's page and, through a restamp, its sites.
+func TestThePlanSaysWhetherTestsAreIncluded(t *testing.T) {
+	t.Setenv("SITEBIN_ACCOUNT_MODE", "tiers")
+	t.Setenv("SITEBIN_TIERS", `[{"id":"free","analytics":true},{"id":"pro","analytics":true,"ab_tests":true}]`)
+	t.Setenv("SITEBIN_DEFAULT_TIER", "free")
+	p := newProvider()
+	sites := &fakeSites{infos: map[string]ext.SiteInfo{}}
+	if err := initT(t, p, &fakeHost{dir: t.TempDir(), sites: sites}); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	mux := http.NewServeMux()
+	for pat, h := range p.PublicRoutes() {
+		mux.Handle(pat, h)
+	}
+	for tier, want := range map[string]bool{"free": false, "pro": true} {
+		cookie, id := adminUser(t, p, mux, tier+"@example.com", tier)
+		w := getAs(mux, "/account/api/state", cookie)
+		var st struct {
+			Plan struct {
+				Caps map[string]any `json:"caps"`
+			} `json:"plan"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &st); err != nil {
+			t.Fatalf("state = %d %s: %v", w.Code, w.Body, err)
+		}
+		if got := st.Plan.Caps["ab_tests"]; got != want {
+			t.Errorf("%s: ab_tests = %v in the plan's caps, want %v", tier, got, want)
+		}
+		acc, err := p.accounts.ByID(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sites.infos[ownedSite] = ext.SiteInfo{ViewID: ownedSite, Mode: "webserver"}
+		if err := linkOwned(p, acc, ownedSite); err != nil {
+			t.Fatal(err)
+		}
+		current, _ := p.cfg.Tier(tier)
+		if err := p.restampSites(acc, current); err != nil {
+			t.Fatal(err)
+		}
+		if g := sites.quotas[ownedSite]; g.ABTests == nil || *g.ABTests != want {
+			t.Errorf("%s: the restamp carries ABTests %v, want %v", tier, g.ABTests, want)
+		}
+	}
+}
+
 func TestGrantFromTierCarriesTheAccountCap(t *testing.T) {
 	g := grantFromTier("acct", eeconfig.Tier{ID: "pro", MaxAccountBytes: 10 << 30})
 	if g.MaxAccountBytes != 10<<30 {

@@ -98,7 +98,7 @@
     dns: (s) => (s.domains || []).some((d) => d.Pending),
     shared: (s) => s.role === "admin" || (s.admins || []).length > 0 || (s.open_invites || []).length > 0,
     containers: (s) => s.mode === "container",
-    locked: (s) => !!s.locked,
+    locked: (s) => !!s.locked && !s.locked.deleted,
   };
   function scope(r) {
     let rows = st().sites.slice();
@@ -134,7 +134,7 @@
       owned(s) && ((s.admins || []).length || (s.open_invites || []).length) ? '<span class="smark">' + ic("share") + "shared</span>" : "",
       s.view_password ? '<span class="smark" style="color:var(--ink-faint)">' + ic("lock") + "password</span>" : "",
     ].join(" ");
-    const exp = s.locked ? '<span class="exp faint">kept while locked</span>' : s.expires_at ?
+    const exp = s.locked ? '<span class="exp faint">' + (s.locked.deleted ? "deleted" : "kept while locked") + "</span>" : s.expires_at ?
       '<span class="exp' + (daysTo(s.expires_at) <= 7 ? " soon" : "") + '">' + fmtDate(s.expires_at) + "<small>in " + Math.max(0, daysTo(s.expires_at)) + " days" + (s.expiry_by_owner ? "" : " · plan") + "</small></span>" : '<span class="exp faint">never</span>';
     const vis = S.visitors[s.id];
     const upd = s.updated_at && !s.updated_at.startsWith("0001") ? s.updated_at : s.created_at;
@@ -164,7 +164,8 @@
     }
     for (const t of st().takeovers) out.push(["inbox", "<b>" + esc(t.From) + "</b> offers you " + esc(t.Count) + ". Accept by " + esc(t.AcceptBy) + ".", "Review the offer", () => { location.hash = "#/inbox"; }]);
     for (const i of st().invites) out.push(["share", "You are invited to manage <b>" + esc(i.Site) + "</b>.", "Review the invitation", () => { location.hash = "#/inbox"; }]);
-    for (const s of st().sites) if (s.locked && owned(s)) out.push(["lock", "<b>" + esc(label(s)) + "</b> is locked by the operator" + (s.locked.reason ? ": " + esc(s.locked.reason) : "") + ".", "Open", () => WS.openSite(s)]);
+    for (const s of st().sites) if (s.locked && s.locked.deleted && owned(s)) out.push(["trash", "<b>" + esc(label(s)) + "</b> was deleted" + (s.locked.reason ? "; " + esc(s.locked.reason) : "") + ". Sitebin tries again by itself.", "Try again", () => del(s)]);
+    else if (s.locked && owned(s)) out.push(["lock", "<b>" + esc(label(s)) + "</b> is locked by the operator" + (s.locked.reason ? ": " + esc(s.locked.reason) : "") + ".", "Open", () => WS.openSite(s)]);
     return out;
   }
 
@@ -313,8 +314,8 @@
       own && !s.locked && { label: "Reset edit password", icon: "key", run: () => rotate(s) },
       s.edit_url && !s.locked && { label: "Download ZIP", icon: "download", run: () => WS.download(editIDOf(s.edit_url), s.name || s.id).catch(fail) },
       s.role === "admin" && { label: "Leave this site", icon: "x", run: () => leave(s) },
-      own && !s.locked && { sep: true },
-      own && !s.locked && { label: "Delete…", icon: "trash", danger: true, run: () => del(s) },
+      own && (!s.locked || s.locked.deleted) && { sep: true },
+      own && (!s.locked || s.locked.deleted) && { label: "Delete…", icon: "trash", danger: true, run: () => del(s) },
     ]);
   }
   async function rename(s) {
@@ -355,11 +356,25 @@
     if (!(await confirm("Leave " + label(s) + "?", "You stop managing it; " + (s.shared_by || "the owner") + " keeps it.", "Leave"))) return;
     try { await post("/account/sites/" + s.id + "/leave", {}); toast("You left the site."); reload(); } catch (err) { fail(err); }
   }
+  // remove deletes a site. Version B of a running A/B test is answered with a
+  // question first; once confirmed, the same request goes out with confirm.
+  // null when it was not confirmed.
+  async function remove(s, opts) {
+    const path = "/account/sites/" + s.id + "/delete";
+    try {
+      return await post(path, {}, opts);
+    } catch (err) {
+      if (!err.data || !err.data.confirm) throw err;
+      if (!(await confirm("Delete " + label(s) + " all the same?", err.message, "Delete site", true))) return null;
+      return await post(path, { confirm: "1" }, opts);
+    }
+  }
   async function del(s) {
     const doms = (s.domains || []).map((d) => d.Domain);
     const body = "Its " + s.files + (s.files === 1 ? " file" : " files") + (doms.length ? " and " + doms.join(", ") : "") + (s.git_bytes ? " and its Git repository" : "") + " go with it. There is no undo.";
     if (!(await confirm("Delete " + label(s) + "?", body, "Delete site", true))) return;
-    try { await post("/account/sites/" + s.id + "/delete", {}); toast("Site deleted."); S.picked.delete(s.id); reload(); } catch (err) { fail(err); }
+    try { if (!(await remove(s))) return; toast("Site deleted."); S.picked.delete(s.id); } catch (err) { fail(err); }
+    reload(); // after an error too: a delete that left something changed the site
   }
 
   async function bulk(kind) {
@@ -404,7 +419,7 @@
       if (!mine.length) { toast("Only sites you own can be deleted.", true); return; }
       if (!(await confirm("Delete " + mine.length + " sites?", mine.map(label).join(", ") + " — with their files, domains and repositories. There is no undo.", "Delete " + mine.length + " sites", true))) return;
       let n = 0;
-      for (const s of mine) { try { await post("/account/sites/" + s.id + "/delete", {}, { quiet: true }); n++; S.picked.delete(s.id); } catch (err) { fail(err); } }
+      for (const s of mine) { try { if (await remove(s, { quiet: true })) { n++; S.picked.delete(s.id); } } catch (err) { fail(err); } }
       toast("Deleted " + n + " of " + mine.length + " sites.");
       reload();
     }
@@ -544,7 +559,7 @@
       '<section class="panel"><h3>' + esc(st().account.tier || "Plan") + "</h3><dl class=\"kv\">" +
       "<dt>Site lifetime</dt><dd>" + (c.expiry_days > 0 ? c.expiry_days + " days, renewed on every change" : "No expiry unless you set one") + "</dd>" +
       "<dt>Files per site</dt><dd>" + lim(c.files) + "</dd>" +
-      "<dt>Included</dt><dd>" + [c.git && "Git", c.analytics && "analytics", c.webdav && "WebDAV", c.sharing && "sharing and transfers"].filter(Boolean).join(", ") + "</dd></dl>" +
+      "<dt>Included</dt><dd>" + [c.git && "Git", c.analytics && "analytics", c.ab_tests && "A/B tests", c.webdav && "WebDAV", c.sharing && "sharing and transfers"].filter(Boolean).join(", ") + "</dd></dl>" +
       (p.tiers.length ? '<h3 style="margin-top:18px">Change plan</h3><div class="field" style="margin-top:8px">' + p.tiers.map((t) =>
         t.Current ? '<button class="btn sm primary" type="button" disabled>' + esc(t.Label) + (t.Price ? " · " + esc(t.Price) : "") + " (current)</button>" :
         t.Paid && p.checkout ? '<button class="btn sm" type="button" data-upgrade="' + esc(t.ID) + '">Upgrade to ' + esc(t.Label) + (t.Price ? " · " + esc(t.Price) : "") + "</button>" :
@@ -602,14 +617,20 @@
   }
   function rowFor(id) { return (S.regRows || []).find((r) => r.ViewID === id) || (S.reg && S.reg.Rows.find((r) => r.ViewID === id)); }
 
-  // The sites a backup holds without their files, from its note. One that was
-  // missing from the backup before, too, is the urgent case: once the last
-  // backup that has it is deleted, none does.
+  // The sites a backup holds without their files or their Git repository, from
+  // its note. One that was missing from the backup before, too, is the urgent
+  // case: once the last backup that has it is deleted, none does.
   function backupGaps(b) {
-    return ((b && b.no_files) || []).map((x) => {
+    const of = (list, what) => (list || []).map((x) => {
       const again = new Date(x.since) < new Date(b.at);
-      return { site: x.site, again, text: (again ? "In no backup since " + fmtDate(x.since, true) + ": " : "Not in the last backup: ") + x.why };
+      return { site: x.site, what, again, text: (again ? "In no backup since " + fmtDate(x.since, true) + ": " : "Not in the last backup: ") + x.why };
     });
+    return b ? of(b.no_files, "files").concat(of(b.no_repository, "Git repository")) : [];
+  }
+  function gapsText(gaps) {
+    const part = (what, one) => { const n = gaps.filter((x) => x.what === what).length; return n ? [one + (n === 1 ? "one site" : n + " sites")] : []; };
+    const parts = part("files", "the files of ").concat(part("Git repository", "the Git repository of "));
+    return parts.length ? " Without " + parts.join(" and ") + "." : "";
   }
 
   // The last complete backup, from the note `sitebin backup` leaves. A day
@@ -620,7 +641,7 @@
     const gaps = backupGaps(b), look = stale || gaps.length;
     const when = new Date(b.at), today = new Date().toDateString() === when.toDateString();
     const hm = String(when.getHours()).padStart(2, "0") + ":" + String(when.getMinutes()).padStart(2, "0");
-    return '<div class="line">' + ic("download") + '<div class="grow"><b>Backups</b><span class="s">Last: ' + hm + " " + (today ? "today" : fmtDate(b.at, true)) + ", " + fmtBytes(b.bytes) + (b.skipped ? ", " + b.skipped + " skipped" : "") + "." + (gaps.length ? " Without files of " + (gaps.length === 1 ? "one site" : gaps.length + " sites") + "." : "") + '</span></div><span class="st ' + (look ? "s-warn" : "s-ok") + '">' + ic(look ? "alert" : "check") + (stale ? ago(b.at) : look ? "Look" : "OK") + "</span></div>";
+    return '<div class="line">' + ic("download") + '<div class="grow"><b>Backups</b><span class="s">Last: ' + hm + " " + (today ? "today" : fmtDate(b.at, true)) + ", " + fmtBytes(b.bytes) + (b.skipped ? ", " + b.skipped + " skipped" : "") + "." + gapsText(gaps) + '</span></div><span class="st ' + (look ? "s-warn" : "s-ok") + '">' + ic(look ? "alert" : "check") + (stale ? ago(b.at) : look ? "Look" : "OK") + "</span></div>";
   }
 
   async function renderOp() {
@@ -637,7 +658,7 @@
     for (const x of (rep.Rows || []).slice(0, 5)) tri.push(["s-bad", "flag", "Abuse report: " + x.Reason, x.Target + (x.Details ? " · “" + x.Details + "”" : ""), x.Site ? x.Site.ViewID : "", x.Site ? "Review" : "Reports"]);
     const held = reg.Rows.filter((r) => r.Held);
     if (held.length) tri.push(["s-info", "hold", held.length + (held.length === 1 ? " evidence hold" : " evidence holds"), held.map((r) => r.Name || r.ViewID).join(", "), held[0].ViewID, "Show"]);
-    for (const x of backupGaps(health.backup).sort((a, b) => b.again - a.again).slice(0, 5)) tri.push([x.again ? "s-bad" : "s-warn", "download", "Backup without files of a site", x.text, x.site, "Review"]);
+    for (const x of backupGaps(health.backup).sort((a, b) => b.again - a.again).slice(0, 5)) tri.push([x.again ? "s-bad" : "s-warn", "download", "Backup without its " + x.what, x.text, x.site, "Review"]);
     const used = health.data_total > 0 && health.data_free >= 0 ? health.data_total - health.data_free : -1;
     const pct = used >= 0 ? Math.round(used / health.data_total * 100) : -1;
     const diskText = used >= 0 ? fmtBytes(used) + " used of " + fmtBytes(health.data_total) + ". Site data " + fmtBytes(f.Bytes) + (health.backup ? "; the last backup was " + fmtBytes(health.backup.bytes) + " (backups on the same disk count too)" : "") + "." : "";
@@ -697,7 +718,7 @@
   const createdHow = (t) => { const [sf, au] = (t || "").split(" · "); return [SURF[sf] || sf, AUTH[au] || au].filter(Boolean).join(", "); };
 
   async function renderRegister() {
-    const flt = [["", "All"], ["owned", "Account-owned"], ["anon", "Anonymous"], ["mcp", "Agent (MCP)"], ["flagged", "Flagged"], ["locked", "Locked"], ["expiring", "Expiring 7d"]];
+    const flt = [["", "All"], ["owned", "Account-owned"], ["anon", "Anonymous"], ["mcp", "Agent (MCP)"], ["flagged", "Flagged"], ["locked", "Locked"], ["deleted", "Deleted, files remain"], ["expiring", "Expiring 7d"]];
     const chipsHTML = (n) => flt.map(([k, l]) => '<button class="wchip' + (S.regFilter === k ? " on" : "") + '" type="button" data-f="' + k + '">' + l + (n ? " <small>" + (n[k] || 0) + "</small>" : "") + "</button>").join("");
     view.innerHTML = head("Register", "Every site on this instance: yours, other accounts’ and anonymous drops.") +
       '<form class="toolbar" id="regform"><label class="search" style="max-width:440px">' + ic("search") + '<input id="rq" type="search" placeholder="Name, view id, owner, domain — or an IP / CIDR" value="' + esc(S.regQ) + '" aria-label="Search the register"></label>' +
@@ -730,11 +751,12 @@
         '<td class="hide-md num">' + esc(WS.typeShort({ mode: r.Mode })) + "</td>" +
         '<td class="hide-sm num r" title="' + r.Files + (r.Files === 1 ? " file" : " files") + '">' + esc(r.SizeText) + "</td>" +
         '<td class="hide-md num">' + esc(dayText(r.CreatedText)) + "</td>" +
-        "<td>" + (r.Locked ? '<span class="exp faint">held</span>' : r.ExpiryValue ? '<span class="exp' + (r.ExpiringNow ? " soon" : "") + '">' + esc(dayText(r.ExpiryValue)) + "</span>" : '<span class="exp faint">never</span>') + "</td></tr>"; }).join("") :
+        "<td>" + (r.Locked ? '<span class="exp faint">' + (r.Removing ? "deleted" : "held") + "</span>" : r.ExpiryValue ? '<span class="exp' + (r.ExpiringNow ? " soon" : "") + '">' + esc(dayText(r.ExpiryValue)) + "</span>" : '<span class="exp faint">never</span>') + "</td></tr>"; }).join("") :
         '<tr><td colspan="8"><div class="empty">No site matches.</div></td></tr>') + "</tbody></table></div>";
     renderInsp();
   }
   function regStatus(r) {
+    if (r.Removing) return { cls: "s-warn", icon: "trash", label: "Deleted" };
     if (r.Locked) return { cls: "s-bad", icon: "lock", label: r.Held ? "Locked · hold" : "Locked" };
     if ((r.FindingLines || []).length || r.Violations > 0) return { cls: "s-warn", icon: "flag", label: "Flagged" };
     if (r.ExpiringNow) return { cls: "s-off", icon: "clock", label: "Expires soon" };
@@ -757,10 +779,12 @@
         unlock: "Unlock this site? It is served again at once, its owner can change it again, and its expiry applies again — a date already past means the next sweep deletes it.",
         hold: "Place an evidence hold? Do it while a case about it is open: the site and its records are kept past the lock retention until you release the hold.",
         unhold: "Release the evidence hold? Do it once the case is closed: the lock retention applies again" + (r.PurgePast ? ", and it has passed — the next sweep purges the site." : "."),
-        delete: (r.Locked ? "This site is LOCKED — held as evidence. " : "") + "Delete it permanently? Its " + r.Files + " file(s) and any custom domain go with it. This cannot be undone.",
+        delete: (r.Removing ? "This site is deleted already; this tries again to remove what is left. " : r.Locked ? "This site is LOCKED — held as evidence. " : "") + (r.DeleteNote ? r.DeleteNote + " " : "") + "Delete it permanently? Its " + r.Files + " file(s) and any custom domain go with it. This cannot be undone.",
       }[c];
       acts = '<div class="confirm">' + esc(text) + ((c === "lock" || c === "keep") ? '<div class="field" style="margin-top:10px"><input type="text" id="lockreason" maxlength="200" placeholder="Reason — shown to the owner" value="' + esc(r.Locked ? r.Locked.Reason : "") + '" aria-label="Reason"></div>' : "") +
         '<div class="row2"><button class="btn sm ' + (c === "unlock" || c === "hold" ? "primary" : "solid-danger") + '" type="button" data-do="' + c + '">Yes, ' + (c === "unhold" ? "release" : c) + "</button><button class=\"btn sm\" type=\"button\" data-do=\"cancel\">Cancel</button></div></div>";
+    } else if (r.Removing) {
+      acts = '<div class="field"><button class="btn sm danger" type="button" data-ask="delete">' + ic("trash") + "Try again to delete</button></div>";
     } else {
       acts = '<div class="field">' + (r.Locked ? '<button class="btn sm" type="button" data-ask="unlock">' + ic("lock") + "Unlock</button>" + (r.LockedByMachine ? '<button class="btn sm" type="button" data-ask="keep" title="Make it your own lock">Keep</button>' : "") +
         (r.Held ? '<button class="btn sm danger" type="button" data-ask="unhold">Release hold</button>' : days ? '<button class="btn sm" type="button" data-ask="hold">' + ic("hold") + "Hold as evidence</button>" : "") :
@@ -772,9 +796,10 @@
       '<button class="btn ghost icon close" type="button" data-close aria-label="Close">' + ic("x") + "</button></div>" +
       '<h2 class="' + (r.Name ? "" : "unnamed") + '">' + (r.Name ? esc(r.Name) : "Untitled drop") + "</h2>" +
       '<div class="addr"><a href="' + esc(r.ViewURL) + '" target="_blank" rel="noreferrer noopener">' + esc(r.ViewID) + "</a></div>" +
-      '<div class="facts"><div><span class="k">Owner</span><span class="v" title="' + esc(r.OwnerLabel) + '">' + esc(r.Owner ? r.OwnerLabel.split("@")[0] : "Anonymous") + '</span></div><div><span class="k">Size</span><span class="v">' + esc(r.SizeText) + '</span></div><div><span class="k">Created</span><span class="v">' + esc(dayText(r.CreatedText)) + '</span></div><div><span class="k">Expires</span><span class="v">' + (r.Locked ? "Held" : r.ExpiryValue ? esc(dayText(r.ExpiryValue)) : "Never") + "</span></div></div></div>" +
+      '<div class="facts"><div><span class="k">Owner</span><span class="v" title="' + esc(r.OwnerLabel) + '">' + esc(r.Owner ? r.OwnerLabel.split("@")[0] : "Anonymous") + '</span></div><div><span class="k">Size</span><span class="v">' + esc(r.SizeText) + '</span></div><div><span class="k">Created</span><span class="v">' + esc(dayText(r.CreatedText)) + '</span></div><div><span class="k">Expires</span><span class="v">' + (r.Removing ? "Deleted" : r.Locked ? "Held" : r.ExpiryValue ? esc(dayText(r.ExpiryValue)) : "Never") + "</span></div></div></div>" +
       '<div class="perf" aria-hidden="true"></div><div class="tbody">' +
-      (r.Locked ? '<div class="sec"><h4>' + ic("lock") + 'Lock</h4><dl class="kv"><dt>Since</dt><dd>' + esc(fmtDate(r.Locked.At, true)) + ", " + esc(LOCKBY[r.Locked.By] || "by the operator") + "</dd>" + (r.Locked.Reason ? "<dt>Reason</dt><dd>" + esc(r.Locked.Reason) + "</dd>" : "") + "<dt>Retention</dt><dd>" + esc(retention(r)) + "</dd></dl></div>" : "") +
+      (r.Removing ? '<div class="sec"><h4>' + ic("trash") + "Deleted</h4><p>" + esc(fmtDate(r.Locked.At, true)) + "; " + esc(r.Locked.Reason) + ". The cleanup sweep tries again by itself. As root of the container, <span class=\"mono\">sitebin delete " + esc(r.ViewID) + "</span> removes the rest.</p></div>" :
+        r.Locked ? '<div class="sec"><h4>' + ic("lock") + 'Lock</h4><dl class="kv"><dt>Since</dt><dd>' + esc(fmtDate(r.Locked.At, true)) + ", " + esc(LOCKBY[r.Locked.By] || "by the operator") + "</dd>" + (r.Locked.Reason ? "<dt>Reason</dt><dd>" + esc(r.Locked.Reason) + "</dd>" : "") + "<dt>Retention</dt><dd>" + esc(retention(r)) + "</dd></dl></div>" : "") +
       ((r.FindingLines || []).length ? '<div class="sec"><h4>' + ic("alert") + 'Findings<button class="btn sm" type="button" data-do="review">Dismiss</button></h4>' + r.FindingLines.map((x) => '<div class="finding bad">' + esc(x) + "</div>").join("") + (r.MoreFindings ? '<div class="finding">… and ' + r.MoreFindings + " more</div>" : "") + "</div>" : "") +
       (r.Violations ? '<div class="sec"><h4>' + ic("shield") + "CSP reports</h4><p>" + r.Violations + " blocked" + (r.Reporters ? " from " + r.Reporters + " source(s)" : "") + ": " + esc(r.BlockedText) + "</p></div>" : "") +
       ((r.DomainsText || (r.ShareLines || []).length) ? '<div class="sec"><h4>Addresses and sharing</h4><p>' + esc(r.DomainsText) + "</p>" + (r.ShareLines || []).map((x) => "<p>" + esc(x) + "</p>").join("") + "</div>" : "") +
@@ -839,10 +864,33 @@
   }
 
   // ---- Backups: the instance's snapshots, and restoring the whole instance ----
+  // Why a snapshot holds no consistent copy of a database.
+  const NO_COPY = {
+    "access-denied": "the password in the compose file does not open it",
+    "unreachable": "it did not answer",
+    "timeout": "its dump did not finish in time",
+    "too-slow": "its dump takes longer than 10 minutes; only the nightly backup tries it again",
+    "incomplete": "its dump lost its end",
+    "outdated": "its dump is from an earlier time than its files",
+    "restored": "a restore brought its files back without one",
+    "too-large": "its dump grew too large",
+    "no-room": "too little free disk space",
+    "other-folder": "it keeps its data in another folder than its image does",
+  };
   const KINDS = { hourly: "Hourly", nightly: "Nightly", predeploy: "Before a deploy", archive: "Backup" };
   const stamp = (iso) => iso ? new Date(iso).toLocaleString("en-GB", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" }) : "—";
   const RUNNING = ["preparing", "extracting", "stopping", "swapping", "starting"];
   const STEP = { preparing: "Checking the snapshot and the free space", extracting: "Unpacking the snapshot beside the data", stopping: "Stopping the instance and its site containers", swapping: "Putting the restored data in place", starting: "Starting the instance and waiting for it to be healthy" };
+  // How a backup run ended, from the note the backup script leaves. 1 is
+  // Borg's warning, the archive complete; 3 is "written, without the files of
+  // a site". A script may record that 3 as a 1, so the nightly run is also
+  // held against the note `sitebin backup` itself wrote within the hour
+  // before it.
+  function backupRunState(x, mark) {
+    if (x.rc !== 0 && x.rc !== 1 && x.rc !== 3) return "failed";
+    const age = mark && (mark.no_files || []).length ? new Date(x.at) - new Date(mark.at) : NaN;
+    return x.rc === 3 || (age > -60e3 && age < 3600e3) ? "partial" : "ok";
+  }
   let backupsPoll = null;
   async function renderBackups() {
     clearTimeout(backupsPoll);
@@ -856,14 +904,18 @@
       return;
     }
     if (!b.available) { view.innerHTML = head("Backups", lede) + '<section class="panel"><div class="empty">No snapshots agent is configured on this instance (SITEBIN_SNAPSHOTS_AGENT).</div></section>'; return; }
+    // The sites the last `sitebin backup` went without; unknown decides nothing.
+    let mark = null;
+    try { mark = (await adminGet("health")).backup; } catch {}
     const s = b.status || {}, R = s.restore || { state: "idle" }, runs = s.runs || {}, snaps = b.snapshots || [], copies = b.copies || [];
     const running = RUNNING.includes(R.state);
     const dis = running ? " disabled" : "";
     const runLine = (mode, label) => {
       const x = runs[mode];
       if (!x) return "";
-      const ok = x.rc === 0 || x.rc === 1;
-      return '<div class="line">' + ic(ok ? "check" : "alert") + '<div class="grow"><b>' + esc(label) + '</b><span class="s">' + esc(stamp(x.at)) + (x.archive ? " · " + esc(x.archive) : "") + '</span></div><span class="st ' + (ok ? "s-ok" : "s-bad") + '">' + (ok ? "OK" : "Failed (" + esc(String(x.rc)) + ")") + "</span></div>";
+      const state = backupRunState(x, mode === "nightly" ? mark : null);
+      const what = state === "partial" ? '<span class="s">At least one site\'s files are missing in it: keep the last backup that has them. The Instance page names the sites, and the backup\'s own output has the full list.</span>' : "";
+      return '<div class="line">' + ic(state === "ok" ? "check" : "alert") + '<div class="grow"><b>' + esc(label) + '</b><span class="s">' + esc(stamp(x.at)) + (x.archive ? " · " + esc(x.archive) : "") + "</span>" + what + '</div><span class="st ' + (state === "ok" ? "s-ok" : state === "partial" ? "s-warn" : "s-bad") + '">' + (state === "ok" ? "OK" : state === "partial" ? "Warning" : "Failed (" + esc(String(x.rc)) + ")") + "</span></div>";
     };
     let banner = "";
     if (running) banner = '<div class="banner"><strong>Restoring the instance</strong>&nbsp;' + esc(STEP[R.state] || R.state) + "… This page updates by itself; the instance is unreachable for a minute while it restarts.</div>";
@@ -871,20 +923,32 @@
       const word = R.state === "done" ? "done" : R.state === "rolled-back" ? "switched back" : "failed";
       banner = '<div class="banner' + (R.state === "done" ? "" : " err") + '"><strong>Last restore, ' + esc(stamp(R.finished)) + ": " + esc(word) + "</strong>&nbsp;" + esc(R.message || "") + "</div>";
     }
-    const rows = snaps.length ? snaps.map((x) => '<tr><td class="num">' + esc(stamp(x.at)) + "</td><td>" + esc(KINDS[x.kind] || x.kind) + '</td><td class="num r">' + (x.indexed ? x.sites : "…") + '</td><td class="num r hide-md">' + (x.indexed ? esc(fmtBytes(x.bytes)) : "…") + '</td><td class="r"><button class="btn sm" type="button" data-restore="' + esc(x.id) + '" data-at="' + esc(x.at) + '"' + dis + ">Restore the instance…</button></td></tr>").join("") :
-      '<tr><td colspan="5" class="dim">No snapshots yet.</td></tr>';
+    // The container projects' databases: a consistent copy each, or only the
+    // files of a running one.
+    const databases = (x) => {
+      const n = x.databases_dumped || 0, f = x.databases_files_only || 0;
+      if (!x.indexed) return "…";
+      if (!n && !f) return '<span class="dim">–</span>';
+      const line = esc(n + " consistent" + (f ? ", " + f + " files only" : "")), named = x.databases_without_copy || [];
+      if (!named.length) return line;
+      return '<details class="tview"><summary>' + line + "</summary>" + named.map((d) => '<div><span class="mono">' + esc(d.site + "/" + d.service) + "</span>: no consistent copy, " + esc(NO_COPY[d.reason] || "its dump failed") + "</div>").join("") +
+        (f > named.length ? "<div>and " + (f - named.length) + " more</div>" : "") + "</details>";
+    };
+    const rows = snaps.length ? snaps.map((x) => '<tr><td class="num">' + esc(stamp(x.at)) + "</td><td>" + esc(KINDS[x.kind] || x.kind) + '</td><td class="num r">' + (x.indexed ? x.sites : "…") + '</td><td class="num r hide-md">' + (x.indexed ? esc(fmtBytes(x.bytes)) : "…") + '</td><td class="hide-md">' + databases(x) + '</td><td class="r"><button class="btn sm" type="button" data-restore="' + esc(x.id) + '" data-at="' + esc(x.at) + '"' + dis + ">Restore the instance…</button></td></tr>").join("") :
+      '<tr><td colspan="6" class="dim">No snapshots yet.</td></tr>';
     const runsHTML = runLine("hourly", "Hourly") + runLine("nightly", "Nightly") + runLine("prune", "Pruning to 48 h / 30 days") + runLine("check", "Weekly check") + runLine("check-data", "Monthly full read-back");
+    const gapsHTML = backupGaps(s.last_backup).map((x) => '<div class="line">' + ic("alert") + '<div class="grow"><b>Without its ' + x.what + ': <span class="mono">' + esc(x.site.slice(0, 10)) + '…</span></b><span class="s">' + esc(x.text) + '</span></div><span class="st ' + (x.again ? "s-bad" : "s-warn") + '">' + (x.again ? "Act now" : "Look") + "</span></div>").join("");
     const copiesHTML = copies.length ? '<div class="lines">' + copies.map((c) => '<div class="line">' + ic("box") + '<div class="grow"><span class="a">' + esc(c.kind === "failed-restore" ? "A restore that did not start" : "Before a restore") + '</span><span class="s">' + esc(stamp(c.at)) + "</span></div>" +
       '<button class="btn sm" type="button" data-switch="' + esc(c.name) + '"' + dis + '>Switch to it…</button><button class="btn sm ghost" type="button" data-drop="' + esc(c.name) + '"' + dis + ">Delete</button></div>").join("") + "</div>" : '<p class="d" style="margin:0">None.</p>';
     const pending = s.indexed != null && s.indexed < snaps.length ? " · " + (snaps.length - s.indexed) + " still being read" : "";
     view.innerHTML = head("Backups", lede, '<button class="btn" type="button" data-refresh>' + ic("refresh") + "Refresh</button>") + "<div data-backups-view></div>" +
       (b.error ? '<div class="banner err">' + esc(b.error) + "</div>" : "") + banner +
       '<div class="wgrid"><div class="wcol">' +
-      '<section><h3 class="bh">Snapshots <span class="faint" style="font-weight:400;font-size:12.5px">' + snaps.length + pending + '</span></h3><div class="tblwrap"><table class="tbl"><thead><tr><th>Taken</th><th>Kind</th><th class="r">Sites</th><th class="r hide-md">Size</th><th></th></tr></thead><tbody>' + rows + "</tbody></table></div></section>" +
+      '<section><h3 class="bh">Snapshots <span class="faint" style="font-weight:400;font-size:12.5px">' + snaps.length + pending + '</span></h3><div class="tblwrap"><table class="tbl"><thead><tr><th>Taken</th><th>Kind</th><th class="r">Sites</th><th class="r hide-md">Size</th><th class="hide-md">Databases</th><th></th></tr></thead><tbody>' + rows + "</tbody></table></div></section>" +
       '</div><div class="wcol">' +
-      '<section class="panel"><h3>Backup runs</h3><div class="lines">' + (runsHTML || '<p class="d" style="margin:0">The agent reports no backup runs.</p>') + "</div></section>" +
+      '<section class="panel"><h3>Backup runs</h3><div class="lines">' + (runsHTML || '<p class="d" style="margin:0">The agent reports no backup runs.</p>') + gapsHTML + "</div></section>" +
       '<section class="panel"><h3>Kept copies</h3><p class="d">The data from before a restore, or a restored copy that did not start, kept beside the data directory for 30 days. Switching to one is a restore too.</p>' + copiesHTML + "</section>" +
-      '<section class="panel"><h3>What a restore does</h3><p class="d" style="margin:0">The whole instance — every site, account, address and setting — goes back to the moment of the snapshot, and everything since is replaced; what was deleted since, erasures on a deletion request included, comes back and must be deleted again. Sitebin stops for about a minute and its site containers start again. If the restored instance does not become healthy, the previous data is put back by itself. Owners restore a single site on its Backups tab.</p></section>' +
+      '<section class="panel"><h3>What a restore does</h3><p class="d" style="margin:0">The whole instance — every site, account, address and setting — goes back to the moment of the snapshot, and everything since is replaced; what was deleted since, erasures on a deletion request included, comes back and must be deleted again. Sitebin stops for about a minute and its site containers start again; a container project with a consistent copy of its database rebuilds the database from it first, which takes several minutes for a large one. If the restored instance does not become healthy, the previous data is put back by itself. Owners restore a single site on its Backups tab.</p></section>' +
       "</div></div>";
     if (running) backupsPoll = setTimeout(() => { if (route().view === "backups") renderBackups(); }, 3000);
     view.onclick = async (e) => {
@@ -1041,7 +1105,7 @@
       } catch (err) { fail(err); }
     };
     const clusterRemove = async (n) => {
-      const v = await dialog({ title: "Remove " + n.name + " from the cluster?", body: "Its certificate is refused from now on, and it leaves the cluster once it learns of it. To join again, it starts from an empty data folder with a new join token. Its folder keeps a copy of this cluster's data and of the instance secret, which signs every sign-in. So the cluster gets a new secret: every node starts again, and everybody signs in again, you too. Type its name, " + n.name + ", to go on.",
+      const v = await dialog({ title: "Remove " + n.name + " from the cluster?", body: "Its certificate is refused from now on, and it leaves the cluster once it learns of it. To join again, it starts from an empty data folder with a new join token. Its folder keeps a copy of this cluster's data and of the instance secret, which signs every sign-in. So the cluster gets a new secret: every node starts again, and everybody signs in again, you too. Form webhooks are signed with other secrets from then on: their owners make new ones. Type its name, " + n.name + ", to go on.",
         html: '<div class="field"><input type="text" name="confirm" autocomplete="off" placeholder="' + esc(n.name) + '" aria-label="Type the node\'s name"></div>', actions: [{ label: "Cancel", value: null }, { label: "Remove", value: true, danger: true }] });
       if (!v) return;
       try {

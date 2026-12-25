@@ -37,6 +37,14 @@ const (
 // upstream of a request the writer answers (httpapi.ForwardBackend).
 const forwardBackend = "127.0.0.1:8081"
 
+// stopGrace is how long a stopping Caddy waits for open connections before it
+// cuts them; without it, it waits without an end. It leaves the rest of the
+// shutdown its time within Docker's ten seconds. Only the stop is bounded by
+// it in effect: Sitebin never reloads Caddy (admin is off). A cluster node
+// has none: its planned end lets Caddy finish what is open, and Sitebin itself
+// bounds that (SITEBIN_CLUSTER_STOP_GRACE).
+const stopGrace = "5s"
+
 // proxyProtocolTimeout bounds how long a listener waits for a PROXY header.
 const proxyProtocolTimeout = "5s"
 
@@ -52,6 +60,9 @@ func GenerateWith(cfg config.Config, x Extra) string {
 
 	// ---- global options ----
 	b.WriteString("{\n\tadmin off\n")
+	if !x.Cluster {
+		fmt.Fprintf(&b, "\tgrace_period %s\n", stopGrace)
+	}
 	writeLog(&b)
 	if cfg.ACMEEmail != "" {
 		fmt.Fprintf(&b, "\temail %s\n", cfg.ACMEEmail)
@@ -192,13 +203,11 @@ func writeServers(b *strings.Builder, cfg config.Config, x Extra) {
 	}
 	for _, port := range ports {
 		h1h2 := port == ":443" && !cfg.HTTP3
-		if len(allow) == 0 && !h1h2 {
+		if len(allow) == 0 && !h1h2 && !x.Cluster {
 			continue
 		}
 		fmt.Fprintf(b, "\tservers %s {\n", port)
-		if len(allow) > 0 {
-			writeProxyProtocol(b, allow)
-		}
+		writeWrappers(b, x.Cluster, allow)
 		if h1h2 {
 			b.WriteString("\t\tprotocols h1 h2\n")
 		}
@@ -208,24 +217,32 @@ func writeServers(b *strings.Builder, cfg config.Config, x Extra) {
 		return
 	}
 	fmt.Fprintf(b, "\tservers 127.0.0.1:%s {\n", IntakePort)
-	writeProxyProtocol(b, []string{"127.0.0.1/32"})
+	writeWrappers(b, false, []string{"127.0.0.1/32"})
 	b.WriteString("\t}\n")
 }
 
-// writeProxyProtocol emits a servers block's listener wrappers: the PROXY
-// header, accepted from allow only, then TLS (a no-op on a plain-HTTP
-// listener such as :80 or the intake's).
-func writeProxyProtocol(b *strings.Builder, allow []string) {
-	fmt.Fprintf(b, "\t\tlistener_wrappers {\n\t\t\tproxy_protocol {\n\t\t\t\ttimeout %s\n\t\t\t\tallow %s\n\t\t\t}\n\t\t\ttls\n\t\t}\n", proxyProtocolTimeout, strings.Join(allow, " "))
+// writeWrappers emits a servers block's listener wrappers, if it needs any:
+// the enterprise image's sitebin_linger, which on a planned end keeps a
+// connection until its client has everything and wants the TCP connection
+// itself, so it comes first; the PROXY header, accepted from allow only; then
+// TLS (a no-op on a plain-HTTP listener such as :80 or the intake's).
+func writeWrappers(b *strings.Builder, linger bool, allow []string) {
+	if !linger && len(allow) == 0 {
+		return
+	}
+	b.WriteString("\t\tlistener_wrappers {\n")
+	if linger {
+		b.WriteString("\t\t\tsitebin_linger\n")
+	}
+	if len(allow) > 0 {
+		fmt.Fprintf(b, "\t\t\tproxy_protocol {\n\t\t\t\ttimeout %s\n\t\t\t\tallow %s\n\t\t\t}\n", proxyProtocolTimeout, strings.Join(allow, " "))
+	}
+	b.WriteString("\t\t\ttls\n\t\t}\n")
 }
 
 // writeSites emits every site block but the http:// redirect, at a's
 // addresses. The last block ends without a blank line after it.
 func writeSites(b *strings.Builder, cfg config.Config, x Extra, a siteAddrs) {
-	// The wildcard block extracts the view id with {labels.N}, counted from the
-	// right, so N is the label count of the domain the sites live on — which is
-	// no longer necessarily the main domain.
-	labelIdx := len(strings.Split(cfg.ViewDomain, "."))
 	untrusted := untrustedCSP(cfg)
 	o := routeOpts{cluster: x.Cluster, httpsApps: a.intake && !cfg.HTTPOnly}
 	// The intake carries no tls lines: its blocks are http://, and the
@@ -258,7 +275,7 @@ func writeSites(b *strings.Builder, cfg config.Config, x Extra, a siteAddrs) {
 		a.open(b, a.host("*."+cfg.ViewDomain))
 		viewTLS()
 		writeHSTS(b, cfg, true)
-		writeContentRoutes(b, fmt.Sprintf("%s/sites/{labels.%d}/files", cfg.DataDir, labelIdx), untrusted, false, o)
+		writeContentRoutes(b, cfg.DataDir, untrusted, false, o)
 		writeNotFound(b)
 		b.WriteString("}\n\n")
 	}
@@ -289,10 +306,7 @@ func writeSites(b *strings.Builder, cfg config.Config, x Extra, a siteAddrs) {
 		b.WriteString("\ttls {\n\t\ton_demand\n\t}\n")
 	}
 	writeHSTS(b, cfg, false)
-	// The folder is authz's answer (siteHeader), never the host's: a custom
-	// domain may carry a path, and the site serving a request is the one
-	// mounted at its longest matching path.
-	writeContentRoutes(b, fmt.Sprintf("%s/sites/{http.request.header.%s}/files", cfg.DataDir, siteHeader), untrusted, true, o)
+	writeContentRoutes(b, cfg.DataDir, untrusted, true, o)
 	writeNotFound(b)
 	b.WriteString("}\n")
 }
@@ -411,29 +425,35 @@ func writePathViewRoutes(b *strings.Builder, dataDir, untrusted string, o routeO
 // holds: the gate answers first, and only a request that passed it reaches
 // the header directives.
 //
+// The folder served is authz's answer (siteHeader) on every host, and never a
+// part of the host's name. Only authz knows which site answers: a custom
+// domain may carry a path, where the site mounted at the longest matching one
+// serves, and a generated address may be a further one of an app, whose label
+// is no site's id. An answer that names no folder serves no file.
+//
 // mounts is the custom-domain catch-all, where a custom domain may carry a
-// path: the root comes from authz's siteHeader, a file site under a path has
-// authz's stripHeader stripped, Sitebin's own routes under a path go to the
-// backend before the site's security headers (a gate page carrying the
-// untrusted policy's form-action 'none' could not be submitted again), and
-// a container under a path is told its prefix.
+// path: a file site under a path has authz's stripHeader stripped, Sitebin's
+// own routes under a path go to the backend before the site's security
+// headers (a gate page carrying the untrusted policy's form-action 'none'
+// could not be submitted again), and a container under a path is told its
+// prefix.
 //
 // In a cluster, a request authz sends to the forward listener goes there
 // right after the gate, before this node sets a single header of its own:
 // the writer's answer already carries them, and each must arrive exactly
 // once.
-func writeContentRoutes(b *strings.Builder, root, untrusted string, mounts bool, o routeOpts) {
+func writeContentRoutes(b *strings.Builder, dataDir, untrusted string, mounts bool, o routeOpts) {
 	b.WriteString("\tencode zstd gzip\n")
 	b.WriteString("\t@backend path /_sitebin/*\n\thandle @backend {\n")
 	writeBackendProxy(b, "\t\t")
 	b.WriteString("\t}\n")
 	b.WriteString("\thandle {\n\t\troute {\n")
 	writeStrip(b, "\t\t\t")
-	// Pin X-Forwarded-Host to Caddy's own {host} placeholder so authz resolves
-	// the SAME site that file_server will serve. Without this, a client-supplied
-	// X-Forwarded-Host could make the gate evaluate a different (open) site than
-	// the one whose files are served — a password-gate bypass.
-	fmt.Fprintf(b, "\t\t\tforward_auth %s {\n\t\t\t\turi /internal/authz\n\t\t\t\theader_up X-Forwarded-Host {host}\n\t\t\t\tcopy_headers Set-Cookie %s %s %s %s %s %s %s\n\t\t\t}\n", backend("9000"), upstreamHeader, cacheHeader, siteHeader, stripHeader, mountHeader, notFoundHeader, typeHeader)
+	// Pin X-Forwarded-Host to Caddy's own {host} placeholder, so authz answers
+	// for the host that was asked: its site, that address's own rule and
+	// password. A client-supplied X-Forwarded-Host would choose another host's.
+	fmt.Fprintf(b, "\t\t\tforward_auth %s {\n\t\t\t\turi /internal/authz\n\t\t\t\theader_up X-Forwarded-Host {host}\n\t\t\t\tcopy_headers Set-Cookie %s %s %s %s %s %s %s %s\n\t\t\t}\n", backend("9000"), upstreamHeader, cacheHeader, siteHeader, stripHeader, mountHeader, notFoundHeader, typeHeader, canonicalHeader)
+	root := fmt.Sprintf("%s/sites/{http.request.header.%s}/files", dataDir, siteHeader)
 	fmt.Fprintf(b, "\t\t\troot * %s\n", root)
 	if o.cluster {
 		fmt.Fprintf(b, "\t\t\t@forward header %s %s\n", upstreamHeader, forwardBackend)
@@ -448,6 +468,7 @@ func writeContentRoutes(b *strings.Builder, root, untrusted string, mounts bool,
 	writeSecurityHeaders(b, "\t\t\t", untrusted, true, !mounts)
 	writeCacheHeader(b, "\t\t\t")
 	writeTypeHeader(b, "\t\t\t")
+	writeCanonicalHeader(b, "\t\t\t")
 	// A container site: authz admitted it WITH an upstream, so it is proxied
 	// there and never reaches the file server below. authz never admits a
 	// container site without one.
@@ -470,16 +491,18 @@ func writeContentRoutes(b *strings.Builder, root, untrusted string, mounts bool,
 // list of every route (writeStrip). The upstream of a container site is
 // authz's answer and nobody else's: a client sending the header itself
 // would choose where Caddy proxies — any host the instance can reach. So
-// are the folder, the prefix and the mount, and a client's
-// X-Forwarded-Prefix, which an app behind a path trusts as its base. So is
-// X-Sitebin-View, which only the /v/<id>/ path view sets (from its own
-// path): authz takes it as the site to check, and on a view host the folder
-// served comes from the label — a client sending it would have another,
-// open site checked and the protected one served. So is the not-found page,
-// which names a file the 404 handler serves, and the type, which names a
-// file's Content-Type. On a route that never passes authz the backend reads
-// the mount itself (httpapi/redirects.go), so a client's copy goes there too.
-var strippedBeforeGate = []string{upstreamHeader, cacheHeader, siteHeader, stripHeader, mountHeader, notFoundHeader, typeHeader, "X-Forwarded-Prefix", "X-Sitebin-View"}
+// is the folder: it is the root of every content route, so a client's copy
+// would open any site's folder, a protected or a locked one's included. So
+// are the prefix and the mount, and a client's X-Forwarded-Prefix, which an
+// app behind a path trusts as its base. So is X-Sitebin-View, which only the
+// /v/<id>/ path view sets (from its own path): authz takes it as the site to
+// check, whatever the host — a client sending it would have another, open
+// site checked in place of the one it asks for. So is the not-found page,
+// which names a file the 404 handler serves, the type, which names a file's
+// Content-Type, and the canonical address, which goes into a Link header. On
+// a route that never passes authz the backend reads the mount itself
+// (httpapi/redirects.go), so a client's copy goes there too.
+var strippedBeforeGate = []string{upstreamHeader, cacheHeader, siteHeader, stripHeader, mountHeader, notFoundHeader, typeHeader, canonicalHeader, "X-Forwarded-Prefix", "X-Sitebin-View"}
 
 // StrippedBeforeGate returns the headers every route removes from a client's
 // request first, in the Caddyfile's order. A cluster follower's forward
@@ -611,9 +634,9 @@ const notFoundHeader = "X-Sitebin-NotFound"
 // upstreamHeader mirrors httpapi's: authz sets it for a container site.
 const upstreamHeader = "X-Sitebin-Upstream"
 
-// siteHeader, stripHeader and mountHeader mirror httpapi's: the folder a
-// custom domain serves, the prefix stripped before it, and the mount a
-// container or the backend is told (httpapi/mount.go).
+// siteHeader, stripHeader and mountHeader mirror httpapi's: the site whose
+// folder is served, the prefix stripped before it, and the mount a container
+// or the backend is told (httpapi/mount.go).
 const (
 	siteHeader  = "X-Sitebin-Site"
 	stripHeader = "X-Sitebin-Strip"
@@ -649,6 +672,24 @@ func writeTypeHeader(b *strings.Builder, ind string) {
 	fmt.Fprintf(b, "%s@filetype header %s *\n", ind, typeHeader)
 	fmt.Fprintf(b, "%sheader @filetype {\n", ind)
 	fmt.Fprintf(b, "%s\tContent-Type {http.request.header.%s}\n", ind, typeHeader)
+	fmt.Fprintf(b, "%s\tmatch {\n%s\t\tstatus 2xx\n%s\t}\n", ind, ind, ind)
+	fmt.Fprintf(b, "%s}\n", ind)
+}
+
+// canonicalHeader is the address authz names for a page that is a version of
+// another site's: an absolute URL with an escaped path and no query. It goes
+// between "<" and ">" as it is, and url.URL.String leaves a ">" in a query.
+const canonicalHeader = "X-Sitebin-Canonical"
+
+// writeCanonicalHeader names authz's canonical address in a Link header, on a
+// 2xx only: a redirect or an error page is no version of anything. It
+// replaces a Link header that is there, so authz never names one for a
+// container site, whose Link headers are the app's. The client's own copy of
+// the header was removed before the gate.
+func writeCanonicalHeader(b *strings.Builder, ind string) {
+	fmt.Fprintf(b, "%s@canonical header %s *\n", ind, canonicalHeader)
+	fmt.Fprintf(b, "%sheader @canonical {\n", ind)
+	fmt.Fprintf(b, "%s\tLink %q\n", ind, "<{http.request.header."+canonicalHeader+`}>; rel="canonical"`)
 	fmt.Fprintf(b, "%s\tmatch {\n%s\t\tstatus 2xx\n%s\t}\n", ind, ind, ind)
 	fmt.Fprintf(b, "%s}\n", ind)
 }

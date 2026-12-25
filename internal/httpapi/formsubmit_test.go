@@ -471,7 +471,7 @@ func TestAltchaScriptServed(t *testing.T) {
 	e, _ := formsEnv(t, nil)
 	site, _ := activeForm(t, e, store.Form{})
 	w := get(t, e, viewHost(site), "/_sitebin/altcha.js", nil)
-	if w.Code != 200 || !strings.HasPrefix(w.Header().Get("Content-Type"), "text/javascript") || w.Body.String() != "// altcha" {
+	if w.Code != 200 || !strings.HasPrefix(w.Header().Get("Content-Type"), "text/javascript") || w.Body.String() != "// before\n// altcha\n// after\n" {
 		t.Fatalf("altcha.js = %d %q %q", w.Code, w.Header().Get("Content-Type"), w.Body)
 	}
 }

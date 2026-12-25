@@ -3,7 +3,6 @@ package forms
 import (
 	"bytes"
 	"crypto/rand"
-	"crypto/sha256"
 	"embed"
 	"encoding/base64"
 	"encoding/hex"
@@ -45,6 +44,11 @@ type SubmissionMail struct {
 	StopURL   string
 	At        time.Time
 	Sub       *Submission
+	// EventID identifies the submission to the form's webhook; "" without one.
+	EventID string
+	// WebhookNote is a line on the webhook's failures (WebhookFailureNote),
+	// or "". It never holds anything a visitor or the endpoint wrote.
+	WebhookNote string
 }
 
 // ConfirmationMail asks a recipient to accept a form's submissions.
@@ -95,6 +99,7 @@ type mailView struct {
 	ConfirmURL  string
 	ReplyHint   bool
 	AccountWide bool
+	WebhookNote string
 }
 
 type viewField struct {
@@ -124,6 +129,8 @@ func BuildSubmission(in SubmissionMail) (Mail, error) {
 		At:        in.At.UTC().Format("2 Jan 2006, 15:04 UTC"),
 		StopURL:   in.StopURL,
 		ReplyHint: replyTo != "",
+
+		WebhookNote: in.WebhookNote,
 	}
 	for _, f := range in.Sub.Fields {
 		lines := strings.Split(strings.ReplaceAll(f.Value, "\r\n", "\n"), "\n")
@@ -132,7 +139,7 @@ func BuildSubmission(in SubmissionMail) (Mail, error) {
 	for _, f := range in.Sub.Files {
 		v.Files = append(v.Files, viewFile{Name: f.Filename, Size: SizeLabel(int64(len(f.Data)))})
 	}
-	js, err := submissionJSON(in)
+	js, err := SubmissionJSON(in)
 	if err != nil {
 		return Mail{}, err
 	}
@@ -245,6 +252,9 @@ func submissionText(v mailView) string {
 	if v.ReplyHint {
 		b.WriteString("Reply to this email to answer the sender directly.\n")
 	}
+	if v.WebhookNote != "" {
+		b.WriteString(v.WebhookNote + "\n")
+	}
 	fmt.Fprintf(&b, "Stop emails from this form: %s\n", v.StopURL)
 	return b.String()
 }
@@ -284,32 +294,24 @@ type jsonFile struct {
 }
 
 type jsonSubmission struct {
+	// ID is the event id of a form with a webhook, in the mail's copy and the
+	// request alike, so a message missing on one side is found on the other.
+	ID          string     `json:"id,omitempty"`
 	Version     int        `json:"version"`
 	Form        jsonForm   `json:"form"`
 	Site        jsonSite   `json:"site"`
 	SubmittedAt time.Time  `json:"submitted_at"`
 	Fields      []Field    `json:"fields"`
 	Files       []jsonFile `json:"files"`
+	// A webhook's test and verification requests only.
+	Test             bool   `json:"test,omitempty"`
+	VerificationCode string `json:"verification_code,omitempty"`
+	Message          string `json:"message,omitempty"`
 }
 
-// submissionJSON is the machine-readable copy. The client IP is deliberately
-// not in it: the owner gets what the person typed, nothing more.
-func submissionJSON(in SubmissionMail) ([]byte, error) {
-	j := jsonSubmission{
-		Version:     1,
-		Form:        jsonForm{Key: in.FormKey, Name: in.FormName},
-		Site:        jsonSite{ID: in.SiteID, Host: in.Host},
-		SubmittedAt: in.At.UTC().Truncate(time.Second),
-		Fields:      in.Sub.Fields,
-		Files:       []jsonFile{},
-	}
-	if j.Fields == nil {
-		j.Fields = []Field{}
-	}
-	for _, f := range in.Sub.Files {
-		sum := sha256.Sum256(f.Data)
-		j.Files = append(j.Files, jsonFile{Field: f.Field, Filename: f.Filename, ContentType: f.ContentType, Size: len(f.Data), SHA256: hex.EncodeToString(sum[:])})
-	}
+// encodeSubmission writes j the way both the attachment and the webhook carry
+// it: indented, with HTML's characters left alone.
+func encodeSubmission(j jsonSubmission) ([]byte, error) {
 	var b bytes.Buffer
 	enc := json.NewEncoder(&b)
 	enc.SetEscapeHTML(false)

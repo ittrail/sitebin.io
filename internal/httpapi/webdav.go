@@ -202,6 +202,8 @@ func (a *API) webdav(w http.ResponseWriter, r *http.Request) {
 	if r.Method == "PUT" || r.Method == "PROPPATCH" {
 		if r.Method == "PROPPATCH" {
 			r.Body = http.MaxBytesReader(w, r.Body, maxDAVProps)
+		} else {
+			defer a.uploading.begin(site.ViewID)()
 		}
 		in, err := a.receive(site, bodyReader{r.Body}, math.MaxInt64)
 		switch {

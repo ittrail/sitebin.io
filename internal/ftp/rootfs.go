@@ -1,6 +1,7 @@
 package ftp
 
 import (
+	"errors"
 	"os"
 	"path"
 	"path/filepath"
@@ -114,8 +115,26 @@ func (f rootFs) Stat(name string) (os.FileInfo, error) {
 	return fi, err
 }
 
+// errRootMode is the answer to a mode that would close the root.
+var errRootMode = errors.New("the site's own folder needs mode 700 at least: read, write and search for the owner")
+
+// Chmod never takes read, write or search from the owner of the root itself,
+// by whatever name: nothing could open it again from here, and until somebody
+// did, the site would neither be served nor backed up.
 func (f rootFs) Chmod(name string, mode os.FileMode) error {
-	return f.with(func(r *os.Root) error { return r.Chmod(f.name(name), mode) })
+	return f.with(func(r *os.Root) error {
+		if mode&0o700 != 0o700 {
+			top, err := r.Stat(".")
+			if err != nil {
+				return err
+			}
+			// A link in the site may lead back to the root.
+			if fi, err := r.Stat(f.name(name)); err == nil && os.SameFile(fi, top) {
+				return errRootMode
+			}
+		}
+		return r.Chmod(f.name(name), mode)
+	})
 }
 
 func (f rootFs) Chown(name string, uid, gid int) error {

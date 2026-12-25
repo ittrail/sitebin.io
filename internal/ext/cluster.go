@@ -114,6 +114,19 @@ type EdgeReady interface {
 	EdgeReady()
 }
 
+// ClusterStopping is OPTIONAL on ClusterNode, asserted by serve() when the
+// run is asked to end (a signal): a planned end, never a role change, a
+// removal or a failure. A single instance has no node, and ends at once.
+type ClusterStopping interface {
+	// Stopping says this node ends soon and answers how long that may take.
+	// From then on its health listener tells the distributor to send it no
+	// new visitors, while the serving gate serves on (InRotation). lead is
+	// how long everything here keeps running for the distributor to notice;
+	// grace is how long after it what is open may take to finish. 0 and 0:
+	// waiting serves nobody, so the run ends at once.
+	Stopping() (lead, grace time.Duration)
+}
+
 // Forwarded is what a follower knows of a request it forwards, beyond the
 // request itself.
 type Forwarded struct {

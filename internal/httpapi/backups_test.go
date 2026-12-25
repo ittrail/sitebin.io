@@ -20,6 +20,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ittrail/sitebin.io/internal/auth"
+	"github.com/ittrail/sitebin.io/internal/dbdump"
 	"github.com/ittrail/sitebin.io/internal/ext"
 	"github.com/ittrail/sitebin.io/internal/snapshots"
 	"github.com/ittrail/sitebin.io/internal/store"
@@ -103,6 +105,7 @@ type backupEnv struct {
 	dir        string
 	backups    atomic.Int32
 	failBackup atomic.Bool
+	loseDumps  atomic.Int32 // the agent's answer with the dumps: 1 ends early, 2 holds none
 	// during runs inside the snapshot taken before a restore: what changes
 	// while it runs, which can take minutes.
 	during func()
@@ -152,6 +155,19 @@ func newBackupEnv(t *testing.T) *backupEnv {
 	})
 	mux.HandleFunc("GET /v1/snapshots/broken/sites/{view}/files", func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("this is not the tar it promised to be, and it ends here"))
+	})
+	mux.HandleFunc("GET /v1/snapshots/{id}/sites/{view}/databases", func(w http.ResponseWriter, r *http.Request) {
+		if n := b.loseDumps.Load(); n > 0 {
+			tw := tar.NewWriter(w)
+			if n == 2 {
+				tw.Close()
+				return
+			}
+			tw.WriteHeader(&tar.Header{Name: "db-dumps/" + site.ViewID + "/db.mysql.sql", Typeflag: tar.TypeReg, Mode: 0o600, Size: 24})
+			tw.Write([]byte("indexed,"))
+			return
+		}
+		b.agent.Handler().ServeHTTP(w, r)
 	})
 	mux.Handle("/", b.agent.Handler())
 	srv := httptest.NewServer(mux)
@@ -445,6 +461,126 @@ func TestRestoreOfAContainerSiteStopsTheProjectAndStartsItAgain(t *testing.T) {
 	s, _ = b.st.ByViewID(b.site.ViewID)
 	if c := s.Meta.Container; c == nil || !c.Enabled {
 		t.Errorf("after a failed restore the project stays stopped: %+v", c)
+	}
+}
+
+// addToSnapshot writes the snapshot id again with the files of extra, by
+// their path in the archive, in front.
+func addToSnapshot(t *testing.T, dir, id string, at time.Time, extra map[string]string) {
+	t.Helper()
+	p := filepath.Join(dir, id+".tar")
+	was, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for name, body := range extra {
+		tw.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeReg, Mode: 0o600, Size: int64(len(body)), ModTime: at})
+		tw.Write([]byte(body))
+	}
+	tr := tar.NewReader(bytes.NewReader(was))
+	for {
+		h, err := tr.Next()
+		if err != nil {
+			break
+		}
+		tw.WriteHeader(h)
+		io.Copy(tw, tr)
+	}
+	tw.Close()
+	if err := os.WriteFile(p, buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	os.Chtimes(p, at, at)
+}
+
+// A version whose snapshot holds a dump of the project's database says so,
+// and its restore leaves the dump for the project's next start.
+func TestRestoreOfAContainerSiteBringsItsDatabasesDump(t *testing.T) {
+	rt := &fakeRuntime{}
+	withContainers(t, rt)
+	b := newBackupEnv(t)
+	if err := b.st.Update(b.site, func(m *store.Meta) error {
+		m.Mode = store.ModeContainer
+		m.OwnerAccountID = "acct-1"
+		m.Container = &store.ContainerMeta{Enabled: true}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	view := b.site.ViewID
+	pending := func() string {
+		list, err := b.st.PendingDatabases(b.site)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, p := range list {
+			if p.Note != "" {
+				out = append(out, p.Service+": "+p.Note)
+				continue
+			}
+			body, _ := os.ReadFile(filepath.Join(b.st.Root(), filepath.FromSlash(p.Path)))
+			out = append(out, p.Service+"="+string(body))
+		}
+		return strings.Join(out, " ")
+	}
+	files := []snapFile{{path: store.ComposeFile, body: "services: {}", mtime: tOld}, {path: "data/ibdata1", body: "hot", mtime: tOld}}
+	at := tOld.Add(3 * time.Hour)
+	writeSnapshotOf(t, b.dir, "nightly-db", at, view, snapMeta("container", "acct-1"), files)
+	addToSnapshot(t, b.dir, "nightly-db", at, map[string]string{
+		"db-dumps/" + view + "/db.mysql.sql": "whole", "db-dumps/" + view + "/idle.mysql.none-stopped": "", "db-dumps/" + view + "/old.mysql.none-timeout": "", "db-dumps/" + view + "/stray": "?",
+	})
+	writeSnapshotOf(t, b.dir, "nightly-lost", at.Add(time.Hour), view, snapMeta("container", "acct-1"), files)
+	addToSnapshot(t, b.dir, "nightly-lost", at.Add(time.Hour), map[string]string{"db-dumps/" + view + "/db.mysql.sql": "indexed, then unreadable"})
+	b.agent.IndexNow(context.Background())
+
+	w := b.call(t, "GET", "/api/sites/"+b.editID+"/backups", b.pw, nil)
+	if !strings.Contains(w.Body.String(), `"databases":[{"service":"db","kind":"mysql","bytes":5},{"service":"idle","kind":"mysql","reason":"stopped"},{"service":"old","kind":"mysql","reason":"timeout"}]`) {
+		t.Errorf("the list does not say what the version holds: %s", w.Body)
+	}
+	if n := strings.Count(w.Body.String(), `"databases"`); n != 2 {
+		t.Errorf("%d versions speak of databases, want 2", n)
+	}
+
+	w = b.restore(t, "nightly-db")
+	if w.Code != 200 {
+		t.Fatalf("restore: %d %s", w.Code, w.Body)
+	}
+	// Of a database that ran and has no dump the next start says so; one that
+	// was stopped has a good copy.
+	waiting := "db=whole old: " + dbdump.NoCopyNote("old")
+	if got := pending(); got != waiting {
+		t.Errorf("waiting: %q, want %q", got, waiting)
+	}
+	if !strings.Contains(w.Body.String(), `"databases":["db"]`) {
+		t.Errorf("response: %s", w.Body)
+	}
+	if len(rt.stopped) != 1 || len(rt.kicked) != 1 {
+		t.Errorf("runtime: stopped %v kicked %v", rt.stopped, rt.kicked)
+	}
+
+	// A dump that cannot be read in whole restores nothing.
+	b.api.backupRestores = auth.NewLimiter(100, 100)
+	before := b.siteFiles(t)
+	for _, how := range []int32{1, 2} {
+		b.loseDumps.Store(how)
+		if w := b.restore(t, "nightly-lost"); w.Code != 502 {
+			t.Errorf("restore with a lost dump (%d): %d %s", how, w.Code, w.Body)
+		}
+		if got := pending(); got != waiting || b.siteFiles(t) != before {
+			t.Errorf("a refused restore changed something: waiting %q", got)
+		}
+	}
+	b.loseDumps.Store(0)
+
+	// Nor does one the disk has no room for.
+	saved := diskFree
+	diskFree = func(string) (uint64, error) { return 1 << 30, nil }
+	defer func() { diskFree = saved }()
+	if w := b.restore(t, "nightly-lost"); w.Code != 503 || pending() != waiting {
+		t.Errorf("restore without room: %d %s", w.Code, w.Body)
 	}
 }
 

@@ -8,6 +8,15 @@ deleted and still holds open is in no folder and in no sum, yet it takes its
 place on the disk. With `SITEBIN_CONTAINER_QUOTA=on` the file system counts too
 and refuses the write.
 
+Sitebin's own check stays and comes first: it tells the owner why. The file
+system's limit is a safety net a little above it. Where the file system cannot
+keep a limit, Sitebin's check goes on alone.
+
+**Only container sites need it.** What gets into any other site goes through
+Sitebin: uploads, WebDAV, FTP, Git, MCP. It measures what comes in and refuses
+what does not fit. In a container the app itself writes to the disk, and
+Sitebin can only add up afterwards.
+
 ## What it needs
 
 - The data directory on **ext4 with project quotas**, mounted with `prjquota`.
@@ -23,6 +32,11 @@ and refuses the write.
 
   An existing ext4 takes the features with
   `tune2fs -O project,quota /dev/<disk>`, while it is not mounted.
+- The kernel module **`quota_v2`**: `modprobe quota_v2` says nothing when it is
+  there. Without it such a file system does not mount. Ubuntu's kernel for
+  virtual machines and cloud images (`linux-image-virtual`) comes without it.
+  `apt install linux-image-extra-virtual` and a reboot bring it, with every
+  later kernel too. Install it before you move the data.
 - **`sitebin agent`** of this version on the host, as root: setting a quota is
   not a right Sitebin's container should have. `SITEBIN_SNAPSHOTS_AGENT` names
   its socket. Linux 5.14 or newer.
@@ -53,6 +67,10 @@ Then set `SITEBIN_CONTAINER_QUOTA=on` and start Sitebin again. Without
   So a replacement of the whole site, or an atomic upload, that does not fit
   beside them is refused before anything changes: stop the project first. A
   single file is written beside the one it replaces and needs room for both.
+- While a database is rebuilt from the consistent copy in a backup, its new
+  files lie outside the site's and do not count; Sitebin bounds them itself.
+  They count from the moment they take the place of the copied ones. If they do
+  not fit, the project does not start, and its edit page says so.
 - A symbolic link or a socket that was there before the limit cannot be renamed
   in place (`EXDEV`). `mv` and npm then make it anew, and so does deleting it;
   new ones are not affected.

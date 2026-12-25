@@ -245,9 +245,9 @@ func addEntry(p string, fi fs.FileInfo, readlink func() (string, error), b *fsx.
 // the unit changed: a manifest and the bytes it names are read in one hold.
 // ok is false, and fn does not run, for a name that is not a core unit.
 // Units without a lock of their own (indexes, salts, secret, the Git
-// repository, ...) run fn unlocked; a Git manifest taken during a push is
-// caught by the follower's stat check. fn must not call a store method that
-// takes the same lock.
+// repository, ...) run fn unlocked: git writes into a repository while it is
+// listed, so one listing of it proves nothing (repl's writer compares two).
+// fn must not call a store method that takes the same lock.
 func (s *Store) ReadUnit(unit string, fn func() error) (ok bool, err error) {
 	if _, ok := CoreUnitRoots(unit); !ok {
 		return false, nil

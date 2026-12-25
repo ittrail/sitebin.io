@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"slices"
 	"time"
 
@@ -39,6 +40,10 @@ var errSaltSize = errors.New("analytics: the salt is not 32 bytes")
 // because one refused line costs the sender its whole batch.
 const maxLineBytes = 64 << 10
 
+// variantRe is the shape of a version of a test, as a record holds it: the
+// test's id and the version's key.
+var variantRe = regexp.MustCompile(`^[a-z0-9]{6}:[a-z]$`)
+
 // panicError is a panic Encode recovered. It holds the panic value only,
 // never the hit: the hit holds the IP and the user agent.
 type panicError struct{ v any }
@@ -51,7 +56,8 @@ func (e panicError) Error() string {
 // a single instance has always taken: the kind, the page check, the
 // site's local date, then salt(date), then cleaning, the user agent, the
 // location and the visitor id. The IP and the user agent are used here and
-// go no further.
+// go no further. A variant that is no version of a test is left out, and the
+// hit still counts.
 //
 // salt is asked only once the hit counts so far, so a node fed only hits
 // that do not count asks for none (and a single instance creates no salt).
@@ -112,7 +118,9 @@ func (r *Recorder) Encode(h Hit, salt func(date string) ([]byte, error)) (l Line
 	}
 	rec.C, rec.Rg, rec.Ct = r.c.Geo.Lookup(h.IP)
 	rec.V = VisitorID(s, h.ViewID, h.IP, h.UA)
-	// rec.Vr stays "": no variants in this version.
+	if variantRe.MatchString(h.Variant) {
+		rec.Vr = h.Variant
+	}
 	b, err := encodeLine(rec)
 	if err != nil {
 		return Line{}, fmt.Errorf("analytics: record not encodable: %w", err)
@@ -123,11 +131,12 @@ func (r *Recorder) Encode(h Hit, salt func(date string) ([]byte, error)) (l Line
 // CheckLine reports whether a line another node sent may be stored: a view
 // id of 26 base32 characters, a date YYYY-MM-DD that exists, and a record of
 // at most 64 KiB that parses as one Record of kind "p" or "e", from the
-// server ("srv") or the script ("js"), without a visit id (the import's) or
-// a variant. A field Record does not know is no reason to refuse it: AddLine
-// drops it. The error names the rule and never quotes a string of the line;
-// when the record does not parse, the wrapped encoding/json error may quote
-// a number literal or a single character of it.
+// server ("srv") or the script ("js"), without a visit id (the import's),
+// its variant empty or a version of a test. A field Record does not know is
+// no reason to refuse it: AddLine drops it. The error names the rule and
+// never quotes a string of the line; when the record does not parse, the
+// wrapped encoding/json error may quote a number literal or a single
+// character of it.
 func CheckLine(l Line) error {
 	_, err := parseLine(l)
 	return err
@@ -166,8 +175,8 @@ func parseLine(l Line) (Record, error) {
 		return Record{}, errors.New("analytics: line: source is not srv or js")
 	case rec.Vi != "":
 		return Record{}, errors.New("analytics: line: a visit id is the import's")
-	case rec.Vr != "":
-		return Record{}, errors.New("analytics: line: a variant in this version")
+	case rec.Vr != "" && !variantRe.MatchString(rec.Vr):
+		return Record{}, errors.New("analytics: line: the variant is no version of a test")
 	}
 	return rec, nil
 }

@@ -282,23 +282,6 @@ func (e Entry) Open() (*os.File, fs.FileInfo, error) {
 	return f, st, nil
 }
 
-// sameEntry reports whether two infos, the walk's own or os's, are of one
-// file.
-func sameEntry(a, b fs.FileInfo) bool {
-	id := func(fi fs.FileInfo) (dev, ino uint64) {
-		switch st := fi.Sys().(type) {
-		case *unix.Stat_t:
-			return uint64(st.Dev), uint64(st.Ino)
-		case *syscall.Stat_t:
-			return uint64(st.Dev), uint64(st.Ino)
-		}
-		return 0, 0
-	}
-	adev, aino := id(a)
-	bdev, bino := id(b)
-	return aino != 0 && adev == bdev && aino == bino
-}
-
 // walker is one walk: Walk's, whose every error ends it, WalkAll's or
 // WalkEntries'.
 type walker struct {
@@ -442,6 +425,11 @@ func (w walker) below(parent int, name, p string, depth int) error {
 		if errors.Is(err, unix.ENOENT) {
 			continue // vanished
 		}
+		if errors.Is(err, fs.ErrPermission) {
+			// The folder may be listed but not searched: it is what cannot
+			// be gone through, none of its names more than another.
+			return w.broken("search", p, err)
+		}
 		if err != nil {
 			if err := w.broken("lstat", child, err); err != nil {
 				return err
@@ -453,6 +441,155 @@ func (w walker) below(parent int, name, p string, depth int) error {
 		}
 	}
 	return nil
+}
+
+// Closed: see fsx.go.
+func Closed(root *os.Root, rel string) (closed string) {
+	if !validRel(rel) {
+		return ""
+	}
+	withRootFD(root, func(base int) { closed = closedAt(base, rel) })
+	return closed
+}
+
+func closedAt(base int, rel string) string {
+	parts := strings.Split(rel, "/")
+	dir := base
+	defer func() {
+		if dir != base {
+			unix.Close(dir)
+		}
+	}()
+	for i, name := range parts {
+		fd, err := openToWalk(dir, name)
+		if errors.Is(err, fs.ErrPermission) {
+			return strings.Join(parts[:i+1], "/")
+		}
+		if err != nil {
+			return ""
+		}
+		if dir != base {
+			unix.Close(dir)
+		}
+		dir = fd
+	}
+	return ""
+}
+
+// ClosedIn: see fsx.go.
+func ClosedIn(dir *os.File, name string) bool {
+	fd, err := openToWalk(int(dir.Fd()), name)
+	if err != nil {
+		return errors.Is(err, fs.ErrPermission)
+	}
+	unix.Close(fd)
+	return false
+}
+
+// openToWalk opens the folder name of the open folder dir, if it may be read
+// and searched.
+func openToWalk(dir int, name string) (int, error) {
+	fd, err := openat(dir, name, dirFlags) // needs read
+	if err != nil {
+		return -1, err
+	}
+	if _, err := lstatAt(fd, "."); err != nil { // needs search
+		unix.Close(fd)
+		return -1, err
+	}
+	return fd, nil
+}
+
+// sameEntry reports whether two infos, the walk's own or os's, are of one
+// file.
+func sameEntry(a, b fs.FileInfo) bool {
+	id := func(fi fs.FileInfo) (dev, ino uint64) {
+		switch st := fi.Sys().(type) {
+		case *unix.Stat_t:
+			return uint64(st.Dev), uint64(st.Ino)
+		case *syscall.Stat_t:
+			return uint64(st.Dev), uint64(st.Ino)
+		}
+		return 0, 0
+	}
+	adev, aino := id(a)
+	bdev, bino := id(b)
+	return aino != 0 && adev == bdev && aino == bino
+}
+
+// owns reports whether the permissions of the entry seen as info are the
+// server's to set.
+func owns(info fs.FileInfo) bool {
+	uid := os.Geteuid()
+	switch st := info.Sys().(type) {
+	case *unix.Stat_t:
+		return uid == 0 || uid == int(st.Uid)
+	case *syscall.Stat_t:
+		return uid == 0 || uid == int(st.Uid)
+	}
+	return false
+}
+
+// GiveFolders: see fsx.go.
+func GiveFolders(root *os.Root, uid, gid int) (n int, err error) {
+	g := giver{uid: uid, gid: gid}
+	if err := withRootFD(root, func(base int) { g.from(base, ".", ".") }); err != nil {
+		return 0, err
+	}
+	return g.n, g.err
+}
+
+type giver struct {
+	uid, gid, n int
+	err         error // the first
+}
+
+// from gives the folder name of the open folder parent, at path p, and those
+// below it.
+func (g *giver) from(parent int, name, p string) {
+	failed := func(op string, err error) {
+		if g.err == nil {
+			g.err = &fs.PathError{Op: op, Path: p, Err: err}
+		}
+	}
+	fd, err := openat(parent, name, dirFlags)
+	if err != nil {
+		if err != unix.ENOENT && !refused(err) { // gone, or no folder
+			failed("open", err)
+		}
+		return
+	}
+	d := os.NewFile(uintptr(fd), p)
+	defer d.Close()
+	var st unix.Stat_t
+	if err := ignoringEINTR(func() error { return unix.Fstat(fd, &st) }); err != nil {
+		failed("stat", err)
+	} else if st.Uid == 0 {
+		if err := ignoringEINTR(func() error { return unix.Fchown(fd, g.uid, g.gid) }); err != nil {
+			failed("chown", err)
+		} else {
+			g.n++
+		}
+	}
+	names, err := d.Readdirnames(-1)
+	if err != nil && !errors.Is(err, unix.ENOENT) {
+		failed("readdir", err)
+	}
+	for _, n := range names {
+		g.from(fd, n, p+"/"+n)
+	}
+}
+
+// mayWrite reports whether the folder at dir can be written to as it is. It
+// is opened like any other path in root and asked about itself, so that no
+// lookup of its path ends outside root.
+func mayWrite(root *os.Root, dir string) bool {
+	f, _, err := Open(root, dir)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	return ignoringEINTR(func() error { return unix.Faccessat(int(f.Fd()), ".", unix.W_OK|unix.X_OK, 0) }) == nil
 }
 
 // lstatAt is fstatat(dir, name, AT_SYMLINK_NOFOLLOW).

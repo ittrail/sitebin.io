@@ -154,15 +154,15 @@ func (s siteService) SiteAdmins(viewID string) ([]ext.SiteAdmin, error) {
 func (s siteService) DeleteSiteIfOwner(viewID, owner string) error {
 	site, err := s.a.st.ByViewID(viewID)
 	if err != nil {
-		return mapSiteGone(err, viewID)
+		return s.goneOrLeft(err, viewID)
 	}
 	// Refused before anything is torn down, as in delete: the containers,
 	// tokens and cache of a site that is not the caller's, or is locked,
 	// must stay as they are. The store re-checks under the site lock.
-	if owner == "" || site.Meta.OwnerAccountID != owner {
+	if owner == "" || !site.Meta.DeletableBy(owner) {
 		return fmt.Errorf("%w: %s", ext.ErrNotOwner, viewID)
 	}
-	if site.Meta.IsLocked() {
+	if site.Meta.Held() {
 		return fmt.Errorf("%w: %s", ext.ErrSiteLocked, viewID)
 	}
 	s.teardownBeforeDelete(site)

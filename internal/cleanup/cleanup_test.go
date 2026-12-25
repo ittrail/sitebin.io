@@ -945,6 +945,38 @@ func TestRunSkipsWhileNotWriter(t *testing.T) {
 	}
 }
 
+// A cluster's follower runs no sweep, and still removes the dumps on its own
+// disk that nothing needs.
+func TestRunLocalDumps(t *testing.T) {
+	st, err := store.New(t.TempDir(), "sitebin.example", 1<<20, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.SetFollower(true)
+	gone := filepath.Join(st.Root(), "db-restore", strings.Repeat("g", 26))
+	if err := errors.Join(os.MkdirAll(gone, 0o700), os.WriteFile(filepath.Join(gone, "db.mysql.sql"), []byte("x"), 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	ticks := make(chan time.Time)
+	oldTicker := newTicker
+	newTicker = func(time.Duration) (<-chan time.Time, func()) { return ticks, func() {} }
+	t.Cleanup(func() { newTicker = oldTicker })
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { RunLocalDumps(ctx, st, time.Hour); close(done) }()
+	defer func() { cancel(); <-done }()
+	for range 2 { // the second is taken once the first pass has ended
+		select {
+		case ticks <- time.Now():
+		case <-time.After(10 * time.Second):
+			t.Fatal("it took no tick")
+		}
+	}
+	if _, err := os.Lstat(gone); !os.IsNotExist(err) {
+		t.Errorf("the dump of a site that is gone is still there: %v", err)
+	}
+}
+
 // What the last run left in tmp/ goes when the server starts, and what was too
 // young then goes later.
 func TestRunClearsWhatTheLastRunLeft(t *testing.T) {

@@ -574,11 +574,12 @@ func (s *Store) dropClaim(site *Site, d string) {
 }
 
 // detach turns a verified domain back into a pending claim: the index link
-// goes, the name leaves CustomDomains, the token stays so the record the
-// owner once created is still the one that would prove it again.
+// goes unless it is another site's, the name leaves CustomDomains, the token
+// stays so the record the owner once created is still the one that would prove
+// it again.
 func (o *op) detach(site *Site, d string, now time.Time) error {
 	s := o.s
-	if err := o.removeLink(d); err != nil {
+	if err := o.removeLinkOf(site, d); err != nil {
 		return err
 	}
 	return s.Update(site, func(m *Meta) error {

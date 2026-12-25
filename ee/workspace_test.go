@@ -332,7 +332,7 @@ func TestWorkspaceSitePageCarriesEveryEditPageID(t *testing.T) {
 // The workspace's site page loads the same scripts as edit.html.
 func TestWorkspaceSitePageRunsTheEditPageScripts(t *testing.T) {
 	page := string(uiAssets["site.html"].body)
-	for _, s := range []string{"/_sitebin/assets/static/edit.js", "/_sitebin/assets/static/edit-git.js", "/_sitebin/assets/static/edit-analytics.js", "/_sitebin/assets/static/edit-backups.js"} {
+	for _, s := range []string{"/_sitebin/assets/static/edit.js", "/_sitebin/assets/static/edit-git.js", "/_sitebin/assets/static/edit-analytics.js", "/_sitebin/assets/static/edit-test.js", "/_sitebin/assets/static/edit-backups.js"} {
 		if !strings.Contains(page, s) {
 			t.Errorf("site.html does not load %s", s)
 		}
@@ -429,32 +429,61 @@ func TestHealthReportsTheLastBackupAndTheDisk(t *testing.T) {
 	if got, _ := time.Parse(time.RFC3339, b["at"].(string)); !got.Equal(at) {
 		t.Errorf("backup at = %v, want %v", b["at"], at)
 	}
-	if total, _ := h["data_total"].(float64); total <= 0 {
-		t.Errorf("data_total = %v, want the volume's size", h["data_total"])
+	if b["no_repository"] != nil {
+		t.Errorf("repositories missing from a whole backup: %v", b["no_repository"])
 	}
 	if b["no_files"] != nil {
 		t.Errorf("files missing from a whole backup: %v", b["no_files"])
 	}
 	since := at.Add(-24 * time.Hour)
+	gap := store.BackupGap{Site: "abc", Why: "it changed during each of 20 readings", Since: since}
+	files := store.BackupGap{Site: "xyz", Why: "they could not be read", Since: since}
 	if err := store.WriteBackupMark(p.host.DataDir(), store.BackupMark{At: at, Entries: 12, Skipped: 1, Bytes: 3456,
-		NoFiles: []store.BackupGap{{Site: "xyz", Why: "they could not be read", Since: since}}}); err != nil {
+		NoRepository: []store.BackupGap{gap}, NoFiles: []store.BackupGap{files}}); err != nil {
 		t.Fatal(err)
 	}
 	b, _ = read()["backup"].(map[string]any)
+	if got := fmt.Sprint(b["no_repository"]); got != fmt.Sprintf("[map[since:%s site:abc why:it changed during each of 20 readings]]", since.Format(time.RFC3339)) {
+		t.Errorf("no_repository = %s", got)
+	}
 	if got := fmt.Sprint(b["no_files"]); got != fmt.Sprintf("[map[since:%s site:xyz why:they could not be read]]", since.Format(time.RFC3339)) {
 		t.Errorf("no_files = %s", got)
 	}
+	if total, _ := h["data_total"].(float64); total <= 0 {
+		t.Errorf("data_total = %v, want the volume's size", h["data_total"])
+	}
 }
 
-// The operator's page reads the sites a backup lacks files of from the note's
-// own fields, and does not call such a backup OK.
+// Both operator pages read the sites a backup holds without their files or
+// their repository from the note's own fields, and neither calls such a backup
+// OK.
 func TestWorkspaceNamesWhatIsMissingFromTheBackup(t *testing.T) {
 	app, err := fs.ReadFile(uiFS, "ui/app.js")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"b.no_files", "x.site", "x.since", "x.why", "backupGaps(health.backup)",
+	for _, want := range []string{"b.no_files", "b.no_repository", "x.site", "x.since", "x.why", "backupGaps(health.backup)", "backupGaps(s.last_backup)",
 		"gaps = backupGaps(b), look = stale || gaps.length", `look ? "Look" : "OK"`} {
+		if !strings.Contains(string(app), want) {
+			t.Errorf("app.js has no %s", want)
+		}
+	}
+}
+
+// A backup that was written without the files of a site is a warning on the
+// Backups page, not OK, and says what it means and where the sites are named.
+func TestWorkspaceWarnsAboutABackupWithoutFilesOfASite(t *testing.T) {
+	app, err := fs.ReadFile(uiFS, "ui/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		`if (x.rc !== 0 && x.rc !== 1 && x.rc !== 3) return "failed";`,
+		"mark.no_files",
+		`backupRunState(x, mode === "nightly" ? mark : null)`,
+		`At least one site\'s files are missing in it`,
+		"The Instance page names the sites",
+	} {
 		if !strings.Contains(string(app), want) {
 			t.Errorf("app.js has no %s", want)
 		}

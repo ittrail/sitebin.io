@@ -2,6 +2,7 @@ package analytics
 
 import (
 	"cmp"
+	"context"
 	"slices"
 	"strings"
 	"time"
@@ -126,6 +127,55 @@ func (e *Engine) Goals(siteDir string, q Query, gs []store.AnalyticsGoal) ([]Goa
 	return out, nil
 }
 
+// GoalCount is what one goal's rate is made of: the visits and visitors a
+// query keeps, and the visitors of them who reached the goal.
+type GoalCount struct{ Visits, Visitors, Converted int }
+
+// CountGoal counts one goal over q: the same visits and visitors as Overview,
+// the same converted ones as Goals, but all from one pass, so they agree with
+// each other while records arrive. It counts the raw records and builds no
+// summary of a day in the range.
+//
+// It ends with ctx's error once ctx has ended. It looks at that before each
+// day file; one that is being read is read to its end, as another query may
+// be waiting for it.
+func (e *Engine) CountGoal(ctx context.Context, siteDir string, q Query, goal store.AnalyticsGoal) (GoalCount, error) {
+	c, err := compile(q.From, q.To, q.Loc, q.Filters)
+	if err != nil {
+		return GoalCount{}, err
+	}
+	c.ended = ctx.Err
+	var n GoalCount
+	var seen, reached []bool // per visitor of the day
+	target := newTarget(goal.Type, goal.Value)
+	err = e.scan(siteDir, c, func(s *dayScan) {
+		seen, reached = cleared(seen, s.d.nVisitors), cleared(reached, s.d.nVisitors)
+		for i := s.lo; i < s.hi; i++ {
+			if !s.selected(i) {
+				continue
+			}
+			v := s.d.visitor[i]
+			if !seen[v] {
+				seen[v] = true
+				n.Visitors++
+			}
+			if !reached[v] && target.matches(&s.d.recs[i]) {
+				reached[v] = true
+				n.Converted++
+			}
+		}
+		for i := range s.vis {
+			if s.vis[i].hit {
+				n.Visits++
+			}
+		}
+	}, nil)
+	if err != nil {
+		return GoalCount{}, err
+	}
+	return n, nil
+}
+
 // target is what a funnel step or a goal matches: page views whose path
 // matches a path value, or events of one name. A value store would refuse
 // (a path GlobOK refuses, an empty event name) or an unknown type matches
@@ -191,6 +241,13 @@ func hasInOrder(path string, parts []string) bool {
 		}
 	}
 	return true
+}
+
+// PathMatcher is the rule by which a goal's or a funnel step's path value
+// matches page views, for a caller that has paths and no records.
+func PathMatcher(value string) func(path string) bool {
+	t := newTarget("path", value)
+	return func(path string) bool { return t.matches(&Record{K: "p", P: path}) }
 }
 
 // visitorRuns is a day's kept records grouped by visitor: the records'

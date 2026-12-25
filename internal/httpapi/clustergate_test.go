@@ -178,8 +178,6 @@ func TestGateSingleInstanceUnchanged(t *testing.T) {
 // Only the healthcheck passes. A follower's tls-check refuses issuance; the
 // writer's still answers from its indexes, the cluster's truth.
 func TestGateNotInRotation(t *testing.T) {
-	// No "=" in a subtest's name: it ends up in t.TempDir(), and the
-	// store's junction fallback on Windows (cmd's mklink) splits on it.
 	for _, role := range []string{"writer", "follower"} {
 		follower := role == "follower"
 		t.Run(role, func(t *testing.T) {

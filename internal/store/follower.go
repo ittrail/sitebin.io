@@ -38,12 +38,12 @@ func (s *Store) Follower() bool { return s.follower.Load() }
 // The caller closes it.
 func (s *Store) openContent(site *Site) (*os.Root, error) {
 	dir := site.ContentDir()
-	r, err := os.OpenRoot(dir)
+	r, err := openReadable(dir)
 	if err != nil && os.IsNotExist(err) && !s.follower.Load() {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return nil, err
 		}
-		r, err = os.OpenRoot(dir)
+		r, err = openReadable(dir)
 	}
 	return r, err
 }

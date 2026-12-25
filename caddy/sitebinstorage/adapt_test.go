@@ -168,6 +168,22 @@ func (s adaptedServer) proxyAllow(t *testing.T, name string) ([]string, bool) {
 	return allow, found > 0
 }
 
+// wrappers names the server's listener wrappers in their order.
+func (s adaptedServer) wrappers(t *testing.T) []string {
+	t.Helper()
+	var names []string
+	for _, raw := range s.ListenerWrappers {
+		var w struct {
+			Wrapper string `json:"wrapper"`
+		}
+		if err := json.Unmarshal(raw, &w); err != nil {
+			t.Fatal(err)
+		}
+		names = append(names, w.Wrapper)
+	}
+	return names
+}
+
 // hosts are the host matchers of the server's routes, the site addresses'.
 func (s adaptedServer) hosts(t *testing.T) []string {
 	t.Helper()
@@ -194,7 +210,8 @@ func (s adaptedServer) hosts(t *testing.T) []string {
 // 127.0.0.1/32, and is plain HTTP (no TLS policy, and every name on it
 // excluded from automatic HTTPS, so Caddy neither serves TLS there nor
 // redirects :80 to it); no wrapper trusts beyond its allow list; the
-// storage is this module, its token still the placeholder.
+// storage is this module, its token still the placeholder. A public port's
+// connections close through this module's wrapper, the first one.
 func TestAdaptedServersTrustOnlyTheirSources(t *testing.T) {
 	dir := goldens(t)
 	if dir == "" {
@@ -268,6 +285,9 @@ func TestAdaptedServersTrustOnlyTheirSources(t *testing.T) {
 				case slices.Equal(listen, []string{":443"}), slices.Equal(listen, []string{":80"}):
 					if !slices.Equal(allow, row.proxyFrom) || proxied != (row.proxyFrom != nil) {
 						t.Errorf("%s on %v accepts PROXY from %v (wrapper %v), want %v", name, listen, allow, proxied, row.proxyFrom)
+					}
+					if w := srv.wrappers(t); len(w) == 0 || w[0] != "sitebin_linger" || w[len(w)-1] != "tls" {
+						t.Errorf("%s on %v has the listener wrappers %v, want sitebin_linger first and tls last", name, listen, w)
 					}
 					if listen[0] == ":80" {
 						on80++

@@ -215,6 +215,50 @@ func TestSummaryEqualsRawScan(t *testing.T) {
 	})
 }
 
+// A day summary knows no versions. A query for one version of a test scans
+// the day itself, also when a summary of it is stored.
+func TestVersionFilterPassesByTheSummary(t *testing.T) {
+	dir := testedSite(t)
+	raw, sum := rawEngine(64<<20), newTestEngine()
+	day := days(time.UTC, "2026-11-02", "2026-11-02")
+	if ov, err := sum.Overview(dir, day, false); err != nil || ov.Totals.Views != 8 || ov.Totals.Visitors != 5 {
+		t.Fatalf("the whole day = %+v, %v; want 8 views of 5 visitors", ov.Totals, err)
+	}
+	s := readSummary(dir, "2026-11-02")
+	if s == nil {
+		t.Fatal("the day has no stored summary")
+	}
+	if _, ok := s.Dims["variant"]; ok {
+		t.Fatal("the summary tables the versions")
+	}
+	for stamp, views := range map[string]int{"k3x9ab:a": 1, "k3x9ab:b": 3} {
+		day.Filters = []Filter{{Dim: "variant", Value: stamp}}
+		sameAnswers(t, raw, sum, dir, day)
+		if ov, err := sum.Overview(dir, day, false); err != nil || ov.Totals.Views != views {
+			t.Fatalf("%s = %+v, %v; want %d views", stamp, ov.Totals, err, views)
+		}
+	}
+}
+
+// The version changes nothing in a summary, so those stored by an earlier
+// release stay right.
+func TestSummaryIsTheSameWithVersions(t *testing.T) {
+	stamped, err := ReadDay(testedSite(t), "2026-11-02")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain := slices.Clone(stamped)
+	for i := range plain {
+		plain[i].Vr = ""
+	}
+	if reflect.DeepEqual(stamped, plain) {
+		t.Fatal("the fixture has no versions")
+	}
+	if got, want := BuildSummary(stamped, time.UTC), BuildSummary(plain, time.UTC); !reflect.DeepEqual(got, want) {
+		t.Fatalf("with versions:\n%+v\nwithout:\n%+v", got, want)
+	}
+}
+
 func TestSummaryRebuiltWhenDayChanges(t *testing.T) {
 	dir := t.TempDir()
 	const date = "2026-11-02"

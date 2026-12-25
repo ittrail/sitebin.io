@@ -31,11 +31,11 @@ func TestAModeSwitchThatFailsChangesNothing(t *testing.T) {
 			if err := os.Mkdir(broken, 0o755); err != nil {
 				t.Fatal(err)
 			}
-			before := treeOf(t, e)
+			before := dataTree(t, e)
 			if w := putSettings(t, e, edit, c.EditPassword, `{"mode":"`+to+`","name":"new"}`); w.Code != 500 {
 				t.Fatalf("the switch: %d %s", w.Code, w.Body)
 			}
-			if diff := storetest.Diff(before, treeOf(t, e)); len(diff) != 0 {
+			if diff := storetest.Diff(before, dataTree(t, e)); len(diff) != 0 {
 				t.Errorf("it changed:\n%s", strings.Join(diff, "\n"))
 			}
 			if got := filesOf(t, e, site); got != "d/a.txt:3 index.html:4" {
@@ -54,9 +54,9 @@ func TestAModeSwitchThatFailsChangesNothing(t *testing.T) {
 	}
 }
 
-// treeOf is everything below the data folder. When a page was written says
+// dataTree is everything below the data folder. When a page was written says
 // nothing: the File viewer's own is written anew whenever the files change.
-func treeOf(t *testing.T, e *env) storetest.Snapshot {
+func dataTree(t *testing.T, e *env) storetest.Snapshot {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Join(e.st.Root(), "tmp"), 0o755); err != nil {
 		t.Fatal(err)
@@ -91,7 +91,7 @@ func TestTheNextStartFinishesAModeSwitch(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			before := treeOf(t, e)
+			before := dataTree(t, e)
 			ended := make(chan struct{})
 			go func() {
 				defer close(ended)
@@ -106,11 +106,11 @@ func TestTheNextStartFinishesAModeSwitch(t *testing.T) {
 				})
 			}()
 			<-ended
-			if diff := storetest.Diff(before, treeOf(t, e)); len(diff) == 0 {
+			if diff := storetest.Diff(before, dataTree(t, e)); len(diff) == 0 {
 				t.Fatal("nothing had moved")
 			}
 			e.api.FinishModeSwitches()
-			if diff := storetest.Diff(before, treeOf(t, e)); len(diff) != 0 {
+			if diff := storetest.Diff(before, dataTree(t, e)); len(diff) != 0 {
 				t.Errorf("after the next start:\n%s", strings.Join(diff, "\n"))
 			}
 			if w := davReq(t, e, "PUT", "/dav/"+edit+"/index.html", c.EditPassword, strings.NewReader("newer")); w.Code != 201 {

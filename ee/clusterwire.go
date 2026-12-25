@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"time"
@@ -24,6 +25,7 @@ var (
 	_ ext.ClusterBooter   = (*provider)(nil)
 	_ ext.ClusterProvider = (*provider)(nil)
 	_ ext.CLIWriteGate    = (*provider)(nil)
+	_ ext.DatabaseDumper  = (*provider)(nil)
 	_ ext.ClusterNode     = (*cluster.Node)(nil)
 	_ ext.ClusterRouter   = (*cluster.Node)(nil)
 	_ ext.ClusterHits     = (*cluster.Node)(nil)
@@ -34,19 +36,32 @@ var (
 // unit: the apps' own writes are invisible to the store.
 const containerMarkEvery = 15 * time.Minute
 
-// Command adds the `sitebin cluster` group (ext.CommandProvider).
+// Command adds the `sitebin cluster` group, and `sitebin reclaim`, which the
+// container runtime runs in a container (ext.CommandProvider).
 func (p *provider) Command(name string) (ext.Command, bool) {
-	if name != "cluster" {
-		return ext.Command{}, false
+	switch name {
+	case "cluster":
+		return cluster.Command(Version, cluster.CommandDeps{DatabaseSites: databaseSites}), true
+	case "reclaim":
+		return containers.ReclaimCommand(), true
 	}
-	return cluster.Command(Version, cluster.CommandDeps{DatabaseSites: databaseSites}), true
+	return ext.Command{}, false
 }
 
 // databaseSites lists the enabled container sites in the data folder whose
-// projects run a database (cluster.CommandDeps). It reads the folder
-// through a follower store, which creates and writes nothing, so a command
-// may ask it of any node's folder.
+// projects run a database (cluster.CommandDeps).
 func databaseSites(dataDir string) ([]string, error) {
+	list, err := containerSites(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	return containers.DatabaseSites(list), nil
+}
+
+// containerSites lists the container sites in the data folder. It reads the
+// folder through a follower store, which creates and writes nothing, so a
+// command may ask it of any node's folder.
+func containerSites(dataDir string) ([]ext.ContainerSite, error) {
 	st, err := store.NewFollower(dataDir, "", 0, 0)
 	if err != nil {
 		return nil, err
@@ -68,6 +83,12 @@ func databaseSites(dataDir string) ([]string, error) {
 			Expired:   s.Meta.Expired(now),
 			Locked:    s.Meta.IsLocked(),
 		}
+		if c := s.Meta.Container; c != nil {
+			cs.Restoring = c.Restoring
+			if c.AppliedAt != nil {
+				cs.Observed.AppliedAt = *c.AppliedAt
+			}
+		}
 		if b, err := st.ReadCompose(s); err != nil {
 			cs.ComposeErr = err.Error()
 		} else {
@@ -75,7 +96,30 @@ func databaseSites(dataDir string) ([]string, error) {
 		}
 		list = append(list, cs)
 	}
-	return containers.DatabaseSites(list), nil
+	return list, nil
+}
+
+// DumpDatabases dumps the databases this node's projects run, for a backup
+// (ext.DatabaseDumper). It runs in the backup's own process: the settings
+// come from its environment, which is the server's. With containers off
+// there is nothing to dump.
+func (p *provider) DumpDatabases(ctx context.Context, dataDir, into string, slow bool, log io.Writer) error {
+	cfg, err := eeconfig.Load(os.Getenv, os.ReadFile)
+	if err != nil {
+		return fmt.Errorf("the enterprise config cannot be read: %w", err)
+	}
+	if cfg.Containers == nil {
+		return nil
+	}
+	id, err := cluster.LoadIdentity(dataDir)
+	if err != nil && !errors.Is(err, cluster.ErrNoCluster) {
+		return fmt.Errorf("this node's identity cannot be read: %w", err)
+	}
+	sites, err := containerSites(dataDir)
+	if err != nil {
+		return err
+	}
+	return containers.DumpDatabases(ctx, containers.DumpConfig{DockerHost: cfg.Containers.DockerHost, DataDir: dataDir, Node: id.NodeID, Slow: slow}, sites, into, log)
 }
 
 // containersBeforeInit reads what a container step of Boot needs, which
@@ -346,7 +390,14 @@ func (p *provider) handoverHooks(ch ext.ClusterHost, pauseBound time.Duration) c
 		h.Pause = func(ctx context.Context) error {
 			ctx, cancel := context.WithTimeout(ctx, pauseBound)
 			defer cancel()
-			return p.containers.Suspend(ctx)
+			if err := p.containers.Suspend(ctx); err != nil {
+				return err
+			}
+			// No rebuild runs any more: this is what the next writer lacks.
+			for _, w := range cluster.RestoreWarnings(p.host.DataDir()) {
+				slog.Warn("cluster: before the change of the writer: " + w)
+			}
+			return nil
 		}
 		h.Unpause = p.unpause
 	}

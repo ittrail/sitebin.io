@@ -316,28 +316,45 @@ type deletedSite struct {
 // account lock, so it runs only once accounts.Delete has returned: its
 // callback holds the deleted account's lock, and two deletions of accounts
 // that administer each other's sites would otherwise wait on each other
-// forever. Sites deleted before an error are cleaned up all the same.
+// forever. Sites deleted before an error are cleaned up all the same, and so
+// are those of which files remain.
 func (p *provider) deleteAccountAndSites(acc *account.Account) (sites int, err error) {
 	var gone []deletedSite
+	var remain []string
 	err = p.accounts.Delete(acc, func(viewID string) error {
 		ds, deleted, err := p.deleteOwnedSiteEnding(acc, viewID)
+		gone = append(gone, ds)
 		if deleted {
 			sites++
-			gone = append(gone, ds)
+		}
+		if errors.Is(err, ext.ErrSiteRemains) {
+			remain = append(remain, viewID)
 		}
 		return err
 	})
 	for _, ds := range gone {
 		p.endAdminsOfDeletedSite(acc, ds)
 	}
+	if err != nil && len(remain) > 0 {
+		err = &sitesRemain{ids: remain, err: err}
+	}
 	return sites, err
 }
 
+// sitesRemain is an account deletion that left files of the sites named.
+type sitesRemain struct {
+	ids []string
+	err error
+}
+
+func (e *sitesRemain) Error() string { return e.err.Error() }
+func (e *sitesRemain) Unwrap() error { return e.err }
+
 // deleteOwnedSiteEnding is accounts.Delete's per-site callback: the site is
 // deleted as deleteOwnedSite does, and the admins it had are returned for
-// endAdminsOfDeletedSite. The admins are read before the delete (they go
-// with the site); a read that fails only leaves the markers to the
-// background reconciliation. It takes no other account's lock.
+// endAdminsOfDeletedSite, none when it was not deleted. The admins are read
+// before the delete (they go with the site); a read that fails only leaves the
+// markers to the background reconciliation. It takes no other account's lock.
 func (p *provider) deleteOwnedSiteEnding(acc *account.Account, viewID string) (deletedSite, bool, error) {
 	ds := deletedSite{site: viewID}
 	if p.owner != nil {
@@ -350,28 +367,39 @@ func (p *provider) deleteOwnedSiteEnding(acc *account.Account, viewID string) (d
 		}
 	}
 	deleted, err := p.deleteOwnedSite(acc, viewID)
-	if err != nil || !deleted {
-		return deletedSite{}, deleted, err
+	// A site that is deleted and not gone yet comes here again when the
+	// account's deletion is tried again, but it has forgotten its admins by
+	// then: this is the one time they are known.
+	if !deleted && !errors.Is(err, ext.ErrSiteRemains) {
+		return deletedSite{}, false, err
 	}
-	return ds, true, nil
+	return ds, deleted, err
 }
 
 // endAdminsOfDeletedSite drops the former admins' markers and own tags for a
-// deleted site and tells them. It runs outside every account lock.
+// deleted site and tells them. It runs outside every account lock. The marker
+// goes after the line in the log: when Sitebin stops before that, it is all
+// that still says who was an admin, and reconcileShares writes the line.
 func (p *provider) endAdminsOfDeletedSite(acc *account.Account, ds deletedSite) {
 	for _, a := range ds.admins {
+		p.recordShareOfDeletedSite(a.Account, ds.site)
 		if err := p.owner.UnlinkShare(a.Account, ds.site); err != nil {
 			slog.Error("account deletion: could not drop a former admin's share marker", "site", ds.site, "account", a.Account, "err", err)
 		}
 		if err := p.dropAdminTags(a.Account, ds.site); err != nil {
 			slog.Error("account deletion: could not drop a former admin's tags", "site", ds.site, "account", a.Account, "err", err)
 		}
-		p.RecordAccountProvenance(a.Account, provenance.Entry{
-			Time: time.Now().UTC(), Action: provenance.ActionAdmins, Surface: provenance.SurfaceBackground, Auth: provenance.AuthNone,
-			Account: a.Account, Site: ds.site, Detail: "no longer an admin of the site: the site was deleted",
-		})
 		adminEmail := p.emailOf(a.Account)
 		subject, body := p.shareGoneMail(ds.label, shownEmail(acc), adminEmail, false)
 		p.mailVerified(adminEmail, subject, body)
 	}
+}
+
+// recordShareOfDeletedSite writes into an account's log that its share of a
+// site ended with the site.
+func (p *provider) recordShareOfDeletedSite(accID, site string) {
+	p.RecordAccountProvenance(accID, provenance.Entry{
+		Time: time.Now().UTC(), Action: provenance.ActionAdmins, Surface: provenance.SurfaceBackground, Auth: provenance.AuthNone,
+		Account: accID, Site: site, Detail: "no longer an admin of the site: the site was deleted",
+	})
 }

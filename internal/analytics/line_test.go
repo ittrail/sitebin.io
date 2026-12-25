@@ -133,6 +133,8 @@ func parityHits(t *testing.T) []Hit {
 		"drop":  map[string]any{"x": 1},
 	}
 
+	page.Variant, event.Variant = "k3x9ab:a", "k3x9ab:b"
+
 	late := pageHit()
 	late.Time, late.TZ = time.Date(2026, 11, 4, 23, 30, 0, 0, time.UTC), vienna // 2026-11-05 in Vienna
 	late.RawPath = "/late"
@@ -213,7 +215,7 @@ func TestEncodeThenAddLineEqualsAdd(t *testing.T) {
 	}
 	raw, _ := os.ReadFile(DayFile(singleDir, "2026-11-04"))
 	escapedLS := string([]byte{92, 'u', '2', '0', '2', '8'}) // the JSON escape of U+2028, which even an unescaped line keeps
-	for _, s := range []string{`"c":"GB"`, `"ref":"x"`, `9007199254740993`, `12.50`, `pro <b>`, escapedLS} {
+	for _, s := range []string{`"c":"GB"`, `"ref":"x"`, `9007199254740993`, `12.50`, `pro <b>`, escapedLS, `"vr":"k3x9ab:a"`, `"vr":"k3x9ab:b"`} {
 		if !bytes.Contains(raw, []byte(s)) {
 			t.Errorf("the fixture's line lacks %s: %s", s, raw)
 		}
@@ -366,6 +368,86 @@ func TestCheckLine(t *testing.T) {
 	}
 	if recs, _ := ReadDay(dir, "2026-11-04"); len(recs) != 1 || recs[0].P != "/pricing" {
 		t.Fatalf("records = %+v", recs)
+	}
+}
+
+// badVariants are no version of a test: none may reach a day file.
+var badVariants = []string{"a", "b", "k3x9ab", "k3x9ab:", ":b", "k3x9a:b", "k3x9abc:b", "K3X9AB:b", "k3x9ab:B", "k3x9ab:1",
+	"k3x9ab:bb", "k3x9ab:b\n", " k3x9ab:b", "k3x9ab:b k3x9ab:b", "203.0.113.7", "<b>", ctlChar}
+
+func TestEncodeStoresTheVersionOfATest(t *testing.T) {
+	e := newRecorderEnv(t)
+	r := e.recorder(100)
+	event := scriptHit()
+	event.Kind, event.Name = "e", "signup"
+	encoded := func(h Hit, variant string) Record {
+		t.Helper()
+		h.Variant = variant
+		l := encodeOK(t, r, h) // whatever the variant, the hit counts
+		if err := CheckLine(l); err != nil {
+			t.Fatalf("variant %q: CheckLine: %v", variant, err)
+		}
+		if holds := bytes.Contains(l.Record, []byte(`"vr"`)); holds != (variant == "k3x9ab:a" || variant == "k3x9ab:b") {
+			t.Errorf("variant %q is stored as %s", variant, l.Record)
+		}
+		var rec Record
+		if err := json.Unmarshal(l.Record, &rec); err != nil {
+			t.Fatal(err)
+		}
+		return rec
+	}
+	for _, h := range []Hit{pageHit(), scriptHit(), event} {
+		plain := encoded(h, "")
+		for _, v := range []string{"k3x9ab:a", "k3x9ab:b"} {
+			got := encoded(h, v)
+			if got.Vr != v {
+				t.Errorf("%s from %s: vr = %q, want %q", h.Kind, h.Source, got.Vr, v)
+			}
+			if got.Vr = ""; !reflect.DeepEqual(got, plain) {
+				t.Errorf("the version changed the rest of the record:\n%+v\n%+v", got, plain)
+			}
+		}
+		for _, v := range badVariants {
+			if got := encoded(h, v); !reflect.DeepEqual(got, plain) {
+				t.Errorf("variant %q: record = %+v, want the one without a variant", v, got)
+			}
+		}
+	}
+}
+
+func TestCheckLineKnowsAVersionByItsShape(t *testing.T) {
+	e := newRecorderEnv(t)
+	dir := e.site(t, testView)
+	r := e.recorder(100)
+	valid := encodeOK(t, r, pageHit())
+	for _, v := range badVariants {
+		if err := CheckLine(withField(t, valid, "vr", v)); err == nil {
+			t.Errorf("CheckLine passed vr %q", v)
+		} else if strings.Contains(err.Error(), "k3x9") {
+			t.Errorf("the error quotes the line: %v", err)
+		}
+	}
+	for _, v := range []any{1, true, []any{"k3x9ab:b"}} {
+		if err := CheckLine(withField(t, valid, "vr", v)); err == nil {
+			t.Errorf("CheckLine passed vr %v", v)
+		}
+	}
+	h := pageHit()
+	h.Variant = "k3x9ab:b"
+	stamped := encodeOK(t, r, h)
+	if err := CheckLine(stamped); err != nil {
+		t.Fatalf("a line with a version: %v", err)
+	}
+	if !r.AddLine(stamped) {
+		t.Fatal("AddLine refused")
+	}
+	r.Flush()
+	raw, err := os.ReadFile(DayFile(dir, "2026-11-04"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := append(bytes.Clone(stamped.Record), '\n'); !bytes.Contains(want, []byte(`"vr":"k3x9ab:b"`)) || !bytes.Equal(raw, want) {
+		t.Fatalf("stored:\n%s\nsent:\n%s", raw, want)
 	}
 }
 
@@ -612,6 +694,7 @@ func TestWorstHonestLineFitsTheCap(t *testing.T) {
 	h.Referrer = "https://ref.example/" + strings.Repeat(invalidUTF, 300) // cut at 200 runes
 	h.Title, h.Tag, h.Name = strings.Repeat(ctlChar, 300), strings.Repeat(ctlChar, 100), strings.Repeat(ctlChar, 50)
 	h.Language, h.Screen = strings.Repeat("a", 35), "99999x99999"
+	h.Variant = "k3x9ab:b"
 	// The five utm_* and the 20 extra names a site may keep (50 characters
 	// each), every value past its 100 runes, and every click id.
 	q := url.Values{}
@@ -645,7 +728,7 @@ func TestWorstHonestLineFitsTheCap(t *testing.T) {
 		t.Fatal("AddLine refused")
 	}
 	r.Flush()
-	if recs, _ := ReadDay(dir, "2026-11-04"); len(recs) != 1 || len(recs[0].D) != 20 || len(recs[0].Q) != 25 {
+	if recs, _ := ReadDay(dir, "2026-11-04"); len(recs) != 1 || len(recs[0].D) != 20 || len(recs[0].Q) != 25 || recs[0].Vr != "k3x9ab:b" {
 		t.Fatalf("the worst line was not stored whole: %d records", len(recs))
 	}
 }

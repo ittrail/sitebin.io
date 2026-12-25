@@ -122,6 +122,7 @@ type instanceFigures struct {
 	Flagged      int // sites with at least one CSP violation
 	Scanner      int // sites with abuse-guard findings not yet reviewed
 	Locked       int // sites under the operator's hold
+	Remaining    int // deleted sites with files that could not be removed
 	Reports      int // abuse reports on file (they are kept 14 days)
 }
 
@@ -152,8 +153,11 @@ func (p *provider) instanceStats(sites []ext.SiteInfo) instanceFigures {
 		if len(s.Findings) > 0 {
 			f.Scanner++
 		}
-		if s.Locked != nil {
+		if s.Locked.Holds() {
 			f.Locked++
+		}
+		if s.Locked.Deleted() {
+			f.Remaining++
 		}
 	}
 	return f
@@ -198,6 +202,8 @@ type adminRow struct {
 	// is script-src 'none', so a confirm() dialog would silently never appear;
 	// the confirmation has to be a step the server renders.
 	Confirming bool
+	// DeleteNote is what else a delete of the site does, for that question.
+	DeleteNote string
 	// Locking and Unlocking are the same kind of step for the lock: locking
 	// takes the site off the web and asks for the reason; unlocking puts it
 	// back and its expiry in force again. Neither is a single stray click.
@@ -208,7 +214,11 @@ type adminRow struct {
 	// or the abuse guard placed, which the register offers to keep as the
 	// operator's own.
 	LockText        string
+	LockBadge       string
 	LockedByMachine bool
+	// Removing marks a site that is deleted and not gone yet: its row says so
+	// in the lock's place, and offers only to try again.
+	Removing bool
 	// RetentionText is what the lock retention does with a locked site:
 	// "purge due <date>", "held (case open) …" (Held), or that it is kept
 	// until unlocked when the instance keeps locks forever. PurgeDate is the
@@ -345,13 +355,18 @@ func (p *provider) handleAdmin(w http.ResponseWriter, r *http.Request) {
 			DomainsText:    strings.Join(s.Domains, ", "),
 			BlockedText:    strings.Join(s.Blocked, ", "),
 			Confirming:     s.ViewID == confirm,
-			Locking:        s.ViewID == locking,
-			Unlocking:      s.ViewID == unlocking && s.Locked != nil,
+			Locking:        s.ViewID == locking && !s.Locked.Deleted(),
+			Unlocking:      s.ViewID == unlocking && s.Locked.Holds(),
 			OwnerSuspended: suspended[s.Owner],
 			ShareLines:     p.shareLines(s.Admins, offersBySite[s.ViewID]),
+			DeleteNote:     versionBQuestion(s),
 		}
-		if l := s.Locked; l != nil {
-			row.LockText = lockText(l)
+		if l := s.Locked; l.Deleted() {
+			row.Removing = true
+			row.LockText, row.LockBadge = lockText(l), lockBadge(l)
+			row.RetentionText = "the cleanup sweep tries again by itself"
+		} else if l != nil {
+			row.LockText, row.LockBadge = lockText(l), lockBadge(l)
 			row.LockedByMachine = l.By == ext.LockByAccount || l.By == ext.LockByScanner
 			row.RetentionText = p.retentionText(l)
 			row.Held = l.Hold != nil
@@ -393,7 +408,10 @@ func (p *provider) handleAdmin(w http.ResponseWriter, r *http.Request) {
 		if s.Violations > 0 || len(s.Findings) > 0 {
 			counts["flagged"]++
 		}
-		if s.Locked != nil {
+		switch {
+		case s.Locked.Deleted():
+			counts["deleted"]++
+		case s.Locked != nil:
 			counts["locked"]++
 		}
 		switch filter {
@@ -423,7 +441,13 @@ func (p *provider) handleAdmin(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 		case "locked":
-			if s.Locked == nil {
+			if !s.Locked.Holds() {
+				continue
+			}
+		case "deleted":
+			// Deleted, with files that could not be removed: the operator's
+			// to clear.
+			if !s.Locked.Deleted() {
 				continue
 			}
 		}
@@ -467,6 +491,9 @@ func (p *provider) handleAdmin(w http.ResponseWriter, r *http.Request) {
 
 // lockText is a lock as the register's row states it: when, who, and why.
 func lockText(l *ext.SiteLock) string {
+	if l.Deleted() {
+		return "deleted " + l.At.Local().Format("2006-01-02 15:04") + " · " + l.Reason
+	}
 	who := "by an admin"
 	switch l.By {
 	case ext.LockByAccount:
@@ -479,6 +506,14 @@ func lockText(l *ext.SiteLock) string {
 		out += " · " + l.Reason
 	}
 	return out
+}
+
+// lockBadge is the word beside lockText.
+func lockBadge(l *ext.SiteLock) string {
+	if l.Deleted() {
+		return "DELETED"
+	}
+	return "LOCKED"
 }
 
 // retentionText is what the lock retention does with a lock, as the
@@ -540,6 +575,11 @@ func (p *provider) handleAdminDelete(w http.ResponseWriter, r *http.Request) {
 	// ForceDelete: the operator's takedown is the one delete a lock does not
 	// stop. The confirmation step said the site was locked.
 	if err := p.host.Sites().ForceDelete(viewID); err != nil {
+		if errors.Is(err, ext.ErrSiteRemains) {
+			slog.Info("admin deleted a site; some of its files remain", "admin", acc.ID, "site", viewID)
+			p.renderRemains(w, err, "/account/admin")
+			return
+		}
 		http.Error(w, "could not delete the site", http.StatusInternalServerError)
 		return
 	}

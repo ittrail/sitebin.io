@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // movePrefix begins the name of the note in tmp/ that a site's files are being
@@ -20,7 +21,7 @@ const movePrefix = "move-"
 //
 // No order of the two helps when the process ends in between. See FinishMoves.
 func (s *Store) UpdateMoving(site *Site, mutate func(*Meta) error, move func(Meta) error) error {
-	return s.update(site, mutate, true, move)
+	return s.updateUntil(site, mutate, true, time.Time{}, move)
 }
 
 // moving is UpdateMoving's move from was to next, and write, which writes next.
@@ -68,7 +69,7 @@ func (s *Store) FinishMoves(settle func(*Site) error) error {
 		}
 		viewID, _, _ := strings.Cut(rest, "-")
 		site, err := s.ByViewID(viewID)
-		if err == nil {
+		if err == nil && !site.Meta.Deleting() { // a deleted site's files go, wherever they lie
 			err = settle(site)
 		}
 		if err != nil && !errors.Is(err, ErrNotFound) {

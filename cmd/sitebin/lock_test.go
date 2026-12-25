@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -137,5 +139,65 @@ func TestCLIListShowsTheLock(t *testing.T) {
 	}
 	if !strings.Contains(text, "by admin: phishing") || !strings.Contains(text, "2 site(s), 1 locked.") {
 		t.Errorf("list = %s", text)
+	}
+}
+
+// A site whose delete is not finished is listed as deleted, not as locked by
+// somebody, and the takedown goes on with it without --force.
+func TestCLIUnfinishedDelete(t *testing.T) {
+	st := cliStore(t)
+	site, _, _ := st.Create()
+	if err := st.Update(site, func(m *store.Meta) error {
+		m.Locked = &store.SiteLock{At: time.Now(), By: store.LockByDelete, Reason: "not everything could be removed yet: app/var"}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := listSites(st, &out); err != nil {
+		t.Fatal(err)
+	}
+	if s := out.String(); !strings.Contains(s, " DELETED ") || !strings.Contains(s, "removed yet: app/var") ||
+		!strings.Contains(s, "1 site(s), 0 locked, 1 deleted with files that could not be removed.") {
+		t.Errorf("list = %s", s)
+	}
+	if err := unlockSite(st, &out, site.ViewID); !errors.Is(err, store.ErrRemains) {
+		t.Errorf("unlock = %v", err)
+	}
+	if err := deleteSite(st, &out, site.ViewID, false); err != nil {
+		t.Errorf("delete = %v", err)
+	}
+	if _, err := st.ByViewID(site.ViewID); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("the site is still there: %v", err)
+	}
+}
+
+// A site's folder without a meta.json is listed with what is known of it, and
+// removed only on the operator's word, unless a delete surely left it.
+func TestCLIFolderWithoutMeta(t *testing.T) {
+	st := cliStore(t)
+	st.Create() // stays: with no site left, all of them would pass for missing
+	site, _, _ := st.Create()
+	if err := errors.Join(os.Remove(filepath.Join(site.Dir(), "meta.json")), os.WriteFile(filepath.Join(site.ContentDir(), "a.txt"), nil, 0o644)); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := listSites(st, &out); err != nil || !strings.Contains(out.String(), site.ViewID+"  no meta.json") {
+		t.Errorf("list = %v, %s", err, out.String())
+	}
+	if err := deleteSite(st, &out, site.ViewID, false); err == nil || !strings.Contains(err.Error(), "--force") {
+		t.Errorf("delete without --force = %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(site.ContentDir(), "a.txt")); err != nil {
+		t.Fatalf("its file is gone: %v", err)
+	}
+	if err := deleteSite(st, &out, site.ViewID, true); err != nil {
+		t.Errorf("delete --force = %v", err)
+	}
+	if _, err := os.Lstat(site.Dir()); !os.IsNotExist(err) {
+		t.Errorf("the folder is still there: %v", err)
+	}
+	if err := deleteSite(st, &out, site.ViewID, true); err == nil || !strings.Contains(err.Error(), "no site found") {
+		t.Errorf("delete of nothing = %v", err)
 	}
 }

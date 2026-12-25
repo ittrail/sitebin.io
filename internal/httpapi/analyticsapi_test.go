@@ -649,6 +649,8 @@ func TestAnalyticsTableValidation(t *testing.T) {
 		"/table?dim=title&filter=" + url.QueryEscape("title:"+strings.Repeat("页", 495)) + "&" + rangeOf(now, 3, 2), // 501 characters
 		"/table?dim=path" + strings.Repeat("&filter=country:AT", 21) + "&" + rangeOf(now, 3, 2),                    // 21 filters
 		"/overview?filter=nope:x&" + rangeOf(now, 3, 2),
+		"/overview?filter=variant:&" + rangeOf(now, 3, 2), // no version of a test
+		"/goals?filter=variant:b&" + rangeOf(now, 3, 2),
 		"/overview?from=" + day(2) + "&to=" + day(3),
 		"/event-data?" + rangeOf(now, 3, 2), // no name
 		"/funnels?filter=nope:x&" + rangeOf(now, 3, 2),

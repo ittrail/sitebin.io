@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ittrail/sitebin.io/ee/cluster/units"
+	"github.com/ittrail/sitebin.io/internal/ext"
 	"github.com/ittrail/sitebin.io/internal/ids"
 	"github.com/ittrail/sitebin.io/internal/store"
 )
@@ -534,7 +535,9 @@ func (s *Store) ListSiteIDs(a *Account) ([]string, error) {
 }
 
 // Delete removes the account, its index entries, and (via deleteSite) each
-// owned site. deleteSite may be nil to leave sites ownerless.
+// owned site. deleteSite may be nil to leave sites ownerless. The account
+// stays while one of its sites does: also for a site that is deleted and not
+// gone yet (ext.ErrSiteRemains, which the error then is).
 func (s *Store) Delete(a *Account, deleteSite func(viewID string) error) error {
 	if err := s.writable(); err != nil {
 		return err
@@ -543,12 +546,28 @@ func (s *Store) Delete(a *Account, deleteSite func(viewID string) error) error {
 	l.Lock()
 	defer l.Unlock()
 
-	siteIDs, _ := s.ListSiteIDs(a)
+	siteIDs, err := s.ListSiteIDs(a)
+	if err != nil {
+		// An account whose sites cannot be listed may own some: erased
+		// around them, nobody would know whose they are.
+		return fmt.Errorf("list the account's sites: %w", err)
+	}
 	if deleteSite != nil {
+		var remains []error
 		for _, vid := range siteIDs {
-			if err := deleteSite(vid); err != nil {
+			err := deleteSite(vid)
+			if errors.Is(err, ext.ErrSiteRemains) {
+				// Deleted, but not gone yet: the others go all the same, and
+				// the account when nothing is left.
+				remains = append(remains, fmt.Errorf("site %s: %w", vid, err))
+				continue
+			}
+			if err != nil {
 				return fmt.Errorf("delete owned site %s: %w", vid, err)
 			}
+		}
+		if len(remains) > 0 {
+			return errors.Join(remains...)
 		}
 	}
 	// remove indexes. The email entry, if this account holds it: an

@@ -83,6 +83,10 @@ type Quota struct {
 	Git        *bool
 	Analytics  *bool
 	Forms      *int
+	// ABTests is whether the plan allows tests between two sites
+	// (Meta.QuotaABTests). Like the others, every constructor must pass it, or
+	// ApplyQuota resets it.
+	ABTests *bool
 	// AccountBytes is the owner's account cap (Meta.QuotaAccountBytes); 0 is
 	// none. Every constructor must pass it, or ApplyQuota lifts the cap.
 	AccountBytes int64
@@ -138,6 +142,7 @@ func (s *Store) ApplyQuota(site *Site, q Quota, grace time.Duration) error {
 		m.QuotaGit = q.Git
 		m.QuotaAnalytics = q.Analytics
 		m.QuotaForms = q.Forms
+		m.QuotaABTests = q.ABTests
 		m.QuotaAccountBytes = q.AccountBytes
 
 		now := time.Now()

@@ -50,8 +50,8 @@ if ($site) {
     $ftp = "ftp://127.0.0.1:$FtpPort"
 
     # LIST (login = edit uuid + edit password)
-    $list = & curl.exe -s --max-time 20 --user "${id}:${pw}" "$ftp/"
-    Assert "FTP login + LIST shows files" ([bool]($list -match "index.html")) "list: $list"
+    $list = (& curl.exe -s --max-time 20 --user "${id}:${pw}" "$ftp/") -join "`n"
+    Assert "FTP login + LIST shows files" ($list -match "index.html") "list: $list"
 
     # wrong password rejected
     & curl.exe -s -o NUL --max-time 20 --user "${id}:wrongpass" "$ftp/" 2>$null
@@ -72,6 +72,12 @@ if ($site) {
     $esc = (& curl.exe -s --max-time 20 --user "${id}:${pw}" "$ftp/../../../../etc/passwd" 2>$null) -join "`n"
     Assert "FTP session confined (no host-file access)" (-not ($esc -match "root:")) "esc: $esc"
 
+    # the site's own folder stays open to its owner, whatever the client asks
+    & curl.exe -s -o NUL --max-time 20 --user "${id}:${pw}" -Q "SITE CHMOD 000 /" "$ftp/" 2>$null
+    Assert "FTP cannot close the site's own folder" ($LASTEXITCODE -eq 21) "curl exit $LASTEXITCODE"
+    $r = Http "GET" "$($site.view_url)/notes.txt"
+    Assert "the site is still served" ($r.code -eq 200) "got $($r.code)"
+
     # a DIFFERENT (ftp-disabled) site cannot log in
     $r2 = Http "POST" "$origin/api/sites" @("-F", "files=@$fixtures\site\index.html;filename=index.html")
     $site2 = $r2.body | ConvertFrom-Json
@@ -82,5 +88,13 @@ if ($site) {
 
 docker rm -f $name 2>$null | Out-Null; docker volume rm $vol 2>$null | Out-Null
 Write-Host ""
+# A check that throws neither counts nor fails, so the number is checked too.
+# Update it when you add or remove one.
+$ExpectedAssertions = 12
+$total = $script:pass + $script:fail
+if ($total -ne $ExpectedAssertions) {
+    $script:fail++
+    Write-Host ("  FAIL assertion count: ran {0}, expected {1} - an assertion was skipped or threw" -f $total, $ExpectedAssertions) -ForegroundColor Red
+}
 Write-Host ("== FTP E2E: {0} passed, {1} failed" -f $script:pass, $script:fail) -ForegroundColor $(if ($script:fail -eq 0) { "Green" } else { "Red" })
 exit $(if ($script:fail -eq 0) { 0 } else { 1 })

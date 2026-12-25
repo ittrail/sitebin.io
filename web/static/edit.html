@@ -58,6 +58,7 @@
     <strong id="admin-shared-by"></strong>
     <div>You manage this site as an admin. Only the owner can delete it, change its expiry or transfer it.</div>
   </div>
+  <div class="ctmsg note hidden" id="test-note"></div>
 
   <nav class="tabs hidden" role="tablist" aria-label="Site sections" id="tabs"></nav>
 
@@ -148,6 +149,11 @@
           <label class="hidden" id="mode-container"><input type="radio" name="emode" value="container"><span>Container</span></label>
         </div>
         <span class="sub" id="mode-sub">Web server serves files as-is. File viewer lists the files by folder and shows each one in the browser.</span>
+      </div>
+      <div class="startnote hidden" id="closed-note" role="status">
+        <span>Visitors see nothing of this site: its own folder was closed, over FTP for example. Sitebin could
+          not tell whether that was meant, so the site stays closed until you open it.</span>
+        <button class="btn small" id="closed-open">Open to visitors</button>
       </div>
       <div class="startnote hidden" id="startpage-note" role="status">
         <span>This site has files but no <code>index.html</code> at its root, so visitors see a 404 there.
@@ -312,6 +318,9 @@
           <label class="chk" id="f-files-wrap"><input type="checkbox" id="f-files"> Attachments</label>
           <input type="text" id="f-redirect" placeholder="Thank-you page, e.g. /thanks.html (optional)" style="max-width:300px">
         </div>
+        <div class="row" style="margin-top:10px" id="f-webhook-wrap">
+          <input type="url" id="f-webhook" placeholder="Webhook, e.g. https://hooks.example.com/contact (optional)" aria-label="Webhook URL" maxlength="2048" style="max-width:490px">
+        </div>
         <div class="row" style="margin-top:10px">
           <button class="btn small" id="f-save">Add form</button>
           <button class="btn small hidden" id="f-cancel">Cancel</button>
@@ -322,6 +331,7 @@
         On a site you own, your sign-in address and any address that already confirmed one of your forms go live at once.
         Paste its snippet into any page of this site: it is plain HTML and needs no script unless the captcha is on.
         Every mail lays out the fields, carries the attachments, and includes a <code>submission.json</code> for machines.
+        A webhook also gets that JSON as a signed POST, once you have entered the code sent to it. The email always goes out.
       </div>
     </section>
 
@@ -391,6 +401,7 @@
 <script src="/_sitebin/assets/static/edit.js" defer></script>
 <script src="/_sitebin/assets/static/edit-git.js" defer></script>
 <script src="/_sitebin/assets/static/edit-analytics.js" defer></script>
+<script src="/_sitebin/assets/static/edit-test.js" defer></script>
 <script src="/_sitebin/assets/static/edit-backups.js" defer></script>
 </body>
 </html>

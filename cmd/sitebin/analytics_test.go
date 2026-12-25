@@ -17,6 +17,7 @@ import (
 	"github.com/ittrail/sitebin.io/internal/analytics"
 	"github.com/ittrail/sitebin.io/internal/config"
 	"github.com/ittrail/sitebin.io/internal/httpapi"
+	"github.com/ittrail/sitebin.io/internal/porttest"
 	"github.com/ittrail/sitebin.io/internal/store"
 	"github.com/ittrail/sitebin.io/web"
 )
@@ -116,10 +117,7 @@ func TestImportUmamiCLI(t *testing.T) {
 	}
 
 	// The server is down: a clear message, and a failure.
-	down := httptest.NewServer(http.NotFoundHandler())
-	addr := down.URL
-	down.Close()
-	err = importUmami(addr, args, &out)
+	err = importUmami("http://"+porttest.Hold(t).Addr(), args, &out)
 	if err == nil || !strings.Contains(err.Error(), "running") {
 		t.Errorf("server down: err = %v", err)
 	}

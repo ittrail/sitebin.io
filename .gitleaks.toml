@@ -31,6 +31,7 @@ paths = [
   '''(^|/)ee/eeconfig/eeconfig_test\.go$''',
   '''(^|/)ee/stackreg_test\.go$''',
   '''(^|/)internal/forms/captcha_test\.go$''',
+  '''(^|/)internal/httpapi/formwebhook_test\.go$''',
   '''(^|/)caddy/sitebinstorage/storage_test\.go$''',
   '''(^|/)ee/cluster/certstore/certstore_test\.go$''',
   '''(^|/)internal/supervisor/supervisor_test\.go$''',

@@ -35,6 +35,7 @@ import (
 	"github.com/ittrail/sitebin.io/internal/caddygen"
 	"github.com/ittrail/sitebin.io/internal/ext"
 	"github.com/ittrail/sitebin.io/internal/ids"
+	"github.com/ittrail/sitebin.io/internal/porttest"
 	"github.com/ittrail/sitebin.io/internal/store"
 )
 
@@ -99,14 +100,12 @@ func TestProviderCLIWritesSingleInstance(t *testing.T) {
 
 func quietSlog() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
 
+// freeClusterAddr is a loopback address for a node of this test to listen on.
 func freeClusterAddr(t *testing.T) string {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-	return ln.Addr().String()
+	p := porttest.Hold(t)
+	p.Release()
+	return p.Addr()
 }
 
 // waitListening waits until addr accepts connections.
@@ -1070,6 +1069,9 @@ func TestHandoverHooksUnpauseStartsWhatPauseStopped(t *testing.T) {
 		t.Fatalf("Init: %v", err)
 	}
 	stopRuntimeAtEnd(t, p)
+	waiting := strings.Repeat("d", 26)
+	dumpWaits(t, dir, waiting)
+	logs := linesAt(t, slog.LevelWarn)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	if err := p.handover.Pause(ctx); err != nil {
@@ -1077,6 +1079,9 @@ func TestHandoverHooksUnpauseStartsWhatPauseStopped(t *testing.T) {
 	}
 	if got := p.containers.SuspendedSites(); !slices.Equal(got, []string{running}) {
 		t.Fatalf("Pause stopped %v, want only the running project", got)
+	}
+	if !strings.Contains(logs.String(), "Site "+waiting+": ") {
+		t.Errorf("the log does not name the restored dump that stays here:\n%s", logs.String())
 	}
 	p.handover.Unpause()
 	if all, lists := sites.restartCalls(); all != 0 || len(lists) != 1 || !slices.Equal(lists[0], []string{running}) {
@@ -1757,4 +1762,90 @@ func TestProviderHandsTheNodeTheOperatorMailer(t *testing.T) {
 			t.Errorf("the set-aside is marked mailed at %v without a mailer", at)
 		}
 	})
+}
+
+// A backup dumps the projects' databases from a process of its own: what it
+// needs comes from the environment and the data folder.
+func TestDumpDatabasesReadsTheEnvironmentAndTheFolder(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.New(dir, "sitebin.example", 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, _, err := st.Create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Update(s, func(m *store.Meta) error {
+		m.Mode = store.ModeContainer
+		m.Container = &store.ContainerMeta{Enabled: true}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	compose := "services:\n  db:\n    image: mysql-8.4\n    environment:\n      MYSQL_ROOT_PASSWORD: x\n    volumes:\n      - data:/var/lib/mysql\n"
+	if err := os.WriteFile(filepath.Join(s.FilesDir(), store.ComposeFile), []byte(compose), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	into := filepath.Join(t.TempDir(), "dumps")
+	p := newProvider()
+
+	// Containers are off: nothing is asked and nothing written.
+	if err := p.DumpDatabases(context.Background(), dir, into, true, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(into); !os.IsNotExist(err) {
+		t.Fatalf("containers off: %v", err)
+	}
+
+	var asked atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked.Add(1)
+		io.WriteString(w, "[]")
+	}))
+	defer srv.Close()
+	t.Setenv("SITEBIN_ACCOUNT_MODE", "tiers")
+	t.Setenv("SITEBIN_TIERS", stackTiersJSON)
+	t.Setenv("SITEBIN_DEFAULT_TIER", "free")
+	t.Setenv("SITEBIN_CONTAINERS", "docker")
+	t.Setenv("SITEBIN_CONTAINERS_DOCKER_HOST", "tcp://"+strings.TrimPrefix(srv.URL, "http://"))
+	var log bytes.Buffer
+	if err := p.DumpDatabases(context.Background(), dir, into, false, &log); err != nil {
+		t.Fatalf("%v\n%s", err, log.String())
+	}
+	if asked.Load() == 0 {
+		t.Error("the Engine was not asked")
+	}
+	if _, err := os.Lstat(filepath.Join(into, s.ViewID, "db.mysql.none-unreachable")); err != nil {
+		t.Errorf("no marker: %v\n%s", err, log.String())
+	}
+
+	// A restored dump that waits is carried on, until a start has dealt with
+	// it: both are in the site's settings.
+	dump := filepath.Join(dir, "db-restore", s.ViewID, "db.mysql.sql")
+	if err := errors.Join(os.MkdirAll(filepath.Dir(dump), 0o700), os.WriteFile(dump, []byte("-- MySQL dump\n-- Dump completed on 2026-12-20  1:02:03\n"), 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordRestored(dir); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		started time.Duration
+		want    string
+	}{{-time.Hour, "db.mysql.sql"}, {time.Hour, "db.mysql.none-unreachable"}} {
+		if err := st.Update(s, func(m *store.Meta) error {
+			at := time.Now().Add(c.started)
+			m.Container.AppliedAt = &at
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		into := filepath.Join(t.TempDir(), "dumps")
+		if err := p.DumpDatabases(context.Background(), dir, into, false, &log); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Lstat(filepath.Join(into, s.ViewID, c.want)); err != nil {
+			t.Errorf("started %s from the restore: %v\n%s", c.started, err, log.String())
+		}
+	}
 }

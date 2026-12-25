@@ -42,6 +42,9 @@ type fakeSites struct {
 	// deleteErrs fails Delete for the listed site ids, so a test can make an
 	// account erasure stop half-way and check what is kept.
 	deleteErrs map[string]error
+	// remains makes a delete of the listed site ids leave something behind:
+	// the folder named.
+	remains map[string]string
 	// zones is the fake account-zone registry: account -> zone -> verified.
 	// zonesReleased records whose zones ReleaseZones was asked to drop.
 	zones         map[string]map[string]bool
@@ -197,6 +200,7 @@ func (s *fakeSites) SetAsideLinks(string) (int, error) { return 0, nil }
 func (s *fakeSites) PrepareVolume(string, string) (string, error) {
 	return "", errors.New("no volumes")
 }
+func (s *fakeSites) PrepareMountPoint(string, string, string) error     { return nil }
 func (s *fakeSites) SetContainerState(string, ext.ContainerState) error { return nil }
 func (s *fakeSites) SyncContainerEndpoints(string, []string) error      { return nil }
 func (s *fakeSites) SetContainerLimits(id string, l map[string]ext.ContainerLimits) error {
@@ -495,9 +499,33 @@ func (s *fakeSites) ClearFindings(id, shown string) error {
 
 func (s *fakeSites) Reports() ([]ext.AbuseReport, error) { return s.reports, nil }
 
+// leave is a delete that could not remove everything, when remains says so. As
+// in the store, the site keeps the date of its first delete and what ends it,
+// and forgets everything else, its admins too.
+func (s *fakeSites) leave(id string) error {
+	left, ok := s.remains[id]
+	info, known := s.infos[id]
+	if !ok || !known {
+		return nil
+	}
+	at := time.Now()
+	if info.Locked.Deleted() {
+		at = info.Locked.At
+	}
+	s.infos[id] = ext.SiteInfo{
+		ViewID: info.ViewID, Owner: info.Owner, Mode: info.Mode, ViewURL: info.ViewURL, EditURL: info.EditURL,
+		Bytes: info.Bytes, Files: info.Files, CreatedAt: info.CreatedAt, UpdatedAt: info.UpdatedAt,
+		Locked: &ext.SiteLock{At: at, By: ext.LockByDelete, Reason: "not everything could be removed yet: " + left},
+	}
+	return fmt.Errorf("%w: %s", ext.ErrSiteRemains, left)
+}
+
 func (s *fakeSites) ForceDelete(id string) error {
 	if _, ok := s.infos[id]; !ok {
 		return fmt.Errorf("%w: %s", ext.ErrSiteGone, id)
+	}
+	if err := s.leave(id); err != nil {
+		return err
 	}
 	s.forceDeleted = append(s.forceDeleted, id)
 	s.deleted = append(s.deleted, id) // a delete like any other, to a test counting them
@@ -509,8 +537,11 @@ func (s *fakeSites) Delete(id string) error {
 	if err := s.deleteErrs[id]; err != nil {
 		return err
 	}
-	if info, ok := s.infos[id]; ok && info.Locked != nil {
+	if info, ok := s.infos[id]; ok && info.Locked.Holds() {
 		return fmt.Errorf("%w: %s", ext.ErrSiteLocked, id)
+	}
+	if err := s.leave(id); err != nil {
+		return err
 	}
 	if _, ok := s.infos[id]; !ok {
 		// The real siteService reports a stale reference as ErrSiteGone, and a

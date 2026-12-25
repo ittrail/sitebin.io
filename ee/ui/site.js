@@ -2,7 +2,8 @@
 // page: it reads the site, renders every control into the ids site.html
 // carries and owns every rule. This file adds the workspace around it — the
 // ticket header, the tab bar, Overview, People and Activity, J/K and Esc —
-// and reads edit.js's globals (site, tabs, api, cwd, formsData, render) only.
+// and reads edit.js's globals (site, tabs, api, cwd, formsData, render, and the
+// questions about a running A/B test) only.
 "use strict";
 
 (() => {
@@ -255,6 +256,7 @@
     const s = site, a = [];
     if (s.expires_at && daysTo(s.expires_at) <= 7) { const d = new Date(s.expires_at); a.push(["s-warn", "clock", "Goes offline on " + WD[d.getDay()] + ", " + fmtDate(d) + ".", s.role === "admin" ? "" : "Extend", "settings"]); }
     for (const p of s.pending_domains || []) a.push(["s-warn", "ring", p.domain + " is waiting for its DNS record.", "Show the record", "addresses"]);
+    if (s.closed) a.push(["s-bad", "stop", "Visitors see nothing: the site's own folder was closed.", "Open it", "settings"]);
     if (s.start_page_missing) a.push(["s-warn", "files", "No index.html at the root: visitors see a 404 there.", "Fix it", "settings"]);
     if (!s.name) a.push(["s-info", "edit", "No name yet, so every list shows its address.", "Name it", "settings"]);
     if (s.mode === "container" && s.container && (!s.container.enabled || s.container.status !== "running")) a.push([s.container.status === "error" ? "s-bad" : "s-off", "stop", s.container.enabled ? "The project is " + (s.container.status || "not running") + "." : "The project is stopped.", "Open", "containers"]);
@@ -359,13 +361,13 @@
   }
 
   // ---- Activity ----
-  const KIND = (a) => /^domain|view-address/.test(a) ? "addresses" : /share|transfer|adopt|rotate|admin|invite/.test(a) ? "people" : /settings|form|analytics|container|git-delete|cache/.test(a) ? "settings" : "content";
+  const KIND = (a) => /^domain|view-address/.test(a) ? "addresses" : /share|transfer|adopt|rotate|admin|invite/.test(a) ? "people" : /settings|form|analytics|container|git-delete|cache|^test-/.test(a) ? "settings" : "content";
   const human = (a) => (a || "").replace(/[-_]/g, " ").replace(/^./, (c) => c.toUpperCase());
   // An entry as a sentence, the mockup's way ("Pushed main via Git"); the
   // second line is when, the kind, and who — when it was not you. Account
   // ids in a transfer's or adoption's detail are never shown.
   const VIA = { ui: "in the browser", api: "via the API", mcp: "via MCP", "upload-token": "with an upload token", webdav: "via WebDAV", ftp: "via FTP", git: "via Git", dashboard: "from the account" };
-  const FIELD = { name: "the name", tags: "the tags", view_password: "the view password", view_protected: "view protection", expires_at: "the expiry", cache: "browser caching", mode: "the site type", spa: "the SPA fallback", spa_fallback: "the SPA fallback", webdav: "WebDAV", ftp: "FTP", entry_file: "the viewer's first file", not_found_page: "the missing-pages page" };
+  const FIELD = { name: "the name", tags: "the tags", view_password: "the view password", view_protected: "view protection", expires_at: "the expiry", cache: "browser caching", mode: "the site type", spa: "the SPA fallback", spa_fallback: "the SPA fallback", webdav: "WebDAV", ftp: "FTP", entry_file: "the viewer's first file", not_found_page: "the missing-pages page", closed: "whether visitors see the site" };
   const VALUE = { webserver: "Static", viewer: "File viewer", container: "Container", auto: "Automatic", revalidate: "Always check", hour: "an hour", day: "a day", week: "a week", year: "a year", off: "off" };
   const KINDW = { content: "Content", addresses: "Addresses", people: "People", settings: "Settings" };
   const plural = (n, w) => n + " " + w + (n === 1 ? "" : "s");
@@ -386,7 +388,10 @@
     switch (x.action) {
       case "create": return "Created" + (x.files > 1 ? " with " + plural(x.files, "file") : "") + via;
       case "upload": return "Uploaded " + (x.files > 1 ? plural(x.files, "file") : d || "a file") + via;
-      case "replace": return "Replaced all files" + (x.files ? " (" + plural(x.files, "file") + ")" : "") + via;
+      case "replace":
+        if (d === "version b of the test, incomplete") return "Began to replace all files with version B's and did not finish";
+        if (d === "version b of the test") return "Replaced all files with version B's" + (x.files ? " (" + plural(x.files, "file") + ")" : "") + via;
+        return "Replaced all files" + (x.files ? " (" + plural(x.files, "file") + ")" : "") + via;
       case "delete-file": return "Deleted " + (d || "a file") + via;
       case "mkdir": return "Created the folder " + d;
       case "move": return "Moved " + d;
@@ -402,6 +407,10 @@
       case "form-update": return "Changed the form " + d;
       case "form-remove": return "Removed the form " + d;
       case "form-resend": return "Sent the form " + d + " for confirmation again";
+      case "form-webhook": {
+        const [key, what] = d.split(" ");
+        return ({ set: "Set a webhook on the form ", remove: "Removed the webhook of the form ", code: "Sent a code to the webhook of the form ", verify: "Verified the webhook of the form ", secret: "Changed the webhook secret of the form ", test: "Tested the webhook of the form " }[what] || "Changed the webhook of the form ") + key;
+      }
       case "container": return /restart/i.test(d) ? "Restarted the project" : /stop/i.test(d) ? "Stopped the project" : /start/i.test(d) ? "Started the project" : "Changed the project" + (d ? ": " + d : "");
       case "open-upload": return "Opened an upload" + via;
       case "rename": return d ? "Renamed to " + d : "Renamed";
@@ -414,6 +423,11 @@
       case "adopt": return x.actor === "you" ? "Adopted into your account" : "Adopted into an account";
       case "admins": { const n = +((/(\d+) admin\(s\)\s*$/.exec(d) || [])[1] || 0); return n ? "Shared with " + plural(n, "admin") : "Sharing ended"; }
       case "analytics-settings": return d === "off" ? "Turned analytics off" : /^on\b/.test(d) ? "Turned analytics on" + (/\((?!server)([^)]+)\)/.exec(d) ? " (" + /\(([^)]+)\)/.exec(d)[1] + ")" : "") : "Changed the analytics settings";
+      case "test-start": return "Started an A/B test" + (d ? ": " + d : "");
+      case "test-end":
+        return "Ended the A/B test" + (d === "a" ? " and kept version A" : d === "b" ? " and took over version B" :
+          d === "b, with the files as they are" ? " with version B's files as far as they were here: some or all may be missing" :
+          ""); // an end this page does not know: it claims nothing
       default: return human(x.action) + (d ? " · " + d : "");
     }
   }
@@ -484,11 +498,16 @@
   async function deleteSite() {
     const doms = (site.custom_domains || []).concat((site.pending_domains || []).map((p) => p.domain));
     if (!(await confirm("Delete " + (site.name || site.id) + "?", "Its " + site.usage.files + (site.usage.files === 1 ? " file" : " files") + (doms.length ? " and " + doms.join(", ") : "") + (site.usage.git_bytes ? " and its Git repository" : "") + " go with it. There is no undo.", "Delete site", true))) return;
+    const question = await versionBQuestion();
+    if (question && !(await ask("Delete it all the same?", question, "Delete site"))) return;
     try {
       await api("DELETE", "");
       const o = WS.order();
       location.href = "/account" + ((o && o.hash) || "#/sites");
-    } catch (err) { fail(err); }
+    } catch (err) {
+      // Deleted, with something left: the page of such a site says what.
+      if (err.status === 409) location.reload(); else fail(err);
+    }
   }
   function moreMenu(btn) {
     const own = site.role !== "admin";

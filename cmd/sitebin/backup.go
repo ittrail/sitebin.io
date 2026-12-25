@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ittrail/sitebin.io/internal/dbdump"
 	"github.com/ittrail/sitebin.io/internal/ext"
 	"github.com/ittrail/sitebin.io/internal/fsx"
 	"github.com/ittrail/sitebin.io/internal/store"
@@ -57,7 +58,9 @@ func backupExit(err error) int {
 func backup(outPath string) error {
 	root := dataDirFromEnv()
 	return gated(root, os.Stderr, func(w ext.CLIWrites) error {
-		err := backupData(root, outPath)
+		dumps, done := dumpForBackup(root, os.Stderr)
+		defer done()
+		err := backupWith(root, outPath, dumps)
 		if err != nil && !errors.Is(err, errWithoutFiles) {
 			return err
 		}
@@ -95,9 +98,11 @@ var afterDirCheck func(rel string)
 // is an upload in progress rather than data: tmp/ (the zip spool and replace
 // staging) and a site's .replace-* commit directory — directly in the site
 // folder, never a user's own folder of that name inside files/. They change
-// under the walk, and a restore could do nothing with them.
+// under the walk, and a restore could do nothing with them. So do the dumps
+// of databases: a backup brings its own (backupWith), and those that wait for
+// a project's start are carried on by them.
 func inFlight(rel string, isDir bool) bool {
-	if rel == "tmp" {
+	if rel == "tmp" || rel == dbdump.Dir || rel == dbdump.PendingDir {
 		return true
 	}
 	return isDir && strings.HasPrefix(path.Base(rel), ".replace-") && path.Dir(path.Dir(rel)) == "sites"
@@ -177,7 +182,11 @@ func isSiteFilesDir(rel string) bool {
 // checking an entry and reading it. What is read is the entry that was listed,
 // so such a link leads nowhere: neither into another site nor to the instance's
 // secrets.
-func backupData(root, outPath string) error {
+func backupData(root, outPath string) error { return backupWith(root, outPath, "") }
+
+// backupWith is backupData with the databases' dumps in the folder dumps ("",
+// none), archived first and under dbdump.Dir.
+func backupWith(root, outPath, dumps string) error {
 	// Before outPath is touched: it may name the last good backup.
 	if err := store.CheckSites(root); err != nil {
 		return err
@@ -214,6 +223,11 @@ func backupData(root, outPath string) error {
 	}
 	defer dataRoot.Close()
 	a := &archiver{root: root, tw: tw, out: cw}
+	if dumps != "" {
+		if err := a.addDumps(dumps); err != nil {
+			return err
+		}
+	}
 	err = fs.WalkDir(dataRoot.FS(), ".", func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			if p != "." && errors.Is(walkErr, fs.ErrNotExist) {
@@ -245,6 +259,12 @@ func backupData(root, outPath string) error {
 			}
 			return fs.SkipDir
 		}
+		if d.IsDir() && isRepoDir(p) {
+			if err := a.addRepo(dataRoot, p); err != nil {
+				return err
+			}
+			return fs.SkipDir
+		}
 		return a.add(dataRoot, p, d.IsDir())
 	})
 	if err != nil {
@@ -265,16 +285,20 @@ func backupData(root, outPath string) error {
 		}
 	}
 	fmt.Fprintf(os.Stderr, "backed up %d entries from %s (%d skipped)\n", a.count, root, a.skipped)
-	mark := store.BackupMark{At: time.Now().UTC(), Entries: a.count, Skipped: a.skipped, Bytes: cw.n, NoFiles: a.noFiles}
+	mark := store.BackupMark{At: time.Now().UTC(), Entries: a.count, Skipped: a.skipped, Bytes: cw.n, NoFiles: a.noFiles, NoRepository: a.noRepo}
 	last, _, _ := store.ReadBackupMark(root) // unreadable: every gap is a new one
 	mark.CountFrom(last)
-	for _, m := range mark.NoFiles {
-		what := "without its files"
-		if m.Since.Before(mark.At) {
-			what = "AGAIN " + what + ", in no backup since " + m.Since.Format("2006-01-02 15:04 UTC")
+	name := func(gaps []store.BackupGap, without string) {
+		for _, m := range gaps {
+			what := without
+			if m.Since.Before(mark.At) {
+				what = "AGAIN " + what + ", in no backup since " + m.Since.Format("2006-01-02 15:04 UTC")
+			}
+			fmt.Fprintf(os.Stderr, "sites/%s is in this backup %s: %s\n", termtext.Line(m.Site), what, termtext.Line(m.Why))
 		}
-		fmt.Fprintf(os.Stderr, "sites/%s is in this backup %s: %s\n", termtext.Line(m.Site), what, termtext.Line(m.Why))
 	}
+	name(mark.NoRepository, "without its Git repository")
+	name(mark.NoFiles, "without its files")
 	// The operator's health view shows the last complete backup. A note that
 	// cannot be written costs the view, never the backup.
 	if err := store.WriteBackupMark(root, mark); err != nil {
@@ -294,6 +318,7 @@ type archiver struct {
 	count   int
 	skipped int
 	noFiles []store.BackupGap
+	noRepo  []store.BackupGap
 	head    [64 << 10]byte // the start of the file that is archived
 
 	settings string      // the meta.json that was archived before its turn
@@ -318,9 +343,17 @@ func skipped(rel string, why any) {
 	fmt.Fprintf(os.Stderr, "skipped %s: %s\n", termtext.Short(rel, 1000), termtext.Short(fmt.Sprint(why), 1000))
 }
 
-// noteFiles notes that the archive lacks files of a site, once for each.
+// skipRepo is skip for a site's whole repository. The operator learns of it by
+// name, not only as a number: the archive looks complete without it.
+func (a *archiver) skipRepo(rel, why string) {
+	a.skip(rel, why+", so the archive holds this site without its Git repository")
+	a.noRepo = append(a.noRepo, store.BackupGap{Site: path.Base(path.Dir(rel)), Why: why})
+}
+
+// noteFiles notes that the archive lacks files of a site, once for each. Those
+// of a site that was deleted and could not be removed yet are nobody's loss.
 func (a *archiver) noteFiles(site, why string) {
-	if n := len(a.noFiles); n > 0 && a.noFiles[n-1].Site == site {
+	if n := len(a.noFiles); n > 0 && a.noFiles[n-1].Site == site || store.SiteDeleted(filepath.Join(a.root, "sites", site)) {
 		return
 	}
 	a.noFiles = append(a.noFiles, store.BackupGap{Site: site, Why: why})
@@ -619,7 +652,7 @@ func (a *archiver) putFile(e entry) error {
 	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
 		return a.lost(e.rel, err)
 	}
-	src := &entrySource{r: io.MultiReader(bytes.NewReader(a.head[:n]), f)}
+	src := &repoSource{r: io.MultiReader(bytes.NewReader(a.head[:n]), f)}
 	short, err := a.write(e.rel, info, "", src)
 	switch {
 	case err != nil:
@@ -662,22 +695,6 @@ const (
 	leasePause    = 20 * time.Millisecond
 	replacedTries = 10
 )
-
-// entrySource is a file on its way into an archive or out of one. An error ends
-// it as the end of the file would, and is kept in err: what the writer then
-// reports is its own error only.
-type entrySource struct {
-	r   io.Reader
-	err error
-}
-
-func (s *entrySource) Read(p []byte) (int, error) {
-	n, err := s.r.Read(p)
-	if err != nil && err != io.EOF {
-		s.err, err = err, io.EOF
-	}
-	return n, err
-}
 
 // write writes the entry rel: its header, and a regular file's content. short
 // is true when the content ended before the size the header promised.
@@ -843,6 +860,7 @@ func restoreData(root, inPath string) error {
 	if marked {
 		fmt.Fprintf(os.Stderr, "kept this node's cluster folder and marked the folder restored (%s)\n", store.ClusterRestoredFile)
 	}
+	checkRestoredRepos(root, nil, func(msg string) { fmt.Fprintln(os.Stderr, msg) })
 	if missing {
 		return errNotAllRestored
 	}
@@ -993,6 +1011,11 @@ func restoreFrom(root string, r io.Reader, o restoreOpts) (count int, err error)
 		in = gz
 	}
 	tr := tar.NewReader(in)
+	// Dumps that lie here are of another backup. Only this archive's own may
+	// be handed over at the end.
+	if err := os.RemoveAll(filepath.Join(root, dbdump.Dir)); err != nil {
+		return 0, err
+	}
 
 	rootClean := filepath.Clean(root) + string(os.PathSeparator)
 	rootReal, err := filepath.EvalSymlinks(root)
@@ -1024,6 +1047,7 @@ func restoreFrom(root string, r io.Reader, o restoreOpts) (count int, err error)
 			}
 		}
 	}
+	newest := map[string]time.Time{} // of each site's files, by view ID
 	clusterSkipped := 0
 	buf := make([]byte, len(zeros))
 	var special, removed, modes, lost restoreTally
@@ -1250,6 +1274,9 @@ func restoreFrom(root string, r io.Reader, o restoreOpts) (count int, err error)
 				if kept {
 					modes.add(rel)
 				}
+				if p := strings.SplitN(rel, "/", 4); len(p) == 4 && p[0] == "sites" && p[2] == "files" && hdr.ModTime.After(newest[p[1]]) {
+					newest[p[1]] = hdr.ModTime
+				}
 			case tar.TypeFifo, tar.TypeChar, tar.TypeBlock:
 				special.add(rel)
 				return false, nil
@@ -1266,6 +1293,14 @@ func restoreFrom(root string, r io.Reader, o restoreOpts) (count int, err error)
 		}
 		if done {
 			count++
+		}
+	}
+	if count > 0 {
+		if _, err := dbdump.HandOver(root, newest); err != nil {
+			return count, fmt.Errorf("hand the databases' dumps over: %w", err)
+		}
+		if err := store.RecordRestored(root); err != nil && o.Warn != nil {
+			o.Warn(fmt.Sprintf("databases that will run on the files the backup copied while they were running, because their consistent copy could not be noted in the settings of their site: %.500q", err.Error()))
 		}
 	}
 	if o.Owner != nil {

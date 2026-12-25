@@ -14,8 +14,11 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/ittrail/sitebin.io/internal/dbdump"
 )
 
 // ErrNotFound is a snapshot, or a file in one, that does not exist.
@@ -113,6 +116,30 @@ type SiteSummary struct {
 	Bytes       int64     `json:"bytes"`
 	Newest      time.Time `json:"newest"`
 	Fingerprint string    `json:"fingerprint"`
+	// Databases are the databases of a container project, by service.
+	Databases []Database `json:"databases,omitempty"`
+}
+
+// Database is what a snapshot holds of a container project's database beside
+// its files, which were copied while it ran: a dump, or why there is none.
+type Database struct {
+	Service string `json:"service"`
+	Kind    string `json:"kind"`             // mysql or postgres
+	Bytes   int64  `json:"bytes,omitempty"`  // of the dump
+	Reason  string `json:"reason,omitempty"` // "" for a dump
+}
+
+// Dumps reports whether any of dbs is a dump.
+func Dumps(dbs []Database) bool {
+	return slices.ContainsFunc(dbs, func(d Database) bool { return d.Reason == "" })
+}
+
+// sameKind reports whether two snapshots hold the same databases the same
+// way: a restore of either does the same.
+func sameKind(a, b []Database) bool {
+	return slices.EqualFunc(a, b, func(x, y Database) bool {
+		return x.Service == y.Service && x.Kind == y.Kind && x.Reason == y.Reason
+	})
 }
 
 type summing struct {
@@ -121,11 +148,35 @@ type summing struct {
 	meta bool
 }
 
-// Summarize walks a snapshot's sites/ once and answers, per site that has a
-// meta.json in it, what its files/ holds.
+// Summarize walks a snapshot once and answers, per site that has a meta.json
+// in it, what its files/ holds, and what there is of its databases.
 func Summarize(ctx context.Context, src Source, id string) (map[string]SiteSummary, error) {
 	acc := map[string]*summing{}
-	err := src.Walk(ctx, id, "sites/", func(it Item) error {
+	var run time.Time // when the dumps for another tool's backup were whole
+	site := func(view string) *summing {
+		s := acc[view]
+		if s == nil {
+			s = &summing{}
+			acc[view] = s
+		}
+		return s
+	}
+	err := src.Walk(ctx, id, "", func(it Item) error {
+		if rest, ok := strings.CutPrefix(it.Path, dbdump.Dir+"/"); ok {
+			view, name, _ := strings.Cut(rest, "/")
+			if at, ok := dbdump.ParseRun(rest); ok && it.Regular && (run.IsZero() || at.Before(run)) {
+				run = at
+			}
+			if d, ok := dbdump.ParseName(name); ok && it.Regular && ValidViewID(view) {
+				db := Database{Service: d.Service, Kind: d.Kind, Reason: d.Reason}
+				if db.Bytes = it.Size; d.Reason == "" && it.Size == 0 {
+					db.Reason = dbdump.ReasonIncomplete // a name whose bytes were lost
+				}
+				s := site(view)
+				s.Databases = append(s.Databases, db)
+			}
+			return nil
+		}
 		rest, ok := strings.CutPrefix(it.Path, "sites/")
 		if !ok {
 			return nil
@@ -134,11 +185,7 @@ func Summarize(ctx context.Context, src Source, id string) (map[string]SiteSumma
 		if !ValidViewID(view) || !it.Regular {
 			return nil
 		}
-		s := acc[view]
-		if s == nil {
-			s = &summing{}
-			acc[view] = s
-		}
+		s := site(view)
 		if sub == "meta.json" {
 			s.meta = true
 			return nil
@@ -165,14 +212,23 @@ func Summarize(ctx context.Context, src Source, id string) (map[string]SiteSumma
 		}
 		s.Fingerprint = s.fp.Sum()
 		s.Newest = s.Newest.UTC()
+		if dbdump.Outdated(run, s.Newest) {
+			// Left behind by an earlier backup: a restore must not take it.
+			for i, d := range s.Databases {
+				if d.Reason == "" {
+					s.Databases[i].Reason, s.Databases[i].Bytes = dbdump.ReasonOutdated, 0
+				}
+			}
+		}
+		slices.SortFunc(s.Databases, func(a, b Database) int { return strings.Compare(a.Service, b.Service) })
 		out[view] = s.SiteSummary
 	}
 	return out, nil
 }
 
 // Version is one state of a site's files: a run of snapshots, next to each
-// other in time, that hold the same files. Snapshot is the run's newest, the
-// one a restore reads.
+// other in time, that hold the same files, and their databases the same way.
+// Snapshot is the run's newest, the one a restore reads.
 type Version struct {
 	Snapshot    string    `json:"snapshot"`
 	At          time.Time `json:"at"`
@@ -181,6 +237,9 @@ type Version struct {
 	Files       int       `json:"files"`
 	Bytes       int64     `json:"bytes"`
 	Fingerprint string    `json:"fingerprint"`
+	// Databases are Snapshot's; none from an agent, or a snapshot, that knew
+	// no dumps.
+	Databases []Database `json:"databases,omitempty"`
 }
 
 // Versions answers the versions of the site view in snaps (newest first),
@@ -199,12 +258,12 @@ func Versions(snaps []Snapshot, idx func(id string) (map[string]SiteSummary, boo
 			open = false
 			continue
 		}
-		if open && out[len(out)-1].Fingerprint == sum.Fingerprint {
+		if open && out[len(out)-1].Fingerprint == sum.Fingerprint && sameKind(out[len(out)-1].Databases, sum.Databases) {
 			out[len(out)-1].First = s.At
 			continue
 		}
 		out = append(out, Version{Snapshot: s.ID, At: s.At, First: s.At, Kind: s.Kind,
-			Files: sum.Files, Bytes: sum.Bytes, Fingerprint: sum.Fingerprint})
+			Files: sum.Files, Bytes: sum.Bytes, Fingerprint: sum.Fingerprint, Databases: sum.Databases})
 		open = true
 	}
 	return out

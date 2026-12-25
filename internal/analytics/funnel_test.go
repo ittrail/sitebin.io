@@ -1,8 +1,15 @@
 package analytics
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"io/fs"
+	"math/rand/v2"
+	"os"
 	"reflect"
+	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -330,6 +337,104 @@ func TestGoalsRate(t *testing.T) {
 	})
 }
 
+func TestGoalsByVersion(t *testing.T) {
+	dir := testedSite(t)
+	gs := []store.AnalyticsGoal{
+		{ID: "signup", Name: "Signed up", Type: "event", Value: "signup"},
+		{ID: "pricing", Name: "Saw pricing", Type: "path", Value: "/pricing"},
+	}
+	for stamp, want := range map[string][]GoalResult{
+		"k3x9ab:b": {{ID: "signup", Name: "Signed up", Completions: 1, Visitors: 1, Rate: 1.0 / 3}, {ID: "pricing", Name: "Saw pricing", Completions: 1, Visitors: 1, Rate: 1.0 / 3}},
+		"k3x9ab:a": {{ID: "signup", Name: "Signed up"}, {ID: "pricing", Name: "Saw pricing"}}, // b signed up in the pause
+	} {
+		qu := days(time.UTC, "2026-11-02", "2026-11-03", Filter{Dim: "variant", Value: stamp})
+		if got := goals(t, dir, qu, gs); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: goals =\n %+v\nwant\n %+v", stamp, got, want)
+		}
+	}
+}
+
+// The count of one goal is the overview's visits and visitors and the goals
+// tab's visitors, whatever the range and the filters.
+func TestCountGoalAgreesWithTheStatistics(t *testing.T) {
+	dir := testedSite(t)
+	version := func(stamp string) Filter { return Filter{Dim: "variant", Value: stamp} }
+	counted := 0
+	for name, qu := range map[string]Query{
+		"everybody":      days(time.UTC, "2026-11-02", "2026-11-03"),
+		"one day":        days(time.UTC, "2026-11-02", "2026-11-02"),
+		"another zone":   days(time.FixedZone("elsewhere", 5*3600), "2026-11-02", "2026-11-03"),
+		"part of a day":  {From: tm("2026-11-02T10:01:00Z"), To: tm("2026-11-02T12:00:00Z")},
+		"nobody":         days(time.UTC, "2026-10-01", "2026-10-03"),
+		"version b":      days(time.UTC, "2026-11-02", "2026-11-03", version("k3x9ab:b")),
+		"version a":      days(time.UTC, "2026-11-02", "2026-11-03", version("k3x9ab:a")),
+		"another test":   days(time.UTC, "2026-11-02", "2026-11-03", version("q7m2zd:b")),
+		"a visit filter": days(time.UTC, "2026-11-02", "2026-11-03", Filter{Dim: "exit", Value: "/late"}),
+	} {
+		for _, goal := range []store.AnalyticsGoal{
+			{Name: "x", Type: "event", Value: "signup"}, {Name: "x", Type: "event", Value: "nothing"},
+			{Name: "x", Type: "path", Value: "/pricing"}, {Name: "x", Type: "path", Value: "/*"},
+		} {
+			ov, gs := overview(t, dir, qu, false).Totals, goals(t, dir, qu, []store.AnalyticsGoal{goal})
+			want := GoalCount{ov.Visits, ov.Visitors, gs[0].Visitors}
+			got, err := newTestEngine().CountGoal(t.Context(), dir, qu, goal)
+			if err != nil || got != want {
+				t.Errorf("%s, %s %s: %+v, %v, want %+v", name, goal.Type, goal.Value, got, err, want)
+			}
+			counted += got.Converted
+		}
+	}
+	if counted == 0 {
+		t.Error("nobody ever reached a goal: this says little")
+	}
+	if _, err := newTestEngine().CountGoal(t.Context(), dir, days(time.UTC, "2026-11-02", "2026-11-03", version("")), store.AnalyticsGoal{Type: "event", Value: "signup"}); !errors.Is(err, ErrBadQuery) {
+		t.Errorf("a version without a name: %v", err)
+	}
+}
+
+// endsAfter is a context that ends once it was asked n times.
+type endsAfter struct {
+	context.Context
+	n int
+}
+
+func (c *endsAfter) Err() error {
+	if c.n--; c.n < 0 {
+		return context.Canceled
+	}
+	return nil
+}
+
+// A month of a busy site takes a while to read. The count reads each day once
+// and nothing but the day, and it stops between two days when nobody waits for
+// it any more.
+func TestCountGoalReadsNoMoreThanItNeeds(t *testing.T) {
+	dir, dates := t.TempDir(), []string{"2026-11-02", "2026-11-03", "2026-11-04", "2026-11-05"}
+	for _, date := range dates {
+		writeDay(t, dir, date, []Record{pv(date+"T09:00:00Z", "a", "/")})
+	}
+	goal, qu := store.AnalyticsGoal{Name: "x", Type: "path", Value: "/"}, days(time.UTC, dates[0], dates[3])
+	e := newTestEngine()
+	if got, err := e.CountGoal(t.Context(), dir, qu, goal); err != nil || got != (GoalCount{4, 4, 4}) {
+		t.Fatalf("%+v, %v", got, err)
+	}
+	for _, date := range dates {
+		if _, err := os.Stat(summaryFile(dir, date)); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("%s was summarised for a count that does not use it (%v)", date, err)
+		}
+	}
+	for left := range 7 { // the four days, and one on each side
+		e := newTestEngine()
+		got, err := e.CountGoal(&endsAfter{t.Context(), left}, dir, qu, goal)
+		if done := left == 6; done != (err == nil) || !done && (!errors.Is(err, context.Canceled) || got != GoalCount{}) {
+			t.Errorf("ended after %d days: %+v, %v", left, got, err)
+		}
+		if read := len(e.items); read != min(max(left-1, 0), len(dates)) {
+			t.Errorf("ended after %d days: %d day files read", left, read)
+		}
+	}
+}
+
 func TestFunnelAndGoalJSON(t *testing.T) {
 	b, err := json.Marshal([]FunnelResult{{ID: "f", Name: "F", Steps: []StepResult{{Visitors: 2, Conversion: 1}, {Visitors: 1, DropOff: 1, Conversion: 0.5}}}})
 	if err != nil {
@@ -359,5 +464,84 @@ func TestFunnelAndGoalJSON(t *testing.T) {
 	}
 	if b, _ := json.Marshal(gs); string(b) != "[]" {
 		t.Fatalf("no goals = %s", b)
+	}
+}
+
+// Whoever asks whether a site has the page of a goal gets the answer the
+// goal's count gives.
+func TestPathMatcher(t *testing.T) {
+	for _, tc := range []struct {
+		value, path string
+		want        bool
+	}{
+		{"/thanks", "/thanks", true},
+		{"/thanks", "/thanks/", false},
+		{"/thanks.html", "/thanksXhtml", false},
+		{"/order/*", "/order/", true},
+		{"/order/*", "/order/a/b.html", true},
+		{"/order/*", "/order", false},
+		{"/*/done", "/a/b/done", true},
+		{"/*/done", "/done", false}, // the two slashes are not one
+		{"/a*a", "/a", false},
+		{"/a*a", "/aa", true},
+		{"/**/x", "//x", true},
+		{"/*ab*ab", "/ab", false},
+		{"/*ab*b", "/abab", true},
+		{"/*.html", "/a\nb.html", true},
+		{"/*.html", "/a.html/", false},
+		{"thanks", "thanks", false}, // no path
+	} {
+		if got := PathMatcher(tc.value)(tc.path); got != tc.want {
+			t.Errorf("%q matches %q: %v, want %v", tc.value, tc.path, got, tc.want)
+		}
+	}
+}
+
+// A star is what ".*" is to a regular expression, whatever stands around it.
+func TestPathMatcherIsTheRegularExpression(t *testing.T) {
+	rng := rand.New(rand.NewPCG(1, 2))
+	word := func(abc []string, n int) string {
+		var b strings.Builder
+		for range rng.IntN(n + 1) {
+			b.WriteString(abc[rng.IntN(len(abc))])
+		}
+		return b.String()
+	}
+	matched := 0
+	for range 20_000 {
+		value := "/" + word([]string{"a", "b", "/", ".", "*", "*", "é"}, 8)
+		var parts []string
+		for _, part := range strings.Split(value, "*") {
+			parts = append(parts, regexp.QuoteMeta(part))
+		}
+		re, matches := regexp.MustCompile(`(?s)^`+strings.Join(parts, ".*")+`$`), PathMatcher(value)
+		for range 10 {
+			path := "/" + word([]string{"a", "b", "/", ".", "é", "\n", "\xc3"}, 8)
+			want := re.MatchString(path)
+			if got := matches(path); got != want {
+				t.Fatalf("%q matches %q: %v, want %v", value, path, got, want)
+			}
+			if want {
+				matched++
+			}
+		}
+	}
+	if matched < 1000 {
+		t.Errorf("only %d matches: the words say little", matched)
+	}
+}
+
+// Every page view of a query is held against a goal's path, so a path full of
+// stars must not cost much more than any other.
+func TestAPathFullOfStarsIsMatchedFast(t *testing.T) {
+	matches := PathMatcher("/" + strings.Repeat("*a", 140) + "*") // the path has a hundred
+	path, began := "/"+strings.Repeat("ab", 100)+".html", time.Now()
+	for i := range 100_000 {
+		if matches(path) {
+			t.Fatal("it matches")
+		}
+		if took := time.Since(began); took > 5*time.Second {
+			t.Fatalf("%d paths took %v", i+1, took)
+		}
 	}
 }

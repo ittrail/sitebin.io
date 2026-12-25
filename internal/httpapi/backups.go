@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ittrail/sitebin.io/internal/analytics"
+	"github.com/ittrail/sitebin.io/internal/dbdump"
 	"github.com/ittrail/sitebin.io/internal/fsx"
 	"github.com/ittrail/sitebin.io/internal/provenance"
 	"github.com/ittrail/sitebin.io/internal/snapshots"
@@ -36,7 +38,16 @@ type backupVersion struct {
 	Bytes    int64     `json:"bytes"`
 	// Current: the site's files now are these (same paths, sizes and times).
 	Current bool `json:"current"`
+	// Databases is what the snapshot holds of a container project's
+	// databases: a dump each, or why there is none.
+	Databases []snapshots.Database `json:"databases,omitempty"`
 }
+
+// diskFree answers the bytes free on a folder's volume (a test's own answer).
+var diskFree = analytics.DiskFree
+
+// dumpReserve stays free on the data volume whatever dumps a restore reads.
+const dumpReserve = 2 << 30
 
 func (a *API) backupsOff(w http.ResponseWriter) bool {
 	if a.snap == nil {
@@ -160,7 +171,7 @@ func (a *API) listBackups(w http.ResponseWriter, r *http.Request, site *store.Si
 	out := make([]backupVersion, 0, len(vs))
 	for _, v := range vs {
 		out = append(out, backupVersion{Snapshot: v.Snapshot, At: v.At, First: v.First, Kind: v.Kind,
-			Files: v.Files, Bytes: v.Bytes, Current: cur != "" && v.Fingerprint == cur})
+			Files: v.Files, Bytes: v.Bytes, Current: cur != "" && v.Fingerprint == cur, Databases: v.Databases})
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, 200, map[string]any{"available": true, "versions": out, "pending": pending})
@@ -279,6 +290,52 @@ func (a *API) downloadBackup(w http.ResponseWriter, r *http.Request, site *store
 	}
 }
 
+// stageDumps reads the version's database dumps from its snapshot into rep,
+// and answers the services they are of. Of a database the version has only the
+// files of, the project's next start says so.
+func (a *API) stageDumps(ctx context.Context, rep *store.Replacement, site *store.Site, v snapshots.Version) ([]string, error) {
+	want := map[string]bool{}
+	var need int64
+	for _, d := range v.Databases {
+		if d.Reason == "" {
+			want[dbdump.Entry{Service: d.Service, Kind: d.Kind}.Name()] = true
+			need += d.Bytes
+			continue
+		}
+		e := dbdump.Entry{Service: d.Service, Kind: d.Kind, Reason: d.Reason}
+		if note := e.Note(); note != "" {
+			if err := rep.SaveNote(e, note); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if len(want) == 0 {
+		return nil, nil
+	}
+	if free, err := diskFree(a.st.Root()); err == nil && free < uint64(need)+dumpReserve {
+		return nil, &apiError{503, "The server has too little free disk space for this version's database, so nothing was restored."}
+	}
+	body, err := a.snap.Databases(ctx, v.Snapshot, site.ViewID)
+	if err != nil {
+		return nil, err
+	}
+	defer body.Close()
+	var got []string
+	err = eachFile(tar.NewReader(body), dbdump.Dir+"/"+site.ViewID+"/", func(rel string, h *tar.Header, rd io.Reader) error {
+		if !want[rel] {
+			return nil
+		}
+		delete(want, rel)
+		d, _ := dbdump.ParseName(rel)
+		got = append(got, d.Service)
+		return rep.SaveDump(rel, rd)
+	})
+	if err == nil && len(want) > 0 {
+		err = errors.New("the snapshot lacks a dump its index names")
+	}
+	return got, err
+}
+
 // restoreBackup replaces the site's files with a version's, through the
 // staged replace every upload uses. The work runs on a context the client
 // leaving does not end: a container project must be running again after it.
@@ -390,6 +447,23 @@ func (a *API) restoreBackup(w http.ResponseWriter, r *http.Request, site *store.
 		return
 	}
 
+	// Its databases' dumps, which the project's next start loads: a version
+	// that has one is not restored without it.
+	var dumped []string
+	if keepAll {
+		dumped, err = a.stageDumps(ctx, rep, site, v)
+		var refused *apiError
+		if errors.As(err, &refused) {
+			respondErr(w, err)
+			return
+		}
+		if err != nil {
+			a.log.Error("backups: restore the databases' dumps", "id", site.ViewID, "snapshot", id, "err", err)
+			writeError(w, 502, "The version's database could not be read completely, so nothing was restored.")
+			return
+		}
+	}
+
 	// A container project stops only now, right before its files change,
 	// and runs again afterwards whatever happens.
 	if fresh, err := a.st.ByViewID(site.ViewID); err != nil {
@@ -420,6 +494,18 @@ func (a *API) restoreBackup(w http.ResponseWriter, r *http.Request, site *store.
 				respondErr(w, a.notStopped(site, err, "The project could not be stopped, so nothing was restored."))
 				return
 			}
+			// Nothing keeps anybody from starting it again before the commit,
+			// which can take a minute (store.SetReclaimer): a project gets no
+			// other files while it runs.
+			rep.Guard(func(m store.Meta) error {
+				if err := still(m); err != nil {
+					return err
+				}
+				if m.Container != nil && m.Container.Enabled {
+					return &apiError{409, "The project was started while the restore was getting ready, so nothing was restored."}
+				}
+				return nil
+			})
 		}
 	}
 	if err := rep.Commit(); err != nil {
@@ -437,7 +523,11 @@ func (a *API) restoreBackup(w http.ResponseWriter, r *http.Request, site *store.
 	note.detail = v.Kind + " snapshot of " + v.At.UTC().Format("2006-01-02 15:04 UTC")
 	a.log.Info("site restored", "id", site.ViewID, "snapshot", id, "files", len(times), "before", taken.ID)
 	resp := a.payloadFor(r, site)
-	resp["restored"] = map[string]any{"snapshot": id, "at": v.At, "files": len(times), "before": taken.ID}
+	restored := map[string]any{"snapshot": id, "at": v.At, "files": len(times), "before": taken.ID}
+	if len(dumped) > 0 {
+		restored["databases"] = dumped
+	}
+	resp["restored"] = restored
 	writeJSON(w, 200, resp)
 }
 
@@ -450,14 +540,23 @@ func (a *API) restoreStillFits(was store.Meta, act actor, snapContainer bool) fu
 		if (m.Mode == store.ModeContainer) != snapContainer {
 			return &apiError{409, "The site's type changed while the restore was getting ready, so nothing was restored."}
 		}
-		if m.OwnerAccountID != was.OwnerAccountID || !sameInstant(m.OwnerSince, was.OwnerSince) {
+		sameOwner, holds := standingNow(was, m, act)
+		if !sameOwner {
 			return &apiError{409, "The site changed hands while the restore was getting ready, so nothing was restored."}
 		}
-		if !standingHolds(act, was, m) {
+		if !holds {
 			return &apiError{409, "You no longer manage this site, so nothing was restored."}
 		}
 		return nil
 	}
+}
+
+// standingNow compares was, the site's meta as the gate saw it, with m, read
+// again under the site lock: whether it still has the same owner, and whether
+// act, whom the gate let in, still manages it.
+func standingNow(was, m store.Meta, act actor) (sameOwner, holds bool) {
+	sameOwner = m.OwnerAccountID == was.OwnerAccountID && sameInstant(m.OwnerSince, was.OwnerSince)
+	return sameOwner, standingHolds(act, was, m)
 }
 
 func sameInstant(a, b *time.Time) bool {

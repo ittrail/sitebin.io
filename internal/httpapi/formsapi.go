@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 
+	"github.com/ittrail/sitebin.io/internal/provenance"
 	"github.com/ittrail/sitebin.io/internal/store"
 )
 
@@ -33,6 +34,7 @@ func (a *API) createForm(w http.ResponseWriter, r *http.Request, site *store.Sit
 		respondErr(w, err)
 		return
 	}
+	noteOf(r).webhook = out.webhookDid
 	writeJSON(w, 201, out)
 }
 
@@ -41,11 +43,17 @@ func (a *API) patchForm(w http.ResponseWriter, r *http.Request, site *store.Site
 	if !decodeFormInput(w, r, &in) {
 		return
 	}
-	noteOf(r).detail = r.PathValue("key")
+	note := noteOf(r)
+	note.detail = r.PathValue("key")
 	out, err := a.updateForm(r.Context(), site, r.PathValue("key"), in, a.formCallerOf(r, site))
 	if err != nil {
 		respondErr(w, err)
 		return
+	}
+	if out.webhookDid != "" && webhookOnly(in) {
+		note.action, note.detail = provenance.ActionFormWebhook, out.webhookDid
+	} else {
+		note.webhook = out.webhookDid
 	}
 	writeJSON(w, 200, out)
 }

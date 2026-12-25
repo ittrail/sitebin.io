@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -13,6 +14,8 @@ import (
 	"sort"
 	"testing"
 	"time"
+
+	"github.com/ittrail/sitebin.io/internal/dbdump"
 )
 
 const siteA = "aaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -115,6 +118,92 @@ func TestVersionsGroupsEqualRunsNewestFirst(t *testing.T) {
 	}
 	if Versions(snaps, idx, siteB) != nil && len(Versions(snaps, idx, siteB)) != 0 {
 		t.Error("a site in no snapshot has versions")
+	}
+}
+
+// A version is offered with what its snapshot holds of the databases: two
+// snapshots of the same files are one version only when they agree on that.
+func TestVersionsSplitWhereTheDatabasesDiffer(t *testing.T) {
+	db := func(reason string, bytes int64) []Database {
+		return []Database{{Service: "db", Kind: "mysql", Reason: reason, Bytes: bytes}}
+	}
+	sums := map[string]SiteSummary{
+		"hourly-4": {Fingerprint: "A", Databases: db("timeout", 0)},
+		"hourly-3": {Fingerprint: "A", Databases: db("", 20)},
+		"hourly-2": {Fingerprint: "A", Databases: db("", 10)},
+		"hourly-1": {Fingerprint: "A"},
+	}
+	var snaps []Snapshot
+	for i := 4; i > 0; i-- {
+		snaps = append(snaps, Snapshot{ID: fmt.Sprintf("hourly-%d", i), At: time.Date(2026, 11, 7, i, 0, 0, 0, time.UTC)})
+	}
+	got := Versions(snaps, func(id string) (map[string]SiteSummary, bool) { return map[string]SiteSummary{siteA: sums[id]}, true }, siteA)
+	if len(got) != 3 || got[1].Snapshot != "hourly-3" || got[1].First.Hour() != 2 || !reflect.DeepEqual(got[1].Databases, db("", 20)) || got[2].Databases != nil {
+		t.Fatalf("versions = %+v", got)
+	}
+}
+
+func TestSummarizeReadsTheDatabases(t *testing.T) {
+	dir, t0 := t.TempDir(), time.Date(2026, 11, 6, 3, 20, 0, 0, time.UTC)
+	files := []entry{
+		{name: "db-dumps/" + siteA + "/pg.postgres.sql", body: "dump", mtime: t0},
+		{name: "db-dumps/" + siteA + "/db.mysql.none-access-denied", mtime: t0},
+		{name: "db-dumps/" + siteA + "/notes.txt", body: "?", mtime: t0},
+		{name: "db-dumps/" + siteB + "/db.mysql.sql", body: "a site the snapshot does not hold", mtime: t0},
+		{name: "sites/" + siteA + "/meta.json", body: `{"mode":"container"}`, mtime: t0},
+		{name: "sites/" + siteA + "/files/data/ibdata1", body: "hot", mtime: t0},
+	}
+	writeArchive(t, filepath.Join(dir, "with.tar"), false, files)
+	writeArchive(t, filepath.Join(dir, "without.tar"), false, files[4:])
+	src := &DirSource{Dir: dir}
+	with, err := Summarize(context.Background(), src, "with")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Database{{Service: "db", Kind: "mysql", Reason: "access-denied"}, {Service: "pg", Kind: "postgres", Bytes: 4}}
+	if len(with) != 1 || !reflect.DeepEqual(with[siteA].Databases, want) {
+		t.Errorf("sites = %+v", with)
+	}
+	without, err := Summarize(context.Background(), src, "without")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The dumps are not the site's files: no count, no fingerprint.
+	a, b := with[siteA], without[siteA]
+	if a.Files != 1 || a.Bytes != 3 || a.Fingerprint != b.Fingerprint || b.Databases != nil {
+		t.Errorf("with dumps %+v, without %+v", a, b)
+	}
+}
+
+// A dump an earlier backup left behind is no consistent copy of this one's
+// files; each site is judged by its own.
+func TestSummarizeCallsLeftoverDumpsOutdated(t *testing.T) {
+	dir, run := t.TempDir(), time.Date(2026, 11, 6, 3, 20, 0, 0, time.UTC)
+	files := []entry{
+		{name: "db-dumps/" + dbdump.RunName(run), mtime: run},
+		{name: "db-dumps/" + siteA + "/db.mysql.sql", body: "dump", mtime: run},
+		{name: "db-dumps/" + siteA + "/pg.postgres.none-timeout", mtime: run},
+		{name: "db-dumps/" + siteB + "/db.mysql.sql", body: "dump", mtime: run},
+		{name: "sites/" + siteA + "/meta.json", body: "{}", mtime: run.Add(time.Hour)},
+		{name: "sites/" + siteA + "/files/data/ibdata1", body: "hot", mtime: run.Add(time.Hour)},
+		{name: "sites/" + siteB + "/meta.json", body: "{}", mtime: run.Add(time.Hour)},
+		{name: "sites/" + siteB + "/files/data/ibdata1", body: "hot", mtime: run.Add(20 * time.Minute)},
+	}
+	writeArchive(t, filepath.Join(dir, "a.tar"), false, files)
+	writeArchive(t, filepath.Join(dir, "own.tar"), false, files[1:])
+	src := &DirSource{Dir: dir}
+	got, err := Summarize(context.Background(), src, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []Database{{Service: "db", Kind: "mysql", Reason: "outdated"}, {Service: "pg", Kind: "postgres", Reason: "timeout"}}; !reflect.DeepEqual(got[siteA].Databases, want) {
+		t.Errorf("the site that moved on: %+v", got[siteA].Databases)
+	}
+	if !Dumps(got[siteB].Databases) || Dumps(got[siteA].Databases) {
+		t.Errorf("sites = %+v", got)
+	}
+	if got, err = Summarize(context.Background(), src, "own"); err != nil || !Dumps(got[siteA].Databases) {
+		t.Errorf("a backup that made its dumps itself: %+v, %v", got, err)
 	}
 }
 

@@ -70,6 +70,7 @@ const (
 	ActionFormUpdate     = "form-update"
 	ActionFormRemove     = "form-remove"
 	ActionFormResend     = "form-resend"
+	ActionFormWebhook    = "form-webhook" // a form's webhook: set, change, remove, code, verify, secret or test; never its address
 	ActionContainer      = "container"
 	ActionOpenUpload     = "open-upload"
 	ActionRename         = "rename"
@@ -83,12 +84,23 @@ const (
 
 	ActionAnalyticsSettings = "analytics-settings" // the site's analytics settings changed
 	ActionRestore           = "restore"            // the site's files were restored from a backup snapshot
+	ActionTestStart         = "test-start"         // a test with another site started; the detail does not name that site
+	ActionTestEnd           = "test-end"           // the site's test ended; the detail is the version kept, "a" or "b", or DetailEndedAsItIs
 
 	ActionSignup     = "signup"
 	ActionSignin     = "signin"
 	ActionTokenMint  = "token-mint"
 	ActionSiteCreate = "site-create"
 	ActionSiteDelete = "site-delete"
+)
+
+// The details of an end of a test that is more than the version kept, and of an
+// ActionReplace that is a take-over whose test did not end. The account's pages
+// make sentences of them.
+const (
+	DetailEndedAsItIs  = "b, with the files as they are"     // some of version b's files may be missing
+	DetailVersionB     = "version b of the test"             // all files are version b's
+	DetailVersionBPart = "version b of the test, incomplete" // not all of them are there
 )
 
 // Surfaces: where a change came in.
@@ -183,6 +195,10 @@ func standalone(action string) bool {
 func mergeable(last, e Entry) bool {
 	if standalone(e.Action) || last.Action != e.Action || last.Surface != e.Surface || last.Auth != e.Auth ||
 		last.Account != e.Account || last.Role != e.Role || last.IP != e.IP || last.UA != e.UA || last.Site != e.Site {
+		return false
+	}
+	// "Set", "verified" and "removed" are three facts; ten tests are one.
+	if e.Action == ActionFormWebhook && last.Detail != e.Detail {
 		return false
 	}
 	gap := e.Time.Sub(last.Latest())

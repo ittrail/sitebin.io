@@ -69,6 +69,9 @@ func (s siteService) infoOf(site *store.Site) ext.SiteInfo {
 	if c := site.Meta.Container; c != nil {
 		info.ContainerEnabled, info.ContainerStatus = c.Enabled, c.Status
 	}
+	if part := s.a.versionBPart(site); part != nil {
+		info.TestVersionB, info.TestTakenOver = part.State == partRunning, part.Ending != ""
+	}
 	return info
 }
 
@@ -251,11 +254,11 @@ func (s siteService) ForceDelete(viewID string) error { return s.delete(viewID, 
 func (s siteService) delete(viewID string, force bool) error {
 	site, err := s.a.st.ByViewID(viewID)
 	if err != nil {
-		return mapSiteGone(err, viewID)
+		return s.goneOrLeft(err, viewID)
 	}
 	// Refused before anything is torn down: a locked site's containers and
 	// tokens are already stopped, and nothing about it may change.
-	if site.Meta.IsLocked() && !force {
+	if site.Meta.Held() && !force {
 		return fmt.Errorf("%w: %s", ext.ErrSiteLocked, viewID)
 	}
 	s.teardownBeforeDelete(site)
@@ -265,6 +268,19 @@ func (s siteService) delete(viewID string, force bool) error {
 		err = s.a.st.Delete(site)
 	}
 	return mapSiteErr(err, viewID)
+}
+
+// goneOrLeft is err, a failed look at the site a caller wants deleted, as the
+// seam knows it: gone only when none of its files is on this disk. A folder
+// without settings, which an earlier version may have left, is removed if that
+// is sure, and is an ErrSiteRemains otherwise.
+func (s siteService) goneOrLeft(err error, viewID string) error {
+	if errors.Is(err, store.ErrNotFound) {
+		if lerr := s.a.st.ClearLeftover(viewID, time.Now(), false); lerr != nil {
+			return mapSiteErr(lerr, viewID)
+		}
+	}
+	return mapSiteGone(err, viewID)
 }
 
 // teardownBeforeDelete is everything a delete does to a site's live state
@@ -288,7 +304,7 @@ func (s siteService) SetLock(viewID string, lock *ext.SiteLock) error {
 	}
 	changed, err := s.a.st.SetLock(site, sl)
 	if err != nil {
-		return mapSiteGone(err, viewID)
+		return mapSiteErr(err, viewID)
 	}
 	if changed {
 		s.a.lockChanged(site)
@@ -358,6 +374,11 @@ func (s siteService) Reports() ([]ext.AbuseReport, error) {
 
 func (s siteService) ApplyQuota(viewID string, g ext.CreateGrant) error {
 	site, err := s.a.st.ByViewID(viewID)
+	if errors.Is(err, store.ErrNotFound) && s.a.st.HasFolder(viewID) {
+		// No settings to stamp, but files on this disk: not gone, or the
+		// caller would drop the marker that says whose they are.
+		return nil
+	}
 	if err != nil {
 		return mapSiteGone(err, viewID)
 	}
@@ -400,13 +421,25 @@ func mapSiteGone(err error, viewID string) error {
 }
 
 // mapSiteErr is mapSiteGone that also maps the store's lock refusal onto the
-// seam's ErrSiteLocked, for the methods a lock refuses.
+// seam's ErrSiteLocked, for the methods a lock refuses, and an unfinished
+// delete onto its ErrSiteRemains.
 func mapSiteErr(err error, viewID string) error {
-	if errors.Is(err, store.ErrLocked) {
+	switch {
+	case errors.Is(err, store.ErrLocked):
 		return fmt.Errorf("%w: %s", ext.ErrSiteLocked, viewID)
+	case errors.Is(err, store.ErrRemains):
+		return siteRemains{err}
 	}
 	return mapSiteGone(err, viewID)
 }
+
+// siteRemains is the store's unfinished delete as the seam knows it, with the
+// store's text for the owner.
+type siteRemains struct{ err error }
+
+func (e siteRemains) Error() string        { return e.err.Error() }
+func (e siteRemains) Unwrap() error        { return e.err }
+func (e siteRemains) Is(target error) bool { return target == ext.ErrSiteRemains }
 
 // quotaFromGrant maps the extension's grant onto the store's cap set.
 func quotaFromGrant(g ext.CreateGrant) store.Quota {
@@ -418,6 +451,7 @@ func quotaFromGrant(g ext.CreateGrant) store.Quota {
 		WebDAV:       g.WebDAV,
 		Git:          g.Git,
 		Analytics:    g.Analytics,
+		ABTests:      g.ABTests,
 		Forms:        g.MaxForms,
 		AccountBytes: g.MaxAccountBytes,
 	}

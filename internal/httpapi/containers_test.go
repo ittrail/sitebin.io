@@ -29,6 +29,10 @@ type fakeRuntime struct {
 	stopped  []string
 	logs     string
 	usage    map[string]ext.ContainerUsage
+
+	reclaimed  []string // the sites and folders Reclaim was asked for
+	onReclaim  func()
+	reclaimErr error
 }
 
 func (r *fakeRuntime) Allowed(string) error { return r.allowErr }
@@ -45,6 +49,15 @@ func (r *fakeRuntime) Stop(id string) error {
 		r.onStop(id)
 	}
 	return r.stopErr
+}
+func (r *fakeRuntime) Reclaim(_ context.Context, viewID, files string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.reclaimed = append(r.reclaimed, viewID+" "+files)
+	if r.onReclaim != nil {
+		r.onReclaim()
+	}
+	return r.reclaimErr
 }
 func (r *fakeRuntime) Usage(viewID string) (ext.ContainerUsage, bool) {
 	r.mu.Lock()
@@ -84,6 +97,15 @@ func (e *env) putJSON(t *testing.T, editID, pw string, body any) *httptest.Respo
 	req := httptest.NewRequest("PUT", "/api/sites/"+editID, bytes.NewReader(b))
 	req.Header.Set("X-Edit-Password", pw)
 	req.Header.Set("Content-Type", "application/json")
+	return e.public(t, req)
+}
+
+// upload sends files to the site as the edit page does.
+func (e *env) upload(t *testing.T, edit, pw, query string, files map[string]string) *httptest.ResponseRecorder {
+	t.Helper()
+	body, ct := filesBody(t, nil, files, nil)
+	req := authed(httptest.NewRequest("POST", "/api/sites/"+edit+"/files"+query, body), pw)
+	req.Header.Set("Content-Type", ct)
 	return e.public(t, req)
 }
 
@@ -841,6 +863,47 @@ func TestContainerSiteServiceSeam(t *testing.T) {
 	cs, _ = ss.ContainerSite(c.ID)
 	if cs.Compose != nil || !strings.Contains(cs.ComposeErr, "missing") {
 		t.Errorf("no compose: %+v", cs)
+	}
+}
+
+// The settings name the databases whose restored dump waits. No report of the
+// runtime takes the names away, nor does the restart by a new writer of the
+// cluster: it has no dump, and its start is told so, once.
+func TestANewWriterIsToldOfTheDumpsItLacks(t *testing.T) {
+	e := newEnv(t, nil)
+	id := containerSiteIn(t, e, func(*store.Meta) {})
+	site, err := e.st.ByViewID(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := e.st.BeginReplace(site)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(rep.SaveFile(store.ComposeFile, strings.NewReader("services: {}\n")),
+		rep.SaveDump("db.mysql.sql", strings.NewReader("dump")), rep.Commit()); err != nil {
+		t.Fatal(err)
+	}
+	ss := e.api.SiteService()
+	dr := ss.(ext.DatabaseRestores)
+	if err := ss.SetContainerState(id, ext.ContainerState{Status: store.ContainerStopped, Message: "moves"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(e.st.Root(), "db-restore")); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := ss.RestartContainers(); err != nil || n != 1 {
+		t.Fatalf("RestartContainers = %d, %v", n, err)
+	}
+	got, err := dr.PendingDatabases(id)
+	if err != nil || len(got) != 1 || got[0].Service != "db" || got[0].Path != "" || got[0].At.IsZero() || !strings.Contains(got[0].Note, "restore the version again") {
+		t.Fatalf("PendingDatabases = %+v, %v", got, err)
+	}
+	if err := dr.ForgetDatabaseNotes(id); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := dr.PendingDatabases(id); err != nil || len(got) != 0 {
+		t.Errorf("once it was said: %+v, %v", got, err)
 	}
 }
 

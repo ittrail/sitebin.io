@@ -243,6 +243,14 @@ func TestReadsMarkNothing(t *testing.T) {
 	other, _, _ := s.Create()
 	s.SaveFile(other, "o.txt", strings.NewReader("o"))
 	s.Update(other, owned)
+	// The first site tests the second.
+	if err := s.StartTest(site, other, Test{
+		ID:       "k3x9ab",
+		Goal:     AnalyticsGoal{Name: "Enquiry", Type: "event", Value: "sitebin:form"},
+		Versions: []TestVersion{{Key: "b", Site: other.ViewID, Share: 50}},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
 	r.take()
 
 	calls := map[string]func(){
@@ -267,11 +275,13 @@ func TestReadsMarkNothing(t *testing.T) {
 		"EffMaxFiles":           func() { s.EffMaxFiles(site) },
 		"Follower":              func() { s.Follower() },
 		"GitWriteRunning":       func() { s.GitWriteRunning(site) },
+		"HoldStill":             func() { s.HoldStill(other, func(Meta) error { return nil }) },
 		"HostAddresses":         func() { s.HostAddresses("client.example.org") },
 		"HostAddressesStrict":   func() { s.HostAddressesStrict("client.example.org") },
 		"HostKnown":             func() { s.HostKnown("client.example.org") },
 		"CertificateAllowed":    func() { s.CertificateAllowed("client.example.org", time.Now()) },
 		"InOperatorZone":        func() { s.InOperatorZone("client.example.org") },
+		"InRunningTest":         func() { s.InRunningTest(other) },
 		"ListDir":               func() { s.ListDir(site, "") },
 		"ListFiles":             func() { s.ListFiles(site) },
 		"ListReports":           func() { s.ListReports() },
@@ -284,16 +294,21 @@ func TestReadsMarkNothing(t *testing.T) {
 				root.Close()
 			}
 		},
-		"OperatorOwns": func() { s.OperatorOwns("acct") },
-		"Preview":      func() { s.Preview(site, nil) },
-		"Provenance":   func() { s.Provenance(site) },
-		"ReadCompose":  func() { s.ReadCompose(site) },
+		"OperatorOwns":     func() { s.OperatorOwns("acct") },
+		"Preview":          func() { s.Preview(site, nil) },
+		"PendingDatabases": func() { s.PendingDatabases(site) },
+		"Provenance":       func() { s.Provenance(site) },
+		"ReadCompose":      func() { s.ReadCompose(site) },
 		"ReadContentFile": func() {
 			s.ReadContentFile(site, "index.html")
 		},
 		"ReadUnit":       func() { s.ReadUnit(SiteUnit(site.ViewID), func() error { return nil }) },
 		"ResolveAddress": func() { s.ResolveAddress("client.example.org", "/") },
 		"Root":           func() { s.Root() },
+		"Arriving":       func() { s.Arriving(site.ViewID) },
+		"HasFolder":      func() { s.HasFolder(site.ViewID) },
+		"Leftovers":      func() { s.Leftovers(time.Now()) },
+		"RunningTestOf":  func() { s.RunningTestOf(other.ViewID, site.ViewID) },
 		"ScanSite":       func() { s.ScanSite(site) },
 		"SiteOwners":     func() { s.SiteOwners() },
 		"SiteUsage":      func() { s.SiteUsage(site) },
@@ -317,6 +332,7 @@ func TestReadsMarkNothing(t *testing.T) {
 		"SetPurgeHook":        func() { s.SetPurgeHook(nil) },
 		"SetScanHook":         func() { s.SetScanHook(nil) },
 		"SetScanner":          func() { s.SetScanner(nil) },
+		"SetReclaimer":        func() { s.SetReclaimer(nil) },
 		"SetWriteCheck":       func() { s.SetWriteCheck(nil) },
 		"SetZoneCheck":        func() { s.SetZoneCheck(nil) },
 		"SetZoneNamesPerHour": func() { s.SetZoneNamesPerHour(1) },

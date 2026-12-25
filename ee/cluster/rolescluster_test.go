@@ -428,6 +428,31 @@ func (c *roles) heal(name string) {
 	k.proxy.refuse("partition", false)
 }
 
+// pastContact moves name's clock on when its last contact with the writer,
+// by any of the ways a promotion counts, is not more than d ago, and reports
+// whether it moved. An answer the writer gave before it was gone is a
+// contact when the node takes it, by the clock of that moment, so a wait
+// calls this in every round.
+func (c *roles) pastContact(name string, d time.Duration) bool {
+	clk, n := c.kitOf(name).clk, c.node(name).node
+	last := n.Currency().LastContact
+	for _, p := range n.Reports() {
+		if p.NodeID != n.cur.Load().Writer {
+			continue
+		}
+		for _, at := range []time.Time{p.LastReached, p.LastPolledUs} {
+			if at.After(last) {
+				last = at
+			}
+		}
+	}
+	if clk.Now().Sub(last) > d {
+		return false
+	}
+	clk.off.Add(int64(d + time.Second))
+	return true
+}
+
 // promote runs `sitebin cluster promote --accept-loss` on name, whose writer
 // is gone: its clock moves past PromotableContact, its server writes
 // peers.json again, the plan passes, and the promotion is written. It
@@ -441,9 +466,11 @@ func (c *roles) promote(t *testing.T, name string) PromotePlan {
 		pos, ok, err := readAppliedPosition(n.dir)
 		return err == nil && ok && pos == n.node.Replica().Progress().Applied
 	})
-	k.clk.off.Add(int64(PromotableContact + time.Second))
 	moved := k.clk.Now()
 	waitFor(t, time.Minute, name+"'s peers.json written after its clock moved", func() bool {
+		if c.pastContact(name, PromotableContact) {
+			moved = k.clk.Now()
+		}
 		p, err := LoadPeers(n.dir)
 		return err == nil && !p.UpdatedAt.Before(moved)
 	})
@@ -684,14 +711,19 @@ func TestResentConfirmToATargetThatMovedOn(t *testing.T) {
 	c := bootRoles(t, 1, quietWriter)
 	w, e := c.node("node-w"), c.epoch
 	wk, tk := c.kitOf("node-w"), c.kitOf("node-f1")
+	writeHold(t, wk.dir, "prepared")
 	writeHold(t, tk.dir, "committed")
 	s, ch := c.switchTo(t, "node-f1", nil)
 	skipDrain(t, s)
+	// No connection reaches W from before T commits: a poll of T's that
+	// carries E + 1 would make W ask T at once. So W hears of T's epochs
+	// only through its confirm.
+	s.held(t, ch, "prepared")
+	wk.proxy.refuse("quiet", true)
+	writeHold(t, wk.dir, "")
 	waitHeld(t, c.node("node-f1"), "committed")
 	// T committed E + 1. Its answer is lost: every connection to T is cut,
-	// and none reaches it until it moved on; none reaches W either, so W
-	// hears of T's epochs only through its confirm.
-	wk.proxy.refuse("quiet", true)
+	// and none reaches it until it moved on.
 	tk.proxy.refuse("lost", true)
 	if err := store.WriteClusterRestored(tk.dir, time.Now()); err != nil {
 		t.Fatal(err)
@@ -821,8 +853,10 @@ func TestReturningWriterSetsAside(t *testing.T) {
 		}
 	}
 	fk, contact := c.kitOf("node-f2"), f.node.Self().NodeID+":writer-contact"
-	fk.clk.off.Add(int64(mailWriterContact + time.Second))
-	waitFor(t, handoverBound, "F's mail that W does not answer", func() bool { return len(fk.mail.keyed(contact)) > 0 })
+	waitFor(t, handoverBound, "F's mail that W does not answer", func() bool {
+		c.pastContact("node-f2", mailWriterContact)
+		return len(fk.mail.keyed(contact)) > 0
+	})
 	c.promote(t, "node-f1")
 	live := []string{"node-f1", "node-f2"}
 	c.settle(t, time.Minute, func() string { return c.settled("node-f1", e+1, live...) })

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/ittrail/sitebin.io/internal/analytics"
@@ -163,15 +164,19 @@ type Options struct {
 	Writer func() bool
 }
 
-// Sweep removes sites expired for longer than the grace period and locked
-// sites past the lock retention, deletes analytics days past the retention
-// and salts whose day is over, and prunes index links whose target no
-// longer exists. It returns the number of sites deleted. While the sites are
-// missing (store.ErrSitesLost) it is that error, and does nothing.
+// Sweep removes sites expired for longer than the grace period, locked sites
+// past the lock retention and the rest of deleted sites, deletes analytics
+// days past the retention and salts whose day is over, and prunes index links
+// whose target no longer exists. It returns the number of sites deleted. While
+// the sites are missing (store.ErrSitesLost) it is that error, and does nothing.
 func Sweep(st *store.Store, now time.Time, opts Options) (int, error) {
 	sites, err := st.AllSites()
 	if err != nil {
 		return 0, err
+	}
+	// First of all, for what cannot be read is neither counted nor served.
+	for _, site := range sites {
+		reopenContent(st, site)
 	}
 	// The account storage cap's figures, rebuilt from disk: what a container
 	// wrote, and what a delete behind the store's back removed.
@@ -181,8 +186,14 @@ func Sweep(st *store.Store, now time.Time, opts Options) (int, error) {
 	// Zones first, so a zone verified now attaches its pending names in the
 	// per-site pass below, in this same sweep.
 	st.ReconcileZones(context.Background(), now)
-	removed := 0
+	removed := sweepLeftovers(st, now)
 	for _, site := range sites {
+		if site.Meta.Deleting() {
+			if finishDelete(st, site) {
+				removed++
+			}
+			continue
+		}
 		// A locked site is the operator's evidence hold, and the sweep leaves
 		// it alone: no expiry (it outlives its date), no restamp from the
 		// owner's tier, no trust or domain reconciliation, no provenance
@@ -223,7 +234,7 @@ func Sweep(st *store.Store, now time.Time, opts Options) (int, error) {
 		// containers can have made has no place there.
 		if site.Meta.LeftContainers() {
 			if n, err := st.SweepSpecials(site); err != nil {
-				slog.Error("cleanup: remove links and pipes left by containers", "id", site.ViewID, "err", err)
+				slog.Error("cleanup: remove links and pipes left by containers", "id", site.ViewID, "err", store.Kinds(err))
 			} else if n > 0 {
 				slog.Info("cleanup: removed links, pipes and sockets left by containers", "id", site.ViewID, "count", n)
 			}
@@ -237,6 +248,7 @@ func Sweep(st *store.Store, now time.Time, opts Options) (int, error) {
 		reconcileGit(st, site)
 		reconcileAccountBytes(st, site)
 		reconcileAnalytics(st, site)
+		reconcileABTests(st, site)
 		// The second half of custom-domain verification: claims whose record
 		// appeared since the owner asked are attached, verified domains are
 		// re-checked. Lookup errors change nothing (see store.ReconcileDomains).
@@ -270,7 +282,9 @@ func Sweep(st *store.Store, now time.Time, opts Options) (int, error) {
 			continue
 		}
 		if err := st.Delete(site); err != nil {
-			slog.Error("cleanup: delete site", "id", site.ViewID, "owner", site.Meta.OwnerAccountID, "err", err)
+			if !errors.Is(err, store.ErrRemains) { // else the store said it
+				slog.Error("cleanup: delete site", "id", site.ViewID, "owner", site.Meta.OwnerAccountID, "err", store.Kinds(err))
+			}
 			continue
 		}
 		slog.Info("cleanup: deleted expired site", "id", site.ViewID, "owner", site.Meta.OwnerAccountID)
@@ -300,10 +314,95 @@ func Sweep(st *store.Store, now time.Time, opts Options) (int, error) {
 	} else if n > 0 {
 		slog.Info("cleanup: purged reports past retention", "count", n)
 	}
+	if err := st.PruneDatabaseDumps(now); err != nil {
+		slog.Error("cleanup: remove the databases' dumps nobody needs", "err", err)
+	}
 	if _, err := st.PruneDanglingLinks(); err != nil {
 		return removed, err
 	}
 	return removed, nil
+}
+
+// reopenContent opens the site's own content folder again when it is closed
+// to Sitebin, and says when it may not. The operator learns of a site that
+// visitors do not see, which only its owner opens to them.
+func reopenContent(st *store.Store, site *store.Site) {
+	switch opened, err := st.ReopenContent(site); {
+	case errors.Is(err, store.ErrNotFound): // deleted meanwhile
+	case err != nil:
+		if tellOnce(site.Dir(), "closed") {
+			slog.Error("cleanup: a site's own folder is closed to Sitebin and cannot be opened: the site is not served, not changed and in no backup",
+				"id", site.ViewID, "owner", site.Meta.OwnerAccountID, "folder", site.ContentDir(), "err", err)
+		}
+	case opened:
+		visitors := "as before"
+		if site.Meta.Closed != nil && site.Meta.Mode != store.ModeContainer {
+			visitors = "closed"
+		}
+		slog.Warn("cleanup: opened a site's own folder again, which was closed to Sitebin; a site that is closed to visitors is opened to them by its owner, on its edit page",
+			"id", site.ViewID, "owner", site.Meta.OwnerAccountID, "visitors", visitors)
+	}
+}
+
+// told keeps what the sweep said once in this process and need not repeat
+// every few minutes.
+var told sync.Map
+
+// tellOnce reports whether what about the folder dir is still to be said.
+func tellOnce(dir, what string) bool {
+	_, was := told.LoadOrStore(dir+"\x00"+what, true)
+	return !was
+}
+
+// finishDelete tries again to remove a deleted site some of which could not be
+// removed, and reports whether it is gone.
+func finishDelete(st *store.Store, site *store.Site) bool {
+	if err := stopContainers(site); err != nil {
+		slog.Error("cleanup: could not stop a deleted site's containers", "id", site.ViewID, "owner", site.Meta.OwnerAccountID, "err", err)
+		return false
+	}
+	err := st.Delete(site)
+	switch {
+	case err == nil:
+		slog.Info("cleanup: removed the rest of a deleted site", "id", site.ViewID, "owner", site.Meta.OwnerAccountID)
+		return true
+	case !errors.Is(err, store.ErrRemains):
+		slog.Error("cleanup: delete site", "id", site.ViewID, "owner", site.Meta.OwnerAccountID, "err", store.Kinds(err))
+	case tellOnce(site.Dir(), site.Meta.Locked.Reason):
+		slog.Error("cleanup: a deleted site still keeps files that cannot be removed; `sitebin list` says what is in the way, and `sitebin delete`, as root, removes it",
+			"id", site.ViewID, "owner", site.Meta.OwnerAccountID, "deleted_at", site.Meta.Locked.At, "err", store.Kinds(err))
+	}
+	return false
+}
+
+// sweepLeftovers removes what earlier versions left of sites they could not
+// delete whole, and reports how many are gone. One that is not surely such a
+// leftover is named and kept, once it is old enough for anybody to say: a site
+// that is being made or restored has no meta.json either.
+func sweepLeftovers(st *store.Store, now time.Time) (removed int) {
+	left, err := st.Leftovers(now)
+	if err != nil {
+		slog.Error("cleanup: look for leftovers of deleted sites", "err", err)
+		return 0
+	}
+	for _, l := range left {
+		if !l.Sure {
+			if !l.Fresh && tellOnce(l.ViewID, l.Kind) {
+				slog.Warn("cleanup: a site's folder has no meta.json, and it may be no leftover of a deleted site: it is kept. `sitebin list` says more, and `sitebin delete --force` removes it",
+					"id", l.ViewID, "why", l.Kind, "changed", l.Changed)
+			}
+			continue
+		}
+		slog.Warn("cleanup: removing what is left of a deleted site", "id", l.ViewID, "changed", l.Changed)
+		switch err := st.ClearLeftover(l.ViewID, now, false); {
+		case err == nil:
+			slog.Info("cleanup: removed a leftover of a deleted site", "id", l.ViewID)
+			removed++
+		case !errors.Is(err, store.ErrRemains): // else the store said what is in the way
+			slog.Error("cleanup: remove a leftover of a deleted site", "id", l.ViewID, "err", store.Kinds(err))
+		}
+	}
+	return removed
 }
 
 // purgeLocked deletes a locked site past the lock retention and reports
@@ -326,7 +425,9 @@ func purgeLocked(st *store.Store, site *store.Site, now time.Time) bool {
 	}
 	purged, err := st.PurgeLocked(site, now)
 	if err != nil {
-		slog.Error("cleanup: purge a locked site past the lock retention", "id", site.ViewID, "owner", site.Meta.OwnerAccountID, "err", err)
+		if !errors.Is(err, store.ErrRemains) { // else the store said it
+			slog.Error("cleanup: purge a locked site past the lock retention", "id", site.ViewID, "owner", site.Meta.OwnerAccountID, "err", store.Kinds(err))
+		}
 		return false
 	}
 	if purged {
@@ -392,6 +493,7 @@ func reconcile(st *store.Store, site *store.Site, now time.Time) (keep bool, err
 		WebDAV:       grant.WebDAV,
 		Git:          grant.Git,
 		Analytics:    grant.Analytics,
+		ABTests:      grant.ABTests,
 		Forms:        grant.MaxForms,
 		AccountBytes: grant.MaxAccountBytes,
 	}, 0); err != nil {
@@ -508,6 +610,24 @@ func Run(ctx context.Context, st *store.Store, interval time.Duration, git *gitr
 			ranLast = ran
 			if afterPass != nil {
 				afterPass(ran)
+			}
+		}
+	}
+}
+
+// RunLocalDumps removes on the given interval until ctx is cancelled what a
+// cluster's follower has left of its own dumps (store.PruneLocalDumps): it
+// runs no sweep, and nobody else knows them.
+func RunLocalDumps(ctx context.Context, st *store.Store, interval time.Duration) {
+	ticks, stop := newTicker(interval)
+	defer stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticks:
+			if err := st.PruneLocalDumps(time.Now()); err != nil {
+				slog.Error("cleanup: remove this node's own dumps nobody needs", "err", err)
 			}
 		}
 	}

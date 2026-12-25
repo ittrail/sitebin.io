@@ -6,12 +6,14 @@ package store
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/ittrail/sitebin.io/internal/abuse"
@@ -66,7 +68,6 @@ const (
 	TrustedMarker = ".sitebin-trusted"
 )
 
-// WriteSPAMarker creates the SPA-fallback marker in the site's files/ dir.
 // ReserveDomains adds domains that no site may claim as a custom domain. The
 // instance's own view domain belongs here: without it a site could attach
 // evil.<view domain> and take over an address the wildcard already answers for.
@@ -80,35 +81,41 @@ func (s *Store) ReserveDomains(domains ...string) {
 }
 
 // WriteSPAMarker creates the SPA-fallback marker in the site's files/ dir.
-func (s *Store) WriteSPAMarker(site *Site) error {
+func (s *Store) WriteSPAMarker(site *Site) error { return s.setSPAMarker(site, true) }
+
+// RemoveSPAMarker removes the SPA marker from files/ and _raw/ (the latter in
+// case a mode switch swept it there).
+func (s *Store) RemoveSPAMarker(site *Site) error { return s.setSPAMarker(site, false) }
+
+func (s *Store) setSPAMarker(site *Site, on bool) error {
 	o, err := s.begin()
 	if err != nil {
 		return err
 	}
 	defer o.done()
-	return o.change(func() error {
-		defer o.mark(SiteUnit(site.ViewID), true)
-		f, err := os.OpenFile(filepath.Join(site.FilesDir(), SPAMarker), os.O_CREATE|os.O_WRONLY, 0o644)
-		if err != nil {
-			return err
-		}
-		return f.Close()
-	})
+	return o.setSPAMarker(site, on)
 }
 
-// RemoveSPAMarker removes the SPA marker from files/ and _raw/ (the latter in
-// case a mode switch swept it there).
-func (s *Store) RemoveSPAMarker(site *Site) {
-	o, err := s.begin()
-	if err != nil {
-		return
-	}
-	defer o.done()
-	o.change(func() error {
+// setSPAMarker creates or removes the SPA marker as a change of o. One that is
+// not there is removed, also where _raw is a file of the site's own.
+func (o *op) setSPAMarker(site *Site, on bool) error {
+	return o.change(func() error {
 		defer o.mark(SiteUnit(site.ViewID), true)
-		os.Remove(filepath.Join(site.FilesDir(), SPAMarker))
-		os.Remove(filepath.Join(site.FilesDir(), rawDirName, SPAMarker))
-		return nil
+		marker := filepath.Join(site.FilesDir(), SPAMarker)
+		if on {
+			f, err := os.OpenFile(marker, os.O_CREATE|os.O_WRONLY, 0o644)
+			if err != nil {
+				return err
+			}
+			return f.Close()
+		}
+		var failed error
+		for _, m := range []string{marker, filepath.Join(site.FilesDir(), rawDirName, SPAMarker)} {
+			if err := os.Remove(m); err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+				failed = errors.Join(failed, err)
+			}
+		}
+		return failed
 	})
 }
 
@@ -176,6 +183,9 @@ type Store struct {
 
 	mu    sync.Mutex
 	locks map[string]*unitLock // per view id
+	// opened are the folders a database's rebuild opened, by view id and
+	// service, until it has ended (reachFolder); by the site lock too.
+	opened map[[2]string][]func(*os.Root) error
 	// statsLocks guard stats.json, per view id, apart from the site lock: a
 	// page view must not wait for an upload that holds the site lock. Lock
 	// order where both are taken (Delete): site lock, then stats lock.
@@ -183,6 +193,9 @@ type Store struct {
 	// replacing holds the view ids with a Replacement in flight, guarded by
 	// mu: one per site at a time. See BeginReplace.
 	replacing map[string]bool
+	// testLocks are the locks of the sites a test is being started or ended
+	// on, per view id, guarded by mu. See lockTests.
+	testLocks map[string]*testLock
 
 	// gitMu guards the git write registry, apart from mu and from every site
 	// lock (a push never holds one): the push running on each site, by view
@@ -208,6 +221,9 @@ type Store struct {
 	// purgeHook hears every retention purge. See retention.go.
 	lockRetention time.Duration
 	purgeHook     func(LockPurge)
+	// reclaimer and reclaimPaused (under mu): see reclaim.go.
+	reclaimer     func(viewID, files string) bool
+	reclaimPaused map[string]time.Time
 
 	// follower is cluster follower mode: every writing method refuses. See
 	// follower.go.
@@ -291,7 +307,9 @@ func newStore(dataDir, baseDomain string, maxSiteBytes int64, maxFiles int) *Sto
 		maxFiles:     maxFiles,
 		reportsN:     -1,
 		locks:        make(map[string]*unitLock),
+		opened:       make(map[[2]string][]func(*os.Root) error),
 		statsLocks:   make(map[string]*unitLock),
+		testLocks:    make(map[string]*testLock),
 		replacing:    make(map[string]bool),
 		gitRunning:   make(map[string]*gitWrite),
 		gitBarred:    make(map[string]error),
@@ -537,7 +555,7 @@ func (s *Store) load(dir string) (*Site, error) {
 // meta.json under the site lock, applies mutate, bumps updated_at, and writes
 // it back. site.Meta is refreshed with the result.
 func (s *Store) Update(site *Site, mutate func(*Meta) error) error {
-	return s.update(site, mutate, true, nil)
+	return s.updateUntil(site, mutate, true, time.Time{}, nil)
 }
 
 // UpdateObserved is Update for a write that only records what Sitebin
@@ -547,18 +565,23 @@ func (s *Store) Update(site *Site, mutate func(*Meta) error) error {
 // is neither. A write that changes what the site serves (attaching or
 // detaching a domain) is a change and goes through Update.
 func (s *Store) UpdateObserved(site *Site, mutate func(*Meta) error) error {
-	return s.update(site, mutate, false, nil)
+	return s.updateUntil(site, mutate, false, time.Time{}, nil)
 }
 
-// update is Update; move, when set, is UpdateMoving's.
-func (s *Store) update(site *Site, mutate func(*Meta) error, touch bool, move func(Meta) error) error {
+// updateUntil is Update (touch) or UpdateObserved for a caller that would
+// rather hear that the site is busy than wait: errLockWait, with nothing read
+// or written, when the site lock is not free by deadline. Zero waits as long
+// as it takes. move, when set, is UpdateMoving's.
+func (s *Store) updateUntil(site *Site, mutate func(*Meta) error, touch bool, deadline time.Time, move func(Meta) error) error {
 	o, err := s.begin()
 	if err != nil {
 		return err
 	}
 	defer o.done()
 	l := o.lockSite(site.ViewID)
-	l.Lock()
+	if !l.lockUntil(deadline) {
+		return errLockWait
+	}
 	defer l.Unlock()
 
 	meta, err := readMeta(site.dir)
@@ -598,6 +621,10 @@ func (s *Store) update(site *Site, mutate func(*Meta) error, touch bool, move fu
 // the one operation that cannot be undone, so it is checked here, under the
 // site lock, whichever surface asked. Only ForceDelete — the operator's
 // explicit takedown — goes past it.
+//
+// When something in the folder cannot be removed the answer is ErrRemains:
+// the site is served to nobody any more and stays known until a later delete
+// gets everything (remains.go).
 func (s *Store) Delete(site *Site) error { return s.delete(site, false) }
 
 // ForceDelete is Delete for a locked site too. Only the operator's own
@@ -611,7 +638,7 @@ func (s *Store) delete(site *Site, force bool) error {
 		// An unreadable meta.json is not a lock: Delete has always removed a
 		// site whose meta was damaged, and a lock that cannot be read was
 		// never shown anywhere to be relied on.
-		if m != nil && m.Locked != nil && !force {
+		if m != nil && m.Held() && !force {
 			return ErrLocked
 		}
 		if m != nil {
@@ -639,10 +666,10 @@ func (s *Store) DeleteIfOwner(site *Site, owner string) error {
 			}
 			return ErrNotOwner
 		}
-		if owner == "" || m.OwnerAccountID != owner {
+		if owner == "" || !m.DeletableBy(owner) {
 			return ErrNotOwner
 		}
-		if m.Locked != nil {
+		if m.Held() {
 			return ErrLocked
 		}
 		return nil
@@ -651,7 +678,27 @@ func (s *Store) DeleteIfOwner(site *Site, owner string) error {
 
 // deleteChecked removes the site once check, handed the meta.json read
 // under the site lock (nil when it cannot be read), allows it.
+//
+// It may run twice (reclaiming), and check with it: the second time it is
+// handed the meta.json of the unfinished delete.
 func (s *Store) deleteChecked(site *Site, check func(*Meta) error) error {
+	var kept *RemainsError
+	news := false
+	err := s.reclaiming(site, func() error {
+		err := s.deleteOnce(site, check)
+		if errors.As(err, &kept) {
+			news = news || kept.news
+		}
+		return err
+	})
+	if err != nil && news {
+		kept.log(site)
+	}
+	return err
+}
+
+// deleteOnce is one try of deleteChecked.
+func (s *Store) deleteOnce(site *Site, check func(*Meta) error) error {
 	o, err := s.begin()
 	if err != nil {
 		return err
@@ -683,26 +730,25 @@ func (s *Store) deleteChecked(site *Site, check func(*Meta) error) error {
 	sl.Lock()
 	defer sl.Unlock()
 
+	if m == nil {
+		// What the site was when it was loaded; its addresses may have
+		// changed hands since, and are left to the sweep.
+		meta = site.Meta
+		meta.CustomDomains, meta.Addresses = nil, nil
+	}
 	var rmErr error
 	if err := o.change(func() error {
-		if m != nil {
-			for _, d := range meta.CustomDomains {
-				o.removeLink(d)
-			}
-			o.unlinkAddresses(meta)
-		}
-		o.unlink(editIndexName + "/" + site.EditID)
-		rmErr = removeUnlocked(site.dir)
+		rmErr = o.removeSite(site, meta)
 		// The repository goes with the folder, and nothing else marks its unit.
 		o.mark(SiteGitUnit(site.ViewID), true)
 		return nil
 	}); err != nil {
 		return err
 	}
-	if rmErr != nil {
-		return fmt.Errorf("delete site: %w", rmErr)
-	}
 	s.acct.drop(site.ViewID)
+	if rmErr != nil {
+		return rmErr
+	}
 	s.mu.Lock()
 	delete(s.locks, site.ViewID)
 	delete(s.statsLocks, site.ViewID)

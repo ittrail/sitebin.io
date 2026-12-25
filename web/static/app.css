@@ -675,6 +675,10 @@ input::placeholder { color: var(--ink-faint); }
 .fstatus.active { color: var(--ok); border-color: rgba(94, 207, 138, .45); }
 .fstatus.pending { color: var(--amber); border-color: rgba(245, 184, 77, .5); border-style: dashed; }
 .fstatus.stopped, .fstatus.paused { color: var(--danger); border-color: rgba(242, 109, 109, .45); }
+.fstatus.disabled { border-style: dashed; }
+.hookrow { display: grid; gap: 8px; padding-left: 14px; border-left: 2px solid var(--line); }
+.hooksecret { display: grid; gap: 8px; border: 1px dashed rgba(245, 184, 77, .5); border-radius: 10px; padding: 10px 12px; }
+.hooksecret code { font: 13px/1.5 var(--mono); color: var(--ink); overflow-wrap: anywhere; user-select: all; }
 .formedit { margin-top: 14px; padding-top: 14px; border-top: 1px dashed var(--line); }
 pre.snippet {
   white-space: pre-wrap; word-break: break-all; font: 12px/1.5 var(--mono);
@@ -979,3 +983,48 @@ button.an-val:hover { color: var(--amber); }
 .an-quote .lang { font: 600 11px var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--amber); }
 .an-quote p { font-size: 14px; color: var(--ink); }
 .an-body .card > p.sub { margin-top: 6px; font-size: 13px; color: var(--ink-faint); }
+
+/* A/B test (edit-test.js). Its small print carries what the numbers mean, so
+   it wears the dimmed ink, which is readable at that size, not the faint one. */
+.an-test { --ink-faint: var(--ink-dim); display: grid; gap: 18px; }
+.an-test > * { min-width: 0; }
+.an-test > div:empty { display: none; }
+.an-test .card { margin-bottom: 0; }
+.an-test .card:not(.an-form) > * + *, .an-sure > * + * { margin-top: 12px; margin-bottom: 0; }
+.an-test .card > h3 { flex-wrap: wrap; margin-bottom: 0; }
+.an-test .card > h3 .fstatus { margin-left: auto; }
+.an-test .row .sub { margin-top: 0; }
+.an-test .an-facts { margin-bottom: 0; }
+.an-test .ctmsg { margin-bottom: 0; overflow-wrap: anywhere; }
+.an-test .ctmsg .btn { margin-left: 6px; }
+.an-test a, .an-test li, .an-test p { overflow-wrap: anywhere; }
+.an-list { margin: 6px 0 0; padding-left: 20px; }
+.an-list li + li { margin-top: 6px; }
+.an-said { padding: 10px 12px; border: 1px solid currentColor; border-radius: 10px; font-size: 14px; }
+.an-said + .ctmsg { margin-top: 12px; }
+.an-verdict { font: 600 19px/1.4 var(--display); letter-spacing: -.01em; }
+.an-versions { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.an-versions th, .an-versions td { padding: 9px 10px; text-align: right; font: 14px var(--mono); }
+.an-versions thead th { padding-top: 0; font-size: 12px; color: var(--ink-dim); }
+.an-versions tr > :first-child { padding-left: 0; text-align: left; }
+.an-versions tbody tr { border-top: 1px solid var(--line-soft); }
+.an-versions tbody th { display: flex; gap: 12px; font: 14.5px var(--body); overflow-wrap: anywhere; }
+.an-versions tbody th .sub { display: block; margin-top: 2px; }
+.an-versions .no { font: 600 14.5px var(--mono); color: var(--amber); }
+.an-choice { display: flex; align-items: center; justify-content: space-between; gap: 10px 18px; flex-wrap: wrap; }
+.an-choice .sub { flex: 1 1 260px; margin: 0; }
+.an-choice + .an-choice { padding-top: 12px; border-top: 1px solid var(--line-soft); }
+.an-sure { padding: 14px 16px; border: 1px dashed var(--line); border-radius: 10px; background: rgba(13, 19, 34, .6); font-size: 14px; }
+.an-sure.danger { border-color: rgba(242, 109, 109, .45); }
+.an-sure h4 { font: 600 16px var(--display); }
+.an-test :is(h3, h4, .an-said, .inline-status):focus { outline: none; }
+.an-test :is(h3, h4, .an-said, .inline-status):focus-visible { outline: 2px solid var(--blue); outline-offset: 4px; border-radius: 6px; }
+@media (max-width: 560px) {
+  /* A row becomes the version with its four numbers below, each under its own
+     column's name. */
+  .an-versions, .an-versions thead, .an-versions tbody { display: block; }
+  .an-versions tr { display: grid; grid-template-columns: 1fr 1fr 1.7fr 1fr; gap: 0 8px; }
+  .an-versions tr > :first-child { grid-column: 1 / -1; padding-bottom: 2px; }
+  .an-versions th, .an-versions td { padding: 8px 0; text-align: left; }
+  .an-versions thead th:first-child { display: none; }
+}

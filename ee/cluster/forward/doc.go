@@ -16,8 +16,8 @@
 //   - The writer trusts only what the follower vouches for. Every proxy
 //     header a client could have chosen (X-Forwarded-*, Forwarded,
 //     X-Real-Ip), every header Caddy and authz exchange (X-Sitebin-Upstream,
-//     -Site, -Strip, -Mount, -Cache, -NotFound, -Type, -View, -Peer,
-//     -Client-IP)
+//     -Site, -Strip, -Mount, -Cache, -NotFound, -Type, -Canonical, -View,
+//     -Peer, -Client-IP)
 //     and every Sitebin-* header is removed, in any spelling; then the
 //     follower adds the visitor's address, Host and request target as it
 //     knows them (ClientIPHeader, HostHeader, URIHeader). Every other header

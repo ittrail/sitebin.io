@@ -17,7 +17,6 @@ import (
 	"io"
 	"io/fs"
 	"math/big"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -90,11 +89,11 @@ func (f *fakeBackend) setLease(d time.Duration) {
 
 // leaseTiming skips a test that holds short leases against a clock under
 // -short: the image build runs the module's tests with -short, beside the
-// whole build stage, and on arm64 under QEMU.
+// whole build stage, and on arm64 under QEMU. CI's test job runs them all.
 func leaseTiming(t *testing.T) {
 	t.Helper()
 	if testing.Short() {
-		t.Skip("lease timing (leases of a few hundred ms against the clock): skipped under -short; runs in local verification")
+		t.Skip("lease timing (leases of a few hundred ms against the clock): skipped under -short")
 	}
 }
 
@@ -338,13 +337,7 @@ func newModule(t *testing.T, root, backend string, o moduleOpts) certmagic.Stora
 // downBackend is a loopback address nothing listens on.
 func downBackend(t *testing.T) string {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := l.Addr().String()
-	l.Close()
-	return "http://" + addr
+	return "http://" + silentAddr(t)
 }
 
 func writeFile(t *testing.T, dir, key, value string) {

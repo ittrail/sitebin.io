@@ -67,6 +67,78 @@ async function api(method, path, body, isForm) {
   return data;
 }
 
+// ask puts a question whose yes changes or deletes something. The workspace
+// has its own dialog; the classic page asks the browser. WS is a top-level
+// const of the workspace's shell.js: visible to this script, but not a
+// property of window.
+async function ask(title, body, ok) {
+  if (typeof WS !== "undefined" && typeof WS.confirm === "function") return WS.confirm(title, body, ok, true);
+  return window.confirm(title + "\n\n" + body);
+}
+
+// ---- a running A/B test ----
+//
+// The site payload's ab_test says what the site is in a running test, and is
+// absent otherwise: role "a", the test runs on it; role "b", it is the other
+// version. It never says which site the other one is. With ending set, version
+// B is being taken over, and that broke off. Then every visitor of the tested
+// site gets version B from its own site, unless the test is paused as well.
+
+const TEST_NOTE = {
+  a: {
+    running: "An A/B test runs on this site. Some of its visitors see version B, which is another site.",
+    paused: "The A/B test on this site is paused. Nobody sees version B for now.",
+    "ending, running": "The A/B test on this site is being ended with version B, and that is not finished: version B's files may be here already, some or all of them. Until it is, every visitor sees version B, straight from its own site. Finish it in the Analytics tab, under A/B test.",
+    "ending, paused": "The A/B test on this site is being ended with version B, and that is not finished: version B's files may be here already, some or all of them. The test is paused as well, so whoever can open this site sees the files that are on it now. Finish it in the Analytics tab, under A/B test.",
+  },
+  b: {
+    running: "This site is version B of a running A/B test. Some visitors of another site see these files: a change here reaches them at once and counts in the result.",
+    paused: "This site is version B of an A/B test that is paused. Once it goes on, some visitors of another site see these files.",
+    "ending, running": "Another site is taking over this site's files as version B of its A/B test, and that is not finished: it still needs this site. Until it is, every visitor of that site sees these files, and a change here reaches them at once.",
+    "ending, paused": "Another site is taking over this site's files as version B of its A/B test, and that is not finished: it still needs this site. The test is paused as well, so a change here reaches nobody there for now.",
+  },
+};
+const VERSION_B_DELETE = "This site is version B of a running test. Visitors will see version A only.";
+const VERSION_B_NEEDED = "Another site is taking over this site's files as version B of its test, and that is not finished. Without this site it cannot be finished, and that site may be left with a mix of both versions' files.";
+const VERSION_B_REPLACE = "This site is version B of a running test. Its visitors will see the new files, and the result will mix both. " +
+  "If the new files have no start page, visitors will see version A only.";
+const VERSION_B_REPLACE_NEEDED = "Another site is taking over this site's files as version B of its test, and that is not finished. It will get the new files instead, and its visitors may see them at once. " +
+  "If the new files have no start page, it cannot be finished.";
+
+function renderTestNote() {
+  const part = site.ab_test;
+  const text = (part && TEST_NOTE[part.role] && TEST_NOTE[part.role][(part.ending ? "ending, " : "") + part.state]) || "";
+  $("test-note").textContent = text;
+  $("test-note").classList.toggle("hidden", !text);
+}
+
+// refreshTestNote reads ab_test again, and nothing else, so that what is being
+// typed into the page stays: a test starts, pauses and ends without this page.
+async function refreshTestNote() {
+  let fresh;
+  try { fresh = await api("GET", ""); } catch { return; } // keep what is known
+  site.ab_test = fresh.ab_test;
+  renderTestNote();
+}
+
+// asVersionB is what to ask before something that concerns all files of version
+// B: runs while its test runs right now, needed while they are being taken over,
+// and "" otherwise.
+async function asVersionB(runs, needed) {
+  await refreshTestNote();
+  const part = site.ab_test;
+  if (!part || part.role !== "b") return "";
+  return part.ending ? needed : part.state === "running" ? runs : "";
+}
+
+// versionBQuestion is what a delete of the site is asked with once more, or "".
+// The account's pages ask the same (versionBQuestion there).
+function versionBQuestion() { return asVersionB(VERSION_B_DELETE, VERSION_B_NEEDED); }
+
+// versionBReplaceQuestion is what every control that replaces all files of the
+// site has to ask first, or "".
+function versionBReplaceQuestion() { return asVersionB(VERSION_B_REPLACE, VERSION_B_REPLACE_NEEDED); }
+
 // ---- tabs ----
 //
 // The page below the header is a row of tabs. The bar renders its buttons
@@ -265,13 +337,52 @@ function serverDown(err) {
 })();
 
 function showHeld(lock) {
-  document.title = "Locked — Sitebin";
   $("held-site").textContent = site.name ? site.name + " · " + site.id : site.id;
+  if (lock.deleted) {
+    showDeleted(lock);
+    return;
+  }
+  document.title = "Locked — Sitebin";
   let text = "The operator locked this site on " + new Date(lock.at).toLocaleString() + ".";
   if (lock.reason) text += " Reason: " + lock.reason + ".";
   text += " It is not served to anyone, and it cannot be changed, downloaded or deleted while the lock is in place.";
   $("held-text").textContent = text;
   $("held").classList.remove("hidden");
+}
+
+// showDeleted is the page of a site whose delete could not remove everything:
+// what is left, and a button that tries again.
+function showDeleted(lock) {
+  document.title = "Deleted — Sitebin";
+  $("held").querySelector("h1").textContent = "This site was deleted";
+  const text = (reason) => "It is not served to anyone, but " + (reason || "some of its files are still here") +
+    ". Sitebin tries again by itself. If this stays, tell the operator of this Sitebin what is in the way.";
+  $("held-text").textContent = text(lock.reason);
+  const b = document.createElement("button");
+  b.className = "btn";
+  b.type = "button";
+  b.textContent = "Try again now";
+  b.addEventListener("click", async () => {
+    b.disabled = true;
+    try {
+      await api("DELETE", "");
+      showGone();
+    } catch (err) {
+      b.disabled = false;
+      toast(err.message, true);
+    }
+  });
+  $("held-text").after(b);
+  $("held").classList.remove("hidden");
+}
+
+// showGone replaces the page once the site is deleted.
+function showGone() {
+  sessionStorage.removeItem(pwKey);
+  document.body.innerHTML =
+    '<div class="lockwrap"><div class="card"><h1>Site deleted</h1>' +
+    '<p style="color:var(--ink-dim)">All files and URLs are gone. ' +
+    '<a href="/">Publish something new</a>.</p></div></div>';
 }
 
 // ---- rendering ----
@@ -299,6 +410,7 @@ function render() {
   $("admin-shared-by").textContent = admin ? "Shared by " + (site.shared_by || "the owner") : "";
   $("expiry-opt").classList.toggle("hidden", admin);
   $("danger-zone").classList.toggle("hidden", admin);
+  renderTestNote();
 
   renderFiles();
 
@@ -343,6 +455,7 @@ function render() {
   $("e-spa").checked = !!site.spa_fallback;
   // The not-found page: a web server site without the SPA fallback, which
   // never answers 404 for a path.
+  $("closed-note").classList.toggle("hidden", !site.closed);
   $("startpage-note").classList.toggle("hidden", !site.start_page_missing);
   $("notfoundwrap").classList.toggle("hidden", site.mode !== "webserver" || !!site.spa_fallback);
   if (document.activeElement !== $("e-notfound")) $("e-notfound").value = site.not_found_page || "";
@@ -1245,8 +1358,23 @@ function renderFiles() {
 function dirRow(en) {
   const tr = document.createElement("tr");
   tr.className = "dirrow";
+  const full = joinPath(cwd, en.name);
   const p = document.createElement("td");
   p.className = "fpath";
+  const s = document.createElement("td");
+  s.className = "fsize";
+  const act = document.createElement("td");
+  act.className = "fact";
+  tr.append(p, s, act);
+  if (en.closed) {
+    // Its app took its permissions away. Nobody can look inside, so it can
+    // only be deleted as a whole.
+    p.textContent = en.name + "/";
+    s.textContent = "cannot be read";
+    act.appendChild(deleteButton(full, "Delete the folder " + full + "?\n\n" +
+      "It cannot be read, so Sitebin cannot show what is in it. Everything in it is deleted."));
+    return tr;
+  }
   const open = document.createElement("button");
   open.type = "button";
   open.className = "dirlink";
@@ -1255,15 +1383,28 @@ function dirRow(en) {
   icon.setAttribute("aria-hidden", "true");
   icon.textContent = "\u25B8";
   open.append(icon, en.name + "/");
-  open.addEventListener("click", () => openDir(joinPath(cwd, en.name)));
+  open.addEventListener("click", () => openDir(full));
   p.appendChild(open);
-  const s = document.createElement("td");
-  s.className = "fsize";
   s.textContent = "folder";
-  const act = document.createElement("td");
-  act.className = "fact";
-  tr.append(p, s, act);
   return tr;
+}
+
+// deleteButton deletes the file or the closed folder at full, after asking
+// when there is a question.
+function deleteButton(full, question) {
+  const del = document.createElement("button");
+  del.className = "btn small danger";
+  del.textContent = "Delete";
+  del.addEventListener("click", async () => {
+    if (question && !window.confirm(question)) return;
+    try {
+      site = await api("DELETE", "/files/" + encodePath(full));
+      render();
+      refreshDir();
+      toast("Deleted " + full);
+    } catch (err) { toast(err.message, true); }
+  });
+  return del;
 }
 
 function fileRow(en) {
@@ -1294,18 +1435,8 @@ function fileRow(en) {
     ed.addEventListener("click", () => openEditor(full));
     act.appendChild(ed);
   }
-  const del = document.createElement("button");
-  del.className = "btn small danger";
-  del.textContent = "Delete";
+  const del = deleteButton(full);
   del.style.marginLeft = "6px";
-  del.addEventListener("click", async () => {
-    try {
-      site = await api("DELETE", "/files/" + encodePath(full));
-      render();
-      refreshDir();
-      toast("Deleted " + full);
-    } catch (err) { toast(err.message, true); }
-  });
   act.appendChild(del);
   tr.append(p, s, act);
   return tr;
@@ -1504,6 +1635,7 @@ $("clear-notfound").addEventListener("click", () => {
   put({ not_found_page: "" }, "Not-found page: automatic");
 });
 $("startpage-viewer").addEventListener("click", () => put({ mode: "viewer" }, "Switched to File viewer"));
+$("closed-open").addEventListener("click", () => put({ closed: false }, "Visitors see the site again"));
 
 $("e-cache").addEventListener("change", (e) =>
   put({ cache: e.target.value }, "Browser caching: " + e.target.selectedOptions[0].textContent.split(" — ")[0]));
@@ -1551,6 +1683,9 @@ async function uploadFiles(files, isZip) {
   if (isZip) fd.append("zip", files[0], files[0].name);
   else for (const f of files) fd.append("files", f.file || f, joinPath(into, f.path || f.name));
   const replace = replaceAll ? "?replace=true" : "";
+  // Only now: the picker's list of files is empty once its handler is done.
+  const question = replaceAll ? await versionBReplaceQuestion() : "";
+  if (question && !(await ask("Replace all files?", question, "Replace files"))) return;
   try {
     site = await api("POST", "/files" + replace, fd, true);
     $("replace-all").checked = false;
@@ -1699,6 +1834,140 @@ function knownNote(f) {
     : "active at once, " + f.recipient + " already confirmed another of your forms";
 }
 
+// ---- a form's webhook ----
+
+const HOOK_STATUS = {
+  pending: ["Waiting for the code", "The webhook received a request with a verification code. Enter the code here; until then no submission is posted."],
+  active: ["Active", ""],
+  stopped: ["Stopped", ""],
+  disabled: ["Switched off", "Webhooks are switched off on this instance, so submissions go out by email only."],
+};
+const HOOK_STOPPED = "The endpoint answered that it is gone (HTTP 410). Send a new code to start it again.";
+
+// Secrets this page was shown, by form key: the server shows each one once.
+const hookSecrets = {};
+
+// keepHookSecrets takes the secrets out of an answer that made one.
+function keepHookSecrets(data) {
+  for (const f of (data && data.forms) || []) if (f.webhook && f.webhook.secret) hookSecrets[f.key] = f.webhook.secret;
+}
+
+function deliveryNote(d) {
+  if (!d) return "";
+  if (d.failed_in_a_row > 0) {
+    return (d.failed_in_a_row === 1 ? "The last message was" : "The last " + d.failed_in_a_row + " messages were") +
+      " not accepted (" + d.last_error + ") and went out by email only.";
+  }
+  return d.last_success_at ? "Last delivered " + new Date(d.last_success_at).toLocaleString() + "." : "";
+}
+
+// hookCall does one webhook action and shows the forms as they are then.
+async function hookCall(f, action, body) {
+  let data;
+  try {
+    data = await api("POST", "/forms/" + f.key + "/webhook/" + action, body);
+  } catch (err) {
+    if (action === "code") await loadForms(); // an endpoint that is gone stopped it
+    throw err;
+  }
+  keepHookSecrets(data);
+  formsData = data;
+  renderForms();
+}
+
+function hookBlock(f) {
+  const h = f.webhook;
+  const box = document.createElement("div");
+  box.className = "hookrow";
+  const [label, statusHint] = HOOK_STATUS[h.status] || [h.status, ""];
+  const head = document.createElement("div");
+  head.className = "formhead";
+  const what = document.createElement("span");
+  what.className = "sub";
+  what.textContent = "Webhook";
+  const tag = document.createElement("span");
+  tag.className = "fstatus " + h.status;
+  tag.textContent = label;
+  const url = document.createElement("span");
+  url.className = "fto";
+  url.textContent = "→ " + h.url;
+  head.append(what, tag, url);
+  box.append(head);
+
+  const notes = [h.status === "stopped" ? HOOK_STOPPED : statusHint];
+  if (h.status === "active") notes.push(deliveryNote(h.delivery));
+  if (h.old_secret_until) notes.push("The old secret stays valid until " + new Date(h.old_secret_until).toLocaleString() + ".");
+  for (const text of notes) {
+    if (!text) continue;
+    const p = document.createElement("div");
+    p.className = "sub";
+    p.textContent = text;
+    box.append(p);
+  }
+
+  const secret = hookSecrets[f.key];
+  if (secret) {
+    const s = document.createElement("div");
+    s.className = "hooksecret";
+    const p = document.createElement("div");
+    p.className = "sub";
+    p.textContent = "The webhook's secret. Copy it now: it is not shown again. The receiver checks each request's signature with it.";
+    const line = document.createElement("div");
+    line.className = "row";
+    const code = document.createElement("code");
+    code.textContent = secret;
+    line.append(code, smallButton("Copy secret", async () => {
+      try {
+        await navigator.clipboard.writeText(secret);
+        toast("Secret copied");
+      } catch { toast("Select the secret and copy it", true); }
+    }), smallButton("Done", () => { delete hookSecrets[f.key]; renderForms(); }));
+    s.append(p, line);
+    box.append(s);
+  }
+
+  const act = (run, done) => async () => {
+    try {
+      await run();
+      if (done) toast(done);
+    } catch (err) { toast(err.message, true); }
+  };
+  const row = document.createElement("div");
+  row.className = "row";
+  if (h.status === "pending") {
+    const code = document.createElement("input");
+    code.type = "text";
+    code.placeholder = "Code, e.g. ABCD-EFGH";
+    code.setAttribute("aria-label", "Verification code");
+    code.autocomplete = "off";
+    code.maxLength = 20;
+    code.style.maxWidth = "190px";
+    const verify = smallButton("Verify", act(() => hookCall(f, "verify", { code: code.value }), "Webhook active"));
+    code.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); verify.click(); } });
+    row.append(code, verify, smallButton("Send code again", act(() => hookCall(f, "code"), "Code sent to the webhook")));
+  } else if (h.status === "stopped") {
+    row.append(smallButton("Send new code", act(() => hookCall(f, "code"), "Code sent to the webhook")));
+  } else if (h.status === "active") {
+    row.append(
+      smallButton("Send test", async () => {
+        try {
+          const r = await api("POST", "/forms/" + f.key + "/webhook/test");
+          await loadForms();
+          toast(r.delivered ? "Test delivered (HTTP " + r.http_status + ")" : "Test not delivered: " + r.error, !r.delivered);
+        } catch (err) { toast(err.message, true); }
+      }),
+      armedButton("New secret", "Click again for a new secret", act(() => hookCall(f, "secret"), "New secret: copy it now")),
+    );
+  }
+  row.append(armedButton("Remove webhook", "Click again to remove", act(async () => {
+    formsData = await api("PUT", "/forms/" + f.key, { webhook_url: "" });
+    delete hookSecrets[f.key];
+    renderForms();
+  }, "Webhook removed")));
+  box.append(row);
+  return box;
+}
+
 async function loadForms() {
   try {
     formsData = await api("GET", "/forms");
@@ -1756,6 +2025,7 @@ function renderForms() {
   $("forms-none").classList.toggle("hidden", formsData.limit > 0 || formsData.forms.length > 0);
   $("form-edit").classList.toggle("hidden", !editingKey && formsData.forms.length >= formsData.limit);
   $("f-files-wrap").classList.toggle("hidden", formsData.max_files === 0);
+  $("f-webhook-wrap").classList.toggle("hidden", !formsData.webhooks);
 
   const rows = $("formrows");
   rows.innerHTML = "";
@@ -1815,6 +2085,7 @@ function renderForms() {
       } catch (err) { toast(err.message, true); }
     }));
     row.append(actions);
+    if (f.webhook) row.append(hookBlock(f));
     rows.appendChild(row);
   }
 }
@@ -1826,6 +2097,7 @@ function startFormEdit(f) {
   $("f-captcha").checked = f.captcha;
   $("f-files").checked = f.files;
   $("f-redirect").value = f.redirect || "";
+  $("f-webhook").value = f.webhook ? f.webhook.url : "";
   $("f-save").textContent = "Save form";
   $("f-cancel").classList.remove("hidden");
   renderForms();
@@ -1834,7 +2106,7 @@ function startFormEdit(f) {
 
 function resetFormEditor() {
   editingKey = null;
-  for (const id of ["f-name", "f-recipient", "f-redirect"]) $(id).value = "";
+  for (const id of ["f-name", "f-recipient", "f-redirect", "f-webhook"]) $(id).value = "";
   $("f-captcha").checked = false;
   $("f-files").checked = false;
   $("f-save").textContent = "Add form";
@@ -1854,17 +2126,24 @@ $("f-save").addEventListener("click", async () => {
   const wasEditing = editingKey;
   const before = new Set(formsData.forms.map((x) => x.key));
   const prev = formsData.forms.find((x) => x.key === wasEditing);
+  // Named only when it changes: with webhooks switched off, naming the one a
+  // form has would refuse every other change.
+  const hook = $("f-webhook").value.trim();
+  const hookChanged = formsData.webhooks && hook !== (prev && prev.webhook ? prev.webhook.url : "");
+  if (hookChanged) body.webhook_url = hook;
   try {
     formsData = wasEditing
       ? await api("PUT", "/forms/" + wasEditing, body)
       : await api("POST", "/forms", body);
+    if (hookChanged && wasEditing) delete hookSecrets[wasEditing];
+    keepHookSecrets(formsData);
     resetFormEditor();
     renderForms();
     // The form this save wrote: the edited one, or the one that is new.
     const saved = formsData.forms.find((x) => (wasEditing ? x.key === wasEditing : !before.has(x.key)));
     const asked = !wasEditing || (prev && prev.recipient !== body.recipient);
     if (formsData.warnings && formsData.warnings.length) toast(formsData.warnings[0], true);
-    else if (!asked) toast("Saved");
+    else if (!asked) toast(hookChanged && hook ? "Saved — copy the webhook's secret and enter the code it received" : "Saved");
     else if (saved && saved.status === "active") toast((wasEditing ? "Saved — " : "Added — ") + knownNote(saved));
     else toast((wasEditing ? "Saved — " : "Added — ") + body.recipient + " has an email to confirm");
   } catch (err) { toast(err.message, true); }
@@ -1893,12 +2172,17 @@ $("delete-site").addEventListener("click", async () => {
     }, 5000);
     return;
   }
+  const question = await versionBQuestion();
+  if (question && !(await ask("Delete this site?", question, "Delete site"))) return;
   try {
     await api("DELETE", "");
-    sessionStorage.removeItem(pwKey);
-    document.body.innerHTML =
-      '<div class="lockwrap"><div class="card"><h1>Site deleted</h1>' +
-      '<p style="color:var(--ink-dim)">All files and URLs are gone. ' +
-      '<a href="/">Publish something new</a>.</p></div></div>';
-  } catch (err) { toast(err.message, true); }
+    showGone();
+  } catch (err) {
+    if (err.status !== 409) {
+      toast(err.message, true);
+      return;
+    }
+    // Deleted, with something left: the page of such a site says what.
+    location.reload();
+  }
 });

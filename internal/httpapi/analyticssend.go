@@ -138,7 +138,10 @@ func (a *API) collectBeacon(w http.ResponseWriter, r *http.Request) {
 	if !a.analyticsLimiter.Allow(site.ViewID + "|" + clientNet(clientIP(r))) {
 		return
 	}
-	h := a.analyticsHit(r, site, addr)
+	// A path view posts nothing here (analyticsTarget), so every beacon comes
+	// from an address a running test applies to.
+	version, _ := a.versionFor(r, site)
+	h := a.analyticsHit(r, site, version, addr)
 	h.Source, h.Kind = "js", "p"
 	h.RawPath, h.RawQuery = rawPath, rawQuery
 	h.Referrer, h.Title, h.Screen, h.Tag = p.Referrer, p.Title, p.Screen, p.Tag

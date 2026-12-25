@@ -30,6 +30,9 @@ var followerWrites = map[string]func(s *Store, site *Site) error{
 	"SetAddressRule":      func(s *Store, site *Site) error { return s.SetAddressRule(site, "web:80", "off", "", 0) },
 	"SetAnalytics":        func(s *Store, site *Site) error { return s.SetAnalytics(site, &Analytics{}) },
 	"SetQuotaAnalytics":   func(s *Store, site *Site) error { return s.SetQuotaAnalytics(site, nil) },
+	"StartTest":           func(s *Store, site *Site) error { return s.StartTest(site, site, aTest(site.ViewID), nil) },
+	"EndTest":             func(s *Store, site *Site) error { return s.EndTest(site, "k3x9ab", "a", nil) },
+	"SetQuotaABTests":     func(s *Store, site *Site) error { return s.SetQuotaABTests(site, nil) },
 	"WithStatsLock": func(s *Store, site *Site) error {
 		_, err := s.WithStatsLock(site.ViewID, func(string) error { return errors.New("fn ran") })
 		return err
@@ -38,14 +41,26 @@ var followerWrites = map[string]func(s *Store, site *Site) error{
 		_, err := s.WithStatsLockIfChanged(site.ViewID, func(string) (bool, error) { return false, errors.New("fn ran") })
 		return err
 	},
-	"PrepareVolume": func(s *Store, site *Site) error { _, err := s.PrepareVolume(site, "data"); return err },
-	"PurgeSpecials": func(s *Store, site *Site) error { _, err := s.PurgeSpecials(site); return err },
-	"SweepSpecials": func(s *Store, site *Site) error { _, err := s.SweepSpecials(site); return err },
-	"AddDomain":     func(s *Store, site *Site) error { return s.AddDomain(site, "new.example.org") },
+	"PrepareVolume":     func(s *Store, site *Site) error { _, err := s.PrepareVolume(site, "data"); return err },
+	"PrepareMountPoint": func(s *Store, site *Site) error { return s.PrepareMountPoint(site, "data", "in") },
+	"PurgeSpecials":     func(s *Store, site *Site) error { _, err := s.PurgeSpecials(site); return err },
+	"SweepSpecials":     func(s *Store, site *Site) error { _, err := s.SweepSpecials(site); return err },
+	"ReopenContent":     func(s *Store, site *Site) error { _, err := s.ReopenContent(site); return err },
+	"AddDomain":         func(s *Store, site *Site) error { return s.AddDomain(site, "new.example.org") },
+	"RemoveDomain":      func(s *Store, site *Site) error { return s.RemoveDomain(site, "client.example.org") },
+	"NewDatabaseFolder": func(s *Store, site *Site) error {
+		_, err := s.NewDatabaseFolder(site, "db", DatabaseFolder{Folder: "data"})
+		return err
+	},
+	"SwapDatabaseFolder": func(s *Store, site *Site) error {
+		return s.SwapDatabaseFolder(site, "db", DatabaseFolder{Folder: "data"})
+	},
+	"GiveUpDatabase":      func(s *Store, site *Site) error { return s.GiveUpDatabase(site, "db", "x") },
+	"ForgetDatabaseNotes": func(s *Store, site *Site) error { return s.ForgetDatabaseNotes(site) },
+	"PruneDatabaseDumps":  func(s *Store, site *Site) error { return s.PruneDatabaseDumps(time.Now()) },
 	"AddDomainAs": func(s *Store, site *Site) error {
 		return s.AddDomainAs(context.Background(), site, "new.example.org", false)
 	},
-	"RemoveDomain": func(s *Store, site *Site) error { return s.RemoveDomain(site, "client.example.org") },
 	"ReconcileDomains": func(s *Store, site *Site) error {
 		return s.ReconcileDomains(context.Background(), site, time.Now())
 	},
@@ -61,6 +76,16 @@ var followerWrites = map[string]func(s *Store, site *Site) error{
 	},
 	"UpdateForm": func(s *Store, site *Site) error {
 		_, _, err := s.UpdateForm(site, "k", FormPatch{})
+		return err
+	},
+	"VerifyFormWebhook": func(s *Store, site *Site) error {
+		_, err := s.VerifyFormWebhook(site, "k", "https://hooks.example.com/", "x")
+		return err
+	},
+	"RequestFormWebhookCode":  func(s *Store, site *Site) error { _, err := s.RequestFormWebhookCode(site, "k", "x"); return err },
+	"RotateFormWebhookSecret": func(s *Store, site *Site) error { _, err := s.RotateFormWebhookSecret(site, "k", "x"); return err },
+	"StopFormWebhook": func(s *Store, site *Site) error {
+		_, _, err := s.StopFormWebhook(site, "k", "https://hooks.example.com/")
 		return err
 	},
 	"DeleteForm":          func(s *Store, site *Site) error { return s.DeleteForm(site, "k") },
@@ -115,10 +140,11 @@ var followerWrites = map[string]func(s *Store, site *Site) error{
 		_, err := s.OpenStaged(site, "staged.txt", os.O_CREATE|os.O_WRONLY, 0o644, false)
 		return err
 	},
-	"RenameChecked":  func(s *Store, site *Site) error { return s.RenameChecked(site, "index.html", "moved.html", false) },
-	"SetAsideLinks":  func(s *Store, site *Site) error { _, err := s.SetAsideLinks(site); return err },
-	"WriteSPAMarker": func(s *Store, site *Site) error { return s.WriteSPAMarker(site) },
-	"SetTrusted":     func(s *Store, site *Site) error { return s.SetTrusted(site, true) },
+	"RenameChecked":   func(s *Store, site *Site) error { return s.RenameChecked(site, "index.html", "moved.html", false) },
+	"WriteSPAMarker":  func(s *Store, site *Site) error { return s.WriteSPAMarker(site) },
+	"RemoveSPAMarker": func(s *Store, site *Site) error { return s.RemoveSPAMarker(site) },
+	"SetTrusted":      func(s *Store, site *Site) error { return s.SetTrusted(site, true) },
+	"SetAsideLinks":   func(s *Store, site *Site) error { _, err := s.SetAsideLinks(site); return err },
 	"WithLock": func(s *Store, site *Site) error {
 		return s.WithLock(site.ViewID, func() error { return errors.New("fn ran") })
 	},
@@ -142,6 +168,7 @@ var followerWrites = map[string]func(s *Store, site *Site) error{
 	},
 	"Delete":        func(s *Store, site *Site) error { return s.Delete(site) },
 	"ForceDelete":   func(s *Store, site *Site) error { return s.ForceDelete(site) },
+	"ClearLeftover": func(s *Store, site *Site) error { return s.ClearLeftover(site.ViewID, time.Now(), true) },
 	"DeleteIfOwner": func(s *Store, site *Site) error { return s.DeleteIfOwner(site, "a") },
 	"ExtractZip": func(s *Store, site *Site) error {
 		data := tinyZip()
@@ -162,9 +189,10 @@ var followerSilent = map[string]func(s *Store, site *Site){
 	"RecordView":         func(s *Store, site *Site) { s.RecordView(site) },
 	"RecordViews":        func(s *Store, site *Site) { s.RecordViews(site, 3) },
 	"RecordCSPViolation": func(s *Store, site *Site) { s.RecordCSPViolation(site, 1, []string{"x"}, 1) },
-	"RemoveSPAMarker":    func(s *Store, site *Site) { s.RemoveSPAMarker(site) },
 	"SweepTmp":           func(s *Store, site *Site) { s.SweepTmp(time.Now().AddDate(1, 0, 0)) },
 	"ReconcileZones":     func(s *Store, site *Site) { s.ReconcileZones(context.Background(), time.Now().AddDate(1, 0, 0)) },
+	// It removes this node's own dumps, which are not here.
+	"PruneLocalDumps": func(s *Store, site *Site) { s.PruneLocalDumps(time.Now()) },
 }
 
 // notWriting are the exported *Store methods that write nothing under the
@@ -172,15 +200,16 @@ var followerSilent = map[string]func(s *Store, site *Site){
 // method is in one of these three lists or TestFollowerTableCoversEveryMethod
 // fails. The applier and the cluster tests reuse the list.
 var notWriting = []string{
-	"AbuseRules", "AccountBoundAddresses", "AccountUsage", "AllSites", "BasePathWarning", "ByAddress", "ByDomain",
+	"AbuseRules", "AccountBoundAddresses", "AccountUsage", "AllSites", "Arriving", "BasePathWarning", "ByAddress", "ByDomain",
 	"ByEditID", "ByteCap", "ByViewID", "CertificateAllowed", "CheckCopy", "CheckMove", "CheckUnlocked", "CountDomains", "DanglingIndexLinks", "Dependents",
+	"HasFolder", "Leftovers",
 	"EffMaxBytes", "EffMaxFiles", "Follower", "GitWriteRunning", "HostAddresses",
-	"HostAddressesStrict", "HostKnown", "InOperatorZone", "ListDir", "ListFiles", "ListReports",
+	"HoldStill", "HostAddressesStrict", "HostKnown", "InOperatorZone", "InRunningTest", "ListDir", "ListFiles", "ListReports",
 	"LockPurgeAt", "LockPurgeDue", "LockRetention", "LockRetentionEnds", "MarkChanged", "MeasureAccounts",
-	"OnUnitChanged", "OpenContentRoot", "OperatorOwns", "Preview", "Provenance", "ReadCompose", "ReadContentFile", "ReadUnit", "ReserveDomains",
-	"ResolveAddress", "Root", "ScanSite", "SetDomainVerifier", "SetFollower", "SetLockRetention",
+	"OnUnitChanged", "OpenContentRoot", "OperatorOwns", "PendingDatabases", "Preview", "Provenance", "ReadCompose", "ReadContentFile", "ReadUnit", "ReserveDomains",
+	"ResolveAddress", "Root", "RunningTestOf", "ScanSite", "SetDomainVerifier", "SetFollower", "SetLockRetention",
 	"SetOperatorCheck", "SetOperatorZones", "SetPurgeHook", "SetScanHook", "SetScanner",
-	"SetWriteCheck", "SetZoneCheck", "SetZoneNamesPerHour", "SiteOwners", "SiteUsage", "Stats", "Trusted", "Usage",
+	"SetReclaimer", "SetWriteCheck", "SetZoneCheck", "SetZoneNamesPerHour", "SiteOwners", "SiteUsage", "Stats", "Trusted", "Usage",
 	"ZipContent", "ZoneDomains", "ZoneOf", "Zones",
 }
 

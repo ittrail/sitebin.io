@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/ittrail/sitebin.io/internal/ext"
+	"github.com/ittrail/sitebin.io/internal/fsx"
 	"github.com/ittrail/sitebin.io/internal/ids"
 	"github.com/ittrail/sitebin.io/internal/mcp"
 	"github.com/ittrail/sitebin.io/internal/provenance"
@@ -97,18 +98,38 @@ func (o mcpOps) mcpError(err error) error {
 		return errors.New(store.ErrTooDeep.Error())
 	case errors.Is(err, store.ErrBadPath):
 		return errors.New("invalid file path: use a relative path with forward slashes, e.g. assets/app.js")
+	case store.OwnFolder(err): // before ErrUnreadable, which it also is
+		return errors.New(unreadableMessage(err))
 	case errors.Is(err, store.ErrUnreadable):
-		return &mcp.DetailError{Msg: err.Error() + " - " + unreadableMCP, Brief: unreadableMCP}
+		msg := err.Error() + " - " + unreadableMCP
+		if !errors.Is(err, fsx.ErrTooDeep) {
+			msg += "delete_file with that folder, which removes it and everything in it; "
+		}
+		return &mcp.DetailError{Msg: msg + unreadableWaysMCP, Brief: unreadableMCP + unreadableWaysMCP}
+	case errors.Is(err, store.ErrReadOnly):
+		return &mcp.DetailError{Msg: readOnlyMessage(err), Brief: msgFolderReadOnly}
 	case errors.Is(err, store.ErrFormNotFound):
 		return errors.New("no form with that key on this site — list_forms shows the keys")
 	case errors.Is(err, store.ErrFormActive):
 		return errors.New("this form's recipient has already confirmed; there is nothing to resend")
+	case errors.Is(err, store.ErrNoWebhook):
+		return errors.New("this form has no webhook — set one with update_form and webhook_url")
+	case errors.Is(err, store.ErrWebhookActive):
+		return errors.New("this form's webhook is already verified; there is no code to send or enter")
+	case errors.Is(err, store.ErrWebhookNotActive):
+		return errors.New("this form's webhook is not verified yet — pass the code its endpoint received with action verify, or send_code for a new one")
+	case errors.Is(err, store.ErrWebhookStale):
+		return errors.New("this form's webhook has changed in the meantime — list_forms shows it as it is now")
 	case errors.Is(err, store.ErrReplaceBusy):
 		return errors.New(msgReplaceBusy)
 	case errors.As(err, new(*store.HeldError)):
 		var held *store.HeldError
 		errors.As(err, &held)
 		return lockedRefusal(held.Lock)
+	case errors.As(err, new(*store.RemainsError)):
+		var rem *store.RemainsError
+		errors.As(err, &rem)
+		return &mcp.DetailError{Msg: rem.Error(), Brief: rem.Brief()}
 	case errors.Is(err, store.ErrLocked):
 		return errors.New(store.LockedMessage(nil))
 	case errors.Is(err, store.ErrFollower):
@@ -124,11 +145,13 @@ func (o mcpOps) mcpError(err error) error {
 }
 
 // unreadableMCP is a store.ErrUnreadable for an agent, without the folder's
-// name.
-const unreadableMCP = "a folder of this site cannot be read, so the site cannot be counted or checked and this was refused. " +
-	"Ways out: write_files with replace set and every file the site should have, which removes the folder; " +
-	"restoring an earlier version on the edit page, if the instance keeps backups; " +
-	"or, if the site's app made the folder, starting its project (in container mode, if the site has left it) so that the app can repair it"
+// name, and unreadableWaysMCP what helps whoever does not know it.
+const (
+	unreadableMCP     = "a folder of this site cannot be read, so the site cannot be counted or checked and this was refused. Ways out: "
+	unreadableWaysMCP = "write_files with replace set and every file the site should have, which removes the folder; " +
+		"restoring an earlier version on the edit page, if the instance keeps backups; " +
+		"or, if the site's app made the folder, starting its project (in container mode, if the site has left it) so that the app can repair it"
+)
 
 // ---- site addressing ----
 
@@ -162,8 +185,9 @@ func (o mcpOps) openSiteAs(auth mcp.Auth, ref mcp.SiteRef) (*store.Site, standin
 	return site, st, nil
 }
 
-// openSiteEvenLocked is openSiteAs without the lock refusal. Only get_site
-// uses it; its result then carries the lock and no files.
+// openSiteEvenLocked is openSiteAs without the lock refusal. get_site uses
+// it, whose result then carries the lock and no files, and delete_site, which
+// refuses a locked site itself and goes on with an unfinished delete.
 func (o mcpOps) openSiteEvenLocked(auth mcp.Auth, ref mcp.SiteRef) (*store.Site, standing, error) {
 	if strings.TrimSpace(ref.EditID) == "" {
 		return nil, standNone, errors.New("edit_id is required")
@@ -242,9 +266,13 @@ func (o mcpOps) siteResult(site *store.Site, auth mcp.Auth, st standing) *mcp.Si
 		MaxBytes:      o.a.st.EffMaxBytes(site),
 		MaxFiles:      o.a.st.EffMaxFiles(site),
 		Locked:        mcpLock(m.Locked),
+		Closed:        closedToVisitors(site),
 		// In warnings, an existing field: a client that cached the output
 		// schema rejects a result carrying a field it has not seen.
 		Warnings: o.a.startPageWarnings(site),
+	}
+	if out.Closed {
+		out.Warnings = append(out.Warnings, closedWarning)
 	}
 	for _, f := range files {
 		out.Files = append(out.Files, mcp.FileInfo{Path: f.Path, Bytes: f.Size})
@@ -273,8 +301,22 @@ func (o mcpOps) siteResult(site *store.Site, auth mcp.Auth, st standing) *mcp.Si
 		e := m.DomainTargets[d]
 		out.DomainTargets = append(out.DomainTargets, mcp.DomainTarget{Domain: d, Endpoint: e, Declared: m.HasEndpoint(e)})
 	}
+	// That the site is in a test is read from it, so a connection that may
+	// not read sites is not told.
+	if auth.CanRead() {
+		out.Warnings = append(out.Warnings, o.a.testWarnings(site)...)
+	}
 	return out
 }
+
+// closedToVisitors reports whether visitors see nothing of the site because
+// its own folder was closed (store.Meta.Closed), as its owner is told.
+func closedToVisitors(site *store.Site) bool {
+	return site.Meta.Closed != nil && site.Meta.Mode != store.ModeContainer
+}
+
+// closedWarning tells an agent why nobody sees what it publishes.
+const closedWarning = "Visitors see nothing of this site: its own folder was closed. Its owner can open it to them again on the edit page (edit_url)."
 
 // mcpLock is the lock as an agent sees it: when, and why — never who placed
 // it, which is the operator's business. Nil for an unlocked site, which keeps
@@ -285,7 +327,11 @@ func mcpLock(l *store.SiteLock) *mcp.SiteLock {
 	if l == nil {
 		return nil
 	}
-	return &mcp.SiteLock{At: l.At, Reason: l.Reason}
+	reason := l.Reason
+	if l.By == store.LockByDelete {
+		reason = store.LockedMessage(l)
+	}
+	return &mcp.SiteLock{At: l.At, Reason: reason}
 }
 
 // settings maps the tool argument onto the JSON API's updateSet, so
@@ -430,6 +476,7 @@ func (o mcpOps) siteSummary(site *store.Site, tags []string, role string) mcp.Si
 		ExpiresAt: site.Meta.ExpiresAt,
 		Origin:    site.Meta.Origin,
 		Locked:    mcpLock(site.Meta.Locked),
+		Closed:    closedToVisitors(site),
 		Role:      role,
 	}
 }
@@ -566,18 +613,28 @@ func (o mcpOps) DeleteFile(_ context.Context, auth mcp.Auth, ref mcp.SiteRef, pa
 }
 
 func (o mcpOps) DeleteSite(_ context.Context, auth mcp.Auth, ref mcp.SiteRef) error {
-	site, st, err := o.openSiteAs(auth, ref)
+	site, st, err := o.openSiteEvenLocked(auth, ref)
 	if err != nil {
 		return err
+	}
+	if site.Meta.Held() {
+		return lockedRefusal(site.Meta.Locked)
 	}
 	if err := ownerOnly(st.role()); err != nil {
 		return o.mcpError(err)
 	}
-	if err := o.a.st.Delete(site); err != nil {
+	o.a.stopContainersBeforeDelete(site)
+	err = o.a.st.Delete(site)
+	remains := errors.Is(err, store.ErrRemains)
+	if err != nil && !remains {
 		return o.mcpError(err)
 	}
 	o.a.verifyCache.Drop(site.EditID + ":")
 	o.a.uploads.revokeSite(site.ViewID)
+	if remains {
+		o.a.recordMCP(auth, site, st, provenance.ActionSiteDelete, 0, detailRemains)
+		return o.mcpError(err)
+	}
 	o.a.recordMCP(auth, site, st, provenance.ActionSiteDelete, 0, "")
 	o.a.log.Info("site deleted", "id", site.ViewID, "via", "mcp")
 	return nil
@@ -756,19 +813,33 @@ func (o mcpOps) OpenUpload(_ context.Context, auth mcp.Auth, ref mcp.SiteRef) (*
 // ---- forms: the same helpers as the JSON API ----
 
 func toFormInput(in mcp.FormInput) formInput {
-	return formInput{Name: in.Name, Recipient: in.Recipient, Captcha: in.Captcha, Files: in.Files, Redirect: in.Redirect}
+	return formInput{Name: in.Name, Recipient: in.Recipient, Captcha: in.Captcha, Files: in.Files, Redirect: in.Redirect, WebhookURL: in.WebhookURL}
 }
 
 func toFormsResult(v formsJSON) *mcp.FormsResult {
 	out := &mcp.FormsResult{Enabled: v.Enabled, Limit: v.Limit, Used: v.Used, Forms: make([]mcp.FormResult, 0, len(v.Forms)), Warnings: v.Warnings}
-	// A listing never warns: what is there is about this call's own mail.
+	// A listing never warns: what is there is about this call's own mail and
+	// its own webhook's code.
 	out.Own = mcp.Own{Warnings: v.Warnings, Form: v.added}
 	for _, f := range v.Forms {
 		out.Forms = append(out.Forms, mcp.FormResult{
 			Key: f.Key, Name: f.Name, Recipient: f.Recipient, Captcha: f.Captcha, Files: f.Files,
 			Redirect: f.Redirect, Status: f.Status, CreatedAt: f.CreatedAt,
 			ConfirmedAt: f.ConfirmedAt, StoppedAt: f.StoppedAt, Snippet: f.Snippet,
+			Webhook: toFormWebhookResult(f.Webhook),
 		})
+	}
+	return out
+}
+
+func toFormWebhookResult(w *webhookJSON) *mcp.FormWebhookResult {
+	if w == nil {
+		return nil
+	}
+	out := &mcp.FormWebhookResult{URL: w.URL, Status: w.Status, StoppedBy: w.StoppedBy, CreatedAt: w.CreatedAt,
+		VerifiedAt: w.VerifiedAt, StoppedAt: w.StoppedAt, OldSecretUntil: w.OldSecretUntil, Secret: w.Secret}
+	if d := w.Delivery; d != nil {
+		out.Delivery = &mcp.DeliveryResult{LastSuccessAt: d.LastSuccessAt, LastFailureAt: d.LastFailureAt, LastError: d.LastError, FailedInARow: d.FailedInARow}
 	}
 	return out
 }
@@ -785,7 +856,7 @@ func (o mcpOps) ListForms(_ context.Context, auth mcp.Auth, ref mcp.SiteRef) (*m
 // account when openSiteAs let it in as the site's owner. An admin and the
 // edit password never vouch for a recipient (knownRecipient).
 func mcpFormCaller(auth mcp.Auth, st standing) formCaller {
-	c := formCaller{ip: auth.ClientIP, writeOnly: !mcp.Allows(auth.Scopes, auth.OAuth, mcp.ScopeRead)}
+	c := formCaller{ip: auth.ClientIP, writeOnly: !auth.CanRead()}
 	if st == standOwner {
 		c.owner = auth.AccountID
 	}
@@ -806,6 +877,9 @@ func (o mcpOps) AddForm(ctx context.Context, auth mcp.Auth, ref mcp.SiteRef, in 
 		name = *in.Name
 	}
 	o.a.recordMCP(auth, site, st, provenance.ActionFormAdd, 0, name)
+	if v.webhookDid != "" {
+		o.a.recordMCP(auth, site, st, provenance.ActionFormWebhook, 0, v.webhookDid)
+	}
 	return toFormsResult(v), nil
 }
 
@@ -814,11 +888,17 @@ func (o mcpOps) UpdateForm(ctx context.Context, auth mcp.Auth, ref mcp.SiteRef, 
 	if err != nil {
 		return nil, err
 	}
-	v, err := o.a.updateForm(ctx, site, key, toFormInput(in), mcpFormCaller(auth, st))
+	change := toFormInput(in)
+	v, err := o.a.updateForm(ctx, site, key, change, mcpFormCaller(auth, st))
 	if err != nil {
 		return nil, o.mcpError(err)
 	}
-	o.a.recordMCP(auth, site, st, provenance.ActionFormUpdate, 0, key)
+	if v.webhookDid == "" || !webhookOnly(change) {
+		o.a.recordMCP(auth, site, st, provenance.ActionFormUpdate, 0, key)
+	}
+	if v.webhookDid != "" {
+		o.a.recordMCP(auth, site, st, provenance.ActionFormWebhook, 0, v.webhookDid)
+	}
 	return toFormsResult(v), nil
 }
 
@@ -846,6 +926,43 @@ func (o mcpOps) ResendFormConfirmation(ctx context.Context, auth mcp.Auth, ref m
 	}
 	o.a.recordMCP(auth, site, st, provenance.ActionFormResend, 0, key)
 	return toFormsResult(v), nil
+}
+
+func (o mcpOps) ManageFormWebhook(ctx context.Context, auth mcp.Auth, ref mcp.SiteRef, key, action, code string) (*mcp.FormsResult, error) {
+	site, st, err := o.openSiteAs(auth, ref)
+	if err != nil {
+		return nil, err
+	}
+	var v formsJSON
+	var test *mcp.WebhookTestResult
+	var did string
+	switch action {
+	case mcp.WebhookSendCode:
+		did = webhookActionCode
+		v, err = o.a.sendWebhookCode(ctx, site, key, mcpFormCaller(auth, st))
+	case mcp.WebhookVerify:
+		did = webhookActionVerify
+		v, err = o.a.verifyWebhook(site, key, code)
+	case mcp.WebhookNewSecret:
+		did = webhookActionSecret
+		v, err = o.a.rotateWebhookSecret(site, key)
+	case mcp.WebhookTest:
+		did = webhookActionTest
+		var t webhookTestJSON
+		if t, err = o.a.testWebhook(ctx, site, key); err == nil {
+			test = &mcp.WebhookTestResult{Delivered: t.Delivered, HTTPStatus: t.HTTPStatus, Error: t.Error}
+			v = o.a.formsListing(site)
+		}
+	default:
+		return nil, errors.New("action must be send_code, verify, new_secret or test")
+	}
+	if err != nil {
+		return nil, o.mcpError(err)
+	}
+	o.a.recordMCP(auth, site, st, provenance.ActionFormWebhook, 0, webhookDetail(key, did))
+	out := toFormsResult(v)
+	out.WebhookTest = test
+	return out, nil
 }
 
 // mcpPaths names the first few files a write_files call carried.

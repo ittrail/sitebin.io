@@ -109,7 +109,7 @@ func (s *Store) OpenStaged(site *Site, rel string, flag int, perm os.FileMode, l
 		return nil, err
 	}
 	tmp := stagedPrefix + site.ViewID + "-" + randomSuffix()
-	s.staging.Store(tmp, nil)
+	s.staging.Store(tmp, filepath.ToSlash(rel))
 	f, err := os.OpenFile(filepath.Join(s.tmpDir(), tmp), os.O_RDWR|os.O_CREATE|os.O_EXCL, perm)
 	if err != nil {
 		s.staging.Delete(tmp)
@@ -126,6 +126,18 @@ func (s *Store) OpenStaged(site *Site, rel string, flag int, perm os.FileMode, l
 		appends: flag&os.O_APPEND != 0,
 	}
 	return sf, nil
+}
+
+// Arriving names a file, by its slash path, that is being written into the site
+// through a StagedFile right now. It is none of the site's until it is whole.
+func (s *Store) Arriving(viewID string) (rel string, ok bool) {
+	s.staging.Range(func(tmp, r any) bool {
+		if strings.HasPrefix(tmp.(string), stagedPrefix+viewID+"-") {
+			rel, ok = r.(string)
+		}
+		return !ok
+	})
+	return rel, ok
 }
 
 // parentThere reports whether the folder that rel lies in exists.

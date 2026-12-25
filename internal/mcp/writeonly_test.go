@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -59,6 +60,7 @@ var writeToolArgs = map[string]map[string]any{
 	"update_form":              {"edit_id": "e1", "key": "k1", "form": map[string]any{}},
 	"remove_form":              {"edit_id": "e1", "key": "k1"},
 	"resend_form_confirmation": {"edit_id": "e1", "key": "k1"},
+	"manage_form_webhook":      {"edit_id": "e1", "key": "k1", "action": "verify", "code": "ABCD-EFGH"},
 }
 
 // canaryOps answers every call with results full of canaries, of which the
@@ -228,6 +230,95 @@ func TestWriterSeesTheSettingsItSent(t *testing.T) {
 	res := call(t, cs, "update_site", map[string]any{"edit_id": "e1", "settings": map[string]any{"entry_file": "guess.pdf"}})
 	if strings.Contains(resultText(res), "canary") {
 		t.Errorf("a guessed entry_file showed the real one: %s", resultText(res))
+	}
+}
+
+// firstForm is the only form of a call's result, as the client gets it.
+func firstForm(t *testing.T, cs *sdk.ClientSession, tool string, args map[string]any) (form, result map[string]any) {
+	t.Helper()
+	res := call(t, cs, tool, args)
+	if res.IsError {
+		t.Fatalf("%s %v: %s", tool, args, resultText(res))
+	}
+	raw, _ := json.Marshal(res.StructuredContent)
+	if err := json.Unmarshal(raw, &result); err != nil {
+		t.Fatal(err)
+	}
+	forms, _ := result["forms"].([]any)
+	if len(forms) != 1 {
+		t.Fatalf("%s %v shows %d forms, want the one it is about: %s", tool, args, len(forms), raw)
+	}
+	return forms[0].(map[string]any), result
+}
+
+// shownFields is every field below v that says something, as a dotted path.
+func shownFields(v map[string]any, prefix string) []string {
+	var out []string
+	for k, f := range v {
+		switch f := f.(type) {
+		case map[string]any:
+			out = append(out, shownFields(f, prefix+k+".")...)
+		case nil:
+		default:
+			if f != "" && f != false && f != float64(0) && f != "0001-01-01T00:00:00Z" {
+				out = append(out, prefix+k)
+			}
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// The same for a form: each setting shows itself and what it brought about,
+// which is new HTML for the page, and for a webhook its state and the secret
+// that was drawn for it.
+func TestWriterSeesTheFormSettingsItSent(t *testing.T) {
+	cs := connect(t, canaryOps(Auth{AccountID: "a", AccountsEnabled: true, OAuth: true, Scopes: []string{ScopeWrite}}), nil)
+	shown := map[string][]string{
+		"name":        {"name"},
+		"recipient":   {"recipient"},
+		"captcha":     {"captcha", "snippet"},
+		"files":       {"files", "snippet"},
+		"redirect":    {"redirect"},
+		"webhook_url": {"webhook.secret", "webhook.status", "webhook.url"},
+	}
+	for i := range reflect.TypeFor[FormInput]().NumField() {
+		tag, _, _ := strings.Cut(reflect.TypeFor[FormInput]().Field(i).Tag.Get("json"), ",")
+		if _, ok := shown[tag]; !ok {
+			t.Errorf("form setting %q is not in this test; add it", tag)
+		}
+	}
+	for setting, want := range shown {
+		var v any = "x"
+		if setting == "captcha" || setting == "files" {
+			v = true
+		}
+		f, _ := firstForm(t, cs, "update_form", map[string]any{"edit_id": "e1", "key": "canary", "form": map[string]any{setting: v}})
+		want = append([]string{"key", "status"}, want...)
+		slices.Sort(want)
+		if got := shownFields(f, ""); !slices.Equal(got, want) {
+			t.Errorf("after sending %s: %v, want %v", setting, got, want)
+		}
+	}
+}
+
+// Working with a webhook shows the state the call left it in and what the
+// call made: a new secret, a test's answer. Whose address it is stays out.
+func TestWriterSeesWhatItsWebhookCallDid(t *testing.T) {
+	cs := connect(t, canaryOps(Auth{AccountID: "a", AccountsEnabled: true, OAuth: true, Scopes: []string{ScopeWrite}}), nil)
+	for action, want := range map[string][]string{
+		WebhookSendCode:  {"key", "webhook.status"},
+		WebhookVerify:    {"key", "webhook.status"},
+		WebhookNewSecret: {"key", "webhook.old_secret_until", "webhook.secret", "webhook.status"},
+		WebhookTest:      {"key", "webhook.status"},
+	} {
+		f, res := firstForm(t, cs, "manage_form_webhook", map[string]any{"edit_id": "e1", "key": "canary", "action": action, "code": "ABCD-EFGH"})
+		if got := shownFields(f, ""); !slices.Equal(got, want) {
+			t.Errorf("%s shows %v, want %v", action, got, want)
+		}
+		if _, tested := res["webhook_test"]; tested != (action == WebhookTest) {
+			t.Errorf("%s: webhook_test = %v", action, res["webhook_test"])
+		}
 	}
 }
 

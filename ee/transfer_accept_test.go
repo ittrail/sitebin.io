@@ -363,7 +363,8 @@ func TestTakeoverBundle(t *testing.T) {
 			t.Errorf("the new password of %s is shown %d times, want once", cl.ViewID, n)
 		}
 		g := cl.Grant
-		if g.OwnerAccountID != e.to.ID || g.MaxSiteBytes != 1000 || g.MaxFiles != 10 || g.MaxExpiryDays != 30 || !g.Trusted {
+		if g.OwnerAccountID != e.to.ID || g.MaxSiteBytes != 1000 || g.MaxFiles != 10 || g.MaxExpiryDays != 30 || !g.Trusted ||
+			g.ABTests == nil || !*g.ABTests {
 			t.Errorf("grant for %s = %+v, want the recipient's Pro stamp", cl.ViewID, g)
 		}
 		if cl.From != e.acc.ID || cl.To != e.to.ID {

@@ -1,10 +1,13 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io/fs"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -75,7 +78,7 @@ func (a *API) submitForm(w http.ResponseWriter, r *http.Request) {
 	}
 	f, i, ok := store.FindForm(site.Meta, r.PathValue("key"))
 	switch {
-	case !ok:
+	case !ok, site.Meta.Deleting():
 		fail(404, noForm)
 		return
 	case site.Meta.IsLocked():
@@ -152,7 +155,7 @@ func (a *API) submitForm(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now()
 	stop := a.forms.links.StopToken(forms.StopClaim{ViewID: site.ViewID, Key: f.Key, Recipient: f.Recipient}, now)
-	m, err := forms.BuildSubmission(forms.SubmissionMail{
+	in := forms.SubmissionMail{
 		From:      a.cfg.FormsSMTP.From,
 		FormName:  f.Name,
 		FormKey:   f.Key,
@@ -162,7 +165,9 @@ func (a *API) submitForm(w http.ResponseWriter, r *http.Request) {
 		StopURL:   a.baseURL() + "/forms/stop?t=" + url.QueryEscape(stop),
 		At:        now,
 		Sub:       sub,
-	})
+	}
+	hooked := a.submissionHook(site, f, &in)
+	m, err := forms.BuildSubmission(in)
 	if err != nil {
 		release()
 		a.log.Error("form mail not built", "id", site.ViewID, "form", f.Key, "err", err)
@@ -180,6 +185,9 @@ func (a *API) submitForm(w http.ResponseWriter, r *http.Request) {
 	// Never the values, the filenames or the recipient.
 	a.log.Info("form submitted", "id", site.ViewID, "form", f.Key, "bytes", len(m.Data), "files", len(sub.Files))
 	a.recordFormEvent(r, site, f.Key)
+	if hooked {
+		a.offerSubmission(site, f, in)
+	}
 	a.formSucceeded(w, r, site, f, viaPath, mount, wantJSON)
 }
 
@@ -277,10 +285,38 @@ func (a *API) formChallenge(w http.ResponseWriter, r *http.Request) {
 }
 
 // altchaScript serves the vendored widget at a short, stable URL on every
-// site origin, so a page loads it same-origin with one script tag.
+// site origin, so a page loads it same-origin with one script tag. It speaks
+// the page's language (web/static/altcha-language.js).
 func (a *API) altchaScript(w http.ResponseWriter, r *http.Request) {
+	js, err := a.altcha()
+	if err != nil {
+		a.log.Error("captcha script", "err", err)
+		writeError(w, 500, "internal error")
+		return
+	}
 	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 	w.Header().Set("Cache-Control", "public, max-age=86400")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	http.ServeFileFS(w, r, a.webFS, "vendor/altcha.min.js")
+	http.ServeContent(w, r, "altcha.js", time.Time{}, bytes.NewReader(js))
+}
+
+// altchaMarker is where altcha-language.js takes the vendored widget in.
+const altchaMarker = "/* altcha.i18n.min.js */"
+
+// buildAltcha puts the vendored widget, unchanged, into Sitebin's language
+// script: one request, so the widget never shows English first.
+func (a *API) buildAltcha() ([]byte, error) {
+	language, err := fs.ReadFile(a.webFS, "static/altcha-language.js")
+	if err != nil {
+		return nil, err
+	}
+	widget, err := fs.ReadFile(a.webFS, "vendor/altcha.i18n.min.js")
+	if err != nil {
+		return nil, err
+	}
+	before, after, ok := bytes.Cut(language, []byte(altchaMarker))
+	if !ok {
+		return nil, errors.New("altcha-language.js has no place for the widget")
+	}
+	return slices.Concat(before, widget, after), nil
 }

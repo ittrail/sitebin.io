@@ -42,6 +42,7 @@ type reportRow struct {
 	Site       *ext.SiteInfo
 	OwnerLabel string
 	LockText   string
+	LockBadge  string
 	// LockReason prefills the one-click lock.
 	LockReason string
 }
@@ -98,6 +99,7 @@ func (p *provider) handleAdminReports(w http.ResponseWriter, r *http.Request) {
 				}
 				if info.Locked != nil {
 					row.LockText = lockText(info.Locked)
+					row.LockBadge = lockBadge(info.Locked)
 				}
 				// Prefilled, and shown in an editable field before it is
 				// used: an API report's reason is anyone's free text, and a

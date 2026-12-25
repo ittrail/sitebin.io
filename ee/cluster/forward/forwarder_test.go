@@ -40,7 +40,7 @@ var removedFromRequest = []string{
 	"X-Forwarded-For", "X-Forwarded-Proto", "X-Forwarded-Host", "X-Forwarded-Prefix",
 	"X-Forwarded-Method", "X-Forwarded-Uri", "Forwarded", "X-Real-Ip",
 	"X-Sitebin-Upstream", "X-Sitebin-Site", "X-Sitebin-Strip", "X-Sitebin-Mount",
-	"X-Sitebin-Cache", "X-Sitebin-NotFound", "X-Sitebin-Type", "X-Sitebin-View", "X-Sitebin-Peer",
+	"X-Sitebin-Cache", "X-Sitebin-NotFound", "X-Sitebin-Type", "X-Sitebin-Canonical", "X-Sitebin-View", "X-Sitebin-Peer",
 	"X-Sitebin-Client-IP",
 	"Sitebin-Forwarded", "Sitebin-Cluster-Protocol", "Sitebin-Forward-Host",
 	"Sitebin-Forward-URI", "Sitebin-Anything",
@@ -573,6 +573,143 @@ func TestForwarderStreams(t *testing.T) {
 				t.Fatal("the visitor got a only after the writer gave up waiting: the answer was not streamed")
 			}
 		})
+	}
+}
+
+// EndStreams ends the answers that have no end of their own, and only them:
+// a browser's EventSource, an MCP client's listening requests, a switched
+// connection, open now or begun later. An event stream that is the answer to
+// something (an MCP tool's, a chat completion) and a download go on. What is
+// ended breaks off, so that no client takes a part for the whole, and each
+// is in one line of the log.
+func TestForwarderEndStreams(t *testing.T) {
+	const (
+		first = "data: 1\n\n"
+		rest  = "data: 2\n\n"
+	)
+	large := strings.Repeat("data: 0123456789\n\n", 100_000)
+	finish := make(chan struct{})
+	in := intake(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(ForwardedHeader, "1")
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		switch r.Header.Get("X-Kind") {
+		case "endless":
+			io.WriteString(w, first)
+			http.NewResponseController(w).Flush()
+			<-r.Context().Done()
+		case "socket":
+			conn, brw, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer conn.Close()
+			brw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: echo\r\n" + ForwardedHeader + ": 1\r\n\r\n")
+			brw.Flush()
+			io.Copy(conn, brw.Reader)
+		case "large":
+			io.WriteString(w, large)
+		case "download":
+			w.Header().Set("Content-Type", "application/zip")
+			fallthrough
+		default:
+			io.WriteString(w, first)
+			http.NewResponseController(w).Flush()
+			<-finish
+			io.WriteString(w, rest)
+		}
+	})
+	log, logs := newLog()
+	f := NewForwarder(newCaller(t, in), log)
+	srv := front(t, f, nil, nil)
+	ask := func(method, kind string, header ...string) *http.Response {
+		t.Helper()
+		req, err := http.NewRequest(method, srv.URL+"/", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("X-Kind", kind)
+		for i := 0; i < len(header); i += 2 {
+			req.Header.Set(header[i], header[i+1])
+		}
+		resp, err := boundedClient(srv).Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { resp.Body.Close() })
+		return resp
+	}
+	begun := func(resp *http.Response) *http.Response {
+		t.Helper()
+		b := make([]byte, len(first))
+		if _, err := io.ReadFull(resp.Body, b); err != nil || string(b) != first {
+			t.Fatalf("the answer began with %q, %v", b, err)
+		}
+		return resp
+	}
+
+	const listen = "subscriptions/listen"
+	endless := map[string]*http.Response{
+		"an EventSource":             begun(ask(http.MethodGet, "endless", "Accept", "text/event-stream")),
+		"an MCP client's GET":        begun(ask(http.MethodGet, "endless", "Accept", "application/json, text/event-stream;q=0.9")),
+		"an MCP client that listens": begun(ask(http.MethodPost, "endless", "Accept", "application/json, text/event-stream", "Mcp-Method", listen)),
+	}
+	finite := map[string]*http.Response{
+		"an MCP tool's answer": begun(ask(http.MethodPost, "answer", "Accept", "application/json, text/event-stream", "Mcp-Method", "tools/call")),
+		"a chat completion":    begun(ask(http.MethodPost, "answer", "Accept", "text/event-stream")),
+		"a script's GET":       begun(ask(http.MethodGet, "answer", "Accept", "*/*")),
+		"a download":           begun(ask(http.MethodGet, "download", "Accept", "text/event-stream")),
+	}
+	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(bound))
+	io.WriteString(conn, "GET /live HTTP/1.1\r\nHost: example.test\r\nX-Kind: socket\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n")
+	br := bufio.NewReader(conn)
+	if resp, err := http.ReadResponse(br, nil); err != nil || resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("the switch answered %v, %v", resp, err)
+	}
+
+	f.EndStreams()
+	for what, resp := range endless {
+		if got, err := io.ReadAll(resp.Body); err == nil || errors.Is(err, context.DeadlineExceeded) || len(got) != 0 {
+			t.Errorf("%s went on with %q and ended with %v; want it broken off", what, got, err)
+		}
+	}
+	if _, err := br.ReadByte(); err == nil {
+		t.Error("the switched connection still carries bytes")
+	} else if ne, ok := err.(net.Error); ok && ne.Timeout() {
+		t.Error("the switched connection is still open")
+	}
+	lines := func() []string { return strings.Split(strings.TrimSpace(logs.String()), "\n") }
+	if l := lines(); len(l) != 1 || !strings.Contains(l[0], "event_streams=3") || !strings.Contains(l[0], "switched=1") {
+		t.Errorf("ending the streams logged\n%s\nwant one line that counts them", logs)
+	}
+
+	// Later ones: an answer still comes whole, and a stream is broken off as
+	// it begins, with a line of its own.
+	if got, err := io.ReadAll(ask(http.MethodPost, "large", "Accept", "application/json, text/event-stream").Body); err != nil || string(got) != large {
+		t.Errorf("an answer that began later: %d of %d bytes, %v", len(got), len(large), err)
+	}
+	if _, err := io.ReadAll(ask(http.MethodGet, "endless", "Accept", "text/event-stream").Body); err == nil || errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("an EventSource that began later ended with %v; want it broken off", err)
+	}
+	if l := lines(); len(l) != 2 || !strings.Contains(l[1], "event_streams=1") {
+		t.Errorf("a stream ended later: the log is\n%s\nwant one more line", logs)
+	}
+	close(finish)
+	for what, resp := range finite {
+		if got, err := io.ReadAll(resp.Body); err != nil || string(got) != rest {
+			t.Errorf("%s went on with %q, %v; want its last bytes", what, got, err)
+		}
+	}
+	if n := len(f.streams.alive); n != 0 {
+		t.Errorf("%d streams are kept after they ended", n)
+	}
+	if strings.Contains(logs.String(), "level=WARN") {
+		t.Errorf("ending the streams logged a failure:\n%s", logs)
 	}
 }
 

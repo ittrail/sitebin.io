@@ -38,9 +38,11 @@ const formEventName = "sitebin:form"
 // path.
 //
 // addr is the address authz matched and mount its path; a path view counts
-// under the site's generated address. On a cluster follower the hit goes to
-// the writer (addHit).
-func (a *API) recordPageView(r *http.Request, site *store.Site, addr, mount string, pathMode bool) {
+// under the site's generated address. version is the visitor's version of the
+// site's running test ("" for none, versionFor) and served the site whose
+// folder answers, which is where the page has to be. On a cluster follower the
+// hit goes to the writer (addHit).
+func (a *API) recordPageView(r *http.Request, site, served *store.Site, version, addr, mount string, pathMode bool) {
 	s := site.Meta.Analytics
 	// The site's own switch first: most sites have none, and authz stays
 	// as cheap for them as it was.
@@ -70,12 +72,12 @@ func (a *API) recordPageView(r *http.Request, site *store.Site, addr, mount stri
 	if !strings.HasPrefix(rawPath, "/") {
 		rawPath = full
 	}
-	h := a.analyticsHit(r, site, addr)
+	h := a.analyticsHit(r, site, version, addr)
 	h.Kind = "p"
 	h.RawPath, h.RawQuery = rawPath, rawQuery
 	h.Referrer = r.Header.Get("Referer")
 	if site.Meta.Mode != store.ModeContainer {
-		h.PageCheck = servedPage(site, inSite)
+		h.PageCheck = servedPage(served, inSite)
 	}
 	a.addHit(h)
 }
@@ -91,7 +93,8 @@ func (a *API) recordFormEvent(r *http.Request, site *store.Site, key string) {
 	}
 	// The address the form was posted on, as formSite resolved it.
 	addr, prefix := strings.ToLower(hostWithoutPort(r.Host)), r.Header.Get(mountHeader)
-	if a.formPathViewID(r) != "" {
+	pathView := a.formPathViewID(r) != ""
+	if pathView {
 		addr, prefix = a.generatedAddress(site), "/v/"+site.ViewID
 	} else {
 		addr += prefix
@@ -108,7 +111,11 @@ func (a *API) recordFormEvent(r *http.Request, site *store.Site, key string) {
 			return
 		}
 	}
-	h := a.analyticsHit(r, site, addr)
+	version := ""
+	if !pathView {
+		version, _ = a.versionFor(r, site)
+	}
+	h := a.analyticsHit(r, site, version, addr)
 	h.Kind, h.Name, h.Data = "e", formEventName, map[string]any{"form": key}
 	h.RawPath = rawPath
 	h.Referrer = r.Referer()
@@ -116,14 +123,16 @@ func (a *API) recordFormEvent(r *http.Request, site *store.Site, key string) {
 }
 
 // analyticsHit is a hit with what every kind shares: the server's time, the
-// site, the address, the visitor's network address and browser, and the
-// site's own addresses, query names and zone. Its slices are its own.
-func (a *API) analyticsHit(r *http.Request, site *store.Site, addr string) analytics.Hit {
+// site, the visitor's version of its running test ("" for none, versionFor),
+// the address, the visitor's network address and browser, and the site's own
+// addresses, query names and zone. Its slices are its own.
+func (a *API) analyticsHit(r *http.Request, site *store.Site, version, addr string) analytics.Hit {
 	return analytics.Hit{
 		Time:       time.Now(),
 		ViewID:     site.ViewID,
 		Source:     "srv",
 		Address:    addr,
+		Variant:    testStamp(site, version),
 		IP:         clientIP(r),
 		UA:         r.Header.Get("User-Agent"),
 		CHMobile:   r.Header.Get("Sec-CH-UA-Mobile"),
@@ -296,7 +305,18 @@ func isServedPage(root *os.Root, p string) bool {
 	if fi, err := root.Stat(store.SPAMarker); err == nil && fi.Mode().IsRegular() {
 		return true
 	}
-	asDir := strings.HasSuffix(p, "/")
+	file, index := servedAt(root, p)
+	return file || index && strings.HasSuffix(p, "/")
+}
+
+// servedAt is what the file server finds in root for p, the decoded path
+// within the site: a regular file, asked for without a trailing slash, or a
+// folder that holds an index file, with its slash or without. Sitebin's own
+// markers are hidden.
+func servedAt(root *os.Root, p string) (file, index bool) {
+	if b := path.Base(p); b == store.SPAMarker || b == store.TrustedMarker {
+		return false, false
+	}
 	name := strings.Trim(p, "/")
 	if name == "" {
 		name = "."
@@ -304,15 +324,14 @@ func isServedPage(root *os.Root, p string) bool {
 	fi, err := root.Stat(name)
 	switch {
 	case err != nil:
-		return false
 	case fi.Mode().IsRegular():
-		return !asDir
-	case fi.IsDir() && asDir:
-		for _, index := range indexNames {
-			if fi, err := root.Stat(path.Join(name, index)); err == nil && fi.Mode().IsRegular() {
-				return true
+		return !strings.HasSuffix(p, "/"), false
+	case fi.IsDir():
+		for _, n := range indexNames {
+			if fi, err := root.Stat(path.Join(name, n)); err == nil && fi.Mode().IsRegular() {
+				return false, true
 			}
 		}
 	}
-	return false
+	return false, false
 }

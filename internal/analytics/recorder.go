@@ -46,6 +46,8 @@ type Hit struct {
 	Title, Screen, Tag, Name string
 	Data                     map[string]any
 
+	Variant string // the version of a running test the visitor gets, "k3x9ab:b" (test id and key); "" is none
+
 	Own        []string       // the site's addresses: a referrer from one is not kept
 	ExtraQuery []string       // the site's own query names to keep
 	TZ         *time.Location // the site's zone; nil is UTC

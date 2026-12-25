@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -92,6 +93,9 @@ func planned(t *testing.T) (*provider, *planStub, string) {
 
 func wantCap(t *testing.T, p *provider, id string, want int, when string) {
 	t.Helper()
+	if runtime.GOOS == "windows" {
+		time.Sleep(20 * time.Millisecond) // its clock can stand still past the cache's 1 ns
+	}
 	if n, err := p.containerCap(id); err != nil || n != want {
 		t.Errorf("%s: containers = %d (%v), want %d", when, n, err, want)
 	}

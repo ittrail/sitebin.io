@@ -18,12 +18,16 @@ Each build runs `go vet` and `go test` inside the builder for its own edition:
 the community build without build tags, the enterprise build with `-tags ee`.
 A green build is a green suite for that edition only, so build both (or run
 both suites, below) before calling a change done. Multi-arch builds work with
-`docker buildx build --platform linux/amd64,linux/arm64`.
+`docker buildx build --platform linux/amd64,linux/arm64`; for a platform other
+than the machine's own, the enterprise build leaves out the tests of
+`ee/cluster` and `ee/cluster/repl`, which are too slow under emulation. The
+published images are each built on a machine of their own platform and pass the
+whole suite.
 
 BuildKit, the default builder, builds only the stages the edition needs. With
 `DOCKER_BUILDKIT=0` the classic builder builds every stage of the Dockerfile,
 so a community build then also builds the enterprise Caddy stage and runs its
-tests (those of the storage module in `caddy/sitebinstorage`).
+tests (those of the Caddy modules in `caddy/sitebinstorage`).
 
 The Dockerfile takes these build arguments:
 
@@ -42,11 +46,14 @@ To inspect the generated Caddyfile without a container:
 ```bash
 go vet ./... && go test ./...                      # community
 go vet -tags ee ./... && go test -tags ee ./...    # enterprise: run BOTH, they differ
+go -C caddy/sitebinstorage test ./...              # the Caddy modules, a Go module of their own
 gofmt -l .                                         # prints nothing when clean
 ```
 
 The `ee` suite covers code the community build cannot even compile, so one
-green suite says nothing about the other.
+green suite says nothing about the other. One core test,
+`TestCaptchaSpeaksThePagesLanguage`, runs the captcha script in Node.js and is
+skipped where `node` is not installed, as in the Docker builds.
 
 Layout: `cmd/sitebin` (entrypoint and supervisor), `internal/*` (config, ids,
 auth, store, viewer, caddygen, httpapi, cleanup), `ee/` (the enterprise
@@ -56,7 +63,7 @@ step).
 ## End-to-end suites
 
 *(Windows host, Docker required.)* `e2e/` holds independent PowerShell
-scripts, one per row of the table below: twenty feature suites (`snapshots.ps1`
+scripts, one per row of the table below: twenty-three feature suites (`snapshots.ps1`
 among them) and `cluster.ps1`, the cluster run, plus `e2e/stack/verify.ps1` for
 the compose container that runs against a live SaaS Stack. There is no "run
 everything" entry point: `e2e.ps1` is the core suite and calls none of the
@@ -86,7 +93,8 @@ like product bugs, because a community binary has no accounts at all.
 | `mcp.ps1` | the `/mcp` endpoint | community | `sitebin:latest`: pass `-Image sitebin:dev` to use the tag built above | no |
 | `git.ps1` | a Git repository per site | community | `sitebin:dev` | no |
 | `analytics.ps1` | site analytics through Caddy: server-mode counts, the script, send, opt-out, funnels | community | `sitebin:dev` | no |
-| `forms.ps1` | site forms by mail; pulls `axllent/mailpit` as its SMTP server | community | `sitebin:dev` | no |
+| `abtest.ps1` | A/B tests between two sites through Caddy: which version each of a few hundred client addresses gets, headers, forged headers, exact counts, a pause, both ends, a take-over that breaks off and one of a site behind a view password. It names its visitors in PROXY headers, so it needs curl 8.2 or later. With `-EnterpriseImage sitebin:dev-ee` also a signed-in owner's test on a custom domain and on a domain with a path | community, and enterprise with `-EnterpriseImage` | `sitebin:dev` | no |
+| `forms.ps1` | site forms by mail and webhook; pulls `axllent/mailpit` as its SMTP server and builds `e2e/hookreceiver` with the host's Go as the webhook's endpoint | community | `sitebin:dev` | no |
 | `notfound.ps1` | not-found pages, each header once on every kind of page | community | `sitebin:dev` | yes |
 | `warning.ps1` | the warning page before an untrusted page with a password field, the login-page hold, `X-Robots-Tag` | community | `sitebin:dev` | yes |
 | `caching.ps1` | the `Cache-Control` a visitor receives, per policy, through Caddy | community | `sitebin:e2e-caching` | yes |
@@ -95,12 +103,13 @@ like product bugs, because a community binary has no accounts at all.
 | `ownership.ps1` | adopt, transfer and share; runs `axllent/mailpit` as the account mailer's SMTP server | enterprise | `sitebin:dev-ee` | no |
 | `tiers.ps1` | tiers and quotas | enterprise | `sitebin:dev-ee` | no |
 | `mounts.ps1` | custom domains with a path; without `-NoContainers` it also drives the host's Docker Engine and pulls images | enterprise | `sitebin:dev-ee` | no |
-| `containers.ps1` | container sites against the host's Docker Engine: node + MySQL behind Caddy, an address per HTTP port, domains pointed at ports, redirects and off, egress, the plan cap, restarts, symlink confinement (pulls images, needs internet) | enterprise | `sitebin:dev-ee` | no |
+| `containers.ps1` | container sites against the host's Docker Engine: node + MySQL behind Caddy, an address per HTTP port, domains pointed at ports, redirects and off, egress, the plan cap, restarts, symlink confinement, a volume inside another and folders of root's (pulls images, needs internet) | enterprise | `sitebin:dev-ee` | no |
 | `quota.ps1` | a storage limit the file system keeps: the data on an ext4 of its own with project quotas (a loop device, a privileged helper), an agent beside the instance, and an app that tries to get past its limit. `quota-fs.sh` runs the Go tests of the same on such a file system; the CI skips them, so run both before a release | enterprise | `sitebin:dev-ee` | no |
 | `snapshots.ps1` | snapshots and restore: an agent beside the instance (dir source), a site's versions, ZIP download, site restore with a snapshot first, the instance restore and switching back (uses the Docker socket) | enterprise | `sitebin:dev-ee` | no |
+| `databases.ps1` | consistent copies of a project's databases: MySQL and PostgreSQL write while a backup runs, then the site restore, its undo and the instance restore rebuild them, checked by content and by the new servers' identities; the same for a copy another tool makes of the data folder, with broken, cut and left-over dumps, and one that is killed while it waits for a lock; prints what a request takes before and during a dump (uses the Docker socket, pulls images, about twenty minutes; `-Bind` keeps the data in a folder instead of a volume, `-Fill 1000` adds a million rows to each database; refuses to run beside another Sitebin's containers) | enterprise | `sitebin:dev-ee` | no |
 | `redirects.ps1` | custom-domain redirects and the generated address through Caddy | enterprise | `sitebin:e2e-redirects` | yes |
 | `license.ps1` | licensing; self-contained: mints a throwaway root and bakes it into its own image | enterprise | `sitebin:e2e-license` | yes |
-| `cluster.ps1` | cluster mode: three nodes behind HAProxy (`-HttpPort 48080`, `-HttpsPort 48443`) with Pebble as the ACME CA, through joining, replication, certificates, the rotation, forwarding, a container site, a switchover and kill -9 during each of its steps, the staleness limit, a promotion and the old writer's return, the version rule and an instance restore. It runs in an engine of its own (one privileged Docker-in-Docker container, `sbc-dind`, the only thing it creates on the host's engine) and takes about 25 minutes, about 35 with `-Build`; `-Until N -Keep` stops after step N and leaves the cluster up, `-From N` goes on. See [`e2e/cluster/README.md`](../e2e/cluster/README.md) | enterprise | `sitebin:cluster-ee`, with `sitebin:cluster-ee-old` (version 1.1.0) for the version rule | with `-Build` (versions 1.2.0 and 1.1.0) |
+| `cluster.ps1` | cluster mode: three nodes behind HAProxy (`-HttpPort 48080`, `-HttpsPort 48443`) with Pebble as the ACME CA, through joining, replication, certificates, the rotation, forwarding, a container site, a switchover and kill -9 during each of its steps, the staleness limit, a promotion and the old writer's return, the version rule, an instance restore and planned restarts under load. It runs in an engine of its own (one privileged Docker-in-Docker container, `sbc-dind`, the only thing it creates on the host's engine) and takes about 30 minutes, about 40 with `-Build`; `-Until N -Keep` stops after step N and leaves the cluster up, `-From N` goes on. See [`e2e/cluster/README.md`](../e2e/cluster/README.md) | enterprise | `sitebin:cluster-ee`, with `sitebin:cluster-ee-old` (version 1.1.0) for the version rule | with `-Build` (versions 1.2.0 and 1.1.0) |
 | `consent.ps1` | the stack's consent gate: three documents asked once. Needs a running SaaS Stack and `-AdminKey <PLATFORM_ADMIN_KEY>` (see `e2e/stack/README.md`) | enterprise | `sitebin:consent-e2e` | yes |
 | `stack/verify.ps1` | the compose container against a live stack: registration, sign-in, GDPR endpoints, self-service links. It has no `-Image`; it reads `e2e/stack/.env` | enterprise | `sitebin:stack-e2e`, from `docker compose up -d --build` in `e2e/stack/` | not the script; compose does |
 
@@ -112,6 +121,7 @@ powershell -File e2e\ftp.ps1
 powershell -File e2e\mcp.ps1 -Image sitebin:dev
 powershell -File e2e\git.ps1
 powershell -File e2e\analytics.ps1
+powershell -File e2e\abtest.ps1 -EnterpriseImage sitebin:dev-ee
 powershell -File e2e\forms.ps1
 powershell -File e2e\notfound.ps1
 powershell -File e2e\warning.ps1
@@ -123,6 +133,7 @@ powershell -File e2e\tiers.ps1
 powershell -File e2e\mounts.ps1
 powershell -File e2e\containers.ps1
 powershell -File e2e\snapshots.ps1
+powershell -File e2e\databases.ps1
 powershell -File e2e\redirects.ps1
 powershell -File e2e\license.ps1
 powershell -File e2e\cluster.ps1 -Build
@@ -210,6 +221,12 @@ route, before the gate and before the backend, from one list:
 `strippedBeforeGate` in `internal/caddygen`. A new header that authz answers
 with goes on that list too.
 
+One of them, `X-Sitebin-Site`, names the folder a request is served from, on a
+generated address as on a custom domain. The address never picks the folder,
+so a route that asks authz takes its root from that answer. The tests in
+`caddy/sitebinstorage` run the generated Caddyfile in Caddy's own code and send
+forged copies along every content route.
+
 ## A different billing processor
 
 `billing.Backend` in `ee/billing` is a three-method interface (`Name`,
@@ -225,8 +242,9 @@ Releases are cut by `.github/workflows/release.yml` and its helper
 `.github/scripts/release.sh`. A push to `main` publishes `latest` and
 `latest-ee` plus `sha-<7>` and `sha-<7>-ee` (the first seven characters of the
 commit). A version tag `vX.Y.Z` publishes `X.Y.Z`, `X.Y` and their `-ee` twins,
-smoke-tests each, and creates a GitHub release whose notes carry both image
-digests. It does not move `latest`. A tag `vX.Y.Z-rc.N` is accepted too and
+and creates a GitHub release whose notes carry both image digests. Each edition
+is built, tested and smoke-tested on an amd64 and on an arm64 machine; the tags
+are set only once all four builds passed. It does not move `latest`. A tag `vX.Y.Z-rc.N` is accepted too and
 creates a prerelease. A weekly scheduled rebuild of `main` moves only `latest`
 and `latest-ee`; the `sha-<7>` tags stay as first published.
 
@@ -243,25 +261,16 @@ and `latest-ee`; the `sha-<7>` tags stay as first published.
 
    `git grep -n -F '<old version>'` then finds any mention left over.
 2. Merge to `main`.
-3. When the enterprise tests grew a lot since the last release (the first
-   release with cluster mode is such a one), build the enterprise image for
-   `linux/arm64` once before you tag:
-   `docker buildx build --platform linux/arm64 --build-arg EDITION=enterprise .`
-   The release builds arm64 under QEMU, where the suite runs several times
-   slower than natively, and every package must pass within the Dockerfile's
-   30-minute test timeout. Under emulation the build leaves out ee/cluster and
-   ee/cluster/repl, which run about ten times slower there; CI's test job runs
-   them natively before any image is built.
-4. Try the image the merge produced, `sha-<commit>`, in both editions.
-5. Tag `vX.Y.Z` on that commit and push the tag.
-6. If the tag's run fails after images were pushed (a smoke test, or the
-   release job): when the cause was transient (a registry or network error),
-   re-run the failed job from the run's page in Actions. If code has to
+3. Try the image the merge produced, `sha-<commit>`, in both editions.
+4. Tag `vX.Y.Z` on that commit and push the tag.
+5. If the tag's run fails: when the cause was transient (a registry or network
+   error), re-run the failed jobs from the run's page in Actions; a build that
+   passed is not repeated. If code has to
    change, fix it on `main` and release the next patch, `vX.Y.(Z+1)`, with a
    CHANGELOG section of its own. Never move a published tag, and never delete
    it and push it again: the new run would rebuild and overwrite the `X.Y.Z`
    images that people may already have pulled.
-7. A tag is never rebuilt once it has a release: if a tag already has a GitHub
+6. A tag is never rebuilt once it has a release: if a tag already has a GitHub
    release, the workflow refuses it. A mistake gets a new tag.
 
 ## What CI refuses

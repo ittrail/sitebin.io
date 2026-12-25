@@ -2,9 +2,12 @@ package store
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
+	"time"
 
 	"github.com/ittrail/sitebin.io/internal/ids"
 )
@@ -242,7 +245,9 @@ func TestCheckSitesWhileTheOnlySiteComesAndGoes(t *testing.T) {
 		done <- nil
 	}()
 	for {
-		if err := CheckSites(s.Root()); err != nil {
+		// Windows refuses access to a file for the moment it is being deleted.
+		busy := func(err error) bool { return runtime.GOOS == "windows" && errors.Is(err, fs.ErrPermission) }
+		if err := CheckSites(s.Root()); err != nil && !busy(err) {
 			t.Fatalf("CheckSites = %v", err)
 		}
 		select {
@@ -253,5 +258,28 @@ func TestCheckSitesWhileTheOnlySiteComesAndGoes(t *testing.T) {
 			return
 		default:
 		}
+	}
+}
+
+// A follower's dumps are whole databases that nobody else has: they stay while
+// the disk of its sites is not there.
+func TestAFollowersDumpsStayWhileItsSitesAreMissing(t *testing.T) {
+	first := newTestStore(t)
+	site, _, err := first.Create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dump := filepath.Join(first.root, "db-restore", site.ViewID, "db.mysql.sql")
+	put(t, first.root, map[string]string{"db-restore/" + site.ViewID + "/db.mysql.sql": "waits"})
+	unmountSites(t, first)
+	s, err := NewFollower(first.Root(), "sitebin.example", 1<<20, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PruneLocalDumps(time.Now()); !errors.Is(err, ErrSitesLost) {
+		t.Errorf("PruneLocalDumps = %v, want ErrSitesLost", err)
+	}
+	if _, err := os.Lstat(dump); err != nil {
+		t.Errorf("the dump: %v", err)
 	}
 }

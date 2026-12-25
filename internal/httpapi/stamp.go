@@ -17,6 +17,7 @@ func stampCaps(m *store.Meta, g ext.CreateGrant) {
 	m.QuotaWebDAV = g.WebDAV
 	m.QuotaGit = g.Git
 	m.QuotaAnalytics = g.Analytics
+	m.QuotaABTests = g.ABTests
 	m.QuotaForms = g.MaxForms
 	m.QuotaAccountBytes = g.MaxAccountBytes
 }

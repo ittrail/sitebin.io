@@ -17,6 +17,18 @@
 	on_demand_tls {
 		ask http://127.0.0.1:9000/internal/tls-check
 	}
+	servers :443 {
+		listener_wrappers {
+			sitebin_linger
+			tls
+		}
+	}
+	servers :80 {
+		listener_wrappers {
+			sitebin_linger
+			tls
+		}
+	}
 	servers 127.0.0.1:8480 {
 		listener_wrappers {
 			proxy_protocol {
@@ -44,6 +56,7 @@ sitebin.example {
 			request_header -X-Sitebin-Mount
 			request_header -X-Sitebin-NotFound
 			request_header -X-Sitebin-Type
+			request_header -X-Sitebin-Canonical
 			request_header -X-Forwarded-Prefix
 			request_header -X-Sitebin-View
 			forward_auth 127.0.0.1:9000 {
@@ -112,6 +125,7 @@ sitebin.example {
 		request_header -X-Sitebin-Mount
 		request_header -X-Sitebin-NotFound
 		request_header -X-Sitebin-Type
+		request_header -X-Sitebin-Canonical
 		request_header -X-Forwarded-Prefix
 		request_header -X-Sitebin-View
 		reverse_proxy 127.0.0.1:8080
@@ -162,6 +176,7 @@ sitebin.example {
 		request_header -X-Sitebin-Mount
 		request_header -X-Sitebin-NotFound
 		request_header -X-Sitebin-Type
+		request_header -X-Sitebin-Canonical
 		request_header -X-Forwarded-Prefix
 		request_header -X-Sitebin-View
 		reverse_proxy 127.0.0.1:8080
@@ -175,14 +190,15 @@ sitebin.example {
 			request_header -X-Sitebin-Mount
 			request_header -X-Sitebin-NotFound
 			request_header -X-Sitebin-Type
+			request_header -X-Sitebin-Canonical
 			request_header -X-Forwarded-Prefix
 			request_header -X-Sitebin-View
 			forward_auth 127.0.0.1:9000 {
 				uri /internal/authz
 				header_up X-Forwarded-Host {host}
-				copy_headers Set-Cookie X-Sitebin-Upstream X-Sitebin-Cache X-Sitebin-Site X-Sitebin-Strip X-Sitebin-Mount X-Sitebin-NotFound X-Sitebin-Type
+				copy_headers Set-Cookie X-Sitebin-Upstream X-Sitebin-Cache X-Sitebin-Site X-Sitebin-Strip X-Sitebin-Mount X-Sitebin-NotFound X-Sitebin-Type X-Sitebin-Canonical
 			}
-			root * /data/sites/{labels.2}/files
+			root * /data/sites/{http.request.header.X-Sitebin-Site}/files
 			@forward header X-Sitebin-Upstream 127.0.0.1:8081
 			reverse_proxy @forward 127.0.0.1:8081
 			@untrusted not file /.sitebin-trusted
@@ -228,6 +244,13 @@ sitebin.example {
 					status 2xx
 				}
 			}
+			@canonical header X-Sitebin-Canonical *
+			header @canonical {
+				Link "<{http.request.header.X-Sitebin-Canonical}>; rel=\"canonical\""
+				match {
+					status 2xx
+				}
+			}
 			@proxied header X-Sitebin-Upstream *
 			reverse_proxy @proxied {http.request.header.X-Sitebin-Upstream} {
 				header_up -X-Sitebin-Peer
@@ -239,12 +262,12 @@ sitebin.example {
 			handle @spa {
 				try_files {path} /index.html
 				file_server {
-					hide .sitebin-spa .sitebin-trusted /data/sites/{labels.2}/files/sitebin-container-compose.yaml /data/sites/{labels.2}/files/_raw/sitebin-container-compose.yaml
+					hide .sitebin-spa .sitebin-trusted /data/sites/{http.request.header.X-Sitebin-Site}/files/sitebin-container-compose.yaml /data/sites/{http.request.header.X-Sitebin-Site}/files/_raw/sitebin-container-compose.yaml
 				}
 			}
 			handle {
 				file_server {
-					hide .sitebin-spa .sitebin-trusted /data/sites/{labels.2}/files/sitebin-container-compose.yaml /data/sites/{labels.2}/files/_raw/sitebin-container-compose.yaml
+					hide .sitebin-spa .sitebin-trusted /data/sites/{http.request.header.X-Sitebin-Site}/files/sitebin-container-compose.yaml /data/sites/{http.request.header.X-Sitebin-Site}/files/_raw/sitebin-container-compose.yaml
 				}
 			}
 		}
@@ -295,6 +318,7 @@ https:// {
 		request_header -X-Sitebin-Mount
 		request_header -X-Sitebin-NotFound
 		request_header -X-Sitebin-Type
+		request_header -X-Sitebin-Canonical
 		request_header -X-Forwarded-Prefix
 		request_header -X-Sitebin-View
 		reverse_proxy 127.0.0.1:8080
@@ -308,12 +332,13 @@ https:// {
 			request_header -X-Sitebin-Mount
 			request_header -X-Sitebin-NotFound
 			request_header -X-Sitebin-Type
+			request_header -X-Sitebin-Canonical
 			request_header -X-Forwarded-Prefix
 			request_header -X-Sitebin-View
 			forward_auth 127.0.0.1:9000 {
 				uri /internal/authz
 				header_up X-Forwarded-Host {host}
-				copy_headers Set-Cookie X-Sitebin-Upstream X-Sitebin-Cache X-Sitebin-Site X-Sitebin-Strip X-Sitebin-Mount X-Sitebin-NotFound X-Sitebin-Type
+				copy_headers Set-Cookie X-Sitebin-Upstream X-Sitebin-Cache X-Sitebin-Site X-Sitebin-Strip X-Sitebin-Mount X-Sitebin-NotFound X-Sitebin-Type X-Sitebin-Canonical
 			}
 			root * /data/sites/{http.request.header.X-Sitebin-Site}/files
 			@forward header X-Sitebin-Upstream 127.0.0.1:8081
@@ -360,6 +385,13 @@ https:// {
 			@filetype header X-Sitebin-Type *
 			header @filetype {
 				Content-Type {http.request.header.X-Sitebin-Type}
+				match {
+					status 2xx
+				}
+			}
+			@canonical header X-Sitebin-Canonical *
+			header @canonical {
+				Link "<{http.request.header.X-Sitebin-Canonical}>; rel=\"canonical\""
 				match {
 					status 2xx
 				}
@@ -448,6 +480,7 @@ http://sitebin.example:8480 {
 			request_header -X-Sitebin-Mount
 			request_header -X-Sitebin-NotFound
 			request_header -X-Sitebin-Type
+			request_header -X-Sitebin-Canonical
 			request_header -X-Forwarded-Prefix
 			request_header -X-Sitebin-View
 			forward_auth 127.0.0.1:9000 {
@@ -517,6 +550,7 @@ http://sitebin.example:8480 {
 		request_header -X-Sitebin-Mount
 		request_header -X-Sitebin-NotFound
 		request_header -X-Sitebin-Type
+		request_header -X-Sitebin-Canonical
 		request_header -X-Forwarded-Prefix
 		request_header -X-Sitebin-View
 		reverse_proxy 127.0.0.1:8080
@@ -565,6 +599,7 @@ http://*.sitebin.example:8480 {
 		request_header -X-Sitebin-Mount
 		request_header -X-Sitebin-NotFound
 		request_header -X-Sitebin-Type
+		request_header -X-Sitebin-Canonical
 		request_header -X-Forwarded-Prefix
 		request_header -X-Sitebin-View
 		reverse_proxy 127.0.0.1:8080
@@ -578,14 +613,15 @@ http://*.sitebin.example:8480 {
 			request_header -X-Sitebin-Mount
 			request_header -X-Sitebin-NotFound
 			request_header -X-Sitebin-Type
+			request_header -X-Sitebin-Canonical
 			request_header -X-Forwarded-Prefix
 			request_header -X-Sitebin-View
 			forward_auth 127.0.0.1:9000 {
 				uri /internal/authz
 				header_up X-Forwarded-Host {host}
-				copy_headers Set-Cookie X-Sitebin-Upstream X-Sitebin-Cache X-Sitebin-Site X-Sitebin-Strip X-Sitebin-Mount X-Sitebin-NotFound X-Sitebin-Type
+				copy_headers Set-Cookie X-Sitebin-Upstream X-Sitebin-Cache X-Sitebin-Site X-Sitebin-Strip X-Sitebin-Mount X-Sitebin-NotFound X-Sitebin-Type X-Sitebin-Canonical
 			}
-			root * /data/sites/{labels.2}/files
+			root * /data/sites/{http.request.header.X-Sitebin-Site}/files
 			@forward header X-Sitebin-Upstream 127.0.0.1:8081
 			reverse_proxy @forward 127.0.0.1:8081
 			@untrusted not file /.sitebin-trusted
@@ -631,6 +667,13 @@ http://*.sitebin.example:8480 {
 					status 2xx
 				}
 			}
+			@canonical header X-Sitebin-Canonical *
+			header @canonical {
+				Link "<{http.request.header.X-Sitebin-Canonical}>; rel=\"canonical\""
+				match {
+					status 2xx
+				}
+			}
 			@proxied header X-Sitebin-Upstream *
 			reverse_proxy @proxied {http.request.header.X-Sitebin-Upstream} {
 				header_up -X-Sitebin-Peer
@@ -643,12 +686,12 @@ http://*.sitebin.example:8480 {
 			handle @spa {
 				try_files {path} /index.html
 				file_server {
-					hide .sitebin-spa .sitebin-trusted /data/sites/{labels.2}/files/sitebin-container-compose.yaml /data/sites/{labels.2}/files/_raw/sitebin-container-compose.yaml
+					hide .sitebin-spa .sitebin-trusted /data/sites/{http.request.header.X-Sitebin-Site}/files/sitebin-container-compose.yaml /data/sites/{http.request.header.X-Sitebin-Site}/files/_raw/sitebin-container-compose.yaml
 				}
 			}
 			handle {
 				file_server {
-					hide .sitebin-spa .sitebin-trusted /data/sites/{labels.2}/files/sitebin-container-compose.yaml /data/sites/{labels.2}/files/_raw/sitebin-container-compose.yaml
+					hide .sitebin-spa .sitebin-trusted /data/sites/{http.request.header.X-Sitebin-Site}/files/sitebin-container-compose.yaml /data/sites/{http.request.header.X-Sitebin-Site}/files/_raw/sitebin-container-compose.yaml
 				}
 			}
 		}
@@ -697,6 +740,7 @@ http://:8480 {
 		request_header -X-Sitebin-Mount
 		request_header -X-Sitebin-NotFound
 		request_header -X-Sitebin-Type
+		request_header -X-Sitebin-Canonical
 		request_header -X-Forwarded-Prefix
 		request_header -X-Sitebin-View
 		reverse_proxy 127.0.0.1:8080
@@ -710,12 +754,13 @@ http://:8480 {
 			request_header -X-Sitebin-Mount
 			request_header -X-Sitebin-NotFound
 			request_header -X-Sitebin-Type
+			request_header -X-Sitebin-Canonical
 			request_header -X-Forwarded-Prefix
 			request_header -X-Sitebin-View
 			forward_auth 127.0.0.1:9000 {
 				uri /internal/authz
 				header_up X-Forwarded-Host {host}
-				copy_headers Set-Cookie X-Sitebin-Upstream X-Sitebin-Cache X-Sitebin-Site X-Sitebin-Strip X-Sitebin-Mount X-Sitebin-NotFound X-Sitebin-Type
+				copy_headers Set-Cookie X-Sitebin-Upstream X-Sitebin-Cache X-Sitebin-Site X-Sitebin-Strip X-Sitebin-Mount X-Sitebin-NotFound X-Sitebin-Type X-Sitebin-Canonical
 			}
 			root * /data/sites/{http.request.header.X-Sitebin-Site}/files
 			@forward header X-Sitebin-Upstream 127.0.0.1:8081
@@ -762,6 +807,13 @@ http://:8480 {
 			@filetype header X-Sitebin-Type *
 			header @filetype {
 				Content-Type {http.request.header.X-Sitebin-Type}
+				match {
+					status 2xx
+				}
+			}
+			@canonical header X-Sitebin-Canonical *
+			header @canonical {
+				Link "<{http.request.header.X-Sitebin-Canonical}>; rel=\"canonical\""
 				match {
 					status 2xx
 				}

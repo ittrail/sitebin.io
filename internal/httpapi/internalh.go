@@ -77,6 +77,10 @@ func (a *API) authz(w http.ResponseWriter, r *http.Request) {
 	// This is the one place every content request passes through, so it is
 	// the whole of "not served". The reason stays between the operator and
 	// the owner; a visitor gets the generic sentence.
+	if site.Meta.Deleting() {
+		a.msgPage(w, 404, msgNoSiteTitle, msgNoSiteBody)
+		return
+	}
 	if site.Meta.IsLocked() {
 		// With where to report it: a visitor who came here from a phishing
 		// mail may have more to tell.
@@ -93,7 +97,7 @@ func (a *API) authz(w http.ResponseWriter, r *http.Request) {
 	// without the file server, a container or the gate page being asked.
 	switch rule := a.addressRule(site, addr, pathMode); rule.Mode {
 	case store.ViewOff:
-		a.msgPage(w, 404, "Site not found", "There is no site at this address. It may have been deleted.")
+		a.msgPage(w, 404, msgNoSiteTitle, msgNoSiteBody)
 		return
 	case store.ViewRedirect:
 		a.redirectAddress(w, r, site, rule, pathMode, mount)
@@ -126,6 +130,12 @@ func (a *API) authz(w http.ResponseWriter, r *http.Request) {
 	}
 	a.gatePage(w, 401, sanitizeRedirect(r.Header.Get("X-Forwarded-Uri")), "", gateSite, mount)
 }
+
+// What a visitor of a site reads that is Closed (store.Meta.Closed).
+const (
+	msgClosedTitle = "This site is closed"
+	msgClosedBody  = "Its owner can open it to visitors again."
+)
 
 // upstreamHeader carries a container site's upstream from authz to Caddy,
 // which copies it onto the request and proxies to it. Caddy strips any copy a
@@ -175,16 +185,22 @@ func (a *API) admit(w http.ResponseWriter, r *http.Request, site *store.Site, pa
 			return
 		}
 		a.countView(r, site)
-		a.recordPageView(r, site, addr, mount, pathMode)
+		a.recordPageView(r, site, site, "", addr, mount, pathMode)
 		w.Header().Set(upstreamHeader, upstream)
 		// Its folder too: the file server never sees it, but the trust
-		// marker in it decides the security headers on a custom domain,
-		// whose root is this answer.
+		// marker in it decides the security headers. The host does not
+		// name it: a further address's label is no site's id.
 		w.Header().Set(siteHeader, site.ViewID)
 		if mount != "" {
 			w.Header().Set(mountHeader, mount)
 		}
 		w.WriteHeader(200)
+		return
+	}
+	// Its own folder was closed, so the file server showed nothing of it. It
+	// is open to Sitebin again, and to visitors once the owner says so.
+	if site.Meta.Closed != nil {
+		a.msgPage(w, 403, msgClosedTitle, msgClosedBody)
 		return
 	}
 	prefix := mount
@@ -195,36 +211,56 @@ func (a *API) admit(w http.ResponseWriter, r *http.Request, site *store.Site, pa
 	// site's root when the site leaves Container mode: no file mode ever
 	// serves it, as if it did not exist. A path that Caddy would take for
 	// another file than authz does names nothing either.
-	if p, ok := pathInSite(r.Header.Get("X-Forwarded-Uri"), prefix); !ok || namesCompose(p) {
+	uri := r.Header.Get("X-Forwarded-Uri")
+	if p, ok := pathInSite(uri, prefix); !ok || namesCompose(p) {
 		a.msgPage(w, 404, "Page not found", "There is no page at this address. Check the link for typos.")
 		return
+	}
+	// A running test serves some visitors another site's files here
+	// (abserve.go). Everything below about the answer is the served site's;
+	// what is counted is this site's. A path view serves the site itself.
+	served, version := site, ""
+	if !pathMode {
+		var b *store.Site
+		version, b = a.versionFor(r, site)
+		served = a.servedVersion(site, b, version, uri, prefix)
 	}
 	// Nor is a link, a pipe or a socket a container left behind: the file server
 	// would follow the link, or open the pipe, and the request would never end.
 	// For a path with no file the SPA fallback opens the start page.
-	file := a.servedFile(site, r.Header.Get("X-Forwarded-Uri"), prefix)
-	if leadsToSpecial(site, file.path) || site.Meta.SPAFallback && !file.isFile && leadsToSpecial(site, "/") {
+	file := a.servedFile(served, uri, prefix)
+	if leadsToSpecial(served, file.path) || served.Meta.SPAFallback && !file.isFile && leadsToSpecial(served, "/") {
 		a.msgPage(w, 404, "Page not found", "There is no page at this address. Check the link for typos.")
 		return
 	}
 	a.countView(r, site)
-	a.recordPageView(r, site, addr, mount, pathMode)
+	a.recordPageView(r, site, served, version, addr, mount, pathMode)
 	// A file site's Cache-Control, which Caddy sets on a 2xx or 304 only, and
 	// the Content-Type of a file the system's table cannot name, set on a 2xx
 	// only — both computed on the path the file server will see.
-	if v := siteCacheControl(site.Meta, file); v != "" {
-		w.Header().Set(cacheHeader, v)
+	cache := siteCacheControl(served.Meta, file)
+	if !pathMode && site.Meta.Test.Running() { // paused too: see testCacheControl
+		if v := testCacheControl(file.path, file.isFile); v != "" {
+			cache = v
+		}
 	}
-	if t := a.typeValue(site, file.rel, file.isFile); t != "" {
+	if cache != "" {
+		w.Header().Set(cacheHeader, cache)
+	}
+	if t := a.typeValue(served, file.rel, file.isFile); t != "" {
 		w.Header().Set(typeHeader, t)
 	}
 	// The page Caddy shows for a 404 when the site has it.
-	if t := site.Meta.NotFoundTarget(); t != "" && !leadsToSpecial(site, t) {
+	if t := served.Meta.NotFoundTarget(); t != "" && !leadsToSpecial(served, t) {
 		w.Header().Set(notFoundHeader, t)
 	}
-	// The folder Caddy serves on a custom domain, and the path it strips.
+	// The folder Caddy serves on every host (a path view's is the id in its
+	// path, which Caddy sent here), and the path it strips.
 	if !pathMode {
-		w.Header().Set(siteHeader, site.ViewID)
+		w.Header().Set(siteHeader, served.ViewID)
+		if v := a.canonicalAddress(site, addr, uri); v != "" {
+			w.Header().Set(canonicalHeader, v)
+		}
 	}
 	if mount != "" {
 		w.Header().Set(stripHeader, mount)
@@ -413,7 +449,7 @@ func (a *API) countView(r *http.Request, site *store.Site) {
 func (a *API) authzLookupFailed(w http.ResponseWriter, host string, view bool, err error) {
 	if errors.Is(err, store.ErrNotFound) {
 		a.authzMisses.miss(host, view, err)
-		a.msgPage(w, 404, "Site not found", "There is no site at this address. It may have been deleted.")
+		a.msgPage(w, 404, msgNoSiteTitle, msgNoSiteBody)
 		return
 	}
 	if logNow, suppressed := a.authzMisses.lookupError(); logNow {

@@ -284,25 +284,26 @@ func (p *provider) ownedSiteIDs(acc *account.Account) ([]string, error) {
 	return out, errors.Join(failed...)
 }
 
-// countSites is how many sites the account has, for its plan's site cap: the
-// sites that exist and that meta.json gives to it. A site whose owner cannot
-// be read counts, because its marker says it is the account's and nothing
-// says otherwise. An error means the markers could not be listed.
-func (p *provider) countSites(acc *account.Account) (int, error) {
+// countSites is the account's sites, for its plan's site cap (occupied says
+// which of them take a place): the sites that exist and that meta.json gives
+// to it. A site whose owner cannot be read counts, because its marker says it
+// is the account's and nothing says otherwise. An error means the markers
+// could not be listed.
+func (p *provider) countSites(acc *account.Account) ([]string, error) {
 	ids, err := p.accounts.ListSiteIDs(acc)
 	if err != nil {
 		slog.Error("could not list the sites of an account", "account", acc.ID, "err", err)
-		return 0, err
+		return nil, err
 	}
-	n := 0
+	owned := make([]string, 0, len(ids))
 	for _, id := range ids {
 		owner, err := p.siteOwner(id)
 		if errors.Is(err, ext.ErrSiteGone) || (err == nil && owner != acc.ID) {
 			continue
 		}
-		n++
+		owned = append(owned, id)
 	}
-	return n, nil
+	return owned, nil
 }
 
 // ownedSiteInfos is the Info of every site meta.json gives to the account, in

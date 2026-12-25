@@ -466,7 +466,7 @@ func TestTransferReviewStepShowsNoticesAndCreatesNothing(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("= %d (%s)", w.Code, w.Body)
 	}
-	for _, want := range []string{"shop.kunde-zone.at", "office@kunde.at", "submissions keep going to", "pending domain claims", "do not travel", `value="create"`} {
+	for _, want := range []string{"shop.kunde-zone.at", "office@kunde.at", "submissions keep going to", "form's webhook is removed", "pending domain claims", "do not travel", `value="create"`} {
 		if !strings.Contains(body, want) {
 			t.Errorf("the confirm step lacks %q:\n%s", want, body)
 		}

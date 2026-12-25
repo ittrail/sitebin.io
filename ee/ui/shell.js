@@ -114,6 +114,7 @@ const WS = (() => {
 
   // statusOf is a site row's status, for the table and the ticket.
   function statusOf(s) {
+    if (s.locked && s.locked.deleted) return { cls: "s-warn", icon: "trash", label: "Deleted", stamp: "Deleted" };
     if (s.locked) return { cls: "s-bad", icon: "lock", label: "Locked", stamp: "Locked" };
     if (s.role === "admin" && s.shared_paused) return { cls: "s-off", icon: "pause", label: "Paused", stamp: "Share paused" };
     if (s.container && s.mode === "container") {

@@ -63,7 +63,8 @@ func TestWriteOnlyConnectionIsNotToldAnUnreadableFolder(t *testing.T) {
 					}
 					if got := mcpText(res); res.IsError && strings.Contains(got, msgFolderUnreadable) {
 						refused++
-						if strings.Contains(got, "canary-shut") != named || !strings.HasSuffix(got, unreadableMCP) {
+						if strings.Contains(got, "canary-shut") != named || !strings.HasSuffix(got, unreadableWaysMCP) ||
+							strings.Contains(got, "delete_file") != (named && how == "closed") {
 							t.Errorf("%s: %s", c.tool, got)
 						}
 					}
@@ -94,7 +95,7 @@ func TestWriteOnlyConnectionIsNotToldWhyASiteCannotLeaveContainerMode(t *testing
 			unreadable["too deep"](t, app, "canary-shut")
 			res := mcpCall(t, mcpClient(t, e, bearerHeader(bearer)), "update_site",
 				map[string]any{"edit_id": app.EditID, "settings": map[string]any{"mode": "webserver"}})
-			if got := mcpText(res); !res.IsError || !strings.HasSuffix(got, unreadableMCP) || strings.Contains(got, "canary-shut") != named {
+			if got := mcpText(res); !res.IsError || !strings.HasSuffix(got, unreadableWaysMCP) || strings.Contains(got, "canary-shut") != named {
 				t.Errorf("error=%v %s", res.IsError, got)
 			}
 		})

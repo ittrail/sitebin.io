@@ -86,12 +86,12 @@ func startedEnv(t *testing.T, out string, extra ...string) []string {
 	os.Remove(out)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	done, err := StartCaddy(ctx, filepath.Join(t.TempDir(), "Caddyfile"), extra...)
+	c, err := StartCaddy(ctx, filepath.Join(t.TempDir(), "Caddyfile"), extra...)
 	if err != nil {
 		t.Fatalf("StartCaddy: %v", err)
 	}
 	select {
-	case err := <-done:
+	case err := <-c.Done():
 		if err != nil {
 			t.Fatalf("the fake caddy exited: %v", err)
 		}
@@ -152,9 +152,9 @@ func TestStartCaddyEnvironment(t *testing.T) {
 func TestStartCaddyFailureHoldsNoEnv(t *testing.T) {
 	t.Setenv("PATH", t.TempDir()) // no caddy anywhere
 	const token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-	done, err := StartCaddy(context.Background(), filepath.Join(t.TempDir(), "Caddyfile"), "SITEBIN_STORAGE_TOKEN="+token)
+	c, err := StartCaddy(context.Background(), filepath.Join(t.TempDir(), "Caddyfile"), "SITEBIN_STORAGE_TOKEN="+token)
 	if err == nil {
-		<-done
+		<-c.Done()
 		t.Fatal("StartCaddy started a caddy that is not there")
 	}
 	if strings.Contains(err.Error(), token) || strings.Contains(err.Error(), "SITEBIN_STORAGE_TOKEN") {

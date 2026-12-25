@@ -91,7 +91,8 @@ func cliWrites(dataDir string) (ext.CLIWrites, error) {
 
 // writingCommand reports whether the command changes the data folder from
 // its own process, and so must ask the CLI write gate before anything else:
-// only a cluster's writer changes data, and only the writer backs up. scan
+// only a cluster's writer changes data, and only the writer backs up (and so
+// dumps the databases for a backup). scan
 // writes only with --lock. Every other command reads (list, provenance,
 // reports, scan), goes through the running server (analytics), touches no
 // data (caddyfile, healthcheck, version), is the server itself (run), or
@@ -100,6 +101,8 @@ func writingCommand(cmd string, args []string) bool {
 	switch cmd {
 	case "delete", "lock", "unlock", "hold", "unhold", "cleanup", "restore", "backup":
 		return true
+	case "databases":
+		return slices.Contains(args, "dump")
 	case "scan":
 		return slices.Contains(args, "--lock")
 	}

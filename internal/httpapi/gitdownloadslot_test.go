@@ -64,10 +64,14 @@ func TestGitDownloadNobodyReadsFreesTheSlot(t *testing.T) {
 				_ = tc.SetReadBuffer(4 << 10)
 			}
 			fmt.Fprintf(conn, "GET /api/sites/%s/git%s HTTP/1.1\r\nHost: x\r\nX-Edit-Password: %s\r\n\r\n", edit, tc.path, pw)
-			// ... and read nothing.
+			// ... and read nothing. Without the idle bound, only StreamTimeout
+			// would end the download; anything well before it is the bound's
+			// doing. The rest is the machine's: up to three git processes start
+			// before the first byte and one is stopped after it, and on a busy
+			// Windows machine each start or stop has taken seconds.
 			select {
 			case <-ended:
-			case <-time.After(20 * time.Second):
+			case <-time.After(gitrepo.StreamTimeout / 4):
 				t.Fatal("the download nobody reads still holds its slot")
 			}
 			// The only slot is free (with it held this would be "instance busy").

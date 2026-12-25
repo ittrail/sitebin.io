@@ -48,7 +48,6 @@ func TestGenerateHTTPS(t *testing.T) {
 		"sitebin.example.com {",
 		"*.sitebin.example.com {",
 		"dns cloudflare {env.SITEBIN_DNS_TOKEN}",
-		"root * /data/sites/{labels.3}/files",
 		"root * /data/sites/{http.request.header.X-Sitebin-Site}/files",
 		"forward_auth 127.0.0.1:9000",
 		"uri /internal/authz",
@@ -73,17 +72,6 @@ func TestGenerateHTTPS(t *testing.T) {
 	}
 }
 
-func TestGenerateHTTPSDeepBaseDomainLabelIndex(t *testing.T) {
-	cfg := mustLoad(t, map[string]string{
-		"SITEBIN_BASE_DOMAIN": "bin.apps.internal.example.com",
-		"SITEBIN_HTTP_ONLY":   "true",
-	})
-	out := Generate(cfg)
-	if !strings.Contains(out, "{labels.5}") {
-		t.Errorf("expected labels.5 for 5-label base domain:\n%s", out)
-	}
-}
-
 func TestGenerateHTTPOnly(t *testing.T) {
 	cfg := mustLoad(t, map[string]string{
 		"SITEBIN_BASE_DOMAIN": "sitebin.localtest.me",
@@ -96,7 +84,7 @@ func TestGenerateHTTPOnly(t *testing.T) {
 		"http://sitebin.localtest.me {",
 		"http://*.sitebin.localtest.me {",
 		"http://:80 {", // custom-domain catch-all
-		"root * /data/sites/{labels.3}/files",
+		authzFolder,
 		"forward_auth 127.0.0.1:9000",
 		"reverse_proxy 127.0.0.1:8080",
 	} {
@@ -294,11 +282,8 @@ func TestSeparateViewDomain(t *testing.T) {
 	if strings.Contains(out, "*.app.sitebin.io {") {
 		t.Error("content must no longer be served from the app's own domain")
 	}
-	// {labels.N} counts from the right: sitebin.app has two labels, so the view
-	// id sits at labels.2 — taking it from the main domain would index the
-	// wrong label and every site would 404.
-	if !strings.Contains(out, "root * /data/sites/{labels.2}/files") {
-		t.Errorf("label index not derived from the view domain:\n%s", out)
+	if !strings.Contains(siteBlock(t, out, "*.sitebin.app"), authzFolder) {
+		t.Errorf("the view domain's sites are not served from the folder authz names:\n%s", out)
 	}
 	if !strings.Contains(out, "app.sitebin.io {") {
 		t.Error("the app domain must still serve the UI and API")
@@ -314,8 +299,8 @@ func TestSingleDomainInstallIsUnchanged(t *testing.T) {
 	if !strings.Contains(out, "http://*.sitebin.example {") {
 		t.Errorf("without SITEBIN_VIEW_DOMAIN the wildcard must stay on the base domain:\n%s", out)
 	}
-	if !strings.Contains(out, "{labels.2}") {
-		t.Errorf("label index changed for a single-domain install:\n%s", out)
+	if !strings.Contains(siteBlock(t, out, "http://*.sitebin.example"), authzFolder) {
+		t.Errorf("the generated addresses are not served from the folder authz names:\n%s", out)
 	}
 }
 
@@ -736,6 +721,38 @@ func TestPublicServersTrustOnlyProxyFrom(t *testing.T) {
 			if strings.Contains(l, "::1/128") {
 				t.Errorf("%s: names the IPv6 loopback: %q", row.name, l)
 			}
+		}
+	}
+}
+
+// On a cluster node every public port closes its connections through
+// sitebin_linger, so that a planned end cuts no answer short, and before the
+// PROXY header is read: the wrapper wants the TCP connection itself. The
+// intake's clients are this node's own backend, and a single instance's
+// Caddy need not have the module.
+func TestPublicPortsOfAClusterNodeLinger(t *testing.T) {
+	for _, row := range goldenRows {
+		lingering := map[string]bool{}
+		for _, s := range serversBlocks(generated(t, row)) {
+			wrappers := trimmedWithPrefix(s.lines, "sitebin_linger")
+			lingering[s.key] = len(wrappers) == 1
+			if len(wrappers) == 0 {
+				continue
+			}
+			if !row.extra.Cluster || isIntakeListener(s.key) {
+				t.Errorf("%s: servers %s names sitebin_linger", row.name, s.key)
+			}
+			for i, l := range s.lines {
+				if strings.TrimSpace(l) == "listener_wrappers {" && strings.TrimSpace(s.lines[i+1]) != "sitebin_linger" {
+					t.Errorf("%s: the first listener wrapper of servers %s is %q, want sitebin_linger", row.name, s.key, s.lines[i+1])
+				}
+			}
+			if !hasLine(s.lines, "tls") {
+				t.Errorf("%s: servers %s wraps its listener without tls after it", row.name, s.key)
+			}
+		}
+		if row.extra.Cluster && (!lingering[":80"] || lingering[":443"] == isHTTPOnly(row)) {
+			t.Errorf("%s: sitebin_linger is on %v, want every public port", row.name, lingering)
 		}
 	}
 }
@@ -1161,5 +1178,24 @@ func TestEveryAppProxyBoundsTheAnswersHeaders(t *testing.T) {
 	}
 	if proxies == 0 {
 		t.Error("no proxy to an app in the goldens")
+	}
+}
+
+// Without a grace period Caddy waits for open connections without an end
+// when the container stops. The wait must leave room, within Docker's ten
+// seconds, for the rest of the shutdown.
+func TestStopBoundsCaddysWaitForOpenConnections(t *testing.T) {
+	for _, env := range []map[string]string{
+		{"SITEBIN_BASE_DOMAIN": "example.com", "SITEBIN_VIEW_ACCESS": "path"},
+		{"SITEBIN_BASE_DOMAIN": "example.com", "SITEBIN_HTTP_ONLY": "true"},
+	} {
+		global, _, _ := strings.Cut(Generate(mustLoad(t, env)), "\n}\n")
+		if !strings.Contains(global, "\n\tgrace_period 5s\n") {
+			t.Errorf("the global options of %v bound no stop:\n%s", env, global)
+		}
+		// A cluster node bounds its planned end itself; Caddy must not cut it.
+		if strings.Contains(GenerateWith(mustLoad(t, env), Extra{Cluster: true}), "grace_period") {
+			t.Errorf("Caddy of a cluster node cuts what is open by itself (%v)", env)
+		}
 	}
 }

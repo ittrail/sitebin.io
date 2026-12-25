@@ -108,10 +108,13 @@ func (p *provider) limitsCheckWith(acc *account.Account, viewIDs []string, infos
 		if err != nil {
 			return nil, err
 		}
-		n := owned + len(viewIDs)
+		have := len(owned)
+		if have+len(viewIDs) > tier.MaxSites {
+			have = p.occupied(owned)
+		}
 		lines = append(lines, checkLine{
-			OK: n <= tier.MaxSites, Label: "Sites",
-			Detail: fmt.Sprintf("You own %d, these add %d, and your plan allows %d.", owned, len(viewIDs), tier.MaxSites),
+			OK: have+len(viewIDs) <= tier.MaxSites, Label: "Sites",
+			Detail: fmt.Sprintf("You own %d, these add %d, and your plan allows %d.", have, len(viewIDs), tier.MaxSites),
 		})
 	}
 

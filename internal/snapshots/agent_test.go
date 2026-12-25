@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strconv"
@@ -23,6 +24,8 @@ import (
 	"time"
 
 	"github.com/ittrail/sitebin.io/internal/storetest"
+
+	"github.com/ittrail/sitebin.io/internal/store"
 )
 
 // fakeBackup is the backup-now command in tests: a new archive, one second
@@ -173,6 +176,27 @@ func (f *agentFixture) post(t *testing.T, path, body string) (int, map[string]an
 	return res.StatusCode, m
 }
 
+// A backup run can count as done that holds a site without its repository or
+// its files, so the status names those sites.
+func TestAgentStatusNamesTheSitesABackupLacksPartsOf(t *testing.T) {
+	f := newAgentFixture(t, "healthy")
+	var status struct {
+		LastBackup *store.BackupMark `json:"last_backup"`
+	}
+	if code := f.get(t, "/v1/status", &status); code != 200 || status.LastBackup != nil {
+		t.Errorf("before any backup: %d %+v", code, status.LastBackup)
+	}
+	at := time.Date(2026, 12, 20, 3, 20, 0, 0, time.UTC)
+	mark := store.BackupMark{At: at, Entries: 3, Skipped: 1, NoRepository: []store.BackupGap{{Site: "abc", Why: "it changed", Since: at}},
+		NoFiles: []store.BackupGap{{Site: "xyz", Why: "they could not be read", Since: at}}}
+	if err := store.WriteBackupMark(f.data, mark); err != nil {
+		t.Fatal(err)
+	}
+	if code := f.get(t, "/v1/status", &status); code != 200 || !reflect.DeepEqual(status.LastBackup, &mark) {
+		t.Errorf("status %d %+v, want %+v", code, status.LastBackup, mark)
+	}
+}
+
 func TestAgentListsSnapshotsAndASitesVersions(t *testing.T) {
 	f := newAgentFixture(t, "healthy")
 	var rows []snapshotRow
@@ -228,6 +252,66 @@ func TestAgentAnswersASitesMetaAndFiles(t *testing.T) {
 	}
 	if strings.Join(names, ",") != "sites/"+siteA+"/files/_raw/doc.md,sites/"+siteA+"/files/index.html" {
 		t.Fatalf("files tar = %v", names)
+	}
+}
+
+func TestAgentAnswersASitesDatabases(t *testing.T) {
+	f := newAgentFixture(t, "healthy")
+	at := time.Date(2026, 11, 8, 3, 20, 0, 0, time.UTC)
+	p := filepath.Join(f.a.cfg.Source.(*DirSource).Dir, "sitebin-2026-11-08.tar")
+	writeArchive(t, p, false, []entry{
+		{name: "db-dumps/" + siteA + "/db.mysql.sql", body: "dump", mtime: at},
+		{name: "db-dumps/" + siteA + "/old.mysql.none-timeout", mtime: at},
+		{name: "db-dumps/" + siteA + "/off.mysql.none-stopped", mtime: at},
+		{name: "db-dumps/" + siteB + "/db.mysql.none-too-slow", mtime: at},
+		{name: "db-dumps/" + siteA + "/empty.mysql.sql", mtime: at},
+		{name: "sites/" + siteA + "/meta.json", body: `{}`, mtime: at},
+		{name: "sites/" + siteA + "/files/data/ibdata1", body: "hot", mtime: at},
+		{name: "sites/" + siteB + "/meta.json", body: `{}`, mtime: at},
+	})
+	os.Chtimes(p, at, at)
+	var log bytes.Buffer
+	f.a.cfg.Log = slog.New(slog.NewTextHandler(&log, nil))
+	f.a.IndexNow(context.Background())
+
+	var rows []snapshotRow
+	f.get(t, "/v1/snapshots?fresh=1", &rows)
+	if len(rows) != 3 || rows[0].Dumped != 1 || rows[0].FilesOnly != 3 || rows[1].Dumped+rows[1].FilesOnly != 0 {
+		t.Errorf("snapshots = %+v", rows)
+	}
+	// Which they are, and why: for the operator's list, and once in the log.
+	want := []databaseRow{{siteA, "empty", "mysql", "incomplete"}, {siteA, "old", "mysql", "timeout"}, {siteB, "db", "mysql", "too-slow"}}
+	if !slices.Equal(rows[0].WithoutCopy, want) || rows[1].WithoutCopy != nil {
+		t.Errorf("without a consistent copy: %+v, want %+v", rows[0].WithoutCopy, want)
+	}
+	f.a.IndexNow(context.Background())
+	if l := log.String(); strings.Count(l, "without a consistent copy") != 1 || !strings.Contains(l, siteB+"/db: too-slow") || strings.Contains(l, "/off") {
+		t.Errorf("the log says\n%s", l)
+	}
+
+	c := NewClientURL(f.srv.URL, http.DefaultClient)
+	body, err := c.Databases(context.Background(), "sitebin-2026-11-08", siteA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer body.Close()
+	tr := tar.NewReader(body)
+	var names []string
+	for {
+		h, err := tr.Next()
+		if err != nil {
+			break
+		}
+		names = append(names, h.Name)
+	}
+	if len(names) != 4 || !slices.Contains(names, "db-dumps/"+siteA+"/db.mysql.sql") {
+		t.Errorf("databases tar = %v", names)
+	}
+	// Markers alone, or a snapshot from before there were dumps: nothing.
+	for _, x := range [][2]string{{"sitebin-2026-11-08", siteB}, {"sitebin-2026-11-07", siteA}, {"nope", siteA}} {
+		if _, err := c.Databases(context.Background(), x[0], x[1]); !errors.Is(err, ErrNotFound) {
+			t.Errorf("%v: %v", x, err)
+		}
 	}
 }
 

@@ -137,7 +137,7 @@ func exitFailure(err error) bool {
 
 // run executes git for a read: a slot, the read timeout, a bounded stdout.
 // over is true when the output was cut at max bytes (the command is killed
-// and its status ignored).
+// and its status ignored). A git that failed still answers what it had said.
 func (r *Runner) run(ctx context.Context, dir string, max int, args ...string) (out []byte, over bool, err error) {
 	return r.runFor(ctx, ReadTimeout, dir, max, args...)
 }
@@ -146,6 +146,11 @@ func (r *Runner) run(ctx context.Context, dir string, max int, args ...string) (
 // the wait for one has its own bound (acquire), and a caller that may wait
 // longer (WithSlotWait) is not cut short by the command's timeout.
 func (r *Runner) runFor(ctx context.Context, timeout time.Duration, dir string, max int, args ...string) (out []byte, over bool, err error) {
+	return r.runWith(ctx, timeout, dir, max, nil, args...)
+}
+
+// runWith is runFor plus extra -c settings ("key=value") for this command.
+func (r *Runner) runWith(ctx context.Context, timeout time.Duration, dir string, max int, extraC []string, args ...string) (out []byte, over bool, err error) {
 	release, err := r.acquire(ctx)
 	if err != nil {
 		return nil, false, err
@@ -157,7 +162,7 @@ func (r *Runner) runFor(ctx context.Context, timeout time.Duration, dir string, 
 	defer stop()
 	cb := &capBuf{max: max, cancel: stop}
 	var stderr bytes.Buffer
-	cmd := r.command(runCtx, dir, args...)
+	cmd := r.commandWith(runCtx, dir, extraC, nil, args...)
 	guardProcess(cmd)
 	cmd.Stdout = cb
 	cmd.Stderr = &stderr
@@ -170,7 +175,7 @@ func (r *Runner) runFor(ctx context.Context, timeout time.Duration, dir string, 
 			return nil, false, ctx.Err()
 		}
 		if exitFailure(runErr) {
-			return nil, false, fmt.Errorf("gitrepo: git %s: %w: %s", args[0], runErr, strings.TrimSpace(stderr.String()))
+			return cb.buf.Bytes(), false, fmt.Errorf("gitrepo: git %s: %w: %s", args[0], runErr, strings.TrimSpace(stderr.String()))
 		}
 		return nil, false, runErr
 	}

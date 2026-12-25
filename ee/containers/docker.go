@@ -31,6 +31,7 @@ const apiVersion = "v1.45"
 type Client struct {
 	hc   *http.Client
 	base string
+	dial dialer // for a connection the Engine hands over (Exec)
 }
 
 // errNotFound is the Engine's 404.
@@ -44,20 +45,20 @@ func NewClient(host string) (*Client, error) {
 	}
 	tr := &http.Transport{MaxIdleConns: 4, IdleConnTimeout: 30 * time.Second}
 	base := ""
+	var d net.Dialer
+	dial := d.DialContext
 	switch u.Scheme {
 	case "unix":
 		sock := u.Path
-		tr.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
-			var d net.Dialer
-			return d.DialContext(ctx, "unix", sock)
-		}
+		dial = func(ctx context.Context, _, _ string) (net.Conn, error) { return d.DialContext(ctx, "unix", sock) }
 		base = "http://docker"
 	case "tcp", "http":
 		base = "http://" + u.Host
 	default:
 		return nil, fmt.Errorf("docker host %q: use unix:// or tcp://", host)
 	}
-	return &Client{hc: &http.Client{Transport: tr}, base: base + "/" + apiVersion}, nil
+	tr.DialContext = dial
+	return &Client{hc: &http.Client{Transport: tr}, base: base + "/" + apiVersion, dial: dial}, nil
 }
 
 // engineError is a non-2xx answer with the Engine's own message.
@@ -196,6 +197,24 @@ func (c *Client) ContainerStart(ctx context.Context, id string) error {
 	return c.do(ctx, "POST", "/containers/"+id+"/start", nil, nil, nil)
 }
 
+// ContainerWait waits until a started container has ended and answers its exit
+// code.
+func (c *Client) ContainerWait(ctx context.Context, id string) (int, error) {
+	var out struct {
+		StatusCode int `json:"StatusCode"`
+		Error      *struct {
+			Message string `json:"Message"`
+		} `json:"Error"`
+	}
+	if err := c.do(ctx, "POST", "/containers/"+id+"/wait", nil, nil, &out); err != nil {
+		return 0, err
+	}
+	if out.Error != nil && out.Error.Message != "" {
+		return 0, errors.New("docker: " + out.Error.Message)
+	}
+	return out.StatusCode, nil
+}
+
 // ContainerStop stops a container and waits for it, up to grace; then the
 // Engine kills it. One that is stopped already is no error.
 func (c *Client) ContainerStop(ctx context.Context, id string, grace time.Duration) error {
@@ -253,13 +272,20 @@ func (c *Client) Info(ctx context.Context) (EngineInfo, error) {
 	return out, c.do(ctx, "GET", "/info", nil, nil, &out)
 }
 
+// ContainerState is what a container does, and how it ended.
+type ContainerState struct {
+	Status    string `json:"Status"` // created, running, exited, dead, ...
+	Running   bool   `json:"Running"`
+	ExitCode  int    `json:"ExitCode"`
+	OOMKilled bool   `json:"OOMKilled"`
+}
+
 // Inspect is the part of a container inspection the runtime reads.
 type Inspect struct {
-	ID    string `json:"Id"`
-	Name  string `json:"Name"`
-	State struct {
-		ExitCode int `json:"ExitCode"`
-	} `json:"State"`
+	ID    string         `json:"Id"`
+	Name  string         `json:"Name"`
+	Image string         `json:"Image"` // the image's id
+	State ContainerState `json:"State"`
 	// Config.Env has the image's own environment too.
 	Config struct {
 		Image string   `json:"Image"`
@@ -434,6 +460,7 @@ type CreateBody struct {
 	Hostname         string            `json:"Hostname,omitempty"`
 	User             string            `json:"User,omitempty"`
 	Env              []string          `json:"Env,omitempty"`
+	Entrypoint       []string          `json:"Entrypoint,omitempty"` // instead of the image's
 	Cmd              []string          `json:"Cmd,omitempty"`
 	WorkingDir       string            `json:"WorkingDir,omitempty"`
 	Labels           map[string]string `json:"Labels,omitempty"`
@@ -448,6 +475,7 @@ type HostConfig struct {
 	NanoCpus       int64             `json:"NanoCpus,omitempty"`
 	PidsLimit      int64             `json:"PidsLimit,omitempty"`
 	CapDrop        []string          `json:"CapDrop,omitempty"`
+	CapAdd         []string          `json:"CapAdd,omitempty"`
 	SecurityOpt    []string          `json:"SecurityOpt,omitempty"`
 	ReadonlyRootfs bool              `json:"ReadonlyRootfs,omitempty"`
 	Tmpfs          map[string]string `json:"Tmpfs,omitempty"`

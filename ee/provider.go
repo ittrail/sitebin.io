@@ -543,7 +543,7 @@ func (p *provider) QuotaFor(ownerAccountID string) (ext.CreateGrant, bool, error
 	}
 	if p.cfg.Mode != eeconfig.ModeTiers {
 		on := true
-		return ext.CreateGrant{OwnerAccountID: acc.ID, Git: &on, Analytics: &on}, true, nil
+		return ext.CreateGrant{OwnerAccountID: acc.ID, Git: &on, Analytics: &on, ABTests: &on}, true, nil
 	}
 	// Strict: the cleanup sweep deletes on this answer. A PayGate outage or an
 	// account on a tier the config does not have both surface as an error, and
@@ -560,7 +560,7 @@ func (p *provider) QuotaFor(ownerAccountID string) (ext.CreateGrant, bool, error
 func (p *provider) grantForAccount(acc *account.Account) (ext.CreateGrant, error) {
 	if p.cfg.Mode != eeconfig.ModeTiers {
 		on := true
-		return ext.CreateGrant{OwnerAccountID: acc.ID, Git: &on, Analytics: &on}, nil // accounts mode: ownership, git and analytics
+		return ext.CreateGrant{OwnerAccountID: acc.ID, Git: &on, Analytics: &on, ABTests: &on}, nil // accounts mode: ownership, git, analytics and tests
 	}
 	// Creation is the only moment a downgraded customer is guaranteed to come
 	// back for. Their existing sites have no expiry, so the cleanup sweep skips
@@ -577,7 +577,7 @@ func (p *provider) grantForAccount(acc *account.Account) (ext.CreateGrant, error
 		if err != nil {
 			return ext.CreateGrant{}, errSitesUncounted
 		}
-		if owned >= tier.MaxSites {
+		if len(owned) >= tier.MaxSites && p.occupied(owned) >= tier.MaxSites {
 			return ext.CreateGrant{}, p.siteCapError(tier)
 		}
 	}
@@ -614,6 +614,7 @@ func grantFromTier(owner string, t eeconfig.Tier) ext.CreateGrant {
 	webdav := t.WebDAV
 	git := t.Git
 	analytics := t.Analytics
+	abTests := t.ABTests
 	domains := t.CustomDomains
 	forms := t.MaxForms
 	return ext.CreateGrant{
@@ -626,6 +627,7 @@ func grantFromTier(owner string, t eeconfig.Tier) ext.CreateGrant {
 		WebDAV:          &webdav,
 		Git:             &git,
 		Analytics:       &analytics,
+		ABTests:         &abTests,
 		MaxForms:        &forms,
 		// An anonymous site is never trusted, whatever its tier says: the
 		// anonymous tier is a quota bundle, not a statement about who uploaded.
@@ -676,11 +678,11 @@ func (p *provider) keepsNewSite(accountID string) error {
 	if tier.MaxSites <= 0 {
 		return nil
 	}
-	n, err := p.countSites(acc)
+	owned, err := p.countSites(acc)
 	if err != nil {
 		return errSitesUncounted
 	}
-	if n > tier.MaxSites {
+	if len(owned) > tier.MaxSites && p.occupied(owned) > tier.MaxSites {
 		return p.siteCapError(tier)
 	}
 	return nil

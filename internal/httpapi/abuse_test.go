@@ -123,7 +123,10 @@ func createdID(t *testing.T, fp *fakeProvider) string {
 
 // Every surface a file can arrive through: each must end with the site held
 // and the caller told why. A new write surface belongs in this table (and
-// the census test below fails until its writes go through the guard).
+// the census test below fails until its writes go through the guard). One
+// surface refuses the kit and holds nothing, because its files are a copy of
+// another site's: the end of a test that takes over the other version
+// (TestATakeOverIsScanned).
 func TestEveryWriteSurfaceIsScanned(t *testing.T) {
 	type surface struct {
 		name string

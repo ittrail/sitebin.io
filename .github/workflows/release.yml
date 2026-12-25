@@ -25,6 +25,18 @@ on:
 permissions:
   contents: read
 
+env:
+  # The image tags, for docker/metadata-action; -ee is appended for the
+  # enterprise edition. A scheduled rebuild moves only `latest`:
+  # `sha-<commit>` stays the image that commit was first published as, for
+  # anyone pinning it. A tag builds `X.Y.Z` and `X.Y` (and their -ee twins),
+  # never `latest`.
+  TAG_RULES: |
+    type=raw,value=latest,enable={{is_default_branch}}
+    type=semver,pattern={{version}}
+    type=semver,pattern={{major}}.{{minor}}
+    type=sha,enable=${{ github.ref_type == 'branch' && github.event_name != 'schedule' }}
+
 jobs:
   # Secrets, internal names and internal documents: see leak-check.yml.
   leak:
@@ -53,11 +65,18 @@ jobs:
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            caddy/sitebinstorage/go.sum
       # -timeout 30m, not go test's default 10m, as in the Dockerfile: the
       # enterprise edition's cluster tests take minutes even natively, so a
       # slow runner can push a package past 10 minutes with no test hanging.
       - run: go vet ./... && go test -timeout 30m ./...              # community
       - run: go vet -tags ee ./... && go test -tags ee -timeout 30m ./...  # enterprise
+      # The Caddy modules are a Go module of their own, which ./... leaves
+      # out. The image build tests them too, but with -short, and a pull
+      # request builds no image: the tests against the clock run only here.
+      - run: go -C caddy/sitebinstorage vet ./... && go -C caddy/sitebinstorage test ./...
       # Known-vulnerable code paths in dependencies or the standard library
       # fail the build; the toolchain in go.mod is what is scanned, so a
       # stale patch level shows up here first.
@@ -71,21 +90,32 @@ jobs:
           go-package: ./...
           flags: -tags ee
 
+  # One build per edition and platform, each on a runner of that platform: the
+  # Dockerfile runs the edition's whole suite, which needs the machine for
+  # itself. Built for both platforms on one runner, the emulated arm64 suite ran
+  # beside the amd64 one, and the cluster tests, which hold several nodes
+  # against the clock, took about three times as long and failed now and then.
+  # The images are pushed by digest only; no tag names them until `publish`.
   image:
     needs: [test, leak]
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     if: github.event_name == 'push' || github.event_name == 'schedule'
     permissions:
       contents: read
       packages: write
       id-token: write # provenance attestation
     strategy:
+      # A failed build does not stop the others: re-running the failed job then
+      # repeats that one build.
+      fail-fast: false
       matrix:
+        edition: [community, enterprise]
+        arch: [amd64, arm64]
         include:
-          - edition: community
-            suffix: ""
-          - edition: enterprise
-            suffix: "-ee"
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # The enterprise image verifies licenses against Ed25519 ROOT public
@@ -110,7 +140,86 @@ jobs:
             exit 1
           fi
           echo "LICENSE_ROOTS carries $(echo "$LICENSE_ROOTS" | tr ',' '\n' | grep -c .) root(s)"
-      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+      # One step at a time: Caddy is not compiled beside the suite.
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        with:
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 1
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
+        id: meta
+        with:
+          # Only the labels are used here, the version among them; `publish`
+          # sets the tags.
+          images: ghcr.io/ittrail/sitebin.io
+          flavor: |
+            latest=false
+            suffix=${{ matrix.edition == 'enterprise' && '-ee' || '' }},onlatest=true
+          tags: ${{ env.TAG_RULES }}
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        id: build
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          outputs: type=image,name=ghcr.io/ittrail/sitebin.io,push-by-digest=true,name-canonical=true,push=true
+          provenance: true
+          sbom: true
+          # APK_REFRESH: a new value per run, so the final stage's
+          # `apk upgrade` layer is never served from the gha cache with last
+          # week's packages (Dockerfile, issue #1).
+          build-args: |
+            VERSION=${{ github.ref_name }}
+            EDITION=${{ matrix.edition }}
+            APK_REFRESH=${{ github.run_id }}
+            LICENSE_ROOTS=${{ matrix.edition == 'enterprise' && vars.LICENSE_ROOTS || '' }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.edition }}-${{ matrix.arch }}
+          cache-to: type=gha,scope=${{ matrix.edition }}-${{ matrix.arch }},mode=max
+      # The pushed image must say which version and edition it is: a tag
+      # build `v1.0.0`, a main build `main`, an enterprise build with at least
+      # one trusted license root.
+      - name: Smoke test the pushed image
+        run: bash .github/scripts/release.sh smoke "ghcr.io/ittrail/sitebin.io@${{ steps.build.outputs.digest }}" "$GITHUB_REF_NAME" "${{ matrix.edition }}"
+      - name: Note the digest for the publish job
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: digests-${{ matrix.edition }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          overwrite: true # a re-run of the job replaces its own
+          retention-days: 30 # as long as a run can be re-run
+
+  # Names the images: one tag per edition for both platforms. It runs only once
+  # every build passed, so a failed one leaves no tag behind and moves none.
+  publish:
+    needs: image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        include:
+          - edition: community
+            suffix: ""
+          - edition: enterprise
+            suffix: "-ee"
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: digests-${{ matrix.edition }}-*
+          path: ${{ runner.temp }}/digests
+          merge-multiple: true
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
@@ -122,48 +231,50 @@ jobs:
         with:
           # Published as ghcr.io/ittrail/sitebin.io, written out here (not
           # derived from the repository) because the compose example and the
-          # README reference exactly this path. -ee is appended for the
-          # enterprise edition.
+          # README reference exactly this path.
           images: ghcr.io/ittrail/sitebin.io
           flavor: |
             latest=false
             suffix=${{ matrix.suffix }},onlatest=true
-          # A scheduled rebuild moves only `latest`: `sha-<commit>` stays the
-          # image that commit was first published as, for anyone pinning it.
-          # A tag builds `X.Y.Z` and `X.Y` (and their -ee twins), never `latest`.
-          tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=sha,enable=${{ github.ref_type == 'branch' && github.event_name != 'schedule' }}
-      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
-        id: build
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          provenance: true
-          sbom: true
-          # APK_REFRESH: a new value per run, so the final stage's
-          # `apk upgrade` layer is never served from the gha cache with last
-          # week's packages (Dockerfile, issue #1).
-          build-args: |
-            VERSION=${{ github.ref_name }}
-            EDITION=${{ matrix.edition }}
-            APK_REFRESH=${{ github.run_id }}
-            LICENSE_ROOTS=${{ matrix.edition == 'enterprise' && vars.LICENSE_ROOTS || '' }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-      # The pushed image must say which version and edition it is: a tag
-      # build `v1.0.0`, a main build `main`, an enterprise build with at least
-      # one trusted license root.
-      - name: Smoke test the pushed image
-        run: bash .github/scripts/release.sh smoke "ghcr.io/ittrail/sitebin.io@${{ steps.build.outputs.digest }}" "$GITHUB_REF_NAME" "${{ matrix.edition }}"
+          tags: ${{ env.TAG_RULES }}
+      - name: Tag the two platforms' images as one
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          image=ghcr.io/ittrail/sitebin.io
+          # platforms <ref>...: the architectures the images hold, sorted.
+          # Provenance and SBOM are entries of an unknown platform.
+          platforms() {
+            local r
+            for r in "$@"; do docker buildx imagetools inspect "$r" --raw; done |
+              jq -rs '[.[].manifests[]?.platform | select(.os == "linux") | .architecture] | sort | join(" ")'
+          }
+          refs=()
+          for f in "$RUNNER_TEMP"/digests/*; do refs+=("$image@sha256:${f##*/}"); done
+          if [ "${#refs[@]}" -ne 2 ]; then
+            echo "::error::expected the digests of two platforms, got: ${refs[*]}"
+            exit 1
+          fi
+          # Before any tag moves.
+          got="$(platforms "${refs[@]}")"
+          if [ "$got" != "amd64 arm64" ]; then
+            echo "::error::the builds hold the platforms '$got', expected amd64 and arm64; no tag is set"
+            exit 1
+          fi
+          tags=()
+          while read -r t; do if [ -n "$t" ]; then tags+=(--tag "$t"); fi; done <<< "$TAGS"
+          docker buildx imagetools create "${tags[@]}" "${refs[@]}"
+          first="${tags[1]}"
+          docker buildx imagetools inspect "$first"
+          got="$(platforms "$first")"
+          if [ "$got" != "amd64 arm64" ]; then
+            echo "::error::$first holds the platforms '$got', expected amd64 and arm64"
+            exit 1
+          fi
 
   release:
-    needs: image
+    needs: publish
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:

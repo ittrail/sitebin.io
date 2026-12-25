@@ -25,7 +25,7 @@ New-Item -ItemType Directory -Force $work | Out-Null
 # Every assertion in this script must run. If one is skipped -- a throw, an
 # early return -- the totals still look healthy, so the count is checked at the
 # end against this number. Update it when you add or remove an assertion.
-$ExpectedAssertions = 60
+$ExpectedAssertions = 61
 $script:pass = 0; $script:fail = 0
 # $c is deliberately untyped. With [bool], PowerShell throws on anything it
 # cannot coerce -- an array from a multi-line command substitution, say -- and a
@@ -144,7 +144,8 @@ if ($null -ne $r.msg -and $null -ne $r.msg.result) { $tools = $r.msg.result.tool
 foreach ($t in @("create_site", "list_sites", "get_site", "update_site", "list_files",
         "read_file", "write_files", "delete_file", "delete_site",
         "add_domain", "remove_domain", "download_site", "open_upload",
-        "list_forms", "add_form", "update_form", "remove_form", "resend_form_confirmation")) {
+        "list_forms", "add_form", "update_form", "remove_form", "resend_form_confirmation",
+        "manage_form_webhook")) {
     Assert "tool $t present" ($tools -contains $t)
 }
 

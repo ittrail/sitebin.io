@@ -15,16 +15,18 @@ import (
 )
 
 // Filter selects by one dimension's value. Dim is one of Dims,
-// "query:<name>" or "data:<key>". Several filters AND.
+// "query:<name>", "data:<key>" or "variant". Several filters AND.
 //
 // A visit-level filter (VisitLevel) keeps whole visits; a record-level one
 // keeps records (path, title and tag the page views and events carrying the
-// value, event and data:<key> events). Views and visitors count the records
-// kept; visits are the visits holding at least one of them. Bounces and
-// durations are measured on a visit's page views, and with a record-level
-// filter on its kept page views only, as Umami filters inside its
-// per-visit query. A referrer filter of DirectReferrer keeps the visits
-// that came with no referrer.
+// value, event and data:<key> events, variant the page views and events
+// stamped with that version of a test, so of a visit running through a pause
+// only the stamped records). Views and visitors count the records kept;
+// visits are the visits holding at least one of them. Bounces and durations
+// are measured on a visit's page views, and with a record-level filter on
+// its kept page views only, as Umami filters inside its per-visit query. A
+// referrer filter of DirectReferrer keeps the visits that came with no
+// referrer. A variant that is no version of a test is refused.
 type Filter struct{ Dim, Value string }
 
 // Query is the range of instants [From, To), read in Loc (nil is UTC): its
@@ -196,7 +198,7 @@ func (e *Engine) Table(siteDir string, q Query, dimName string, limit, offset in
 	if err != nil {
 		return nil, 0, err
 	}
-	if d.kind == dimData {
+	if d.kind == dimData || d.kind == dimVariant {
 		return nil, 0, fmt.Errorf("%w: %q is a filter, not a table", ErrBadQuery, dimName)
 	}
 	c, err := compile(q.From, q.To, q.Loc, q.Filters)
@@ -340,6 +342,11 @@ func compile(from, to time.Time, loc *time.Location, fs []Filter) (*compiled, er
 		d, err := parseDim(f.Dim)
 		if err != nil {
 			return nil, err
+		}
+		// An empty version would select the records of everybody who is in
+		// none, which reads like an answer.
+		if d.kind == dimVariant && !variantRe.MatchString(f.Value) {
+			return nil, fmt.Errorf("%w: a variant filter names a version of a test (<test id>:<version>), not %q", ErrBadQuery, f.Value)
 		}
 		if d.visitLevel() {
 			c.visitFilters = append(c.visitFilters, filter{dim: d, value: f.Value})

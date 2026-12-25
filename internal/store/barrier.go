@@ -517,16 +517,44 @@ type markedLock struct {
 	fastToo bool
 }
 
-func (l *markedLock) Lock() {
+func (l *markedLock) Lock() { l.lockUntil(time.Time{}) }
+
+// lockUntil is Lock for at most until deadline (zero: no limit), and reports
+// whether it holds the lock; without it there is nothing to unlock.
+func (l *markedLock) lockUntil(deadline time.Time) bool {
 	var e *unitLock
 	if l.stats {
 		e = l.o.s.statsLock(l.id)
 	} else {
 		e = l.o.s.siteLock(l.id)
 	}
-	e.Lock()
+	if !lockUntil(&e.Mutex, deadline) {
+		return false
+	}
 	e.marked = true
 	l.slot = l.o.hold(e)
+	return true
+}
+
+// errLockWait says that a lock was not free in time (lockUntil).
+var errLockWait = errors.New("the lock is held")
+
+// lockUntil takes m, waiting until deadline at most (zero: no limit), and
+// reports whether it did. A mutex has no wait with an end, so it tries again
+// and again, a little less often each time.
+func lockUntil(m *sync.Mutex, deadline time.Time) bool {
+	if deadline.IsZero() {
+		m.Lock()
+		return true
+	}
+	for pause := time.Millisecond; !m.TryLock(); pause = min(2*pause, 50*time.Millisecond) {
+		left := time.Until(deadline)
+		if left <= 0 {
+			return false
+		}
+		time.Sleep(min(pause, left))
+	}
+	return true
 }
 
 // Unlock releases the lock, and then marks the unit.

@@ -316,7 +316,7 @@ var dashTmpl = twin("dash", nil, `
         {{if .SharedPaused}}<div class="u">{{.SharedPausedText}}</div>
         {{else if .Locked}}
         {{if .Tags}}<div class="stags">{{range .Tags}}<span class="tchip tag-{{.Color}}"><span class="tn">{{.Name}}</span></span>{{end}}</div>{{end}}
-        <div class="locked">Locked by the operator on {{.LockedText}}. It is not served, and it cannot be changed.</div>
+        <div class="locked">{{if .Locked.Deleted}}Deleted by its owner on {{.LockedText}}.{{else}}Locked by the operator on {{.LockedText}}. It is not served, and it cannot be changed.{{end}}</div>
         {{else}}
         <div class="stags">
           {{range .Tags}}<form class="tchip tag-{{.Color}}" method="post" action="/account/sites/{{$site.ViewID}}/tags/remove"><span class="tn">{{.Name}}</span><input type="hidden" name="csrf" value="{{$site.CSRF}}"><input type="hidden" name="tag" value="{{.Name}}"><input type="hidden" name="back" value="{{$.Back}}"><button type="submit" title="Remove this tag" aria-label="Remove the tag {{.Name}}">&times;</button></form>{{end}}
@@ -350,8 +350,17 @@ var dashTmpl = twin("dash", nil, `
       {{end}}
         {{else if .Locked}}
         {{if .Tags}}<div class="stags">{{range .Tags}}<span class="tchip tag-{{.Color}}"><span class="tn">{{.Name}}</span></span>{{end}}</div>{{end}}
+        {{if .Locked.Deleted}}
+        <div class="locked">Deleted on {{.LockedText}}{{if .Locked.Reason}}; {{.Locked.Reason}}{{end}}. It is served to nobody, and Sitebin tries again by itself. If it stays, the operator of this instance can remove the rest.</div>
+      </div>
+      <form class="inline" method="post" action="/account/sites/{{.ViewID}}/delete">
+        <input type="hidden" name="csrf" value="{{.CSRF}}">
+        <button class="btn small" type="submit">Try again now</button>
+      </form>
+        {{else}}
         <div class="locked">Locked by the operator on {{.LockedText}}{{if .Locked.Reason}}: {{.Locked.Reason}}{{end}}. It is not served, and it cannot be changed or deleted.</div>
       </div>
+        {{end}}
       {{else}}
         <div class="stags">
           {{range .Tags}}<form class="tchip tag-{{.Color}}" method="post" action="/account/sites/{{$site.ViewID}}/tags/remove"><span class="tn">{{.Name}}</span><input type="hidden" name="csrf" value="{{$site.CSRF}}"><input type="hidden" name="tag" value="{{.Name}}"><input type="hidden" name="back" value="{{$.Back}}"><button type="submit" title="Remove this tag" aria-label="Remove the tag {{.Name}}">&times;</button></form>{{end}}
@@ -564,6 +573,23 @@ var deleteConfirmTmpl = twin("deleteconfirm", nil, `
   <form method="post" action="/account/delete/confirm" style="margin-top:18px;display:flex;gap:10px;flex-wrap:wrap">
     <input type="hidden" name="csrf" value="{{.CSRF}}">
     <button class="btn danger" type="submit">Yes, delete my account and all its sites</button>
+    <a class="btn" href="/account">Cancel</a>
+  </form>
+</div></div></main>
+`)
+
+// deleteVersionBTmpl is the question before version b of a running test is
+// deleted, a page for the same reason as deleteConfirmTmpl.
+var deleteVersionBTmpl = twin("deleteversionb", nil, `
+<main class="acct"><div class="authwrap"><div class="card" style="border-color:rgba(242,109,109,.4)">
+  <h1 style="color:var(--danger)">Delete this site?</h1>
+  <p class="muted"><strong style="overflow-wrap:anywhere">{{.Name}}</strong></p>
+  <p class="muted">{{.Question}}</p>
+  <p class="muted">Its files and addresses go with it, and its Git repository if it has one. There is no undo.</p>
+  <form method="post" action="/account/sites/{{.ID}}/delete" style="margin-top:18px;display:flex;gap:10px;flex-wrap:wrap">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <input type="hidden" name="confirm" value="1">
+    <button class="btn danger" type="submit">Yes, delete this site</button>
     <a class="btn" href="/account">Cancel</a>
   </form>
 </div></div></main>
@@ -933,6 +959,7 @@ const adminConsoleCSS = `
   .adm .orig { text-transform: uppercase; letter-spacing: .04em; font-size: 11px; color: var(--muted); }
   .adm .row.confirm { grid-template-columns: minmax(200px,1.1fr) 1fr auto; background: rgba(242,109,109,.07); box-shadow: inset 3px 0 0 var(--danger); }
   .adm .row.confirm .warnmsg { font-size: 12px; color: var(--ink-dim); }
+  .adm p.warnmsg { font-size: 13px; color: var(--ink-dim); margin-bottom: 14px; }
   .adm .empty { padding: 40px 16px; text-align: center; color: var(--ink-faint); font: 13px var(--mono); }
   /* Provenance: where the site came from and its latest write. */
   .adm .row .prov { display: block; margin-top: 3px; font: 11px var(--mono); color: var(--ink-faint); overflow-wrap: break-word; }
@@ -957,6 +984,7 @@ var adminTmpl = twin("admin", nil, adminConsoleCSS+`
   <p class="lede">Every site on this instance — yours, other accounts', and anonymous drops. Signed in as {{.Email}} · <a href="/account">back to your account</a></p>
   <nav class="tabs"><a class="on" href="/account/admin">Sites</a><a href="/account/admin/reports">Reports{{if .Figures.Reports}} ({{.Figures.Reports}}){{end}}</a>{{if .Containers}}<a href="/account/admin/containers">Containers</a>{{end}}</nav>
 
+  {{if .Figures.Remaining}}<p class="warnmsg"><a href="/account/admin?filter=deleted">{{.Figures.Remaining}} deleted {{if eq .Figures.Remaining 1}}site{{else}}sites{{end}}</a> could not be removed whole: some files are not Sitebin's to remove. Its row names the folder.</p>{{end}}
   {{if eq .Flash "deleted"}}<p class="flash">Site deleted.</p>{{end}}
   {{if eq .Flash "expiry"}}<p class="flash">Expiry updated.</p>{{end}}
   {{if eq .Flash "locked"}}<p class="flash">Site locked: it is served to nobody, frozen for its owner, and kept past its expiry{{if .RetentionDays}} — for {{.RetentionDays}} days from the lock, unless you place an evidence hold{{end}}.</p>{{end}}
@@ -987,6 +1015,7 @@ var adminTmpl = twin("admin", nil, adminConsoleCSS+`
       <option value="mcp"{{if eq .Filter "mcp"}} selected{{end}}>Created by an agent (MCP)</option>
       <option value="flagged"{{if eq .Filter "flagged"}} selected{{end}}>Flagged (scanner or CSP)</option>
       <option value="locked"{{if eq .Filter "locked"}} selected{{end}}>Locked</option>
+      <option value="deleted"{{if eq .Filter "deleted"}} selected{{end}}>Deleted, files remain</option>
     </select>
     <button class="btn small" type="submit">Apply</button>
     <span class="count">{{.Shown}} shown</span>
@@ -1058,7 +1087,7 @@ var adminTmpl = twin("admin", nil, adminConsoleCSS+`
     {{else if .Confirming}}
     <div class="row confirm">
       <span class="id">{{if .Name}}<span class="nm">{{.Name}}</span>{{end}}{{.ViewID}}{{if .DomainsText}}<span class="dom">{{.DomainsText}}</span>{{end}}</span>
-      <span class="warnmsg">{{if .Locked}}This site is LOCKED — held as evidence. {{end}}Delete this site permanently? Its {{.Files}} file(s) and any custom domain go with it. This cannot be undone.</span>
+      <span class="warnmsg">{{if .Removing}}This site is deleted already; this tries again to remove what is left. {{else if .Locked}}This site is LOCKED — held as evidence. {{end}}{{with .DeleteNote}}{{.}} {{end}}Delete this site permanently? Its {{.Files}} file(s) and any custom domain go with it. This cannot be undone.</span>
       <span class="acts">
         <form method="post" action="/account/admin/sites/{{.ViewID}}/delete{{if $.Params}}?{{$.ParamsQ}}{{end}}" class="inline">
           <input type="hidden" name="csrf" value="{{$.CSRF}}">
@@ -1069,7 +1098,7 @@ var adminTmpl = twin("admin", nil, adminConsoleCSS+`
     </div>
     {{else}}
     <div class="row{{if .Locked}} locked{{end}}">
-      <span class="id">{{if .Name}}<span class="nm">{{.Name}}</span>{{end}}<a href="{{.ViewURL}}" rel="noreferrer noopener" target="_blank">{{.ViewID}}</a>{{if .DomainsText}}<span class="dom">{{.DomainsText}}</span>{{end}}{{range .ShareLines}}<span class="dom">{{.}}</span>{{end}}{{if .LockText}}<span class="lock"><b>LOCKED</b>{{.LockText}}</span><span class="ret{{if .Held}} held{{end}}">{{.RetentionText}}</span>{{end}}{{if .FindingLines}}<span class="hits">{{range .FindingLines}}<span class="hit">&#9873; {{.}}</span>{{end}}{{if .MoreFindings}}<span class="hit">… and {{.MoreFindings}} more</span>{{end}}<form method="post" action="/account/admin/sites/{{.ViewID}}/review{{if $.Params}}?{{$.ParamsQ}}{{end}}" class="inline"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="findings" value="{{.FindingsKey}}"><button class="btn small" type="submit" title="You have looked: the same content is not flagged or held again">Dismiss</button></form></span>{{end}}{{with index $.Prov .ViewID}}<span class="prov">{{if .CreatedIP}}from <a href="/account/admin?q={{.CreatedIP}}" title="{{.CreatedUA}}">{{.CreatedIP}}</a> · {{.CreatedText}}{{end}}{{if .LastText}}{{if .CreatedIP}}<br>{{end}}last {{.LastText}}{{if .LastIP}} · <a href="/account/admin?q={{.LastIP}}" title="{{.LastUA}}">{{.LastIP}}</a>{{end}}{{end}} · <a href="{{.Trail}}">trail &rarr;</a></span>{{end}}</span>
+      <span class="id">{{if .Name}}<span class="nm">{{.Name}}</span>{{end}}<a href="{{.ViewURL}}" rel="noreferrer noopener" target="_blank">{{.ViewID}}</a>{{if .DomainsText}}<span class="dom">{{.DomainsText}}</span>{{end}}{{range .ShareLines}}<span class="dom">{{.}}</span>{{end}}{{if .LockText}}<span class="lock"><b>{{.LockBadge}}</b>{{.LockText}}</span><span class="ret{{if .Held}} held{{end}}">{{.RetentionText}}</span>{{end}}{{if .FindingLines}}<span class="hits">{{range .FindingLines}}<span class="hit">&#9873; {{.}}</span>{{end}}{{if .MoreFindings}}<span class="hit">… and {{.MoreFindings}} more</span>{{end}}<form method="post" action="/account/admin/sites/{{.ViewID}}/review{{if $.Params}}?{{$.ParamsQ}}{{end}}" class="inline"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="findings" value="{{.FindingsKey}}"><button class="btn small" type="submit" title="You have looked: the same content is not flagged or held again">Dismiss</button></form></span>{{end}}{{with index $.Prov .ViewID}}<span class="prov">{{if .CreatedIP}}from <a href="/account/admin?q={{.CreatedIP}}" title="{{.CreatedUA}}">{{.CreatedIP}}</a> · {{.CreatedText}}{{end}}{{if .LastText}}{{if .CreatedIP}}<br>{{end}}last {{.LastText}}{{if .LastIP}} · <a href="/account/admin?q={{.LastIP}}" title="{{.LastUA}}">{{.LastIP}}</a>{{end}}{{end}} · <a href="{{.Trail}}">trail &rarr;</a></span>{{end}}</span>
       <span class="own{{if not .Owner}} anon{{end}}">{{.OwnerLabel}}{{if .OwnerSuspended}}<span class="susp" title="{{.OwnerSuspended}}">Suspended</span>{{end}}{{if .Violations}}<span class="flag" title="{{.BlockedText}}">&#9888; {{.Violations}} blocked{{if .Reporters}} &middot; {{.Reporters}} source{{if ne .Reporters 1}}s{{end}}{{end}}</span>{{end}}</span>
       <span class="num orig">{{if .Origin}}{{.Origin}}{{else}}&mdash;{{end}}</span>
       <span class="num">{{.Mode}}</span>
@@ -1077,12 +1106,12 @@ var adminTmpl = twin("admin", nil, adminConsoleCSS+`
       <span class="num">{{.CreatedText}}</span>
       <span class="exp{{if .ExpiringNow}} soon{{end}}">{{.ExpiryText}}</span>
       <span class="acts">
-        <form method="post" action="/account/admin/sites/{{.ViewID}}/expiry" class="inline">
+        {{if not .Removing}}<form method="post" action="/account/admin/sites/{{.ViewID}}/expiry" class="inline">
           <input type="hidden" name="csrf" value="{{$.CSRF}}">
           <input type="date" name="expires" value="{{.ExpiryValue}}" aria-label="Expiry for {{.ViewID}}">
           <button class="btn small" type="submit">Set</button>
-        </form>
-        {{if .Locked}}<a class="btn small" href="/account/admin?unlock={{.ViewID}}{{$.Params}}">Unlock</a>{{if .LockedByMachine}}<a class="btn small" href="/account/admin?lock={{.ViewID}}{{$.Params}}" title="Make it your own lock">Keep</a>{{end}}{{if .Held}}<a class="btn small" href="/account/admin?unhold={{.ViewID}}{{$.Params}}" title="The case is closed: the lock retention applies again">Release hold</a>{{else if $.RetentionDays}}<a class="btn small" href="/account/admin?hold={{.ViewID}}{{$.Params}}" title="A case is open: keep the site past the lock retention">Hold</a>{{end}}{{else}}<a class="btn small danger" href="/account/admin?lock={{.ViewID}}{{$.Params}}">Lock</a>{{end}}
+        </form>{{end}}
+        {{if .Removing}}{{else if .Locked}}<a class="btn small" href="/account/admin?unlock={{.ViewID}}{{$.Params}}">Unlock</a>{{if .LockedByMachine}}<a class="btn small" href="/account/admin?lock={{.ViewID}}{{$.Params}}" title="Make it your own lock">Keep</a>{{end}}{{if .Held}}<a class="btn small" href="/account/admin?unhold={{.ViewID}}{{$.Params}}" title="The case is closed: the lock retention applies again">Release hold</a>{{else if $.RetentionDays}}<a class="btn small" href="/account/admin?hold={{.ViewID}}{{$.Params}}" title="A case is open: keep the site past the lock retention">Hold</a>{{end}}{{else}}<a class="btn small danger" href="/account/admin?lock={{.ViewID}}{{$.Params}}">Lock</a>{{end}}
         <a class="btn small danger" href="/account/admin?confirm={{.ViewID}}{{$.Params}}">Delete</a>
       </span>
     </div>
@@ -1107,7 +1136,7 @@ var reportsTmpl = twin("reports", nil, adminConsoleCSS+`
       <div class="tgt">{{.Target}}</div>
       {{if .Details}}<div class="det">{{.Details}}</div>{{end}}
       {{if .Contact}}<div class="con">contact: <a href="mailto:{{.Contact}}">{{.Contact}}</a></div>{{end}}
-      <div class="site">{{if .Site}}site <a href="/account/admin?q={{.Site.ViewID}}">{{.Site.ViewID}}</a> · {{.OwnerLabel}}{{if .LockText}}<span class="lock"><b>LOCKED</b>{{.LockText}}</span>{{else}}<form method="post" action="/account/admin/sites/{{.Site.ViewID}}/lock?return=reports" class="inline"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="text" name="reason" maxlength="200" value="{{.LockReason}}" aria-label="Reason for locking {{.Site.ViewID}}, shown to its owner" title="Shown to the owner"><button class="btn small danger" type="submit">Lock site</button></form>{{end}}{{else if .ViewID}}site {{.ViewID}} no longer exists{{else}}not resolved to a site on this instance{{end}}</div>
+      <div class="site">{{if .Site}}site <a href="/account/admin?q={{.Site.ViewID}}">{{.Site.ViewID}}</a> · {{.OwnerLabel}}{{if .LockText}}<span class="lock"><b>{{.LockBadge}}</b>{{.LockText}}</span>{{else}}<form method="post" action="/account/admin/sites/{{.Site.ViewID}}/lock?return=reports" class="inline"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="text" name="reason" maxlength="200" value="{{.LockReason}}" aria-label="Reason for locking {{.Site.ViewID}}, shown to its owner" title="Shown to the owner"><button class="btn small danger" type="submit">Lock site</button></form>{{end}}{{else if .ViewID}}site {{.ViewID}} no longer exists{{else}}not resolved to a site on this instance{{end}}</div>
     </div>
     {{else}}
     <p class="empty">No reports on file.</p>
@@ -1143,6 +1172,7 @@ const transferNoticesBlock = `{{if .Notices.NotMove}}
     {{if .Notices.Forms}}
     <div class="inline-status" role="note" style="margin-top:12px"><strong>Forms:</strong> the form recipients stay as they are, so submissions keep going to:
       <ul style="margin:6px 0 0 18px">{{range .Notices.Forms}}<li>{{.Site}}: {{range $i, $l := .Lines}}{{if $i}}, {{end}}{{$l}}{{end}}</li>{{end}}</ul>
+      <div style="margin-top:6px">A form's webhook is removed when the site moves; the new owner can set one of their own.</div>
     </div>{{end}}
     <p class="muted" style="margin-top:12px">Any pending domain claims on a host that moves are not moved with it; the sweep drops them later. The edit password, API tokens, tags and shares do not travel: the new owner gets a fresh edit password when they accept.</p>`
 

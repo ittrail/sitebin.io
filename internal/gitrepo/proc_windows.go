@@ -23,3 +23,6 @@ func ownProcessGroup(cmd *exec.Cmd) {
 		return nil
 	}
 }
+
+// runAs has no uids to change to on Windows.
+func runAs(*exec.Cmd, int, int) {}

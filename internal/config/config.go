@@ -166,6 +166,13 @@ type Config struct {
 	FormsMaxFileBytes int64 // bytes per attachment
 	FormsPerIPHour    int   // submissions per client IP per hour, all forms
 	FormsPerFormHour  int   // submissions per form per hour
+	// FormsWebhooks lets a form also post its submissions to an https URL its
+	// owner chooses; false switches that off for the whole instance.
+	FormsWebhooks bool
+	// FormsWebhookBlock are ranges a webhook must not reach although they
+	// look public: a network that uses them internally, a NAT64 prefix of its
+	// own. Private and reserved ranges are always refused (netguard).
+	FormsWebhookBlock []netip.Prefix
 
 	// CSP*Hosts are the hosts an UNTRUSTED site may load scripts, styles,
 	// fonts and images from (SITEBIN_CSP_{SCRIPT,STYLE,FONT,IMG}_HOSTS).
@@ -454,6 +461,12 @@ func Load(getenv func(string) string) (Config, error) {
 	if cfg.FormsPerIPHour < 1 || cfg.FormsPerFormHour < 1 {
 		return cfg, fmt.Errorf("SITEBIN_FORMS_PER_IP_HOUR and SITEBIN_FORMS_PER_FORM_HOUR must be at least 1")
 	}
+	if cfg.FormsWebhooks, err = boolVar(getenv, "SITEBIN_FORMS_WEBHOOKS", true); err != nil {
+		return cfg, err
+	}
+	if cfg.FormsWebhookBlock, err = prefixList(getenv, "SITEBIN_FORMS_WEBHOOK_BLOCK"); err != nil {
+		return cfg, err
+	}
 	if cfg.AbuseAlertsTo, err = abuseAlertsTo(getenv); err != nil {
 		return cfg, err
 	}
@@ -729,6 +742,52 @@ func readableFile(path string) error {
 		return fmt.Errorf("%s is not a file", path)
 	}
 	return nil
+}
+
+// prefixList reads a comma-separated list of address ranges; a bare address
+// is a range of one. Strict: an entry that does not parse refuses startup, and
+// so does IPv4 written as IPv6, which would match no address (addresses are
+// compared in their IPv4 form), and a bare address whose host part is zero,
+// which is a network without its size.
+func prefixList(getenv func(string) string, name string) ([]netip.Prefix, error) {
+	var out []netip.Prefix
+	for _, part := range strings.Split(getenv(name), ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		p, err := netip.ParsePrefix(part)
+		if a, aerr := netip.ParseAddr(part); aerr == nil && a.Zone() == "" {
+			size := 24
+			if a.Is6() {
+				size = 64
+			}
+			if netip.PrefixFrom(a, size).Masked().Addr() == a {
+				return nil, fmt.Errorf("%s: %q is a network without its size; write the range, such as %s/%d, or %s/%d for that one address", name, part, a, size, a, a.BitLen())
+			}
+			p, err = netip.PrefixFrom(a, a.BitLen()), nil
+		}
+		if err != nil || p.Addr().Is4In6() {
+			return nil, fmt.Errorf("%s: %q is not an address range such as 10.0.0.0/8", name, part)
+		}
+		out = append(out, p.Masked())
+	}
+	return out, nil
+}
+
+// UnknownFormWebhookVars names the variables in environ (os.Environ) that look
+// like a webhook setting and are none. Such a one leaves a network open that
+// the operator believes closed, and nothing else would show it.
+func UnknownFormWebhookVars(environ []string) []string {
+	var out []string
+	for _, kv := range environ {
+		name, _, _ := strings.Cut(kv, "=")
+		rest, ok := strings.CutPrefix(name, "SITEBIN_")
+		if ok && strings.HasPrefix(rest, "FORMS_WEBHOOK") && rest != "FORMS_WEBHOOKS" && rest != "FORMS_WEBHOOK_BLOCK" {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 // formsSMTP reads SITEBIN_FORMS_SMTP_*. It returns nil and no error when the

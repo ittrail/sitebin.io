@@ -114,5 +114,5 @@ func SecretNotReplaced(name string, unreached []string, err error) string {
 	}
 	return "The instance secret was NOT replaced: " + why + ". With the old one, whoever has " + name +
 		"'s folder can sign in here as any account. Unless that folder is erased or in good hands: " + secretByHand +
-		". The other nodes start again with the new one, and everybody signs in again."
+		". The other nodes start again with the new one, everybody signs in again, and form webhooks need new signing secrets."
 }

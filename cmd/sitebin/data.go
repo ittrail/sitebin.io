@@ -81,20 +81,22 @@ type loops struct {
 	FTP        bool // the FTP listener
 	Recorder   bool // the analytics writer; its housekeeping prunes the salts
 	SaltsPrune bool // analytics.RunPrune alone
+	DumpsPrune bool // cleanup.RunLocalDumps: what a former writer still has of its own
 	Hits       bool // API.RunHits: a follower's statistics queue to the writer
 }
 
 // loopsFor is what this process runs. The writer and a single instance run
 // what serve() has always run. A follower changes nothing but what the
-// writer's replication brings, with one exception:
+// writer's replication brings, with two exceptions:
 // it deletes salts past their two days itself, even while it is cut off from
-// the writer, so a salt never outlives its promise on any node. And it runs
+// the writer, so a salt never outlives its promise on any node; and it removes
+// its own dumps of databases that nothing needs. And it runs
 // its hits queue, which sends the writer its view counts and analytics
 // lines: a follower queues them only while RunHits runs, so without
 // it every follower's statistics would be dropped.
 func loopsFor(cfg config.Config, follower bool) loops {
 	if follower {
-		return loops{SaltsPrune: true, Hits: true}
+		return loops{SaltsPrune: true, DumpsPrune: true, Hits: true}
 	}
 	return loops{Sweep: true, FTP: cfg.FTPEnabled, Recorder: true}
 }

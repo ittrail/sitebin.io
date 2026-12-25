@@ -160,6 +160,21 @@ func Into(src *os.Root, from string, dst *os.Root, to string, rename func() erro
 	return rename()
 }
 
+// Out takes what was moved out of a folder with a project of its own (see
+// Into) out of that project: it is counted there until then.
+func Out(root *os.Root, name string) error {
+	f, _, err := Open(root, name)
+	if err != nil {
+		return err
+	}
+	id, _ := Project(f)
+	f.Close()
+	if id == 0 {
+		return nil
+	}
+	return SetProject(context.Background(), root, name, 0, math.MaxInt)
+}
+
 // Room is what still fits into dir where the file system limits the project
 // dir is the folder of: its blocks and entries. beside is a folder of the same
 // file system in no project; without a limit both have the same size.

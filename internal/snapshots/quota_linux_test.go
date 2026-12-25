@@ -376,4 +376,39 @@ func TestQuotaUploader(t *testing.T) {
 	if err := group(st.BeginReplace, map[string]int{"index.html": 1, "g/h/i.bin": 1, "g/j.bin": 1}); err != nil {
 		t.Errorf("the last replacement: %v", err)
 	}
+
+	// A database rebuilt from its dump takes the place of the copied files.
+	// There is no room for both, and the old one's folder is back when there
+	// is none for the new one.
+	if err := st.Update(site, func(m *store.Meta) error { m.Mode = store.ModeContainer; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveFile(site, "data/copied", mb(6)); err != nil {
+		t.Fatal(err)
+	}
+	folder := store.DatabaseFolder{Folder: "data"}
+	rebuilt := func(name string, n int) error {
+		rel, err := st.NewDatabaseFolder(site, "db", folder)
+		if err != nil {
+			return err
+		}
+		dir := filepath.Join(data, filepath.FromSlash(rel))
+		if err := errors.Join(os.Mkdir(filepath.Join(dir, "sub"), 0o700), os.WriteFile(filepath.Join(dir, "sub", name), make([]byte, n<<20), 0o600)); err != nil {
+			return err
+		}
+		return st.SwapDatabaseFolder(site, "db", folder)
+	}
+	size := func(p string) int64 {
+		fi, err := os.Stat(filepath.Join(site.ContentDir(), "data", p))
+		if err != nil {
+			return -1
+		}
+		return fi.Size() >> 20
+	}
+	if err := rebuilt("large", 15); !errors.Is(err, store.ErrTooLarge) || size("copied") != 6 || size("sub/large") != -1 {
+		t.Errorf("a database that is too large: %v, and the copied one has %d MB", err, size("copied"))
+	}
+	if err := rebuilt("new", 7); err != nil || size("copied") != -1 || size("sub/new") != 7 {
+		t.Errorf("a rebuilt database: %v, it has %d MB", err, size("sub/new"))
+	}
 }

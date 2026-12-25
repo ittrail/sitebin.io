@@ -4,16 +4,20 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/ittrail/sitebin.io/internal/auth"
 	"github.com/ittrail/sitebin.io/internal/ext"
+	"github.com/ittrail/sitebin.io/internal/forms"
 	"github.com/ittrail/sitebin.io/internal/mcp"
 	"github.com/ittrail/sitebin.io/internal/store"
 )
@@ -45,14 +49,17 @@ func writeOnlyEnv(t *testing.T) *env {
 	t.Helper()
 	ext.Register(writeOnlyProvider())
 	t.Cleanup(ext.Reset)
-	e, _ := formsEnv(t, map[string]string{
+	e, _, _ := webhookEnv(t, map[string]string{
 		"SITEBIN_MCP_OAUTH_ISSUER":   testIssuer,
 		"SITEBIN_FORMS_MAX_PER_SITE": "10",
 	})
 	return e
 }
 
-const canaryRecipient = "canary-recipient@example.com"
+const (
+	canaryRecipient = "canary-recipient@example.com"
+	canaryHook      = "https://canary-hooks.example.com/in/canary-token"
+)
 
 // canarySite is a file site of acct-1 with something to hide in every field
 // a result can carry. It returns the site and the key of its form.
@@ -83,8 +90,12 @@ func canarySite(t *testing.T, e *env) (*store.Site, string) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	f, err := e.st.AddForm(site, store.Form{Name: "canary form", Recipient: canaryRecipient, Captcha: true, Files: true, Redirect: "/canary-thanks.html"}, 10)
+	f, err := e.st.AddForm(site, store.Form{Name: "canary form", Recipient: canaryRecipient, Captcha: true, Files: true, Redirect: "/canary-thanks.html",
+		Webhook: store.NewFormWebhook(canaryHook)}, 10)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.st.VerifyFormWebhook(site, f.Key, canaryHook, f.Webhook.CodeID); err != nil {
 		t.Fatal(err)
 	}
 	return site, f.Key
@@ -122,6 +133,10 @@ func writeToolCalls(key string) []writeCall {
 		{"add_form", map[string]any{"form": map[string]any{"name": "Own", "recipient": "own@example.com"}}},
 		{"update_form", map[string]any{"key": key, "form": map[string]any{"name": "Own"}}},
 		{"resend_form_confirmation", map[string]any{"key": key}},
+		{"manage_form_webhook", map[string]any{"key": key, "action": "test"}},
+		{"manage_form_webhook", map[string]any{"key": key, "action": "new_secret"}},
+		{"update_form", map[string]any{"key": key, "form": map[string]any{"webhook_url": "https://hooks.example.com/own"}}},
+		{"manage_form_webhook", map[string]any{"key": key, "action": "send_code"}},
 		{"remove_form", map[string]any{"key": key}},
 		{"open_upload", map[string]any{}},
 		{"delete_file", map[string]any{"path": "index.html"}},
@@ -178,6 +193,82 @@ func TestWriteOnlyConnectionLearnsNothingFromAWriteTool(t *testing.T) {
 	}
 }
 
+// canaryTest puts the canary site in a running test with another site of
+// acct-1: as the site the test runs on ("a"), or as its version B ("b"). It
+// checks that a connection that may read is told so.
+func canaryTest(t *testing.T, e *env, role string) (site *store.Site, key string) {
+	t.Helper()
+	site, key = canarySite(t, e)
+	other := e.ownedSite(t, "acct-1", map[string]string{"index.html": "x"}, "canary-other.example.com")
+	a, b := site, other
+	if role == "b" {
+		a, b = other, site
+	}
+	startAB(t, e, a, b)
+	res := mcpCall(t, mcpClient(t, e, bearerHeader("jwt-rw")), "get_site", map[string]any{"edit_id": site.EditID})
+	if saysTest(wholeAnswer(t, res)) == "" {
+		t.Fatalf("who may read the site is told of no test: %s", wholeAnswer(t, res))
+	}
+	return site, key
+}
+
+// saysTest is what in an answer gives a test away, or "".
+func saysTest(answer string) string {
+	for _, states := range abWarnings {
+		for _, sentence := range states {
+			quoted, _ := json.Marshal(sentence)
+			if strings.Contains(answer, strings.Trim(string(quoted), `"`)) {
+				return sentence
+			}
+		}
+	}
+	for _, word := range []string{"ab_test", "A/B", "version B", "version b", abTestID, "test_of"} {
+		if strings.Contains(answer, word) {
+			return word
+		}
+	}
+	return ""
+}
+
+// That a site is in a test is something of the site. Nobody who may not read
+// it is told, on either of the two sites, by no tool and by no upload.
+func TestWriteOnlyAnswersDoNotMentionATest(t *testing.T) {
+	for _, role := range []string{"a", "b"} {
+		t.Run("version "+role, func(t *testing.T) {
+			e := writeOnlyEnv(t)
+			site, key := canaryTest(t, e, role)
+			if err := e.st.AddDomain(site, "own.example.com"); err != nil {
+				t.Fatal(err)
+			}
+			tok := uploadTokenThrough(t, e, "jwt-wo", site.EditID)
+			for _, query := range []string{"", "atomic=true", "replace=true"} {
+				req := uploadReq(t, site.EditID, "own.html", "own")
+				req.URL.RawQuery = query
+				w := e.public(t, bearer(req, tok))
+				if w.Code != 200 {
+					t.Fatalf("upload?%s: %d %s", query, w.Code, w.Body)
+				}
+				if said := saysTest(w.Body.String()); said != "" || strings.Contains(w.Body.String(), canary) {
+					t.Errorf("upload?%s says %q: %s", query, said, w.Body)
+				}
+			}
+			// What the replace removed, for the calls that name it.
+			saveFiles(t, e, site, map[string]string{"index.html": "x", store.ComposeFile: "canary"})
+			cs := mcpClient(t, e, bearerHeader("jwt-wo"))
+			for _, c := range writeToolCalls(key) {
+				c.args["edit_id"] = site.EditID
+				res := mcpCall(t, cs, c.tool, c.args)
+				if said := saysTest(wholeAnswer(t, res)); said != "" || strings.Contains(wholeAnswer(t, res), canary) {
+					t.Errorf("%s %v says %q: %s", c.tool, c.args, said, wholeAnswer(t, res))
+				}
+				if res.IsError && c.tool != "set_domain_target" { // not a container site
+					t.Errorf("%s: %s", c.tool, mcpText(res))
+				}
+			}
+		})
+	}
+}
+
 // The other direction: a connection granted only the read scope changes
 // nothing, opens no upload, and reads no other account's site.
 func TestReadOnlyConnectionChangesNothingAndStaysOnItsSites(t *testing.T) {
@@ -227,6 +318,7 @@ func TestReadOnlyConnectionChangesNothingAndStaysOnItsSites(t *testing.T) {
 		"update_form":              {"key": key, "form": map[string]any{"name": "B"}},
 		"remove_form":              {"key": key},
 		"resend_form_confirmation": {"key": key},
+		"manage_form_webhook":      {"key": key, "action": "new_secret"},
 	}
 	cs := mcpClient(t, e, bearerHeader("jwt-ro"))
 	tools, err := cs.ListTools(context.Background(), nil)
@@ -562,6 +654,228 @@ func TestWriteOnlyConnectionSeesItsOwnOutcome(t *testing.T) {
 	}
 }
 
+// A webhook the site already has: its address, which often holds an access
+// token, is not shown to a connection that may not read, whatever it does with
+// the webhook. A webhook the call sets is its own, secret included.
+func TestWriteOnlyConnectionWorksWithAWebhookItIsNotShown(t *testing.T) {
+	e := writeOnlyEnv(t)
+	p := e.api.forms.hooks.post.(*hookPoster)
+	site, key := canarySite(t, e)
+	secret := func() string {
+		t.Helper()
+		s, err := e.st.ByViewID(site.ViewID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, _, _ := store.FindForm(s.Meta, key)
+		return e.api.webhookSecrets(site.ViewID, f)[0]
+	}
+	cs := mcpClient(t, e, bearerHeader("jwt-wo"))
+	if _, err := cs.ListTools(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	// call answers with the result, the webhook in it, and its refusal.
+	call := func(tool string, args map[string]any) (mcp.FormsResult, mcp.FormWebhookResult, string) {
+		t.Helper()
+		args["edit_id"], args["key"] = site.EditID, key
+		res := mcpCall(t, cs, tool, args)
+		if got := wholeAnswer(t, res); strings.Contains(got, canary) {
+			t.Errorf("%s %v told a write-only connection about the site: %s", tool, args, got)
+		}
+		if res.IsError {
+			return mcp.FormsResult{}, mcp.FormWebhookResult{}, mcpText(res)
+		}
+		var out mcp.FormsResult
+		if err := json.Unmarshal([]byte(wholeAnswer(t, res.StructuredContent)), &out); err != nil {
+			t.Fatal(err)
+		}
+		if len(out.Forms) != 1 || out.Forms[0].Key != key {
+			t.Fatalf("%s %v = %+v, want the form it is about", tool, args, out)
+		}
+		if out.Forms[0].Webhook == nil {
+			return out, mcp.FormWebhookResult{}, ""
+		}
+		return out, *out.Forms[0].Webhook, ""
+	}
+	manage := func(action, code string) (mcp.FormsResult, mcp.FormWebhookResult, string) {
+		t.Helper()
+		return call("manage_form_webhook", map[string]any{"action": action, "code": code})
+	}
+
+	// Somebody else's webhook: what the call did, and no address.
+	first := secret()
+	if r, h, no := manage(mcp.WebhookTest, ""); no != "" || r.WebhookTest == nil || !r.WebhookTest.Delivered || h != (mcp.FormWebhookResult{Status: "active"}) {
+		t.Errorf("test = %+v %+v %q", r.WebhookTest, h, no)
+	}
+	if _, h, no := manage(mcp.WebhookNewSecret, ""); no != "" || h.Secret == "" || h.Secret == first || h.Secret != secret() || h.OldSecretUntil == nil || h.URL != "" {
+		t.Errorf("new_secret = %+v %q, want the secret this call drew", h, no)
+	}
+	if _, h, no := call("update_form", map[string]any{"form": map[string]any{"name": "Own"}}); no != "" || h != (mcp.FormWebhookResult{}) {
+		t.Errorf("a call about something else shows the webhook: %+v %q", h, no)
+	}
+	for _, action := range []string{mcp.WebhookSendCode, mcp.WebhookVerify} {
+		if _, _, no := manage(action, "ABCD-EFGH"); !strings.Contains(no, "already verified") {
+			t.Errorf("%s on a verified webhook = %q", action, no)
+		}
+	}
+
+	// One it sets itself, from the address to the code.
+	const own = "https://hooks.example.com/in/own"
+	if _, h, no := call("update_form", map[string]any{"form": map[string]any{"webhook_url": own}}); no != "" || h != (mcp.FormWebhookResult{URL: own, Status: "pending", Secret: secret()}) {
+		t.Errorf("setting a webhook = %+v %q, want its address, state and secret", h, no)
+	}
+	if _, h, no := manage(mcp.WebhookSendCode, ""); no != "" || h != (mcp.FormWebhookResult{Status: "pending"}) {
+		t.Errorf("send_code = %+v %q", h, no)
+	}
+	if _, h, no := manage(mcp.WebhookVerify, p.code(t)); no != "" || h != (mcp.FormWebhookResult{Status: "active"}) {
+		t.Errorf("verify = %+v %q", h, no)
+	}
+	p.answer(410)
+	if r, h, no := manage(mcp.WebhookTest, ""); no != "" || r.WebhookTest == nil || r.WebhookTest.HTTPStatus != 410 || h != (mcp.FormWebhookResult{Status: "stopped"}) {
+		t.Errorf("a test the endpoint answers with 410 = %+v %+v %q, want the webhook stopped", r.WebhookTest, h, no)
+	}
+	if _, h, no := call("update_form", map[string]any{"form": map[string]any{"webhook_url": ""}}); no != "" || h != (mcp.FormWebhookResult{}) {
+		t.Errorf("removing it = %+v %q", h, no)
+	}
+
+	// A webhook of a form it adds is its own as well, and the code that did not
+	// arrive is about its own call.
+	res := mcpCall(t, cs, "add_form", map[string]any{"edit_id": site.EditID, "form": map[string]any{"name": "Own", "recipient": "own@example.com", "webhook_url": own}})
+	var added mcp.FormsResult
+	if err := json.Unmarshal([]byte(wholeAnswer(t, res.StructuredContent)), &added); err != nil || res.IsError {
+		t.Fatalf("add_form: %v %s", err, mcpText(res))
+	}
+	if len(added.Forms) != 1 || added.Forms[0].Webhook == nil || added.Forms[0].Webhook.URL != own || !strings.HasPrefix(added.Forms[0].Webhook.Secret, "whsec_") ||
+		!strings.Contains(strings.Join(added.Warnings, "\n"), "the verification code did not reach the webhook") {
+		t.Errorf("add_form = %+v", added)
+	}
+	if got := wholeAnswer(t, res); strings.Contains(got, canary) {
+		t.Errorf("add_form told a write-only connection about the site: %s", got)
+	}
+}
+
+// Setting a webhook asks its endpoint for a code, and those requests are
+// counted. A connection that may not read cannot tell from a refusal, or from
+// what a guess costs, whether an address it names is the one a form has.
+func TestWriteOnlyConnectionCannotTestGuessesOfAWebhooksAddress(t *testing.T) {
+	guesses := []string{"https://canary-hooks.example.com/", canaryHook + "2", "https://other.example.com/in/canary-token", canaryHook}
+	set := func(t *testing.T, e *env, bearer string, site *store.Site, key, url string) (refusal string) {
+		t.Helper()
+		res := mcpCall(t, mcpClient(t, e, bearerHeader(bearer)), "update_form", map[string]any{"edit_id": site.EditID, "key": key,
+			"form": map[string]any{"webhook_url": url}})
+		if !res.IsError {
+			return ""
+		}
+		return mcpText(res)
+	}
+	stored := func(t *testing.T, e *env, site *store.Site) string {
+		t.Helper()
+		s, err := e.st.ByViewID(site.ViewID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return wholeAnswer(t, s.Meta.Forms)
+	}
+	for _, spent := range []string{"site", "caller", "instance"} {
+		t.Run("the "+spent+"'s requests are spent", func(t *testing.T) {
+			e := writeOnlyEnv(t)
+			site, key := canarySite(t, e)
+			h := e.api.forms.hooks
+			none := auth.NewLimiter(1, 0)
+			switch spent {
+			case "site":
+				h.codeSite = none
+			case "caller":
+				h.codeCaller = none
+			case "instance":
+				h.codeInstance = none
+			}
+			before := stored(t, e, site)
+			for _, g := range guesses {
+				if got := set(t, e, "jwt-wo", site, key, g); got != errWebhookThrottled.msg {
+					t.Errorf("%s = %q, want the refusal every address gets", g, got)
+				}
+			}
+			if after := stored(t, e, site); after != before {
+				t.Errorf("a refused guess changed the form:\n%s\n%s", before, after)
+			}
+			// Whoever may read the address names it for nothing.
+			if got := set(t, e, "jwt-rw", site, key, canaryHook); got != "" {
+				t.Errorf("the same address with both scopes = %q", got)
+			}
+		})
+	}
+	for _, g := range guesses {
+		t.Run("the last request goes to "+g, func(t *testing.T) {
+			e := writeOnlyEnv(t)
+			site, key := canarySite(t, e)
+			for range webhookCodesPerSitePerDay - 1 {
+				e.api.forms.hooks.codeSite.Allow(site.ViewID)
+			}
+			if got := set(t, e, "jwt-wo", site, key, g); got != "" {
+				t.Fatalf("the last request = %q", got)
+			}
+			if got := set(t, e, "jwt-wo", site, key, "https://own.example.com/"); got != errWebhookThrottled.msg {
+				t.Errorf("one more = %q, want none left", got)
+			}
+		})
+	}
+}
+
+// A refusal about somebody else's webhook says what is wrong with the call and
+// never names the address, whatever state the webhook is in and whatever its
+// endpoint answers.
+func TestWriteOnlyConnectionIsNotToldAWebhooksAddressByARefusal(t *testing.T) {
+	seen := map[string]bool{}
+	for _, state := range []string{store.WebhookPending, store.WebhookActive, store.WebhookStopped} {
+		for _, status := range []int{0, 204, 302, 410, 500} { // 0: no answer at all
+			t.Run(fmt.Sprintf("%s and it answers %d", state, status), func(t *testing.T) {
+				e := writeOnlyEnv(t)
+				site, key := canarySite(t, e)
+				switch state {
+				case store.WebhookPending:
+					if _, _, err := e.st.UpdateForm(site, key, store.FormPatch{Webhook: store.NewFormWebhook(canaryHook + "2")}); err != nil {
+						t.Fatal(err)
+					}
+				case store.WebhookStopped:
+					if _, _, err := e.st.StopFormWebhook(site, key, canaryHook); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if f, _, _ := store.FindForm(site.Meta, key); f.Webhook.Status != state {
+					t.Fatalf("the webhook is %s, want %s", f.Webhook.Status, state)
+				}
+				e.api.forms.hooks.post = endpointFunc(func(forms.WebhookRequest) forms.WebhookResult {
+					if status == 204 {
+						return forms.WebhookResult{Status: status}
+					}
+					return forms.WebhookResult{Status: status, Reason: "the endpoint did not take it"}
+				})
+				cs := mcpClient(t, e, bearerHeader("jwt-wo"))
+				// send_code comes last: it changes the state the others meet.
+				for _, action := range []string{"launch", mcp.WebhookVerify, mcp.WebhookNewSecret, mcp.WebhookTest, mcp.WebhookSendCode} {
+					res := mcpCall(t, cs, "manage_form_webhook", map[string]any{"edit_id": site.EditID, "key": key, "action": action, "code": "ABCD-EFGH"})
+					if got := wholeAnswer(t, res); strings.Contains(got, canary) {
+						t.Errorf("%s names what the site holds: %s", action, got)
+					}
+					if res.IsError {
+						seen[mcpText(res)] = true
+					}
+				}
+			})
+		}
+	}
+	// The refusals this was about did come up.
+	for _, want := range []string{
+		"the verification code did not reach the webhook", "action must be send_code",
+		errWebhookCode.msg, errWebhookStopped.msg, store.ErrWebhookActive.Error(), store.ErrWebhookNotActive.Error(),
+	} {
+		if !slices.ContainsFunc(slices.Collect(maps.Keys(seen)), func(got string) bool { return strings.HasPrefix(got, want) }) {
+			t.Errorf("no call was refused with %q: %v", want, seen)
+		}
+	}
+}
+
 // A pending domain is only useful with the record that proves it, and a
 // domain that could not be claimed is the call's own outcome.
 func TestWriteOnlyAddDomainNamesTheRecordToCreate(t *testing.T) {
@@ -612,6 +926,18 @@ func TestConnectionsThatMayReadKeepTheWholeResult(t *testing.T) {
 			}
 			if len(f.Forms) != 1 || f.Forms[0].Recipient != canaryRecipient || f.Limit != 10 || f.Used != 1 || len(f.Warnings) != 0 {
 				t.Errorf("update_form = %+v", f)
+			}
+			if h := f.Forms[0].Webhook; h == nil || h.URL != canaryHook || h.Status != "active" || h.VerifiedAt == nil || h.Secret != "" {
+				t.Errorf("update_form shows the webhook as %+v", h)
+			}
+			res = mcpCall(t, cs, "manage_form_webhook", map[string]any{"edit_id": site.EditID, "key": key, "action": "new_secret"})
+			f = mcp.FormsResult{}
+			if err := json.Unmarshal([]byte(wholeAnswer(t, res.StructuredContent)), &f); err != nil || res.IsError {
+				t.Fatalf("manage_form_webhook: %v %s", err, mcpText(res))
+			}
+			if len(f.Forms) != 1 || f.Forms[0].Recipient != canaryRecipient || f.Forms[0].Webhook == nil || f.Forms[0].Webhook.URL != canaryHook ||
+				!strings.HasPrefix(f.Forms[0].Webhook.Secret, "whsec_") || len(f.Warnings) != 0 {
+				t.Errorf("manage_form_webhook = %+v", f)
 			}
 		})
 	}

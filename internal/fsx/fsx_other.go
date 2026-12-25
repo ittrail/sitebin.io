@@ -109,6 +109,55 @@ func Rename(src *os.Root, from string, dst *os.Root, to string) error {
 	return os.Rename(filepath.Join(src.Name(), from), filepath.Join(dst.Name(), to))
 }
 
+// Closed: see fsx.go.
+func Closed(root *os.Root, rel string) string {
+	if !validRel(rel) {
+		return ""
+	}
+	parts := strings.Split(rel, "/")
+	for i := range parts {
+		p := strings.Join(parts[:i+1], "/")
+		fi, err := root.Lstat(p)
+		if err != nil || !realDir(fi) {
+			return ""
+		}
+		d, err := root.Open(p)
+		if errors.Is(err, fs.ErrPermission) {
+			return p
+		}
+		if err != nil {
+			return ""
+		}
+		d.Close()
+	}
+	return ""
+}
+
+// ClosedIn: see fsx.go. By name, below the folder's own.
+func ClosedIn(dir *os.File, name string) bool {
+	p := filepath.Join(dir.Name(), name)
+	if fi, err := os.Lstat(p); err != nil || !realDir(fi) {
+		return false
+	}
+	d, err := os.Open(p)
+	if err != nil {
+		return errors.Is(err, fs.ErrPermission)
+	}
+	d.Close()
+	return false
+}
+
+func sameEntry(a, b fs.FileInfo) bool { return os.SameFile(a, b) }
+
+// owns and mayWrite: see fsx_unix.go. Permission bits bind no folder here, and
+// what an access list refuses is known only once it is tried.
+func owns(fs.FileInfo) bool { return true }
+
+func mayWrite(*os.Root, string) bool { return true }
+
+// GiveFolders: see fsx.go.
+func GiveFolders(*os.Root, int, int) (int, error) { return 0, errors.ErrUnsupported }
+
 // Walk: see fsx.go. Every folder on the way to rel is checked by Lstat; the
 // tree is walked with fs.WalkDir over the root, which lists links without
 // following them.

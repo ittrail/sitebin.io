@@ -60,10 +60,10 @@ func TestAuthzPlainDomainUnchanged(t *testing.T) {
 	if w.Code != 200 || hdr(w, upstreamHeader) != "" || hdr(w, siteHeader) != a.ViewID {
 		t.Fatalf("a nested _sitebin on an unmounted host: %d upstream=%q", w.Code, hdr(w, upstreamHeader))
 	}
-	// The generated address carries no site header: its block keys on the label.
+	// The generated address names the same folder, and nothing to strip.
 	w = e.internal(t, authzReq(a.ViewID+"."+e.cfg.ViewDomain, "/x.css", ""))
-	if w.Code != 200 || hdr(w, stripHeader) != "" || hdr(w, mountHeader) != "" {
-		t.Fatalf("generated address: %d strip=%q mount=%q", w.Code, hdr(w, stripHeader), hdr(w, mountHeader))
+	if w.Code != 200 || hdr(w, siteHeader) != a.ViewID || hdr(w, stripHeader) != "" || hdr(w, mountHeader) != "" {
+		t.Fatalf("generated address: %d site=%q strip=%q mount=%q", w.Code, hdr(w, siteHeader), hdr(w, stripHeader), hdr(w, mountHeader))
 	}
 }
 
@@ -243,8 +243,8 @@ func TestTLSCheckPathOnlyHost(t *testing.T) {
 }
 
 // A container on a custom domain names its folder too: the Caddyfile's root
-// for a custom domain comes from the site header, and the trust marker in
-// that folder decides the response's security headers (review, 2026-11-02).
+// comes from the site header, and the trust marker in that folder decides the
+// response's security headers.
 func TestAuthzContainerNamesItsFolder(t *testing.T) {
 	rt := &fakeRuntime{}
 	withContainers(t, rt)

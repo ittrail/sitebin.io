@@ -21,7 +21,7 @@
 const analyticsTab = (() => {
   const SUBTABS = [
     ["overview", "Overview"], ["events", "Events"], ["funnels", "Funnels"],
-    ["goals", "Goals"], ["realtime", "Realtime"], ["settings", "Settings"],
+    ["goals", "Goals"], ["test", "A/B test"], ["realtime", "Realtime"], ["settings", "Settings"],
   ];
   // Every range is local dates in the site's time zone, except the last 24
   // hours, which the API answers itself.
@@ -504,14 +504,18 @@ const analyticsTab = (() => {
     chips.classList.toggle("hidden", !S.filters.length);
 
     // The header stays across the sub-tabs, with the range and filters kept;
-    // Realtime and the settings take neither, so there it rests.
-    const still = S.sub === "realtime" || S.sub === "settings";
+    // a test, Realtime and the settings take neither, so there it rests.
+    const why = {
+      test: "A test counts from the day it started, without the range and the filters.",
+      realtime: "Realtime always shows the last 30 minutes, without filters.",
+      settings: "The range and the filters apply to the statistics.",
+    }[S.sub] || "";
+    const still = why !== "";
     q("an-head").classList.toggle("an-still", still);
     for (const c of q("an-head").querySelectorAll("select, input, button")) c.disabled = still;
     const note = q("an-headnote");
-    note.textContent = S.sub === "realtime" ? "Realtime always shows the last 30 minutes, without filters." :
-      S.sub === "settings" ? "The range and the filters apply to the statistics." : "";
-    note.classList.toggle("hidden", !note.textContent);
+    note.textContent = why;
+    note.classList.toggle("hidden", !still);
   }
 
   // showError shows msg above the frame ("" hides it), with a button that
@@ -581,6 +585,7 @@ const analyticsTab = (() => {
       case "events": return renderEvents(gen);
       case "funnels": return renderFunnels(gen);
       case "goals": return renderGoals(gen);
+      case "test": return renderTest(gen);
       case "realtime": return renderRealtime(gen);
       case "settings": return renderSettings();
       default: return renderOverview(gen);
@@ -625,6 +630,12 @@ const analyticsTab = (() => {
     if (!res.ok) throw Object.assign(new Error(data.error || res.statusText), { status: res.status, field: data.field || "" });
     S.state = data;
     return data;
+  }
+
+  // turnOn turns the statistics on, whatever else the settings say.
+  async function turnOn() {
+    await loadState(); // the settings may have changed since this tab read them
+    return putSettings(Object.assign(settingsOf(S.state), { enabled: true }));
   }
 
   const noData = () => !S.state.first_day;
@@ -1905,5 +1916,18 @@ const analyticsTab = (() => {
     body().replaceChildren(frag);
   }
 
-  return { show, state: S };
+  // ---- A/B test ----
+
+  // The pane is edit-test.js's own; it reads the test itself and shows its
+  // own errors. It is put in place once it has something to show.
+  async function renderTest(gen) {
+    busy(true);
+    const pane = el("div", "an-test");
+    await abTestPane.render(pane, S.state);
+    if (gen !== S.gen) return;
+    busy(false);
+    body().replaceChildren(pane);
+  }
+
+  return { show, turnOn, state: S };
 })();

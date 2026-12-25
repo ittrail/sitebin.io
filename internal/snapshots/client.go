@@ -127,6 +127,17 @@ func (c *Client) Files(ctx context.Context, id, view string) (io.ReadCloser, err
 	return res.Body, nil
 }
 
+// Databases answers a tar of the dumps snapshot id holds of the site's
+// databases (package dbdump names them); ErrNotFound when it holds none, and
+// from an agent that knows no dumps.
+func (c *Client) Databases(ctx context.Context, id, view string) (io.ReadCloser, error) {
+	res, err := c.do(ctx, "GET", sitePath(id, view)+"/databases", nil)
+	if err != nil {
+		return nil, err
+	}
+	return res.Body, nil
+}
+
 // BackupNow has the agent take a snapshot and answers it.
 func (c *Client) BackupNow(ctx context.Context) (Snapshot, error) {
 	res, err := c.do(ctx, "POST", "/v1/backup-now", map[string]any{})

@@ -32,6 +32,46 @@ func containerRuntime() (ext.ContainerRuntime, bool) {
 	return rt, rt != nil
 }
 
+// reclaimTimeout bounds how long a request waits for the runtime to give the
+// folders in a site's files that belong to root back. It starts a container
+// for that, once whatever else it does with the site is over.
+const reclaimTimeout = time.Minute
+
+// silentPause is how long no site's folders are asked for once that timed out:
+// the sweep goes from site to site, and each would wait as long.
+const silentPause = 5 * time.Minute
+
+// reclaimFolders is the store's reclaimer (store.SetReclaimer). An instance
+// that runs no containers has none.
+func (a *API) reclaimFolders(viewID, files string) bool {
+	if time.Now().UnixNano() < a.engineSilent.Load() {
+		return false
+	}
+	rt, ok := containerRuntime()
+	if !ok {
+		return false
+	}
+	rc, ok := rt.(ext.ContainerReclaimer)
+	if !ok {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), reclaimTimeout)
+	defer cancel()
+	err := rc.Reclaim(ctx, viewID, files)
+	if err == nil {
+		a.reclaimTold.Delete(viewID)
+		return true
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		a.engineSilent.Store(time.Now().Add(silentPause).UnixNano())
+	}
+	// The sweep asks again every few minutes; once is enough to say so.
+	if was, _ := a.reclaimTold.Swap(viewID, err.Error()); was != err.Error() {
+		a.log.Error("folders in a site's files that belong to root could not be taken back", "id", viewID, "err", err)
+	}
+	return false
+}
+
 // errNoContainers is the answer wherever container mode is asked for and the
 // instance cannot run it.
 var errNoContainers = &apiError{403, "container sites are an Enterprise feature and are not enabled on this instance"}
@@ -404,6 +444,7 @@ func (s siteService) containerSiteOf(site *store.Site) ext.ContainerSite {
 		cs.Enabled = c.Enabled
 		cs.RestartSeq = c.RestartSeq
 		cs.Observed = observedOf(c)
+		cs.Restoring = c.Restoring
 		for name, l := range c.Limits {
 			if cs.Limits == nil {
 				cs.Limits = map[string]ext.ContainerLimits{}
@@ -460,6 +501,65 @@ func (s siteService) PrepareVolume(viewID, folder string) (string, error) {
 		return "", err
 	}
 	return s.a.st.PrepareVolume(site, folder)
+}
+
+func (s siteService) PrepareMountPoint(viewID, folder, sub string) error {
+	site, err := s.a.st.ByViewID(viewID)
+	if err != nil {
+		return mapSiteGone(err, viewID)
+	}
+	// As before the volume itself is made (PrepareVolume).
+	if _, err := s.setAsideLinks(site); err != nil {
+		return err
+	}
+	return s.a.st.PrepareMountPoint(site, folder, sub)
+}
+
+var _ ext.DatabaseRestores = siteService{}
+
+func (s siteService) PendingDatabases(viewID string) ([]ext.PendingDatabase, error) {
+	site, err := s.a.st.ByViewID(viewID)
+	if err != nil {
+		return nil, mapSiteGone(err, viewID)
+	}
+	list, err := s.a.st.PendingDatabases(site)
+	var out []ext.PendingDatabase
+	for _, d := range list {
+		out = append(out, ext.PendingDatabase{Service: d.Service, Kind: d.Kind, Path: d.Path, Bytes: d.Bytes, At: d.At, Note: d.Note})
+	}
+	return out, err
+}
+
+func (s siteService) NewDatabaseFolder(viewID, service string, f ext.DatabaseFolder) (string, error) {
+	site, err := s.a.st.ByViewID(viewID)
+	if err != nil {
+		return "", mapSiteGone(err, viewID)
+	}
+	return s.a.st.NewDatabaseFolder(site, service, store.DatabaseFolder(f))
+}
+
+func (s siteService) SwapDatabaseFolder(viewID, service string, f ext.DatabaseFolder) error {
+	site, err := s.a.st.ByViewID(viewID)
+	if err != nil {
+		return mapSiteGone(err, viewID)
+	}
+	return mapSiteGone(s.a.st.SwapDatabaseFolder(site, service, store.DatabaseFolder(f)), viewID)
+}
+
+func (s siteService) GiveUpDatabase(viewID, service, note string) error {
+	site, err := s.a.st.ByViewID(viewID)
+	if err != nil {
+		return mapSiteGone(err, viewID)
+	}
+	return mapSiteGone(s.a.st.GiveUpDatabase(site, service, note), viewID)
+}
+
+func (s siteService) ForgetDatabaseNotes(viewID string) error {
+	site, err := s.a.st.ByViewID(viewID)
+	if err != nil {
+		return mapSiteGone(err, viewID)
+	}
+	return mapSiteGone(s.a.st.ForgetDatabaseNotes(site), viewID)
 }
 
 func (s siteService) SetAsideLinks(viewID string) (int, error) {

@@ -468,7 +468,7 @@ func TestRecorderPageCheckFalseDrops(t *testing.T) {
 	}
 }
 
-func TestRecorderVrAlwaysEmpty(t *testing.T) {
+func TestRecorderStoresNoVersionWithoutATest(t *testing.T) {
 	e := newRecorderEnv(t)
 	dir := e.site(t, testView)
 	r := e.recorder(100)

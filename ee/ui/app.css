@@ -314,9 +314,10 @@ body.ws::before, body.ws::after { display: none; }
 .ws-site .seg[role=radiogroup] input { position: absolute; opacity: 0; pointer-events: none; }
 .ws-site .seg[role=radiogroup] span { display: block; font: 600 13.5px var(--display); background: none; padding: 0; border-radius: 0; color: var(--ink); }
 .ws-site .seg[role=radiogroup] label:has(input:checked) { border-style: solid; border-color: var(--amber); background: rgba(245,184,77,.06); }
-.ws-site .seg[role=radiogroup] label:has(input:checked) span::after { content: "current"; float: right; font: 600 10px var(--mono); letter-spacing: .1em; text-transform: uppercase; color: var(--amber); margin-top: 3px; }
+/* What a site is, not what is being chosen for a test. */
+.ws-site .seg[role=radiogroup] label:has(input:checked:not([name=ab-share])) span::after { content: "current"; float: right; font: 600 10px var(--mono); letter-spacing: .1em; text-transform: uppercase; color: var(--amber); margin-top: 3px; }
 .ws-site .ctmsg { border-radius: 10px; }
-.ws-site #admin-banner { margin: 14px 0 0; }
+.ws-site #admin-banner, .ws-site #test-note { margin: 14px 0 0; }
 .ws-site .lockwrap { max-width: 520px; margin: 8vh auto; }
 .ws-site .tabs { display: none !important; }
 .ws-site .wpane { display: none; }

@@ -129,10 +129,13 @@ func parseAgent(args []string) (agentSetup, error) {
 		BackupNow: strings.Fields(*backupNow), BackupLock: *backupLock, StatusDir: *statusDir,
 		Container: *container, Docker: snapshots.NewDockerClient(*docker),
 		Extract: func(dst string, r io.Reader) (warnings []string, err error) {
-			_, err = restoreFrom(dst, r, restoreOpts{Owner: owner, Warn: func(msg string) {
+			warn := func(msg string) {
 				fmt.Fprintln(os.Stderr, termtext.Lines(msg, ""))
 				warnings = append(warnings, msg)
-			}})
+			}
+			if _, err = restoreFrom(dst, r, restoreOpts{Owner: owner, Warn: warn}); err == nil {
+				checkRestoredRepos(dst, owner, warn)
+			}
 			return warnings, err
 		},
 		Writer: agentWriter(dataDir, owner),

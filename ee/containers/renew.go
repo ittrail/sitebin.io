@@ -169,7 +169,7 @@ func (m *Manager) renew(ctx context.Context, cs ext.ContainerSite) {
 func (m *Manager) endForRenewal(ctx context.Context, cs ext.ContainerSite, spec *Spec, link bool, later func(string, error, time.Duration)) bool {
 	id := cs.ViewID
 	// Registered like an apply, so Stop and Suspend end every wait in here.
-	ctx, done, ok := m.beginApply(ctx, id)
+	ctx, done, ok := m.beginApply(ctx, id, applyTimeout)
 	if !ok {
 		return false
 	}

@@ -117,6 +117,7 @@ const (
 	DecisionLocked     = "already locked"
 	DecisionReviewed   = "reviewed"
 	DecisionUnverified = "unverified"
+	DecisionRefused    = "refused" // logged only: nothing of the site changed
 )
 
 // ScanEvent is one decision of the guard, handed to the scan hook (alerts)
@@ -416,6 +417,18 @@ func (s *Store) settleLocked(o *op, site *Site, results []abuse.Result, source, 
 	return ev, nil
 }
 
+// wouldHold answers ErrWouldHold when the verdict on results is a hold, and
+// logs it. It changes nothing. The caller holds the site lock.
+func (s *Store) wouldHold(site *Site, results []abuse.Result) error {
+	ev, err := s.Preview(site, results)
+	if err != nil || !ev.Held() {
+		return err
+	}
+	ev.Source, ev.Decision = FindingUpload, DecisionRefused
+	s.logDecision(ev)
+	return ErrWouldHold
+}
+
 // liveGuard settles each file of a live write as it completes, before it
 // is renamed into place. The caller holds the site lock; each file's verdict
 // and rename are one change of the write's op.
@@ -488,6 +501,9 @@ func (s *Store) scanContent(site *Site, rs *abuse.RuleSet, maxFiles int, maxByte
 func (s *Store) walkContent(site *Site, rs *abuse.RuleSet, maxFiles int, maxBytes int64, found func(abuse.Result) bool, unread func(rel string)) error {
 	root, err := s.openContent(site)
 	if err != nil {
+		if OwnFolder(err) && unread != nil {
+			unread(".") // all of it
+		}
 		return err
 	}
 	defer root.Close()

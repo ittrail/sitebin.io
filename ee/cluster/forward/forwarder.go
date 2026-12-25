@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"log/slog"
+	"mime"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -54,22 +55,23 @@ type Caller interface {
 // which a test holds), and the peer token. Every Sitebin-* header goes too
 // (sitebinPrefix): the forward's own three are the follower's to set.
 var strippedFromRequest = map[string]bool{
-	"x-forwarded-for":    true,
-	"x-forwarded-proto":  true,
-	"x-forwarded-host":   true,
-	"x-forwarded-prefix": true,
-	"x-forwarded-method": true,
-	"x-forwarded-uri":    true,
-	"forwarded":          true,
-	"x-real-ip":          true,
-	"x-sitebin-upstream": true,
-	"x-sitebin-site":     true,
-	"x-sitebin-strip":    true,
-	"x-sitebin-mount":    true,
-	"x-sitebin-cache":    true,
-	"x-sitebin-notfound": true,
-	"x-sitebin-type":     true,
-	"x-sitebin-view":     true,
+	"x-forwarded-for":     true,
+	"x-forwarded-proto":   true,
+	"x-forwarded-host":    true,
+	"x-forwarded-prefix":  true,
+	"x-forwarded-method":  true,
+	"x-forwarded-uri":     true,
+	"forwarded":           true,
+	"x-real-ip":           true,
+	"x-sitebin-upstream":  true,
+	"x-sitebin-site":      true,
+	"x-sitebin-strip":     true,
+	"x-sitebin-mount":     true,
+	"x-sitebin-cache":     true,
+	"x-sitebin-notfound":  true,
+	"x-sitebin-type":      true,
+	"x-sitebin-canonical": true,
+	"x-sitebin-view":      true,
 	// The writer's peer token, and the address the follower vouches for.
 	strings.ToLower(ext.PeerTokenHeader): true,
 	strings.ToLower(ClientIPHeader):      true,
@@ -88,6 +90,8 @@ type Forwarder struct {
 	tr     http.RoundTripper
 	log    *slog.Logger
 	errLog *log.Logger // the proxy's own lines (a body copy that failed), into log
+
+	streams streams
 }
 
 // NewForwarder returns a Forwarder that reaches the writer through c. A nil
@@ -107,6 +111,18 @@ func NewForwarder(c Caller, log *slog.Logger) *Forwarder {
 // built per call, so its hooks reach w and this call's state.
 func (f *Forwarder) Forward(w http.ResponseWriter, r *http.Request, fw ext.Forwarded) error {
 	rw := &relayWriter{ResponseWriter: w, strip: strippedFromAnswer}
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	st := &stream{end: cancel}
+	defer f.streams.drop(st)
+	relays := func(k streamKind) {
+		st.kind = k
+		if f.streams.add(st) {
+			var n [streamKinds]int
+			n[k] = 1
+			f.logEnded(n)
+		}
+	}
 	var (
 		failed   error        // what ErrorHandler was handed
 		switched io.Closer    // an accepted 101's body: the writer's connection itself
@@ -131,7 +147,11 @@ func (f *Forwarder) Forward(w http.ResponseWriter, r *http.Request, fw ext.Forwa
 			if res.StatusCode == http.StatusSwitchingProtocols {
 				switched = res.Body
 				clearDeadlines(w)
+				relays(switchedStream)
 				return nil
+			}
+			if isEventStream(res.Header) && listens(r) {
+				relays(eventStream)
 			}
 			body = &wholeBody{ReadCloser: res.Body}
 			res.Body = body
@@ -139,7 +159,7 @@ func (f *Forwarder) Forward(w http.ResponseWriter, r *http.Request, fw ext.Forwa
 		},
 		ErrorHandler: func(_ http.ResponseWriter, _ *http.Request, err error) { failed = err },
 	}
-	p.ServeHTTP(rw, r)
+	p.ServeHTTP(rw, r.WithContext(ctx))
 	switch {
 	case failed != nil:
 		if switched != nil {
@@ -161,6 +181,118 @@ func (f *Forwarder) Forward(w http.ResponseWriter, r *http.Request, fw ext.Forwa
 		panic(http.ErrAbortHandler)
 	}
 	return nil
+}
+
+// EndStreams ends every answer that has no end of its own and every one that
+// begins from now on, and logs how many: a switched protocol's connections,
+// and the event streams of clients that listen (listens). Each breaks off,
+// as when the writer is lost, and never ends like a finished answer: its
+// client connects again by itself, and one that waited for an end can tell
+// that it did not come. Every other answer goes on, an event stream too.
+func (f *Forwarder) EndStreams() {
+	var n [streamKinds]int
+	for _, st := range f.streams.endAll() {
+		n[st.kind]++
+	}
+	if n != [streamKinds]int{} {
+		f.logEnded(n)
+	}
+}
+
+// logEnded is the one line a stream EndStreams ended is in.
+func (f *Forwarder) logEnded(n [streamKinds]int) {
+	f.log.Info("cluster: broke off relayed answers that have no end of their own; their clients connect again",
+		"event_streams", n[eventStream], "switched", n[switchedStream])
+}
+
+// isEventStream reports whether an answer is a stream of server-sent events.
+func isEventStream(h http.Header) bool {
+	mt, _, _ := mime.ParseMediaType(h.Get("Content-Type"))
+	return mt == "text/event-stream"
+}
+
+// listens reports whether r's client asked to be told things for as long as
+// it is there, so that an event stream it gets has no end of its own:
+//   - a GET that names event streams in its Accept: a browser's EventSource,
+//     which opens a stream that ended again whatever way it ended, and an
+//     MCP client's listening GET;
+//   - MCP's subscriptions/listen, a POST that names its method in a header
+//     (the protocol's versions that have the request refuse it without).
+//
+// Any other event stream may be the answer to something and end with it: an
+// MCP tool's answer, a chat completion.
+func listens(r *http.Request) bool {
+	switch r.Method {
+	case http.MethodGet:
+		for _, accept := range r.Header.Values("Accept") {
+			for _, one := range strings.Split(accept, ",") {
+				if mt, _, _ := mime.ParseMediaType(one); mt == "text/event-stream" {
+					return true
+				}
+			}
+		}
+	case http.MethodPost:
+		return r.Header.Get("Mcp-Method") == "subscriptions/listen"
+	}
+	return false
+}
+
+// The kinds of answer EndStreams ends.
+type streamKind int
+
+const (
+	eventStream    streamKind = iota
+	switchedStream            // a switched protocol, such as a WebSocket
+	streamKinds
+)
+
+// stream is one relayed answer without an end of its own. end cancels its
+// forward, which breaks the answer off.
+type stream struct {
+	kind streamKind
+	end  context.CancelFunc
+}
+
+// streams are the streams a Forwarder relays now.
+type streams struct {
+	mu    sync.Mutex
+	over  bool // endAll ran
+	alive map[*stream]struct{}
+}
+
+// add keeps st until drop, or ends it at once when endAll ran, and reports
+// whether it did.
+func (s *streams) add(st *stream) (ended bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.over {
+		st.end()
+		return true
+	}
+	if s.alive == nil {
+		s.alive = map[*stream]struct{}{}
+	}
+	s.alive[st] = struct{}{}
+	return false
+}
+
+func (s *streams) drop(st *stream) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.alive, st)
+}
+
+// endAll ends every stream kept now, which it returns, and every later one.
+func (s *streams) endAll() []*stream {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.over = true
+	var ended []*stream
+	for st := range s.alive {
+		st.end()
+		ended = append(ended, st)
+	}
+	return ended
 }
 
 // addressWriter makes the proxy's outgoing request a forward: addressed to

@@ -19,6 +19,7 @@ import (
 	"github.com/ittrail/sitebin.io/ee/session"
 	"github.com/ittrail/sitebin.io/internal/ext"
 	"github.com/ittrail/sitebin.io/internal/provenance"
+	"github.com/ittrail/sitebin.io/internal/store"
 )
 
 // The stack's GDPR orchestration.
@@ -415,6 +416,21 @@ func (p *provider) handleGDPRDelete(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sites, err := p.deleteAccountAndSites(acc)
+	if remain := new(sitesRemain); errors.As(err, &remain) && errors.Is(err, ext.ErrSiteRemains) {
+		// Files of the account are still on this disk: the order is not done,
+		// and saying so would let the stack forget whose they are. The sweep
+		// goes on removing them; the stack's retry finds what is left then.
+		// The log names the sites, and none of the files: it outlives the
+		// erasure.
+		slog.Error("gdpr: the account's sites are deleted, but some of their files could not be removed; the account is kept so the order can be retried",
+			"account", acc.ID, "subject", order.UserID, "sites", remain.ids, "err", store.Kinds(err))
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]any{
+			"error":          "the account's sites are deleted and served to nobody, but some of their files could not be removed yet; this instance's register says what is in the way, and it tries again by itself: retry the order later",
+			"remainingSites": remain.ids,
+		})
+		return
+	}
 	if err != nil {
 		slog.Error("gdpr: deletion failed; the account is kept so the stack keeps the identity and the order can be retried",
 			"account", acc.ID, "subject", order.UserID, "err", err)

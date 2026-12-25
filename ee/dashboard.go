@@ -507,6 +507,9 @@ func (p *provider) handleDeleteSite(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
+	if r.FormValue("confirm") == "" && p.askVersionB(w, acc, viewID) {
+		return
+	}
 	// The core re-checks the owner under the site lock, so a transfer that
 	// committed after owns() cannot cost the new owner their site.
 	if _, err := p.deleteOwnedSiteStrict(viewID, acc.ID); err != nil {
@@ -515,6 +518,10 @@ func (p *provider) handleDeleteSite(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 		case errors.Is(err, ext.ErrSiteLocked):
 			p.renderLocked(w)
+		case errors.Is(err, ext.ErrSiteRemains):
+			// Deleted, and it stays the account's until its last file is gone.
+			p.recordSiteDelete(r, acc, viewID)
+			p.renderRemains(w, err, "/account")
 		default:
 			http.Error(w, "could not delete the site", http.StatusInternalServerError)
 		}
@@ -523,6 +530,49 @@ func (p *provider) handleDeleteSite(w http.ResponseWriter, r *http.Request) {
 	p.accounts.UnlinkSite(acc, viewID)
 	p.recordSiteDelete(r, acc, viewID)
 	p.redirect(w, r, "/account")
+}
+
+// The questions before version b of a test is deleted, while the test runs and
+// while the tested site's take-over of it is unfinished. The site's own page
+// asks them with the same words (web/static/edit.js).
+const (
+	versionBRuns   = "This site is version B of a running test. Visitors will see version A only."
+	versionBNeeded = "Another site is taking over this site's files as version B of its test, and that is not finished. Without this site it cannot be finished, and that site may be left with a mix of both versions' files."
+)
+
+// versionBQuestion is what a delete of the site is asked with once more, or "".
+func versionBQuestion(site ext.SiteInfo) string {
+	switch {
+	case site.TestTakenOver:
+		return versionBNeeded
+	case site.TestVersionB:
+		return versionBRuns
+	}
+	return ""
+}
+
+// askVersionB answers a delete of version b of a test with versionBQuestion,
+// and reports whether it did: with confirm set the same request deletes. The
+// classic page is asked with a page of its own, because the dashboard's CSP
+// allows no script; the workspace shows the refusal's text as its question.
+func (p *provider) askVersionB(w http.ResponseWriter, acc *account.Account, viewID string) bool {
+	info, ok := p.host.Sites().Info(viewID)
+	question := versionBQuestion(info)
+	if !ok || question == "" {
+		return false
+	}
+	if u, ok := uiJSON(w); ok {
+		u.WriteHeader(http.StatusConflict)
+		u.answer(uiAnswer{Error: question, Confirm: true})
+		return true
+	}
+	name := info.Name
+	if name == "" {
+		name = viewID
+	}
+	p.securityHeaders(w)
+	deleteVersionBTmpl.Execute(w, struct{ ID, Name, Question, CSRF string }{viewID, name, question, p.csrf(acc)})
+	return true
 }
 
 // renderLocked answers an owner's change to a site the operator has locked.
@@ -536,6 +586,31 @@ func (p *provider) renderLocked(w http.ResponseWriter) {
 		Body:  "It is not served, and it cannot be changed or deleted while the lock is in place.",
 		Back:  "/account",
 	})
+}
+
+// renderRemains answers a delete that could not remove everything: err's text
+// says what is in the way.
+func (p *provider) renderRemains(w http.ResponseWriter, err error, back string) {
+	p.securityHeaders(w)
+	w.WriteHeader(http.StatusConflict)
+	msgTmpl.Execute(w, msgView{
+		Title: "The site is deleted, but not everything is gone",
+		Body:  err.Error() + " The site is served to nobody, and its domains are free. If this stays, the operator of this instance can remove the rest.",
+		Back:  back,
+	})
+}
+
+// occupied is how many of the account's sites, named by ids, take a place of
+// its plan: all but those that are deleted and not gone yet. It reads every
+// site, so it is asked only where the plan's number would refuse something.
+func (p *provider) occupied(ids []string) int {
+	n := len(ids)
+	for _, id := range ids {
+		if info, ok := p.host.Sites().Info(id); ok && info.Locked.Deleted() {
+			n--
+		}
+	}
+	return n
 }
 
 // lockedSites lists the account's sites the operator holds locked. An
@@ -555,7 +630,7 @@ func (p *provider) lockedSites(acc *account.Account) ([]string, error) {
 	}
 	var locked []string
 	for _, info := range infos {
-		if info.Locked != nil {
+		if info.Locked.Holds() {
 			locked = append(locked, info.ViewID)
 		}
 	}
@@ -690,7 +765,22 @@ func (p *provider) handleDeleteAccountConfirm(w http.ResponseWriter, r *http.Req
 		return
 	}
 	if _, err := p.deleteAccountAndSites(acc); err != nil {
-		slog.Error("account deletion failed", "account", acc.ID, "err", err)
+		if remain := new(sitesRemain); errors.As(err, &remain) {
+			// The sites are named, and none of the files: the log outlives them.
+			slog.Error("account deletion: some files of the account's sites could not be removed; the account is kept", "account", acc.ID, "sites", remain.ids, "err", store.Kinds(err))
+		} else {
+			slog.Error("account deletion failed", "account", acc.ID, "err", err)
+		}
+		if errors.Is(err, ext.ErrSiteRemains) {
+			p.securityHeaders(w)
+			w.WriteHeader(http.StatusConflict)
+			msgTmpl.Execute(w, msgView{
+				Title: "Account not deleted yet",
+				Body:  "Your sites are deleted and served to nobody, but some of their files could not be removed yet, so your account was kept: your list of sites says what is in the way." + cancelledNote + " Sitebin tries again by itself. Delete the account again once the list is empty; if it stays, contact the operator of this instance.",
+				Back:  "/account",
+			})
+			return
+		}
 		http.Error(w, "could not delete the account", http.StatusInternalServerError)
 		return
 	}
@@ -811,7 +901,8 @@ type siteRow struct {
 	// the Delete button names the repository when it is set.
 	GitText string
 	// LockedText is the lock's date, for the line a locked site shows in
-	// place of its actions. Who placed it is not shown to the owner.
+	// place of its actions. Who placed it is not shown to the owner. A
+	// deleted site that is not gone yet (Locked.Deleted) has its own line.
 	LockedText string
 	// Tags are the site's tags as chips, by group then name. They shadow
 	// SiteInfo.Tags (the stored spellings) in the template.

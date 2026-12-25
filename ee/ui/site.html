@@ -12,9 +12,10 @@
 </head>
 <!-- The workspace's site page (ELv2). It holds every element id the core's
      edit.html has, arranged in the workspace's tabs, and runs the core's own
-     edit.js, edit-git.js and edit-analytics.js: every rule and every control
-     of the edit page works here as it does there. site.js adds the ticket
-     header, the tab bar, Overview, People and Activity. -->
+     scripts (edit.js, edit-git.js, edit-analytics.js, edit-test.js,
+     edit-backups.js): every rule and every control of the edit page works
+     here as it does there. site.js adds the ticket header, the tab bar,
+     Overview, People and Activity. -->
 <body class="ws ws-site">
 <div class="app">
   <aside class="side" id="side" aria-label="Navigation"></aside>
@@ -61,6 +62,7 @@
         <strong id="admin-shared-by"></strong>
         <div>You manage this site as an admin. Only the owner can delete it, change its expiry or transfer it.</div>
       </div>
+      <div class="ctmsg note hidden" id="test-note"></div>
 
       <nav class="tabs hidden" role="tablist" aria-label="Site sections" id="tabs"></nav>
       <nav class="wtabs" id="ws-tabs" role="tablist" aria-label="Site sections"></nav>
@@ -183,6 +185,9 @@
                 <label class="chk" id="f-files-wrap"><input type="checkbox" id="f-files"> Attachments</label>
                 <input type="text" id="f-redirect" placeholder="Thank-you page, e.g. /thanks.html (optional)" style="max-width:300px">
               </div>
+              <div class="row" style="margin-top:10px" id="f-webhook-wrap">
+                <input type="url" id="f-webhook" placeholder="Webhook, e.g. https://hooks.example.com/contact (optional)" aria-label="Webhook URL" maxlength="2048" style="max-width:490px">
+              </div>
               <div class="row" style="margin-top:10px">
                 <button class="btn small primary" id="f-save" type="button">Add form</button>
                 <button class="btn small hidden" id="f-cancel" type="button">Cancel</button>
@@ -192,6 +197,7 @@
               A form mails what visitors submit to its recipient, who confirms once by email before the form goes live.
               Paste its snippet into any page of this site: it is plain HTML and needs no script unless the captcha is on.
               Every mail lays out the fields, carries the attachments, and includes a <code>submission.json</code> for machines.
+              A webhook also gets that JSON as a signed POST, once you have entered the code sent to it. The email always goes out.
             </div>
           </section>
           <div class="card hidden" id="ws-forms-off"><div class="empty">Forms are not available on this instance.</div></div>
@@ -263,6 +269,11 @@
                 <div class="opt hidden" id="spawrap">
                   <label class="switch"><input type="checkbox" id="e-spa"><span class="knob"></span><span class="lbl">SPA fallback</span></label>
                 </div>
+              </div>
+              <div class="startnote hidden" id="closed-note" role="status">
+                <span>Visitors see nothing of this site: its own folder was closed, over FTP for example. Sitebin could
+                  not tell whether that was meant, so the site stays closed until you open it.</span>
+                <button class="btn small" id="closed-open" type="button">Open to visitors</button>
               </div>
               <div class="startnote hidden" id="startpage-note" role="status">
                 <span>This site has files but no <code>index.html</code> at its root, so visitors see a 404 there.
@@ -389,6 +400,7 @@
 <script src="/_sitebin/assets/static/edit.js" defer></script>
 <script src="/_sitebin/assets/static/edit-git.js" defer></script>
 <script src="/_sitebin/assets/static/edit-analytics.js" defer></script>
+<script src="/_sitebin/assets/static/edit-test.js" defer></script>
 <script src="/_sitebin/assets/static/edit-backups.js" defer></script>
 <script src="{{.Asset.shell_js}}" defer></script>
 <script src="{{.Asset.site_js}}" defer></script>

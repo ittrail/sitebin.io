@@ -85,9 +85,9 @@ func (s *Store) applyMarker(site *Site, trusted bool) {
 // refuses the call with nothing written. Every address it names is
 // normalized first, so a bad one refuses the whole call with nothing
 // detached; then each is detached, which prunes its redirects and targets.
-// Tags and Admins are cleared; stamp restamps the new owner's caps (and says
-// whether the site is trusted); and a fresh edit password is set, returned
-// once, so the old owner's password stops working. A push the old owner
+// Tags, Admins and form webhooks are cleared; stamp restamps the new owner's
+// caps (and says whether the site is trusted); and a fresh edit password is
+// set, returned once, so the old owner's password stops working. A push the old owner
 // started is cancelled right after the write, still under the lock. A
 // trust-marker failure is logged, not returned (the sweep corrects the
 // marker), so the new password always reaches the caller once meta holds it.
@@ -144,6 +144,7 @@ func (s *Store) TransferOwner(site *Site, from, to string, detach func(m *Meta) 
 	m.Admins = nil
 	now := time.Now().UTC()
 	m.OwnerSince = &now
+	m.removeWebhooks()
 	trusted := s.Trusted(site)
 	if stamp != nil {
 		trusted = stamp(&m, now)
@@ -213,6 +214,7 @@ func (s *Store) AdoptOwner(site *Site, to string, stamp func(*Meta, time.Time) b
 	m.OwnerAccountID = to
 	m.claimsProveThemselves()
 	m.OwnerSince = &now
+	m.removeWebhooks()
 	trusted := s.Trusted(site)
 	if stamp != nil {
 		trusted = stamp(&m, now)

@@ -589,6 +589,10 @@ func (p *provider) reconcileIndex(now time.Time, accIDs []string, owners map[str
 // unlinked (after the grace), a listed admin with no marker gets one, and an
 // account's registry tags for sites it no longer administers are pruned. A
 // site whose admins cannot be read is left alone.
+//
+// A marker of a deleted site is what a share leaves that ended with the site
+// and that nobody has said so of: the account's log says it before the marker
+// goes.
 func (p *provider) reconcileShares(now time.Time, accIDs []string, owners map[string]ext.SiteOwnership) {
 	accSet := map[string]bool{}
 	for _, id := range accIDs {
@@ -612,6 +616,9 @@ func (p *provider) reconcileShares(now time.Time, accIDs []string, owners map[st
 			marked[id][m.Site] = true
 			if now.Sub(m.At) < markerGrace || p.stillAdmin(id, m.Site) {
 				continue
+			}
+			if p.siteDeleted(m.Site) {
+				p.recordShareOfDeletedSite(id, m.Site)
 			}
 			if err := p.owner.UnlinkShare(id, m.Site); err != nil {
 				p.loopLog("unlink-share:"+id+":"+m.Site, now, "ownership: could not unlink a stray share marker", "account", id, "site", m.Site, "err", err)
@@ -684,6 +691,16 @@ func (p *provider) stillAdmin(accID, viewID string) bool {
 		return true
 	}
 	return listsAccount(admins, accID)
+}
+
+// siteDeleted reports whether the site is gone, or deleted and not gone yet. A
+// read error is an unknown, and no.
+func (p *provider) siteDeleted(viewID string) bool {
+	if _, err := p.siteAdmins(viewID); err != nil {
+		return errors.Is(err, ext.ErrSiteGone)
+	}
+	info, ok := p.host.Sites().Info(viewID)
+	return ok && info.Locked.Deleted()
 }
 
 // endedRetention is how long a final offer or invitation is kept: 90 days

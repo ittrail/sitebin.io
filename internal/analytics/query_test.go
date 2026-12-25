@@ -8,9 +8,12 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/ittrail/sitebin.io/internal/store"
 )
 
 // writeDay is ReadDay's inverse: it writes recs as the day file of date.
@@ -71,6 +74,7 @@ func ck(ids ...string) opt {
 func data(d map[string]any) opt { return func(r *Record) { r.D = d } }
 func visit(id string) opt       { return func(r *Record) { r.S = "um"; r.Vi = id } }
 func also(f func(*Record)) opt  { return f }
+func vr(stamp string) opt       { return func(r *Record) { r.Vr = stamp } }
 
 func rec(kind, ts, v, path string, opts []opt) Record {
 	r := Record{T: tm(ts).UnixMilli(), K: kind, S: "srv", V: v, P: path}
@@ -380,6 +384,73 @@ func TestFilterRecordLevel(t *testing.T) {
 	// c's visit holds the click but no kept page view: no bounce, no duration.
 	if ov := overview(t, dir, qu, false); ov.Totals != (Totals{Visitors: 1, Visits: 1}) {
 		t.Fatalf("event=click totals = %+v", ov.Totals)
+	}
+}
+
+// testedSite writes two UTC days with a test k3x9ab: visitor a gets B, but
+// also has records from before the test and from a pause, b gets A and
+// converts in the pause, c gets B, d is never stamped, and e has version B
+// of another test.
+func testedSite(t *testing.T) string {
+	t.Helper()
+	a, b := vr("k3x9ab:a"), vr("k3x9ab:b")
+	dir := t.TempDir()
+	writeRecords(t, dir, time.UTC, []Record{
+		pv("2026-11-02T09:00:00Z", "a", "/"),
+		pv("2026-11-02T10:00:00Z", "a", "/", b),
+		pv("2026-11-02T10:05:00Z", "a", "/pricing", b),
+		ev("2026-11-02T10:06:00Z", "a", "/pricing", "signup", b),
+		pv("2026-11-02T10:10:00Z", "a", "/late"),
+		pv("2026-11-02T10:00:00Z", "b", "/", a),
+		ev("2026-11-02T10:01:00Z", "b", "/", "signup"),
+		pv("2026-11-02T11:00:00Z", "c", "/", b),
+		pv("2026-11-02T12:00:00Z", "d", "/"),
+		ev("2026-11-02T12:01:00Z", "d", "/", "signup"),
+		pv("2026-11-02T13:00:00Z", "e", "/", vr("q7m2zd:b")),
+		pv("2026-11-03T10:00:00Z", "a", "/", b),
+	})
+	return dir
+}
+
+// The version is a record's, not a visit's: what a visitor did before the
+// test or in a pause counts for neither version.
+func TestFilterByVersion(t *testing.T) {
+	dir := testedSite(t)
+	version := func(stamp string) Query {
+		return days(time.UTC, "2026-11-02", "2026-11-03", Filter{Dim: "variant", Value: stamp})
+	}
+	for _, tc := range []struct {
+		stamp string
+		want  Totals
+	}{
+		// a twice (300 s without the pause's page view, then a bounce) and c.
+		{"k3x9ab:b", Totals{Views: 4, Visitors: 3, Visits: 3, BounceRate: 2.0 / 3, DurationS: 100}},
+		{"k3x9ab:a", Totals{Views: 1, Visitors: 1, Visits: 1, BounceRate: 1}},
+		{"q7m2zd:b", Totals{Views: 1, Visitors: 1, Visits: 1, BounceRate: 1}},
+		{"k3x9ab:c", Totals{}},
+	} {
+		if ov := overview(t, dir, version(tc.stamp), true); ov.Totals != tc.want {
+			t.Errorf("%s: totals = %+v, want %+v", tc.stamp, ov.Totals, tc.want)
+		}
+	}
+	sameRows(t, "pages of B", table(t, dir, version("k3x9ab:b"), "path"), []Row{{Value: "/", Visitors: 3, Views: 3}, {Value: "/pricing", Visitors: 1, Views: 1}})
+}
+
+// A filter that names no version is a mistake of whoever asks. An empty one
+// would select everybody who is in no version and look like an answer.
+func TestAVersionFilterNamesAVersion(t *testing.T) {
+	dir, e := testedSite(t), newTestEngine()
+	goals := []store.AnalyticsGoal{{Name: "Home", Type: "path", Value: "/"}}
+	for _, stamp := range []string{"", "b", "k3x9ab", "k3x9ab:", ":b", "k3x9ab:B", "k3x9ab:b "} {
+		qu := days(time.UTC, "2026-11-02", "2026-11-03", Filter{Dim: "variant", Value: stamp})
+		_, overviewErr := e.Overview(dir, qu, false)
+		_, goalsErr := e.Goals(dir, qu, goals)
+		_, _, tableErr := e.Table(dir, qu, "path", 10, 0)
+		for what, err := range map[string]error{"overview": overviewErr, "goals": goalsErr, "table": tableErr} {
+			if !errors.Is(err, ErrBadQuery) {
+				t.Errorf("%s of version %q: %v, want ErrBadQuery", what, stamp, err)
+			}
+		}
 	}
 }
 
@@ -803,10 +874,13 @@ func TestQueryRefusesBadDimsAndUnits(t *testing.T) {
 	dir := t.TempDir()
 	e := newTestEngine()
 	qu := days(time.UTC, "2026-11-02", "2026-11-02")
-	for _, dim := range []string{"nope", "query:", "data:plan", "data:", "utm_nope", ""} {
+	for _, dim := range []string{"nope", "query:", "data:plan", "data:", "utm_nope", "", "variant"} {
 		if _, _, err := e.Table(dir, qu, dim, 10, 0); !errors.Is(err, ErrBadQuery) {
 			t.Fatalf("Table(%q) = %v, want ErrBadQuery", dim, err)
 		}
+	}
+	if _, _, err := e.Table(dir, qu, "variant", 10, 0); !strings.Contains(fmt.Sprint(err), "a filter, not a table") {
+		t.Fatalf("Table(variant) = %v; it must say what variant is", err)
 	}
 	for _, dim := range []string{"nope", "query:", "data:"} {
 		bad := qu
@@ -834,7 +908,7 @@ func TestQueryRefusesBadDimsAndUnits(t *testing.T) {
 
 func TestVisitLevel(t *testing.T) {
 	visit := []string{"entry", "exit", "referrer", "channel", "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "click_id", "country", "region", "city", "browser", "os", "device", "language", "screen", "address", "query:ref"}
-	record := []string{"path", "title", "tag", "event", "data:plan"}
+	record := []string{"path", "title", "tag", "event", "data:plan", "variant"}
 	for _, d := range visit {
 		if !VisitLevel(d) {
 			t.Fatalf("%s must be visit-level", d)

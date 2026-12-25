@@ -353,6 +353,86 @@ func TestReplaceIsSettledBeforeCommit(t *testing.T) {
 	}
 }
 
+// A replacement that copies another site can be told to refuse what the guard
+// would hold: the site did nothing wrong, and the original is evidence enough.
+func TestAReplaceCanRefuseInsteadOfBeingHeld(t *testing.T) {
+	stage := func(t *testing.T, s *Store, site *Site, files map[string]string) *Replacement {
+		t.Helper()
+		rep, err := s.BeginReplace(site)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(rep.Abort)
+		rep.RefuseHeld()
+		for name, body := range files {
+			if err := rep.SaveFile(name, strings.NewReader(body)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return rep
+	}
+	start := func(t *testing.T) (*Store, *hookLog, *Site) {
+		s, h := guardedStore(t)
+		site, _, _ := s.Create()
+		s.SaveFile(site, "old.html", strings.NewReader("<p>old</p>"))
+		return s, h, site
+	}
+	metaOf := func(t *testing.T, site *Site) string {
+		b, err := os.ReadFile(filepath.Join(site.Dir(), "meta.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+
+	t.Run("a kit", func(t *testing.T) {
+		s, h, site := start(t)
+		// A finding from before stays as it is: the verdict is only asked for.
+		s.SaveFile(site, "notes.txt", strings.NewReader(kit))
+		before, seen := metaOf(t, site), len(h.decisions())
+		rep := stage(t, s, site, map[string]string{"index.html": kit, "style.css": "body{}"})
+		if err := rep.Commit(); !errors.Is(err, ErrWouldHold) || errors.Is(err, ErrHeld) {
+			t.Fatalf("Commit = %v, want ErrWouldHold", err)
+		}
+		if got := metaOf(t, site); got != before {
+			t.Errorf("the refusal changed the site's meta:\n%s\n%s", before, got)
+		}
+		if !exists(site, "old.html") || exists(site, "index.html") || exists(site, "style.css") {
+			t.Error("the refusal changed the site's files")
+		}
+		if got := h.decisions(); len(got) != seen {
+			t.Errorf("the refusal was reported as %v", got[seen:])
+		}
+		again, err := s.BeginReplace(site)
+		if err != nil {
+			t.Fatalf("after the refusal: %v", err)
+		}
+		again.Abort()
+	})
+	// Every other verdict is the upload's.
+	t.Run("a page that asks for a password", func(t *testing.T) {
+		s, _, site := start(t)
+		if err := stage(t, s, site, map[string]string{"index.html": asksPassword}).Commit(); err != nil {
+			t.Fatal(err)
+		}
+		if got := reload(t, s, site); got.Meta.VisitorWarning == nil || !exists(got, "index.html") {
+			t.Errorf("warning %v; an upload of this page sets one", got.Meta.VisitorWarning)
+		}
+	})
+	t.Run("a kit on a trusted site", func(t *testing.T) {
+		s, _, site := start(t)
+		if err := s.SetTrusted(site, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := stage(t, s, site, map[string]string{"index.html": kit}).Commit(); err != nil {
+			t.Fatal(err)
+		}
+		if got := reload(t, s, site); got.Meta.Abuse == nil || !exists(got, "index.html") {
+			t.Error("the finding is not recorded")
+		}
+	})
+}
+
 func TestReplaceUsesTheLastWriteOfAPath(t *testing.T) {
 	s, _ := guardedStore(t)
 	site, _, _ := s.Create()

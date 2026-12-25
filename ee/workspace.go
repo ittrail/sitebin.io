@@ -166,6 +166,10 @@ type uiAnswer struct {
 	Redirect string     `json:"redirect,omitempty"`
 	Leave    string     `json:"leave,omitempty"`
 	Message  *uiMessage `json:"message,omitempty"`
+	// Error is a refusal's text. With Confirm it is a question: the same
+	// request goes through with confirm set.
+	Error   string `json:"error,omitempty"`
+	Confirm bool   `json:"confirm,omitempty"`
 }
 
 type uiMessage struct {
@@ -453,6 +457,8 @@ type wsContainer struct {
 type wsLock struct {
 	At     time.Time `json:"at"`
 	Reason string    `json:"reason,omitempty"`
+	// Deleted: no lock, but a deleted site that is not gone yet.
+	Deleted bool `json:"deleted,omitempty"`
 }
 
 type wsTag struct {
@@ -501,7 +507,16 @@ type wsCaps struct {
 	WebDAV        bool  `json:"webdav"`
 	Git           bool  `json:"git"`
 	Analytics     bool  `json:"analytics"`
+	ABTests       bool  `json:"ab_tests"`
 	Sharing       bool  `json:"sharing"`
+}
+
+// keptText stands in a locked site's row where its expiry does otherwise.
+func keptText(l *ext.SiteLock) string {
+	if l.Deleted() {
+		return "deleted"
+	}
+	return "kept while locked"
 }
 
 // dashboardRows are the account's site rows — its own, then the ones shared
@@ -526,7 +541,7 @@ func (p *provider) dashboardRows(acc *account.Account, token string) []siteRow {
 			row.LockedText = info.Locked.At.Local().Format("2006-01-02")
 			// A lock outlives the expiry; saying the date would promise
 			// a deletion that is not coming.
-			row.ExpiryText = "kept while locked"
+			row.ExpiryText = keptText(info.Locked)
 		}
 		p.shareRowsFor(&row, canShare, openInvites, plans)
 		rows = append(rows, row)
@@ -566,7 +581,7 @@ func (p *provider) handleUIState(w http.ResponseWriter, r *http.Request) {
 			s.Container = &wsContainer{Enabled: row.ContainerEnabled, Status: row.ContainerStatus}
 		}
 		if row.Locked != nil {
-			s.Locked = &wsLock{At: row.Locked.At, Reason: row.Locked.Reason}
+			s.Locked = &wsLock{At: row.Locked.At, Reason: row.Locked.Reason, Deleted: row.Locked.Deleted()}
 		}
 		if row.Shared {
 			s.Role, s.SharedBy, s.SharedUntil = "admin", row.SharedBy, row.SharedUntil
@@ -633,7 +648,7 @@ func (p *provider) handleUIState(w http.ResponseWriter, r *http.Request) {
 		Caps: wsCaps{
 			SiteBytes: current.MaxSiteBytes, AccountBytes: current.MaxAccountBytes, Files: current.MaxFiles, Sites: current.MaxSites, CustomDomains: current.CustomDomains,
 			ExpiryDays: current.MaxExpiryDays, Containers: current.MaxContainers, Zones: current.MaxZones, Forms: current.MaxForms,
-			WebDAV: current.WebDAV, Git: current.Git, Analytics: current.Analytics, Sharing: current.Sharing,
+			WebDAV: current.WebDAV, Git: current.Git, Analytics: current.Analytics, ABTests: current.ABTests, Sharing: current.Sharing,
 		}}
 	if p.cfg.SelfSelect || checkout {
 		plan.Tiers = p.planOptions(current)

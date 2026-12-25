@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/ittrail/sitebin.io/internal/fsx/fsxtest"
@@ -114,4 +115,58 @@ func TestFTPAndAnUnreadableFolder(t *testing.T) {
 		t.Fatalf("Create after the folder is gone = %v", err)
 	}
 	f.Close()
+}
+
+// The root of a session is the site's own folder. Nobody could undo a mode
+// that closes it, least of all the client that set it, so there is always
+// read, write and search for the owner on it.
+func TestFTPNeverClosesItsRoot(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "app"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o755) })
+	if err := os.Symlink("..", filepath.Join(dir, "app", "up")); err != nil {
+		t.Fatal(err)
+	}
+	var wrote []string
+	q := newQuotaFs(dir, 1000, 10)
+	q.onWrite = func(action, path string) { wrote = append(wrote, action+" "+path) }
+	modeOf := func() os.FileMode {
+		t.Helper()
+		fi, err := os.Stat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fi.Mode().Perm()
+	}
+	for _, name := range []string{"/", "", "/.", "/app/up"} {
+		for _, mode := range []os.FileMode{0, 0o077, 0o300, 0o500, 0o600, 0o644} {
+			err := q.Chmod(name, mode)
+			if err == nil || !strings.Contains(err.Error(), "700") || strings.Contains(err.Error(), dir) {
+				t.Errorf("Chmod(%q, %04o) = %v, want an answer that names the mode it needs", name, mode, err)
+			}
+			if got := modeOf(); got != 0o755 {
+				t.Errorf("Chmod(%q, %04o) left the root at %04o", name, mode, got)
+				os.Chmod(dir, 0o755)
+			}
+		}
+	}
+	if len(wrote) != 0 {
+		t.Errorf("a refused mode is on record as a change: %q", wrote)
+	}
+	for _, mode := range []os.FileMode{0o700, 0o750, 0o775, 0o755} {
+		if err := q.Chmod("/", mode); err != nil || modeOf() != mode {
+			t.Errorf("Chmod(/, %04o) = %v, the root is %04o", mode, err, modeOf())
+		}
+	}
+	// Below the root a client may close what it likes, and open it again.
+	for _, mode := range []os.FileMode{0, 0o755} {
+		if err := q.Chmod("/app", mode); err != nil {
+			t.Errorf("Chmod(/app, %04o) = %v", mode, err)
+		}
+	}
 }

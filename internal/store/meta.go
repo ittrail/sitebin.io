@@ -74,6 +74,15 @@ type Meta struct {
 	// Analytics is the site's analytics settings; nil collects nothing.
 	Analytics *Analytics `json:"analytics,omitempty"`
 
+	// Test is the site's test against another site of the same owner: the one
+	// running, or the last one, kept so its result can still be read. Nil: the
+	// site never ran one. See abtest.go.
+	Test *Test `json:"test,omitempty"`
+	// TestOf is the view id of the site whose test this site is the other
+	// version of. It is only a hint: it counts when that site's running test
+	// names this one, and is ignored otherwise. See abtest.go.
+	TestOf string `json:"test_of,omitempty"`
+
 	// Origin records which surface created the site. Empty — the value every
 	// meta.json written before this field has — means the UI or the JSON API,
 	// so no migration is needed and no existing site is mislabelled. It is
@@ -92,6 +101,7 @@ type Meta struct {
 	QuotaGit        *bool `json:"quota_git,omitempty"`       // nil or false = no git repository
 	QuotaAnalytics  *bool `json:"quota_analytics,omitempty"` // nil or false = no site analytics
 	QuotaForms      *int  `json:"quota_forms,omitempty"`     // nil = instance default; value (incl. 0) = explicit cap
+	QuotaABTests    *bool `json:"quota_ab_tests,omitempty"`  // nil = off with accounts, on without; value = the plan's answer
 	// QuotaAccountBytes is the owner's ACCOUNT cap: what all sites the owner
 	// owns may hold together. 0 = none (anonymous sites, community builds,
 	// plans without max_account_bytes). See ByteCap and accountusage.go.
@@ -122,8 +132,13 @@ type Meta struct {
 	// file site shows it (httpapi's authz asks for both). Nil: no warning.
 	// See guard.go.
 	VisitorWarning *time.Time `json:"visitor_warning,omitempty"`
-	CreatedAt      time.Time  `json:"created_at"`
-	UpdatedAt      time.Time  `json:"updated_at"`
+	// Closed is since when a file site is shown to nobody because its own
+	// content folder was closed and Sitebin opened it for itself
+	// (ReopenContent): it cannot be told whether the owner meant to close the
+	// site, so only the owner opens it to visitors. Nil: not closed.
+	Closed    *time.Time `json:"closed,omitempty"`
+	CreatedAt time.Time  `json:"created_at"`
+	UpdatedAt time.Time  `json:"updated_at"`
 }
 
 // SiteAdmin is one account the site is shared with; Until, when set, is when

@@ -4,15 +4,15 @@
 and walks them through every scenario of cluster mode: joining, replication,
 serving and the rotation, forwarding, certificates, a planned switchover,
 crashes during each of its steps and during an apply, the staleness limit, an
-emergency promotion and the old writer's return, the version rule and an
-instance restore. This folder holds its configuration.
+emergency promotion and the old writer's return, the version rule, an
+instance restore and planned restarts under load. This folder holds its configuration.
 
 ```powershell
 powershell -File e2e\cluster.ps1 -Build      # builds both images first
 powershell -File e2e\cluster.ps1             # reuses sitebin:cluster-ee and sitebin:cluster-ee-old
 ```
 
-A run takes about 25 minutes, about 35 with `-Build`, which adds two image
+A run takes about 30 minutes, about 40 with `-Build`, which adds two image
 builds (each runs `go vet` and the full `go test -tags ee` suite, 5 to 7
 minutes). It needs Docker Desktop on this host, `git` on the PATH, and
 internet access for the image pulls and the container site's `npm install`.
@@ -37,9 +37,9 @@ node does to containers, networks or volumes reaches another project.
 | `-MailPort` | `48025` | Mailpit's web API, on 127.0.0.1 |
 | `-DindPort` | `23750` | the API of the cluster's own engine, on 127.0.0.1 (plain TCP, local only) |
 | `-PublicNet`, `-ClusterNet` | `10.231.0`, `10.231.1` | the first three octets of the two /24 networks inside the cluster's engine |
-| `-Until N` | `17` | stops after step N |
+| `-Until N` | `18` | stops after step N |
 | `-Keep` | off | leaves everything running (prints how to reach it) |
-| `-From N` | `1` | continues a kept run at step N; `-From 17` only cleans up |
+| `-From N` | `1` | continues a kept run at step N; `-From 18` only cleans up |
 | `-Long` | off | keeps the partition of step 13 for 5 min 30 s, so the follower's "cannot reach the writer for 5 minutes" mail is checked too |
 
 ## What runs
@@ -74,6 +74,7 @@ engine's API on `-DindPort`.
 Every node's data is a `volume-subpath` of one volume, `sbc-host` (`w`, `f`,
 `t`, `x`), with a socket volume for the snapshots agent, so an agent can be
 started beside any node later. Each node runs with `--restart unless-stopped`,
+`--stop-timeout 150` (a node that was asked to stop finishes what is open),
 the Docker socket and one environment file (`.work/cluster/node.env`), which
 sets HTTPS through Pebble (`SITEBIN_ACME_CA`, `SITEBIN_ACME_CA_ROOT`), the
 view wildcard from the local CA (`SITEBIN_TLS_SNIPPET=issuer internal`),
@@ -160,19 +161,40 @@ Pebble's issuing root plus the cluster's local CA root.
     `sitebin backup`, and writes again after `cluster resume --yes`.
 15. **The version rule**: t on the older image is not promotable, and both
     `switch` and `promote` refuse it for its version.
+    When the versions also differ in what a node must know to serve a site,
+    it applies nothing and the writer's status says to update it. On the
+    current image it catches up.
 16. **An instance restore** through the agent bumps the epoch with a restore
     entry, and f and t reset to the restored tree; an agent on a follower's
     folder answers 409. The agent's `backup-now` hook runs `sitebin backup`
     as root, and w's server, which runs as the container's user, still
     drains the change note the backup leaves.
-17. **Cleanup** of everything the run made (unless `-Keep`).
+17. **Planned restarts**, with t switched off so that only w and f serve. f
+    is restarted while HAProxy holds two downloads of 42 s on it, one over
+    HTTP/2 and one over HTTP/1.1: both end whole, HAProxy soft-stops f
+    (NOLB) meanwhile and gives every new connection to w, and no read
+    fails. Restarted again with one HTTP/1.1 download of 24 MiB open, which
+    its server is done with while the client still reads megabytes of it
+    from buffers on the way, f stays until the client has them: the byte
+    count and the SHA-256 are right. With nothing open, f ends within 15 s.
+    As soon as it serves again, w is restarted, the writer, which waits
+    less (nobody can write until it is back): a download of 13 s open on it
+    through HAProxy ends whole, HAProxy soft-stops w and gives new
+    connections to f, w ends within 25 s, and no acknowledged write is
+    lost. A node that closes its health listener at the signal fails the
+    checks of the HTTP/2 download, of the 24 MiB one and of the writer's:
+    HAProxy marks it down and cuts its connections within 2 s. (All of the
+    8 MiB over HTTP/1.1 are on their way to the client by then.)
+18. **Cleanup** of everything the run made (unless `-Keep`).
 
 At the end the script prints the measured numbers: each switchover's pause
 with the writes refused and cut during it, HAProxy's states of w and t
 during each switch, what the downloads open on w got as it ended, the
 longest gap between acknowledged writes and its bound, TIME_WAIT after
 2000 forwards, how soon a vanished writer turns a forward into 503, when f
-left the rotation without a writer, and the kept connection's answers.
+left the rotation without a writer, the kept connection's answers, and how
+long f and w took to end when they were asked to stop, with what the
+downloads open on them got.
 
 ## What it touches
 
@@ -207,7 +229,7 @@ with the password `cluster-e2e-password` (test-only); the Cluster tab is
 under the admin view. Its certificates come from Pebble and the cluster's
 local CA (`.work/cluster/bundle.pem`), so the browser warns until you trust
 that bundle. Step 13 leaves a set-aside on w, a hot copy of the container
-site, and the warnings of the nodes. `-From 14` goes on, `-From 17` cleans
+site, and the warnings of the nodes. `-From 14` goes on, `-From 18` cleans
 up.
 
 ## Pinned images

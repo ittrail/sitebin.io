@@ -62,7 +62,7 @@ const (
 	msgGitStopped         = "the push was stopped: the site was locked or deleted"
 	msgGitRepoBusy        = "the repository is busy, try again in a moment"
 	msgGitTooLarge        = "request too large"
-	msgGitUnreadable      = "a folder of this site cannot be read, so its storage cannot be counted; restore the folder's permissions or delete it, then push again"
+	msgGitUnreadable      = "a folder of this site cannot be read, so its storage cannot be counted; delete the folder in the file list of the site's edit page, or replace all files, then push again"
 	msgGitBadRequest      = "bad git request"
 	msgGitAccountFull     = "storage full: the account this site belongs to has no storage left on its plan"
 	msgGitContentType     = "not a git request"

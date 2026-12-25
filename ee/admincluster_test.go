@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io/fs"
 	"log/slog"
 	"net/http"
@@ -866,6 +867,34 @@ func TestAdminClusterViewWarns(t *testing.T) {
 	}
 	if v, _ := c.get(t); len(v.Warnings) != 0 {
 		t.Errorf("warnings once the record is gone = %q", v.Warnings)
+	}
+}
+
+// The console offers the switchover beside this: a restored database whose
+// consistent copy still waits on this node starts without it on another.
+func TestAdminClusterWarnsOfRestoresThatWait(t *testing.T) {
+	c := setupClusterConsole(t, nil)
+	id := strings.Repeat("a", 26)
+	dumpWaits(t, c.dir, id)
+	if v, _ := c.get(t); len(v.Warnings) != 1 || !strings.HasPrefix(v.Warnings[0], "Site "+id+": ") {
+		t.Errorf("warnings = %q", v.Warnings)
+	}
+	if err := os.RemoveAll(filepath.Join(c.dir, "db-restore")); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := c.get(t); len(v.Warnings) != 0 {
+		t.Errorf("warnings once it was loaded = %q", v.Warnings)
+	}
+}
+
+// dumpWaits puts a restored dump of the container site viewID below dir.
+func dumpWaits(t *testing.T, dir, viewID string) {
+	t.Helper()
+	site, dump := filepath.Join(dir, "sites", viewID), filepath.Join(dir, "db-restore", viewID)
+	if err := errors.Join(os.MkdirAll(site, 0o755), os.MkdirAll(dump, 0o700),
+		os.WriteFile(filepath.Join(site, "meta.json"), []byte(`{"mode":"container"}`), 0o600),
+		os.WriteFile(filepath.Join(dump, "db.mysql.sql"), []byte("dump"), 0o600), store.RecordRestored(dir)); err != nil {
+		t.Fatal(err)
 	}
 }
 

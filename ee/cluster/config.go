@@ -57,6 +57,10 @@ type Config struct {
 	// writer for longer, a follower leaves the rotation. 0 is
 	// DefaultStaleAfter; Boot hands a set value to Options.StaleAfter.
 	StaleAfter time.Duration
+	// StopGrace is SITEBIN_CLUSTER_STOP_GRACE: how long what is open on this
+	// node may still take once it was asked to stop (stopping.go). Unset it
+	// is DefaultStopGrace; 0 ends the node at once.
+	StopGrace time.Duration
 }
 
 // DefaultName is the lowercased host name with every character outside
@@ -161,7 +165,8 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 
 // loadServing reads what a node needs to serve behind a distributor, the
 // same for a joining node and a member: the health listener, on a port of
-// its own, and the staleness limit. c.Listen is already valid.
+// its own, the staleness limit and the stop grace. c.Listen is already
+// valid.
 func loadServing(getenv func(string) string, c *Config) error {
 	c.HealthListen = strings.TrimSpace(getenv("SITEBIN_CLUSTER_HEALTH_LISTEN"))
 	if c.HealthListen != "" {
@@ -189,6 +194,19 @@ func loadServing(getenv func(string) string, c *Config) error {
 			return fmt.Errorf("SITEBIN_CLUSTER_STALE_AFTER: %s is longer than the largest, %s: a follower cut off from the writer would serve locked, deleted or expired sites for that long", s, shortDuration(MaxStaleAfter))
 		}
 		c.StaleAfter = d
+	}
+	c.StopGrace = DefaultStopGrace
+	if s := strings.TrimSpace(getenv("SITEBIN_CLUSTER_STOP_GRACE")); s != "" {
+		d, err := time.ParseDuration(s)
+		switch {
+		case err != nil:
+			return errors.New("SITEBIN_CLUSTER_STOP_GRACE: not a duration (such as 90s or 5m; 0 ends the node at once)")
+		case d != 0 && d < MinStopGrace:
+			return fmt.Errorf("SITEBIN_CLUSTER_STOP_GRACE: %s is shorter than the smallest, %s; 0 ends the node at once", s, shortDuration(MinStopGrace))
+		case d > MaxStopGrace:
+			return fmt.Errorf("SITEBIN_CLUSTER_STOP_GRACE: %s is longer than the largest, %s", s, shortDuration(MaxStopGrace))
+		}
+		c.StopGrace = d
 	}
 	return nil
 }

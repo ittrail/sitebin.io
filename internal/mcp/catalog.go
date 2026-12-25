@@ -83,6 +83,8 @@ var catalog = map[string]toolSpec{
 	"remove_form": {scope: ScopeWrite, perSite: true, title: "Remove an email form", annotations: writes(true, false, true)},
 	// Mails the recipient again on every call.
 	"resend_form_confirmation": {scope: ScopeWrite, perSite: true, title: "Resend a form confirmation", annotations: writes(false, true, false)},
+	// Posts to the webhook, or replaces its secret.
+	"manage_form_webhook": {scope: ScopeWrite, perSite: true, title: "Manage a form's webhook", annotations: writes(true, true, false)},
 }
 
 // ToolScope returns the scope a tool needs. ok=false means the catalog does

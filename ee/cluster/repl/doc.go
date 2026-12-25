@@ -13,7 +13,9 @@
 //     or past it, and a min the journal never reaches (past its head,
 //     another epoch) is refused, 409 AHEAD, without a walk;
 //   - units/manifest: one unit's manifest, read under the unit's lock (a
-//     site's with its meta.json and trust marker, from the same hold);
+//     site's with its meta.json and trust marker, from the same hold); a
+//     repository's, which has no lock, once two listings in a row agree,
+//     and 503 BUSY while they don't;
 //   - units/site: a site's meta.json and trust marker, under its lock;
 //   - units/file and units/delta: one regular file of a unit, whole or as
 //     delta ops against the follower's copy, with trailers.

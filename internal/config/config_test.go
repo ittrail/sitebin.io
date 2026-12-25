@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -463,6 +464,54 @@ func TestFormsSMTPFullySet(t *testing.T) {
 	}
 	if cfg.FormsMaxFiles != 0 || cfg.FormsMaxFileBytes != 1000 || cfg.FormsPerIPHour != 3 || cfg.FormsPerFormHour != 4 {
 		t.Errorf("limits = %d %d %d %d", cfg.FormsMaxFiles, cfg.FormsMaxFileBytes, cfg.FormsPerIPHour, cfg.FormsPerFormHour)
+	}
+}
+
+func TestFormWebhookSettings(t *testing.T) {
+	cfg, err := Load(env(formsBase()))
+	if err != nil || !cfg.FormsWebhooks || cfg.FormsWebhookBlock != nil {
+		t.Errorf("defaults = %v %v, %v; want on, with no extra range", cfg.FormsWebhooks, cfg.FormsWebhookBlock, err)
+	}
+	vars := formsBase()
+	vars["SITEBIN_FORMS_WEBHOOKS"] = "false"
+	vars["SITEBIN_FORMS_WEBHOOK_BLOCK"] = " 192.31.196.0/24, 192.52.193.7 ,2620:4f:8000::/48,2620:4f:8000::1,"
+	if cfg, err = Load(env(vars)); err != nil || cfg.FormsWebhooks {
+		t.Fatalf("webhooks = %v, %v; want off", cfg.FormsWebhooks, err)
+	}
+	if got := fmt.Sprint(cfg.FormsWebhookBlock); got != "[192.31.196.0/24 192.52.193.7/32 2620:4f:8000::/48 2620:4f:8000::1/128]" {
+		t.Errorf("ranges = %s", got)
+	}
+	// A typo must not leave a network open that the operator meant to close.
+	for _, bad := range []string{"192.31.196.0/33", "192.31.196", "intranet", "192.31.196.0-192.31.196.9", "fe80::1%eth0", "::ffff:192.31.196.0/120"} {
+		vars["SITEBIN_FORMS_WEBHOOK_BLOCK"] = bad
+		if _, err := Load(env(vars)); err == nil || !strings.Contains(err.Error(), "SITEBIN_FORMS_WEBHOOK_BLOCK") {
+			t.Errorf("%q: %v, want a refusal naming the variable", bad, err)
+		}
+	}
+	// The address of a network without its size would close one address, which
+	// nobody has, and leave the network open.
+	for bad, hint := range map[string]string{"192.31.196.0": "192.31.196.0/24", "10.0.0.0": "10.0.0.0/24", "2620:4f:8000::": "2620:4f:8000::/64"} {
+		vars["SITEBIN_FORMS_WEBHOOK_BLOCK"] = "192.52.193.0/24," + bad
+		if _, err := Load(env(vars)); err == nil || !strings.Contains(err.Error(), hint) {
+			t.Errorf("%q: %v, want a refusal that shows %s", bad, err, hint)
+		}
+	}
+	vars["SITEBIN_FORMS_WEBHOOK_BLOCK"] = "192.31.196.0/32"
+	if cfg, err = Load(env(vars)); err != nil || len(cfg.FormsWebhookBlock) != 1 {
+		t.Errorf("one address written as a range = %v, %v", cfg.FormsWebhookBlock, err)
+	}
+	vars = formsBase()
+	vars["SITEBIN_FORMS_WEBHOOKS"] = "perhaps"
+	if _, err := Load(env(vars)); err == nil {
+		t.Error("SITEBIN_FORMS_WEBHOOKS=perhaps was accepted")
+	}
+}
+
+func TestUnknownFormWebhookVars(t *testing.T) {
+	got := UnknownFormWebhookVars([]string{"PATH=/bin", "SITEBIN_FORMS_WEBHOOKS=true", "SITEBIN_FORMS_WEBHOOK_BLOCK=192.31.196.0/24", "SITEBIN_FORMS_SMTP_HOST=x",
+		"SITEBIN_FORMS_WEBHOOKS_BLOCK=192.31.196.0/24", "SITEBIN_FORMS_WEBHOOK=false"})
+	if fmt.Sprint(got) != "[SITEBIN_FORMS_WEBHOOKS_BLOCK SITEBIN_FORMS_WEBHOOK]" {
+		t.Errorf("unknown = %v", got)
 	}
 }
 

@@ -127,10 +127,19 @@ type provNote struct {
 	// the request fails, but the write happened and is the evidence, so it
 	// is recorded like a success.
 	held bool
+	// remains says that a delete left something behind: it is an error to
+	// the caller, and the site is deleted all the same.
+	remains bool
+	// webhook is a line of its own about the form's webhook, beside the one
+	// about the form.
+	webhook string
 	// skip says the request changed nothing of the site (an admin's own
 	// tags): it succeeds and is not recorded.
 	skip bool
 }
+
+// detailRemains is the detail of a recorded delete that left something.
+const detailRemains = "not everything could be removed yet"
 
 type provNoteKey struct{}
 
@@ -170,11 +179,14 @@ func (a *API) recorded(action string, next func(http.ResponseWriter, *http.Reque
 		r = r.WithContext(context.WithValue(r.Context(), provNoteKey{}, note))
 		sw := &statusWriter{ResponseWriter: w, code: 200}
 		next(sw, r, site)
-		if note.skip || sw.code >= 300 && !note.held {
+		if note.skip || sw.code >= 300 && !note.held && !note.remains {
 			return
 		}
 		if note.held {
 			note.detail = strings.TrimPrefix(note.detail+", held for review", ", ")
+		}
+		if note.remains {
+			note.detail = detailRemains
 		}
 		if note.action != "" {
 			action = note.action
@@ -188,6 +200,10 @@ func (a *API) recorded(action string, next func(http.ResponseWriter, *http.Reque
 			return
 		}
 		a.record(site, e)
+		if note.webhook != "" {
+			e.Action, e.Files, e.Detail = provenance.ActionFormWebhook, 0, note.webhook
+			a.record(site, e)
+		}
 	}
 }
 
@@ -319,6 +335,9 @@ func settingsDetail(set updateSet) string {
 	}
 	if set.NotFoundPage != nil {
 		parts = append(parts, "not_found_page")
+	}
+	if set.Closed != nil {
+		parts = append(parts, "closed")
 	}
 	if len(set.ExpiresAt) > 0 {
 		parts = append(parts, "expires_at")

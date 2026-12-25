@@ -57,6 +57,11 @@ function Head([string]$u) {
     $loc = ""; if ($parts.Count -gt 1) { $loc = $parts[1].Trim() }
     return @{ code = [int]$parts[0]; location = $loc }
 }
+# The headers the site's trust state decides, as one text.
+function TrustHeaders([string]$u) {
+    $out = & curl.exe -s -D - -o NUL --max-time 30 $u
+    return (@($out | Where-Object { $_ -match "^(Content-Security-Policy|Referrer-Policy|X-Robots-Tag):" } | Sort-Object) -join "`n")
+}
 function Api([string]$m, [string]$path, [string]$json) {
     $x = @("-H", "X-Edit-Password: $pw")
     if ($json) { $x += @("-H", "Content-Type: application/json", "--data", (JsonBodyT $json)) }
@@ -140,6 +145,9 @@ $own = AddressOf $s "app:3000"; $second = AddressOf $s "app:3001"; $probe = Addr
 Assert "every http: port has a generated address, the first one the site's own" ($own -and $own.own -and $second -and $probe -and -not $second.own -and @($s.addresses).Count -eq 3) "addresses: $($s.addresses | ConvertTo-Json -Compress)"
 $r = WaitHost $second.url "second port" 60
 Assert "a second port's generated address reaches it" ($r.code -eq 200 -and $r.body.Contains("second port")) "got $($r.code): $($r.body)"
+$first = TrustHeaders $own.url; $further = TrustHeaders $second.url
+Assert "a trusted app's own address has a trusted app's headers" ($first -match "Referrer-Policy: strict-origin" -and $first -notmatch "form-action|noindex") "got $first"
+Assert "its second port's address has the same ones" ($further -eq $first) "got $further, want $first"
 $r = Req "GET" ($second.url.TrimEnd('/') + "/app-404")
 Assert "an app's own 404 reaches the visitor untouched" ($r.code -eq 404 -and $r.body.Contains("app-own-404") -and $r.body -notmatch "Page not found") "got $($r.code): $($r.body)"
 $r = WaitHost $probe.url "egress" 60
@@ -361,6 +369,26 @@ Assert "the files are served as a web site again" ($r.code -eq 200 -and $r.body.
 
 # ---- deleting a container site ----
 $r = Req "PUT" "$origin/api/sites/$e2" @("-H", "X-Edit-Password: $($second.edit_password)", "-H", "Content-Type: application/json", "--data", (JsonBodyT '{"mode":"webserver"}'))
+
+# Docker makes a mount point that is missing as root, and Sitebin could not
+# remove it: it makes them itself. Folders of root's from before that, a helper
+# container gives back.
+$nest = Join-Path $work "ct-nest.yaml"
+[IO.File]::WriteAllText($nest, "services:`n  web:`n    image: alpine-node-22`n    command: ['node', '-e', 'setInterval(() => {}, 1000)']`n    volumes: ['app:/srv', 'data:/srv/var/data']`n")
+$r = Req "POST" "$origin/api/sites" @("-b", $jar, "-F", "mode=container", "-F", "files=@$nest;filename=sitebin-container-compose.yaml")
+$n = $r.body | ConvertFrom-Json; $en = ($n.edit_url -split "/e/")[1]; $files = "/data/sites/$($n.id)/files"
+$sn = WaitSite $en $n.edit_password { param($s) $s.container.status -eq "running" -or $s.container.status -eq "error" } 60
+Assert "a project with a volume inside another runs" ($sn -and $sn.container.status -eq "running") "got $($sn.container.status): $($sn.container.message)"
+$owner = "$(docker exec $name stat -c '%u' "$files/app/var" 2>&1)".Trim()
+Assert "the folder it is mounted at is Sitebin's own" ($owner -eq "1000") "it belongs to $owner"
+docker exec -u 0 $name sh -c "mkdir -p $files/app/roots/in && touch $files/app/roots/in/f" | Out-Null
+$denied = "$(docker exec $name rm -rf "$files/app/roots" 2>&1)"
+Assert "the test's own premise: Sitebin's user cannot remove a folder of root's" ($denied -match "denied") "got $denied"
+$r = Req "DELETE" "$origin/api/sites/$en" @("-H", "X-Edit-Password: $($n.edit_password)")
+Assert "a site with a folder of root's in it is deleted" ($r.code -eq 200) "got $($r.code): $($r.body)"
+$left = "$(docker exec $name sh -c "ls -A /data/sites | grep $($n.id)" 2>&1)$(docker ps -aq --filter "label=io.sitebin.site=$($n.id)")"
+Assert "nothing is left of it, no helper either" (-not $left) "got $left"
+
 $r = Req "DELETE" "$origin/api/sites/$edit" @("-H", "X-Edit-Password: $pw")
 Assert "site deleted" ($r.code -eq 200) "got $($r.code)"
 $nets = docker network ls -q --filter "label=io.sitebin.site=$($site.id)"

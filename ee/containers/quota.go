@@ -261,6 +261,18 @@ func allowedIoctls(refused []uint32) []maskedRule {
 	return rules
 }
 
+// confine gives a container of a project the seccomp profile, and the label
+// that says so.
+func confine(body *CreateBody) error {
+	profile, err := seccompProfile()
+	if err != nil {
+		return err
+	}
+	body.HostConfig.SecurityOpt = append(body.HostConfig.SecurityOpt, profile)
+	body.Labels[labelConfined] = "1"
+	return nil
+}
+
 // seccompProfile is Docker's default profile without the refused ioctls, as
 // a container's SecurityOpt takes it. Docker's own refuses file_setattr, the
 // newer call for the same, by not naming it.

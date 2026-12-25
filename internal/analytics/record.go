@@ -30,5 +30,5 @@ type Record struct {
 	Rg string            `json:"rg,omitempty"` // region
 	Ct string            `json:"ct,omitempty"` // city
 	Tg string            `json:"tg,omitempty"` // tag
-	Vr string            `json:"vr,omitempty"` // variant, always "" in this version
+	Vr string            `json:"vr,omitempty"` // version of a running test, "k3x9ab:b"
 }

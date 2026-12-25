@@ -58,11 +58,19 @@ type ContainerMeta struct {
 	AppliedSeq  int        `json:"applied_seq,omitempty"`
 	AppliedAt   *time.Time `json:"applied_at,omitempty"`
 	// RanHash is the compose file the project last ran with, by its whole
-	// SHA-256. A later file that was refused or failed leaves it as it is,
-	// unlike AppliedHash. See RanWith.
+	// SHA-256, or a word that is no hash when nobody knows the file. A later
+	// one that was refused or failed leaves it as it is, unlike AppliedHash.
+	// See RanWith.
 	RanHash    string             `json:"ran_hash,omitempty"`
 	Services   []ContainerService `json:"services,omitempty"`
 	ObservedAt *time.Time         `json:"observed_at,omitempty"`
+
+	// Restoring are the databases a restore brought a consistent copy of that
+	// no start has dealt with yet, by service, with the time the copy began to
+	// wait. The copy itself is only on the node that took the restore
+	// (dbdump.PendingDir), so on any other this is all that is left of it.
+	// The store alone writes it, not the runtime with its state.
+	Restoring map[string]time.Time `json:"restoring,omitempty"`
 }
 
 // ContainerService is one service as it was last applied.
@@ -157,7 +165,7 @@ func SplitEndpoint(endpoint string) (service string, port int, ok bool) {
 // none; ErrTooLarge past MaxComposeBytes; ErrBadPath when it is not a regular
 // file (a container can have replaced it with a link).
 func (s *Store) ReadCompose(site *Site) ([]byte, error) {
-	root, err := os.OpenRoot(site.FilesDir())
+	root, err := openReadable(site.FilesDir())
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, ErrNotFound
@@ -245,6 +253,70 @@ func (s *Store) PrepareVolume(site *Site, name string) (string, error) {
 		return "", err
 	}
 	return filepath.ToSlash(rel), nil
+}
+
+// PrepareMountPoint makes sure the folder at p (a slash path) in the volume
+// folder name is there, with those on the way to it: the runtime mounts
+// something over it. Docker would make what is missing, but as root, and
+// nothing Sitebin does could remove it again.
+//
+// One that is there already but is not Sitebin's own, or lies in such a one,
+// is ErrReadOnly.
+//
+// A link on the way is followed only inside the volume. In the container it
+// may lead somewhere else than here, and what is meant is Docker's to find.
+func (s *Store) PrepareMountPoint(site *Site, name, p string) error {
+	o, err := s.begin()
+	if err != nil {
+		return err
+	}
+	defer o.done()
+	if !ValidVolumeFolder(name) {
+		return fmt.Errorf("%w: %q is not a folder name", ErrBadPath, name)
+	}
+	if !fs.ValidPath(p) || p == "." {
+		return fmt.Errorf("%w: %q is not a path in a volume", ErrBadPath, p)
+	}
+	rel, err := CleanRelPath(name + "/" + p)
+	if err != nil {
+		return err
+	}
+	if err := CheckFolderDepth(rel); err != nil {
+		return err
+	}
+	content, err := s.openContent(site)
+	if err != nil {
+		return err
+	}
+	defer content.Close()
+	root, err := content.OpenRoot(name)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	dir := filepath.FromSlash(p)
+	there := true
+	for i := range len(p) + 1 {
+		if i < len(p) && p[i] != '/' {
+			continue
+		}
+		fi, err := root.Stat(filepath.FromSlash(p[:i]))
+		if err != nil || !fi.IsDir() {
+			there = false
+			break
+		}
+		if !fsx.Owns(fi) {
+			return fmt.Errorf("%w: %s", ErrReadOnly, cutPath(name+"/"+p[:i]))
+		}
+	}
+	if there {
+		return nil
+	}
+	return o.change(func() error {
+		// As PrepareVolume: folders of the site's tree, made without a lock.
+		o.mark(SiteUnit(site.ViewID), true)
+		return changeIn(root, p, func() error { return root.MkdirAll(dir, 0o755) })
+	})
 }
 
 // asideMark begins the name of a link SetAsideLinks set aside: one of Sitebin's
@@ -353,6 +425,14 @@ func (s *Store) PurgeSpecials(site *Site) (int, error) {
 func SiteMode(siteDir string) (string, error) {
 	meta, err := readMeta(siteDir)
 	return meta.Mode, err
+}
+
+// SiteDeleted reports whether the site in the folder siteDir was deleted and
+// is there only because not everything could be removed yet. It is for a
+// backup, which has no store open.
+func SiteDeleted(siteDir string) bool {
+	meta, err := readMeta(siteDir)
+	return err == nil && meta.Deleting()
 }
 
 // PurgeRestored removes what PurgeSpecials does from the site in the folder

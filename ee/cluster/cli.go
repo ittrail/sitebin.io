@@ -204,7 +204,7 @@ func dispatch(ctx context.Context, version string, deps CommandDeps, waits cliWa
 			fmt.Fprintln(out, SecretNotReplaced(gone.Name, unreached, err))
 			return nil
 		}
-		fmt.Fprintln(out, "so this cluster gets a new instance secret: Sitebin on this node ends now and starts again with it, the other nodes follow, and everybody signs in again.")
+		fmt.Fprintln(out, "so this cluster gets a new instance secret: Sitebin on this node ends now and starts again with it, the other nodes follow, and everybody signs in again. Form webhooks are signed with other secrets from then on: their owners make new ones.")
 		return nil
 	case "leave":
 		return cliLeave(ctx, version, env.DataDir, out, rest)

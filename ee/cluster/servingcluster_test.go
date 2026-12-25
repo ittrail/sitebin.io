@@ -73,11 +73,17 @@ const visitBound = 30 * time.Second
 // would receive it.
 func visit(t *testing.T, n *testNode, method, host, target, body string, hdr map[string]string) *httptest.ResponseRecorder {
 	t.Helper()
+	return visitFrom(t, n, visitorIP, method, host, target, body, hdr)
+}
+
+// visitFrom is visit for the visitor at the address ip.
+func visitFrom(t *testing.T, n *testNode, ip, method, host, target, body string, hdr map[string]string) *httptest.ResponseRecorder {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), visitBound)
 	defer cancel()
 	req := httptest.NewRequestWithContext(ctx, method, target, strings.NewReader(body))
 	req.Host = host
-	req.RemoteAddr = visitorIP + ":51000"
+	req.RemoteAddr = net.JoinHostPort(ip, "51000")
 	for k, v := range hdr {
 		req.Header.Set(k, v)
 	}
@@ -1098,8 +1104,8 @@ func TestCaddyStorageThroughTheWriter(t *testing.T) {
 // An Edge sets the security headers of the site's trust state, as the
 // Caddyfile's matchers split the answers: an untrusted site may be framed by
 // no one, a trusted file site only by its own pages, and a trusted container
-// is left to its app's own policy. A path view serves files only, so a
-// trusted site there gets the file site's headers.
+// is left to its app's own policy, on every address of its ports. A path view
+// serves files only, so a trusted site there gets the file site's headers.
 func TestEdgeSetsTheHeadersOfTheTrustState(t *testing.T) {
 	t.Parallel()
 	w, _, root := bootCluster(t, 0)
@@ -1130,6 +1136,11 @@ func TestEdgeSetsTheHeadersOfTheTrustState(t *testing.T) {
 	check("an untrusted site", viewHost(w, id("plain")), "/", "frame-ancestors 'none'", "no-referrer")
 	check("a trusted file site", viewHost(w, id("trusted")), "/", "frame-ancestors 'self'", "strict-origin-when-cross-origin")
 	check("a trusted container", viewHost(w, id("container")), "/", "", "strict-origin-when-cross-origin")
+	addrs := root.Sites["container"].Meta.Addresses
+	if len(addrs) != 2 || addrs[1].Label == id("container") {
+		t.Fatalf("the container's addresses are %+v, want its own and a further one", addrs)
+	}
+	check("a trusted container's further address", viewHost(w, addrs[1].Label), "/", "", "strict-origin-when-cross-origin")
 
 	setAPI(t, w, w.st, oneDomain)
 	check("a trusted site's path view", rigBase, "/v/"+id("trusted")+"/", "frame-ancestors 'self'", "strict-origin-when-cross-origin")

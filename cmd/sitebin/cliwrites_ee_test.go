@@ -19,6 +19,7 @@ import (
 	"github.com/ittrail/sitebin.io/ee/cluster"
 	"github.com/ittrail/sitebin.io/internal/ext"
 	"github.com/ittrail/sitebin.io/internal/ids"
+	"github.com/ittrail/sitebin.io/internal/porttest"
 	"github.com/ittrail/sitebin.io/internal/store"
 	"github.com/ittrail/sitebin.io/internal/storetest"
 )
@@ -27,15 +28,8 @@ import (
 // folder to it as `sitebin cluster join` does. The follower is not started.
 func joinedFollower(t *testing.T) string {
 	t.Helper()
-	free := func() string {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer ln.Close()
-		return ln.Addr().String()
-	}
-	wdir, waddr := t.TempDir(), free()
+	port := porttest.Hold(t)
+	wdir, waddr := t.TempDir(), port.Addr()
 	if _, err := cluster.Init(wdir, cluster.InitOptions{Name: "node-a", Address: waddr, Now: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
@@ -45,6 +39,7 @@ func joinedFollower(t *testing.T) string {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	port.Release()
 	w, err := cluster.Boot(ctx, wdir, func(k string) string {
 		if k == "SITEBIN_CLUSTER_LISTEN" {
 			return waddr

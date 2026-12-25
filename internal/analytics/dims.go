@@ -10,7 +10,9 @@ import (
 
 // Dims are the dimensions Table answers. "query:<name>" tables the values
 // of one kept query parameter as well; filters also take "data:<key>", an
-// event data property.
+// event data property, and "variant", a version of a test. variant must stay
+// out of this list: the day summaries already stored have no table of it, so
+// an answer would silently miss their days.
 var Dims = []string{"path", "entry", "exit", "title", "referrer", "channel", "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "click_id", "browser", "os", "device", "screen", "country", "region", "city", "language", "address", "tag", "event"}
 
 // DirectReferrer is the referrer row, and the referrer filter value, of the
@@ -30,7 +32,8 @@ const (
 	dimTitle
 	dimTag
 	dimEvent
-	dimData // "data:<key>", filters only
+	dimData    // "data:<key>", filters only
+	dimVariant // filters only
 	// Visit-level: a filter selects whole visits. Keep dimEntry first.
 	dimEntry
 	dimExit
@@ -57,7 +60,7 @@ type dim struct {
 func (d dim) visitLevel() bool { return d.kind >= dimEntry }
 
 var dimKinds = map[string]dimKind{
-	"path": dimPath, "title": dimTitle, "tag": dimTag, "event": dimEvent,
+	"path": dimPath, "title": dimTitle, "tag": dimTag, "event": dimEvent, "variant": dimVariant,
 	"entry": dimEntry, "exit": dimExit, "referrer": dimReferrer, "channel": dimChannel,
 	"click_id": dimClickID, "browser": dimBrowser, "os": dimOS, "device": dimDevice,
 	"screen": dimScreen, "country": dimCountry, "region": dimRegion, "city": dimCity,
@@ -83,7 +86,7 @@ func parseDim(s string) (dim, error) {
 // VisitLevel reports whether a filter on dim selects whole visits: their
 // entry and exit, their attribution (referrer, channel, utm_*, click id,
 // query:<name>) and where and with what they came. The rest (path, title,
-// tag, event, data:<key>) select records.
+// tag, event, variant, data:<key>) select records.
 func VisitLevel(d string) bool {
 	p, err := parseDim(d)
 	return err == nil && p.visitLevel()
@@ -99,6 +102,8 @@ func field(r *Record, k dimKind) string {
 		return r.Ti
 	case dimTag:
 		return r.Tg
+	case dimVariant:
+		return r.Vr
 	case dimBrowser:
 		return r.B
 	case dimOS:

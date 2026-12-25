@@ -132,8 +132,6 @@ func TestLeavingFailingResetsBackoff(t *testing.T) {
 		name, role string
 		leave      outcome
 	}{
-		// (The names are part of the temp folders: no quote or comma, which
-		// the Windows junction fallback cannot take.)
 		{"dirty apply", "plain", outcome{dirty: true}},
 		{"container files only", "container", outcome{filesOnly: true}},
 	} {

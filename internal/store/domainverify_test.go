@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -259,6 +260,65 @@ func TestReconcileDomainsReverifiesAndDetachesAfterPersistentFailure(t *testing.
 	}
 	if c := site.Meta.DomainClaims[0]; c.VerifiedAt != nil || c.Token == "" {
 		t.Errorf("detached claim should be pending again with its token: %+v", c)
+	}
+}
+
+// A site can still name a domain that another one has by now. When its own
+// proof is gone for good, the other site keeps the domain.
+func TestReconcileDomainsTakesNoAddressOfAnotherSite(t *testing.T) {
+	for _, d := range []string{"www.example.org", "www.example.org/app"} {
+		t.Run(d, func(t *testing.T) {
+			s, v := verifiedStore(t)
+			site, _, _ := s.Create()
+			other, _, _ := s.Create()
+			v.answers["www.example.org"] = true
+			if err := s.AddDomain(site, d); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(s.addrLink(d)); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.AddDomain(other, d); err != nil {
+				t.Fatal(err)
+			}
+			v.answers["www.example.org"] = false
+			t1 := time.Now().Add(2 * reverifyEvery)
+			s.ReconcileDomains(context.Background(), site, t1)
+			s.ReconcileDomains(context.Background(), site, t1.Add(revokeAfter+reverifyEvery))
+			if site.HasDomainClaim(d) && !slices.ContainsFunc(site.PendingDomains(), func(c DomainClaim) bool { return c.Domain == d }) || len(site.Meta.CustomDomains) != 0 {
+				t.Errorf("the site still has the domain: %+v", site.Meta)
+			}
+			if got, err := s.ByDomain(d); err != nil || got.ViewID != other.ViewID {
+				t.Errorf("%s = %v, want the site that has it now", d, err)
+			}
+		})
+	}
+}
+
+// Whose an address is cannot be told while the site its link leads to cannot
+// be read. It is taken from nobody then.
+func TestAnAddressOfASiteThatCannotBeReadStays(t *testing.T) {
+	s := newTestStore(t)
+	site, _, _ := s.Create()
+	other, _, _ := s.Create()
+	if err := s.AddDomain(site, "www.example.org"); err != nil {
+		t.Fatal(err)
+	}
+	link := s.addrLink("www.example.org")
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AddDomain(other, "www.example.org"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(other.Dir(), "meta.json"), []byte("{"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RemoveDomain(site, "www.example.org"); err == nil || errors.Is(err, ErrNotFound) {
+		t.Errorf("RemoveDomain = %v, want why it cannot tell", err)
+	}
+	if _, err := os.Lstat(link); err != nil {
+		t.Errorf("the link is gone: %v", err)
 	}
 }
 

@@ -16,7 +16,9 @@ import (
 	"time"
 
 	"github.com/ittrail/sitebin.io/internal/analytics"
+	"github.com/ittrail/sitebin.io/internal/dbdump"
 	"github.com/ittrail/sitebin.io/internal/fsx"
+	"github.com/ittrail/sitebin.io/internal/gitrepo"
 	"github.com/ittrail/sitebin.io/internal/ids"
 	"github.com/ittrail/sitebin.io/internal/store"
 )
@@ -289,6 +291,9 @@ var nodeLocal = []string{
 	"cluster/cluster.json", "cluster/node", "cluster/lock", "cluster/left", "cluster/inbox",
 	"cluster/diverged", "cluster/restored",
 	caddyDir + "/" + caddyFile, caddyDir + "/" + caddyLocks, "caddy-home", "gitstate", "tmp",
+	// Database dumps: for the backup of this node's disk, and for the
+	// project's next start on this node.
+	dbdump.Dir, dbdump.PendingDir,
 }
 
 // NodeLocal lists the node-local entries: a path equal to one or below it is
@@ -356,7 +361,7 @@ func tempAt(segs []string, i int) bool {
 		case "files":
 			return i >= 3 && sbtmpRe.MatchString(base)
 		case "git":
-			return i >= 3 && gitTemp(segs, i)
+			return i >= 3 && gitrepo.Scratch(segs[3:], i-3)
 		case "analytics":
 			return (i == 3 && importedTmp.MatchString(base)) || (i == 4 && segs[3] == "events" && eventTmp.MatchString(base))
 		}
@@ -378,25 +383,6 @@ func tempAt(segs []string, i int) bool {
 	}
 	// the data folder itself: the backup note's temp
 	return i == 0 && n == 1 && backupTmp.MatchString(base)
-}
-
-// gitTemp: git's own scratch files. Git forbids a ref name ending in ".lock",
-// so a "*.lock" anywhere below git/ is git's lock and no user's ref; the
-// "tmp_*" and ".tmp-*" names are git's only below objects/ (refs/heads/tmp_fix
-// is a branch); "incoming-*" and "tmp_objdir-*" are objects/'s quarantine
-// folders.
-func gitTemp(segs []string, i int) bool {
-	base := segs[i]
-	if strings.HasSuffix(base, ".lock") {
-		return true
-	}
-	if len(segs) < 5 || segs[3] != "objects" || i < 4 {
-		return false
-	}
-	if strings.HasPrefix(base, "tmp_") || strings.HasPrefix(base, ".tmp-") {
-		return true
-	}
-	return i == 4 && (strings.HasPrefix(base, "incoming-") || strings.HasPrefix(base, "tmp_objdir-"))
 }
 
 // Skip reports what a snapshot leaves out: node-local and temporary paths.

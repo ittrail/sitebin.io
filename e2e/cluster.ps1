@@ -6,10 +6,10 @@
 #       [-Image sitebin:cluster-ee] [-OldImage sitebin:cluster-ee-old]
 #       [-BaseDomain sitebin.test] [-HttpPort 48080] [-HttpsPort 48443]
 #       [-MailPort 48025] [-DindPort 23750] [-PublicNet 10.231.0]
-#       [-ClusterNet 10.231.1] [-Until 17] [-From 1]
+#       [-ClusterNet 10.231.1] [-Until 18] [-From 1]
 #
 # e2e/cluster/README.md says what each step proves, which ports it takes and
-# which images it pins. A run takes about 25 minutes, about 35 with -Build
+# which images it pins. A run takes about 30 minutes, about 40 with -Build
 # (two image builds). -Until N stops after step N (with -Keep the cluster
 # stays up), and -From N continues a kept run at step N.
 #
@@ -30,7 +30,7 @@ param(
     [int]$DindPort = 23750,
     [string]$PublicNet = "10.231.0",
     [string]$ClusterNet = "10.231.1",
-    [int]$Until = 17,
+    [int]$Until = 18,
     [int]$From = 1
 )
 
@@ -295,7 +295,7 @@ function LoadState {
 function NodeArgs([string]$n, [string]$img, [string[]]$extraEnv) {
     $d = $Nodes[$n]
     $a = @("create", "--name", $d.c, "--network", "sbc-cluster", "--ip", $d.clu, "--network-alias", "cluster-$n",
-        "--restart", "unless-stopped", "--env-file", $envFile,
+        "--restart", "unless-stopped", "--stop-timeout", "150", "--env-file", $envFile,
         "-e", "SITEBIN_CLUSTER_NAME=$n", "-e", "SITEBIN_CLUSTER_ADDRESS=cluster-${n}:7443",
         "--mount", "type=volume,src=sbc-host,dst=/data,volume-subpath=$n",
         "-v", "sbc-sock-${n}:/run/sitebin-agent", "-v", "${cfgD}:/cfg:ro",
@@ -456,12 +456,18 @@ echo end > "$3.end"
 '@
     WriteSh "dl.sh" @'
 #!/bin/sh
-# dl.sh URL VIA OUT: one slow download of URL (200 KB/s) through VIA's port
-# 443; OUT gets the status, the bytes received, curl's exit code and the
-# seconds it took, once it ended.
-r=$(curl -s -o /dev/null --limit-rate 200k --max-time 150 --cacert /work/bundle.pem --connect-to "::$2:443" \
-  -w '%{http_code} %{size_download} %{exitcode} %{time_total}' "$1")
-echo "$r" > "$3.part" && mv "$3.part" "$3"
+# dl.sh URL VIA OUT [OPTION [RATE]]: one slow download of URL (200 KB/s, or
+# RATE) through VIA's port 443, with one more option for curl; OUT gets the
+# status, the bytes received, curl's exit code, the seconds it took and the
+# SHA-256 of what came, once it ended. OUT.log gets curl's own account at
+# once: the answer's status line in it says that the download is open.
+rm -f "$3.log"
+b=/tmp/$(basename "$3")
+: > "$b"
+r=$(curl -s -v $4 -o "$b" --limit-rate "${5:-200k}" --max-time 150 --cacert /work/bundle.pem --connect-to "::$2:443" \
+  -w '%{http_code} %{size_download} %{exitcode} %{time_total}' "$1" 2> "$3.log")
+echo "$r $(sha256sum < "$b" | cut -d' ' -f1)" > "$3.part" && mv "$3.part" "$3"
+rm -f "$b"
 '@
     WriteSh "serial.sh" @'
 #!/bin/sh
@@ -536,6 +542,49 @@ while [ ! -f "$3" ]; do
   echo 'show stat' | socat stdio /tmp/admin.sock | awk -F, -v s="$1" '$1 == "sitebin_https" && $2 == s {print $18}' >> "$2"
   sleep 1
 done
+'@
+    WriteSh "drainlog.sh" @'
+#!/bin/sh
+# drainlog.sh SERVER OTHER OUT STOP: once a second until STOP exists,
+# HAProxy's status of SERVER and the connections it has given SERVER and
+# OTHER so far.
+: > "$3"
+while [ ! -f "$4" ]; do
+  echo 'show stat' | socat stdio /tmp/admin.sock | awk -F, -v s="$1" -v o="$2" \
+    '$1 == "sitebin_https" && $2 == s {st=$18; gsub(" ", "", st); a=$8} $1 == "sitebin_https" && $2 == o {b=$8} END {print st, a, b}' >> "$3"
+  sleep 1
+done
+'@
+    WriteSh "dlrestart.sh" @'
+#!/bin/sh
+# dlrestart.sh NODE OTHER URL RATE OUT[=OPTION]... (in sbc-dind): opens a
+# download of URL through HAProxy on NODE for each OUT (dl.sh), puts OTHER
+# back into the rotation and restarts NODE. Prints the connections HAProxy
+# held on NODE and for how many seconds the first download had run. It is one
+# script because each docker command from the host may take seconds, and the
+# downloads run on.
+cd /e2e/work || exit 1
+node=$1 other=$2 url=$3 rate=$4
+shift 4
+ha() { docker exec sbc-haproxy sh /work/hacmd.sh "$*"; }
+now() { cut -d' ' -f1 /proc/uptime; }
+ha set server "sitebin_https/$other" state drain > /dev/null
+t=$(now)
+for o in "$@"; do
+  opt=; case $o in *=*) opt=${o#*=} ;; esac
+  docker exec -d sbc-helper sh /work/dl.sh "$url" sbc-haproxy "/work/${o%%=*}" "$opt" "$rate"
+done
+n=0
+for o in "$@"; do
+  until grep -qE '^< HTTP/[^ ]+ 200' "${o%%=*}.log" 2> /dev/null; do
+    n=$((n + 1)); if [ $n -gt 100 ]; then echo "${o%%=*} was not answered"; exit 1; fi
+    sleep 0.2
+  done
+done
+held=$(ha show stat | awk -F, -v s="$node" '$1 == "sitebin_https" && $2 == s {print $5}')
+ha set server "sitebin_https/$other" state ready > /dev/null
+echo "$held $(now) $t" | awk '{printf "%d %.1f\n", $1, $2 - $3}'
+docker restart "sbc-$node" > /dev/null
 '@
     WriteSh "backup-now.sh" @'
 #!/bin/sh
@@ -716,8 +765,17 @@ function Step2 {
         Assert "the push reaches every node" (WaitEqual @("sites/$($C.id)") 30) $script:lastDiff
         # A push stores the source; it never deploys, so the site's files stay.
         $head = (GitRun $wc $C.pw $askpass $emptyCfg @("rev-parse", "HEAD")).out.Trim()
-        $onF = Dx "sbc-f" "cat /data/sites/$($C.id)/git/refs/heads/main 2>/dev/null"
-        Assert "f's copy of the repository holds the pushed commit" ($head -match '^[0-9a-f]{40}$' -and $onF -eq $head) "local $head, f $onF"
+        # f's copy is asked through git, never by its files: the writer's sweep,
+        # every 10 minutes from its start and so anywhere in this step, collects
+        # a repository after a push, which moves its branches from refs/heads/
+        # into packed-refs, on f too. ^{commit}: f holds the commit itself, not
+        # only its name.
+        $script:onF = ""
+        $held = WaitUntil 30 {
+            $script:onF = Dx "sbc-f" "git --git-dir=/data/sites/$($C.id)/git rev-parse --verify 'refs/heads/main^{commit}' 2>&1"
+            return ($script:onF -eq $head)
+        }
+        Assert "f's copy of the repository holds the pushed commit" ($head -match '^[0-9a-f]{40}$' -and $held) "local $head, f $($script:onF)"
         Assert "the push changed no served file" ((Dx "sbc-f" "cat /data/sites/$($C.id)/files/index.html 2>/dev/null") -eq "git v1")
     }
 
@@ -1530,10 +1588,20 @@ function Step15 {
     Assert "w stays the writer" (WaitUntil 120 { (Role "w") -eq "writer" -and (Role "t") -eq "follower" } 2000)
     $A = $S.A
     $r = Upload $A "for-the-old-node.txt" "synced"
-    Assert "the older node keeps syncing" ($r.code -eq 200 -and (WaitEqual @("sites/$($A.id)") 60)) $script:lastDiff
+    # When the versions differ in what a node must know to serve a site, the
+    # older one says so in its log, applies nothing and leaves the rotation.
+    if ((Out { docker logs $Nodes.t.c }).Contains("serving format is newer than this binary's")) {
+        Say "the writer's serving format is newer than the older node's"
+        $ok = WaitUntil 60 { (@((Status "w").nodes | Where-Object { $_.name -eq "t" })[0].contact.currency.reasons -join ";") -match "serving format \d+ is older than the writer's \d+; update this node" } 2000
+        Assert "the writer's status says to update the older node" $ok (ClusterCli "w" @("status", "--json")).out
+        Assert "the older node applies nothing" ($r.code -eq 200 -and (WaitEqual @("sites/$($A.id)") 60 @("w", "f")) -and -not (HasFile "t" "sites/$($A.id)/files/for-the-old-node.txt")) $script:lastDiff
+    } else {
+        Assert "the older node keeps syncing" ($r.code -eq 200 -and (WaitEqual @("sites/$($A.id)") 60)) $script:lastDiff
+    }
     Out { docker rm -f $Nodes.t.c } | Out-Null
     Assert "t is re-created from the current image" (StartNode "t" $Image)
     Assert "t follows again" (WaitUntil 120 { (Role "t") -eq "follower" } 2000)
+    Assert "t has what changed while it was older" (WaitEqual @("sites/$($A.id)") 120) $script:lastDiff
     return $true
 }
 
@@ -1591,6 +1659,170 @@ function Step16 {
     $c = Out { docker run --rm --user 0 -v sbc-sock-f:/run/sitebin-agent $Curl -s -o /dev/null -w "%{http_code}" -X POST --unix-socket /run/sitebin-agent/agent.sock http://agent/v1/backup-now }
     Assert "backup-now against an agent on f's folder answers 409" ($c -eq "409") "got $c"
     Out { docker rm -f sbc-agent-w sbc-agent-f } | Out-Null
+    return $true
+}
+
+# StopSeconds: how long node n's container took to end since $since, from
+# the line its server logs at the signal, both by the engine's clock.
+function StopSeconds([string]$n, [string]$since) {
+    $at = LogTime $n "shutting down (signal)" $since
+    $fin = (Out { docker inspect -f "{{.State.FinishedAt}}" $Nodes[$n].c }) -replace "(\.\d{1,7})\d*", '$1'
+    if (-not $at) { return -1 }
+    try { return ([DateTime]::Parse($fin).ToUniversalTime() - $at).TotalSeconds } catch { return -1 }
+}
+# DrainLog reads a drainlog.sh log: HAProxy's states of the node as runs, and
+# the connections HAProxy gave it and the other node while it drained (from
+# the second NOLB sample on: the first may hold a connection of its second).
+function DrainLog([string]$file) {
+    $runs = @(); $last = ""; $n = 0; $own = @(); $other = @()
+    foreach ($l in (Get-Content (Join-Path $work $file) -ErrorAction SilentlyContinue)) {
+        $p = $l.Trim().Split(" ")
+        if ($p.Count -lt 3) { continue }
+        if ($p[0] -eq $last) { $n++ } else { if ($last) { $runs += "$last x$n" }; $last = $p[0]; $n = 1 }
+        if ($p[0] -like "NOLB*" -and $n -ge 2) { $own += [int64]$p[1]; $other += [int64]$p[2] }
+    }
+    if ($last) { $runs += "$last x$n" }
+    $r = @{ runs = ($runs -join " > "); samples = $own.Count; own = 0; other = 0 }
+    if ($own.Count) { $r.own = $own[-1] - $own[0]; $r.other = $other[-1] - $other[0] }
+    return $r
+}
+# Download reads what dl.sh wrote: ok when every byte came, and with $sha the
+# right ones.
+function Download([string]$file, [int64]$bytes, [string]$sha = "") {
+    WaitUntil 160 { Test-Path (Join-Path $work $file) } 1000 | Out-Null
+    $o = ""; try { $o = ([IO.File]::ReadAllText((Join-Path $work $file))).Trim() } catch { }
+    $p = @($o -split " ")
+    if ($p.Count -lt 5) { return @{ ok = $false; text = "no result: $o" } }
+    $text = "status {0}, {1} of {2} bytes, curl exit {3} after {4} s" -f $p[0], $p[1], $bytes, $p[2], $p[3]
+    if ($sha) { $text += ", SHA-256 $(if ($p[4] -eq $sha) { 'right' } else { 'wrong' })" }
+    return @{ ok = ($p[0] -eq "200" -and [int64]$p[1] -eq $bytes -and $p[2] -eq "0" -and (-not $sha -or $p[4] -eq $sha)); text = $text }
+}
+
+# RestartWhileOpen restarts node n with the downloads outs ("file" or
+# "file=option for curl") open on it (dlrestart.sh). ok says that HAProxy held
+# as many connections there, ran how many seconds the first had run by then.
+function RestartWhileOpen([string]$n, [string]$other, [string]$url, [string]$rate, [string[]]$outs) {
+    $o = HostDocker (@("exec", "sbc-dind", "sh", "/e2e/work/dlrestart.sh", $n, $other, $url, $rate) + $outs)
+    if ($o -notmatch '^(\d+) ([\d.]+)$') { return @{ ok = $false; ran = -1; text = $o } }
+    $ran = [double]::Parse($Matches[2], [Globalization.CultureInfo]::InvariantCulture)
+    return @{ ok = ([int]$Matches[1] -ge $outs.Count); ran = $ran; text = ("HAProxy held {0} connections on {1}, {2:F1} s after the first download was started" -f $Matches[1], $n, $ran) }
+}
+
+# The node that is restarted must be the one that holds the downloads, or
+# they prove nothing: t, whose serving switch step 9 turned on, leaves the
+# rotation for this step, and HAProxy sends no new connection to the other
+# node of the two while they are opened. A node without a planned end closes
+# its health listener at the signal, so that HAProxy marks it down and cuts
+# them within 2 s.
+function Step17 {
+    $bigBytes = 8MB; $midBytes = 2560KB
+    $J = NewSite "admin" @{ "index.html" = "journal" }
+    $R = NewSite "admin" @{ "index.html" = "still here" }
+    $B = NewSite "admin" @{ "big.txt" = ("x" * $bigBytes); "mid.txt" = ("y" * $midBytes) }
+    $raw = New-Object byte[] 18MB
+    (New-Object Random 17).NextBytes($raw)
+    $tail = [Convert]::ToBase64String($raw) # 24 MiB
+    $tailSha = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::ASCII.GetBytes($tail))).Replace("-", "").ToLower()
+    $T = NewSite "admin" @{ "tail.txt" = $tail }
+    Assert "the sites for the planned restarts are created" ($J.ok -and $R.ok -and $B.ok -and $T.ok) "$($J.code) $($R.code) $($B.code) $($T.code)"
+    Assert "f holds them" (WaitEqual @("sites/$($J.id)", "sites/$($R.id)", "sites/$($B.id)", "sites/$($T.id)") 60) $script:lastDiff
+    $tServed = (Health "t") -eq 200
+    ClusterCli "w" @("serve", "off", "t") | Out-Null
+    Assert "t is out of the rotation" (WaitUntil 30 { (Health "t") -eq 503 -and (HaState "t") -eq "DOWN" }) "serve $(Health 't'), HAProxy $(HaState 't')"
+    $both = { (Health "w") -eq 200 -and (Health "f") -eq 200 -and (HaState "w") -eq "UP" -and (HaState "f") -eq "UP" }
+    Assert "w and f are both in rotation" (WaitUntil 180 $both) "w $(HaState 'w'), f $(HaState 'f')"
+    foreach ($f in "p17-h2.out", "p17-h1.out", "p17-tail.out", "p17-w.out", "dr17.log", "dr17.stop", "r17.log", "r17.stop", "w17.log", "w17.stop", "dr17w.log", "dr17w.stop",
+        "p17-h2.out.log", "p17-h1.out.log", "p17-tail.out.log", "p17-w.out.log") {
+        Remove-Item (Join-Path $work $f) -ErrorAction SilentlyContinue
+    }
+
+    # A follower restarts while two downloads are open on it (HTTP/2 and
+    # HTTP/1.1, 42 s each: longer than Caddy is given without a grace), and
+    # visitors come and go. The downloads must have most of their time to go at
+    # the signal, or f is right to end after the lead.
+    Out { docker exec -d sbc-haproxy sh /work/drainlog.sh f w /work/dr17.log /work/dr17.stop } | Out-Null
+    Out { docker exec -d sbc-helper sh /work/readloop.sh "$(View $R)/" 0.1 /work/r17.log /work/r17.stop } | Out-Null
+    WaitUntil 15 { @(Get-Content (Join-Path $work "r17.log") -ErrorAction SilentlyContinue).Count -ge 5 } 500 | Out-Null
+    $since = Stamp
+    $r1 = RestartWhileOpen "f" "w" "$(View $B)/big.txt" "200k" @("p17-h2.out=--http2", "p17-h1.out=--http1.1")
+    Assert "both downloads are open on f before its restart" ($r1.ok -and $r1.ran -le 15) $r1.text
+    $took = StopSeconds "f" $since
+    $h2 = Download "p17-h2.out" $bigBytes; $h1 = Download "p17-h1.out" $bigBytes
+    Measure-Note "a follower's planned restart, a download open on it (HTTP/2)" $h2.text
+    Measure-Note "a follower's planned restart, a download open on it (HTTP/1.1)" $h1.text
+    Measure-Note "a follower's planned restart with downloads open" ("ended {0:F1} s after the signal" -f $took)
+    Assert "a download over HTTP/2 survives the planned restart of its node" $h2.ok $h2.text
+    Assert "a download over HTTP/1.1 survives the planned restart of its node" $h1.ok $h1.text
+    $back = WaitUntil 120 { (Health "f") -eq 200 -and (HaState "f") -eq "UP" }
+    New-Item -ItemType File (Join-Path $work "dr17.stop"), (Join-Path $work "r17.stop") -Force | Out-Null
+    WaitUntil 60 { Test-Path (Join-Path $work "r17.log.end") } | Out-Null
+    $d = DrainLog "dr17.log"
+    Measure-Note "HAProxy's states of f during its planned restart" "$($d.runs); while it drained f got $($d.own) new connections, w $($d.other)"
+    Assert "HAProxy soft-stops f (NOLB) while the downloads finish" ($d.samples -ge 10) $d.runs
+    Assert "new visitors get w while f drains, and none gets f" ($d.samples -ge 10 -and $d.own -eq 0 -and $d.other -gt 0) "f $($d.own), w $($d.other)"
+    $reads = @(Get-Content (Join-Path $work "r17.log") | Where-Object { $_ })
+    $failed = @($reads | Where-Object { -not $_.StartsWith("200 ") })
+    Measure-Note "reads during f's planned restart" "$($reads.Count), failed $($failed.Count)"
+    Assert "no read fails during f's planned restart" ($reads.Count -gt 20 -and $failed.Count -eq 0) "reads $($reads.Count), failed $($failed.Count): $($failed[0..4] -join '; '); HAProxy: $(HaAbnormal $since)"
+    Assert "f is back in the rotation" $back "serve $(Health 'f'), HAProxy $(HaState 'f')"
+
+    # f restarts with one download open on it, over HTTP/1.1. Its server is
+    # done with the answer as soon as the kernel took the last byte, some
+    # megabytes before the client has it, and nothing else that is open keeps
+    # f up: only the wait for the client does. The file is larger than what
+    # HAProxy and the client hold between them, about 10 MB here.
+    $since = Stamp
+    $r1 = RestartWhileOpen "f" "w" "$(View $T)/tail.txt" "400k" @("p17-tail.out=--http1.1")
+    Assert "the download is open on f before its restart" ($r1.ok -and $r1.ran -le 15) $r1.text
+    $took = StopSeconds "f" $since
+    $dt = Download "p17-tail.out" $tail.Length $tailSha
+    Measure-Note "a follower's planned restart, one HTTP/1.1 download open on it" "$($dt.text); it ended $("{0:F1}" -f $took) s after the signal"
+    Assert "the client gets the end of an answer that f's server was done with" $dt.ok $dt.text
+    Assert "f is back in the rotation after that" (WaitUntil 120 { (Health "f") -eq 200 -and (HaState "f") -eq "UP" }) "serve $(Health 'f'), HAProxy $(HaState 'f')"
+
+    # With nothing open a node ends as soon as HAProxy had time to notice.
+    # HAProxy sends f nothing new until the writer's download below is open.
+    Out { docker exec -d sbc-helper sh /work/writeloop.sh $base $J.edit $J.pw p 0.2 /work/w17.log /work/w17.stop } | Out-Null
+    WaitUntil 30 { (Gaps (Join-Path $work "w17.log")).acked.Count -ge 5 } 500 | Out-Null
+    HaCmd "set server sitebin_https/f state drain" | Out-Null
+    $since = Stamp
+    Out { docker restart $Nodes.f.c } | Out-Null
+    $took = StopSeconds "f" $since
+    Measure-Note "a follower's planned restart with nothing open" ("ended {0:F1} s after the signal" -f $took)
+    Assert "a node with nothing open ends within 15 s" ($took -ge 0 -and $took -le 15) ("{0:F1} s" -f $took)
+    Assert "f serves again" (WaitUntil 120 { (Health "f") -eq 200 } 250) "serve $(Health 'f')"
+
+    # The next node of a rolling restart goes as soon as f is back, before f
+    # has told it so (a node reports once every 10 s, first as it starts).
+    # It is the writer, which waits 15 s at most, since nobody can write until
+    # it is back: a download of 12.8 s, open on it as it is asked to stop,
+    # still ends. It must have 7 s to go then: a node that drains nothing is
+    # cut after about 2 s, and what is on its way by then still arrives.
+    Out { docker exec -d sbc-haproxy sh /work/drainlog.sh w f /work/dr17w.log /work/dr17w.stop } | Out-Null
+    $since = Stamp
+    $r1 = RestartWhileOpen "w" "f" "$(View $B)/mid.txt" "200k" @("p17-w.out")
+    Assert "the download was open on w as it was asked to stop, with 7 s to go" ($r1.ok -and $r1.ran -le 5.8) $r1.text
+    $took = StopSeconds "w" $since
+    $dw = Download "p17-w.out" $midBytes
+    Measure-Note "the writer's planned restart, a download open on it" "$($dw.text); it ended $("{0:F1}" -f $took) s after the signal"
+    Assert "a short download survives the planned restart of the writer" $dw.ok $dw.text
+    Assert "the writer ends within 25 s" ($took -ge 0 -and $took -le 25) ("{0:F1} s" -f $took)
+    Assert "the writer does not take f for a node that serves nobody" (-not (LogHas "w" "no other node can take this node's visitors" $since))
+    $wrote = WaitUntil 120 { (Health "w" "/writer") -eq 200 }
+    Assert "w is the writer again, of the same epoch" ($wrote -and (Role "w") -eq "writer") "role $(Role 'w')"
+    Start-Sleep -Seconds 5
+    New-Item -ItemType File (Join-Path $work "w17.stop"), (Join-Path $work "dr17w.stop") -Force | Out-Null
+    WaitUntil 90 { Test-Path (Join-Path $work "w17.log.end") } | Out-Null
+    $d = DrainLog "dr17w.log"
+    Measure-Note "HAProxy's states of w during its planned restart" "$($d.runs); while it drained w got $($d.own) new connections, f $($d.other)"
+    Assert "HAProxy soft-stops w (NOLB) while the download finishes, and new visitors get f" ($d.samples -ge 3 -and $d.own -eq 0 -and $d.other -gt 0) "$($d.runs); w $($d.own), f $($d.other)"
+    $g = Gaps (Join-Path $work "w17.log")
+    $miss = MissingOn "w" $J @($g.acked | ForEach-Object { "p-$_.txt" })
+    Assert "the writer's planned restart loses no acknowledged write" ($g.acked.Count -gt 5 -and $miss.Count -eq 0) "acked $($g.acked.Count), missing $($miss -join ',')"
+    Measure-Note "longest gap between acknowledged writes over the writer's planned restart" ("{0:F1} s; refused {1}, cut {2}" -f $g.longest, (Refusals $g), $g.cut)
+    if ($tServed) { ClusterCli "w" @("serve", "on", "t") | Out-Null }
+    Api $B "DELETE" "" | Out-Null
+    Api $T "DELETE" "" | Out-Null
     return $true
 }
 
@@ -1708,11 +1940,11 @@ $titles = @("",
     "rotation and refusals", "forwarding", "a container site", "the planned switchover",
     "kill -9 during each switchover step", "kill -9 during an apply", "the staleness limit",
     "emergency promotion and the returning writer", "the returning writer that reaches nobody",
-    "the version rule", "an instance restore")
+    "the version rule", "an instance restore", "planned restarts")
 $stopped = $false
-foreach ($n in 1..16) {
+foreach ($n in 1..17) {
     if ($n -lt $From -or $n -gt $Until) { continue }
-    Write-Host "== step $n of 17: $($titles[$n])" -ForegroundColor Cyan
+    Write-Host "== step $n of 18: $($titles[$n])" -ForegroundColor Cyan
     $ts = Get-Date
     $ok = & "Step$n" | Select-Object -Last 1
     $script:stepTimes["step $n"] = "{0:F0} s" -f ((Get-Date) - $ts).TotalSeconds
@@ -1732,9 +1964,9 @@ Write-Host "passed $($script:pass), failed $($script:fail)" -ForegroundColor $(i
 
 if ($Keep) {
     Write-Host "kept running: https://${base}:$HttpsPort/ through HAProxy ($Admin / $Password)"
-    Write-Host "continue with -From $([Math]::Min($Until + 1, 17)); remove everything with -From 17"
+    Write-Host "continue with -From $([Math]::Min($Until + 1, 18)); remove everything with -From 18"
 } else {
-    Write-Host "== step 17 of 17: cleanup" -ForegroundColor Cyan
+    Write-Host "== step 18 of 18: cleanup" -ForegroundColor Cyan
     RemoveEngine
     Remove-Item $stateFile -ErrorAction SilentlyContinue
 }

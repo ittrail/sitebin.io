@@ -169,6 +169,7 @@ func TestLockedSiteRefusesEveryPerSiteRoute(t *testing.T) {
 		{"PUT", "/api/sites/" + edit + "/forms/abc", `{"name":"y"}`},
 		{"DELETE", "/api/sites/" + edit + "/forms/abc", ""},
 		{"POST", "/api/sites/" + edit + "/forms/abc/confirmation", ""},
+		{"POST", "/api/sites/" + edit + "/forms/abc/webhook/secret", ""},
 		{"PUT", "/api/sites/" + edit + "/analytics", `{"enabled":true}`},
 		{"GET", "/api/sites/" + edit + "/analytics/overview?range=last24h", ""},
 		{"GET", "/api/sites/" + edit + "/analytics/table?dim=path&range=last24h", ""},
@@ -430,6 +431,7 @@ func TestMCPLockedSiteRefusesEveryToolButGetSite(t *testing.T) {
 		{"update_form", ref(map[string]any{"key": "abc", "form": map[string]any{"name": "y"}})},
 		{"remove_form", ref(map[string]any{"key": "abc"})},
 		{"resend_form_confirmation", ref(map[string]any{"key": "abc"})},
+		{"manage_form_webhook", ref(map[string]any{"key": "abc", "action": "test"})},
 	}
 	for _, c := range calls {
 		res, err := cs.CallTool(context.Background(), &sdk.CallToolParams{Name: c.tool, Arguments: c.args})

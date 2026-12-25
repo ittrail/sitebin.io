@@ -245,7 +245,7 @@ func newServer(ops Ops, info Info, auth Auth) *sdk.Server {
 
 	addTool(s, auth, &sdk.Tool{
 		Name:        "delete_file",
-		Description: "Delete one file from a site.",
+		Description: "Delete one file from a site, or a folder that cannot be read because the site's app took its permissions away, with everything in it.",
 	}, func(ctx context.Context, _ *sdk.CallToolRequest, in pathArgs) (*sdk.CallToolResult, *SiteResult, error) {
 		return out(ops.DeleteFile(ctx, auth, in.ref(), in.Path))
 	})
@@ -364,7 +364,8 @@ func newServer(ops Ops, info Info, auth Auth) *sdk.Server {
 			"another of its forms), the form is active at once and no email is sent: read the returned status. Paste the returned " +
 			"snippet into a page of the site with write_files. Needs an instance with form mail configured; plans limit " +
 			"the forms per site. Each submission arrives as a plain-text email, not a designed one: the fields in form " +
-			"order, the visitor's files and a submission.json attached. Tell the user to add the sender address to their " +
+			"order, the visitor's files and a submission.json attached. With webhook_url the same JSON is also posted to a " +
+			"URL of the user's, once that is verified (manage_form_webhook). Tell the user to add the sender address to their " +
 			"contacts or safe senders once confirmed, so a mail filter never holds a message back.",
 	}, func(ctx context.Context, _ *sdk.CallToolRequest, in formArgs) (*sdk.CallToolResult, *FormsResult, error) {
 		return formsOut(ops.AddForm(ctx, auth, in.ref(), in.Form))
@@ -372,7 +373,7 @@ func newServer(ops Ops, info Info, auth Auth) *sdk.Server {
 
 	addTool(s, auth, &sdk.Tool{
 		Name: "update_form",
-		Description: "Change a form's name, recipient, captcha, attachments or thank-you page. A new recipient has to " +
+		Description: "Change a form's name, recipient, captcha, attachments, thank-you page or webhook. A new recipient has to " +
 			"confirm by email again before the form works, unless the connected account owns the site and already holds " +
 			"the address (as for add_form): then the form stays active.",
 	}, func(ctx context.Context, _ *sdk.CallToolRequest, in formUpdateArgs) (*sdk.CallToolResult, *FormsResult, error) {
@@ -393,6 +394,19 @@ func newServer(ops Ops, info Info, auth Auth) *sdk.Server {
 			"a stopped form always asks its recipient.",
 	}, func(ctx context.Context, _ *sdk.CallToolRequest, in formKeyArgs) (*sdk.CallToolResult, *FormsResult, error) {
 		return formsOut(ops.ResendFormConfirmation(ctx, auth, in.ref(), in.Key))
+	})
+
+	addTool(s, auth, &sdk.Tool{
+		Name: "manage_form_webhook",
+		Description: "Work with a form's webhook, which add_form or update_form set with webhook_url. A new webhook receives " +
+			"one request with a verification code; ask the user for the code they find at the receiving end and pass it with " +
+			"action verify, only then are submissions posted. send_code sends the code again and restarts a stopped webhook, " +
+			"new_secret replaces the signing secret (the old one stays valid for 24 hours) and shows the new one once, test " +
+			"posts a sample submission and answers what the endpoint said. Requests are signed as Standard Webhooks " +
+			"describes (webhook-id, webhook-timestamp, webhook-signature). The email is always sent too: a submission the " +
+			"webhook misses after three attempts is in the recipient's mailbox.",
+	}, func(ctx context.Context, _ *sdk.CallToolRequest, in formWebhookArgs) (*sdk.CallToolResult, *FormsResult, error) {
+		return formsOut(ops.ManageFormWebhook(ctx, auth, in.ref(), in.Key, in.Action, in.Code))
 	})
 
 	return s
@@ -519,6 +533,18 @@ type formUpdateArgs struct {
 }
 
 func (a formUpdateArgs) ref() SiteRef { return SiteRef{EditID: a.EditID, EditPassword: a.EditPassword} }
+
+type formWebhookArgs struct {
+	EditID       string `json:"edit_id" jsonschema:"the site's edit id"`
+	EditPassword string `json:"edit_password,omitempty" jsonschema:"the site's edit password; not needed with an owning account API token"`
+	Key          string `json:"key" jsonschema:"the form's key, as list_forms returns it"`
+	Action       string `json:"action" jsonschema:"send_code, verify, new_secret or test"`
+	Code         string `json:"code,omitempty" jsonschema:"for verify: the code the webhook received"`
+}
+
+func (a formWebhookArgs) ref() SiteRef {
+	return SiteRef{EditID: a.EditID, EditPassword: a.EditPassword}
+}
 
 type listResult struct {
 	Sites []SiteSummary `json:"sites"`

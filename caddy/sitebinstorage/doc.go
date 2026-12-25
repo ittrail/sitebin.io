@@ -1,4 +1,7 @@
-// Package sitebinstorage is the Caddy storage module caddy.storage.sitebin:
+// Package sitebinstorage holds the two Caddy modules of a Sitebin cluster
+// node: the listener wrapper caddy.listeners.sitebin_linger (see Linger),
+// which lets the last bytes of an answer reach the client before the node
+// ends, and the storage module caddy.storage.sitebin, described here:
 // Caddy's certificate storage on a Sitebin cluster node. Every node's Caddy
 // runs it, the writer's included,
 // with the one Caddyfile every role shares:

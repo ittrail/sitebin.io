@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ittrail/sitebin.io/internal/abuse"
+	"github.com/ittrail/sitebin.io/internal/dbdump"
 	"github.com/ittrail/sitebin.io/internal/fsx"
 )
 
@@ -49,6 +50,10 @@ var (
 	errReplaceFailed   = errors.New("this replacement had a failed write and cannot be committed")
 )
 
+// ErrWouldHold is Commit refusing files the abuse guard would hold the site
+// for, when the replacement was told to refuse them (RefuseHeld).
+var ErrWouldHold = errors.New("the site would be held for review for these files")
+
 // Replacement stages a replace-all upload. What is written to it counts
 // against the site's caps on its own — the content it replaces is going away —
 // beside the site's repository, and nothing the site serves changes until
@@ -77,6 +82,17 @@ type Replacement struct {
 	// guard, when set, is asked in Commit, under the site lock, with
 	// meta.json as it is then; an error refuses the commit (see Guard).
 	guard func(Meta) error
+	// refuseHeld has Commit refuse what the abuse guard would hold the site
+	// for (see RefuseHeld).
+	refuseHeld bool
+	// until, when set, is how long Commit waits for the site lock before it
+	// answers errLockWait; end, when set, is its last step, still under that
+	// lock (see CommitEndingTest).
+	until time.Time
+	end   func(*op) error
+	// cleared and placed are how far Commit came (see Cleared); moved says that
+	// the staged files left tmp/, so there is nothing left to try again with.
+	moved, cleared, placed bool
 	// merge makes this an atomic upload (BeginMerge): Commit adds the staged
 	// files to the content and overwrites the ones they name, instead of
 	// replacing it. order is the staged paths in the order they first came,
@@ -84,6 +100,8 @@ type Replacement struct {
 	merge bool
 	order []string
 	seen  map[string]bool
+	// dumps is the folder below tmp/ that SaveDump stages in, "" for none.
+	dumps string
 }
 
 // Guard has Commit ask fn, under the site lock and with meta.json as it is
@@ -92,6 +110,22 @@ type Replacement struct {
 // decided something long before it lands — a restore's site type, owner and
 // the caller's standing, checked again after its snapshot was taken.
 func (r *Replacement) Guard(fn func(Meta) error) { r.guard = fn }
+
+// RefuseHeld has Commit answer ErrWouldHold for files the abuse guard would
+// hold the site for, and leave the site as it was, without a lock. It is for
+// files copied from another site of the same owner: the evidence is there,
+// and what this site shows its visitors is not what the guard objects to. The
+// decision is logged. Every other verdict applies as it does to an upload.
+func (r *Replacement) RefuseHeld() { r.refuseHeld = true }
+
+// Cleared and Placed say what a Commit that failed left behind: until Cleared
+// the site has all its old files, from Placed on all the new ones, and in
+// between it can be incomplete. They are about a replacement; an atomic upload
+// reports neither.
+func (r *Replacement) Cleared() bool { return r.cleared }
+
+// Placed: see Cleared.
+func (r *Replacement) Placed() bool { return r.placed }
 
 // stagedGuard scans a replacement's files as they stage and keeps the
 // results with hits for Commit. Nothing staged is visible, so nothing is
@@ -177,9 +211,10 @@ func (s *Store) beginStaged(site *Site, merge bool) (*Replacement, error) {
 	// Commit checks no bytes: a push that lands while this upload streams can
 	// leave the site over its cap, which then refuses the next write. So a
 	// folder nobody can read in it is no reason to refuse a replace, which
-	// removes it; a merge, which keeps it, needs the whole figure.
+	// removes it; a merge, which keeps it, needs the whole figure. The content
+	// folder itself is kept by both.
 	u, err := s.SiteUsage(site)
-	if err != nil && (merge || !errors.Is(err, ErrUnreadable)) {
+	if err != nil && (merge || !errors.Is(err, ErrUnreadable) || OwnFolder(err)) {
 		return nil, err
 	}
 	tmp := s.tmpDir()
@@ -220,15 +255,16 @@ func (s *Store) beginStaged(site *Site, merge bool) (*Replacement, error) {
 // renames fail.
 var commitRename = os.Rename
 
-// removeCommitLeftovers deletes every .replace-* directory in a site folder.
-// The caller holds the site's one-replace claim.
+// removeCommitLeftovers deletes every .replace-* directory in a site folder
+// but a database's swap, which can hold the only copy of its files
+// (settleDatabaseSwap). The caller holds the site's one-replace claim.
 func removeCommitLeftovers(siteDir string) {
 	entries, err := os.ReadDir(siteDir)
 	if err != nil {
 		return
 	}
 	for _, e := range entries {
-		if e.IsDir() && strings.HasPrefix(e.Name(), replaceStagingPrefix) {
+		if e.IsDir() && strings.HasPrefix(e.Name(), replaceStagingPrefix) && !strings.HasPrefix(e.Name(), DatabaseSwapPrefix) {
 			os.RemoveAll(filepath.Join(siteDir, e.Name()))
 		}
 	}
@@ -339,6 +375,61 @@ func (r *Replacement) Mkdir(relPath string) error {
 	return r.root.MkdirAll(rel, 0o755)
 }
 
+// SaveDump stages the dump of one of the content's databases, under the name
+// package dbdump gives it: Commit leaves it where the project's next start
+// finds it. It counts toward no cap: it goes once it is loaded.
+func (r *Replacement) SaveDump(name string, rd io.Reader) error {
+	if r.finished {
+		return errReplaceFinished
+	}
+	if r.merge {
+		return errors.New("an upload that adds files brings no database")
+	}
+	if d, ok := dbdump.ParseName(name); !ok || d.Reason != "" {
+		return fmt.Errorf("%w: %q is not a dump's name", ErrBadPath, name)
+	}
+	return r.stageBeside(func(dir string) error {
+		f, err := os.OpenFile(filepath.Join(dir, name), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			return err
+		}
+		_, err = io.Copy(f, rd)
+		if err = errors.Join(err, f.Close()); err != nil {
+			return err
+		}
+		return dbdump.Sync(f.Name()) // here, not under the site's lock
+	})
+}
+
+// SaveNote stages, for a database the content has no dump of, what the site's
+// owner is told once the project started: that it runs on files copied while
+// it was running. Until then no backup takes them for a good copy.
+func (r *Replacement) SaveNote(d dbdump.Entry, text string) error {
+	if r.finished {
+		return errReplaceFinished
+	}
+	if r.merge {
+		return errors.New("an upload that adds files brings no database")
+	}
+	return r.stageBeside(func(dir string) error { return dbdump.WriteNote(dir, d, text) })
+}
+
+// stageBeside runs write with the folder of what comes with the content and
+// is none of it. An error fails the replacement.
+func (r *Replacement) stageBeside(write func(dir string) error) (err error) {
+	defer func() {
+		if err != nil {
+			r.failed = true
+		}
+	}()
+	if r.dumps == "" {
+		if r.dumps, err = os.MkdirTemp(r.s.tmpDir(), dbdump.TempPrefix+r.site.ViewID+"-*"); err != nil {
+			return err
+		}
+	}
+	return write(r.dumps)
+}
+
 // ExtractZip stages an archive's files, with ExtractZip's rules.
 func (r *Replacement) ExtractZip(ra io.ReaderAt, size int64) error {
 	if r.finished {
@@ -366,33 +457,65 @@ func (r *Replacement) ExtractZip(ra io.ReaderAt, size int64) error {
 //  1. a replacement with a failed write is refused;
 //  2. a site whose meta.json is gone (deleted while the upload streamed) is
 //     ErrNotFound — its folder is not brought back;
-//  3. the staging directory is renamed into the site folder as one unit; if
+//  3. a site with a folder that cannot be removed, because it is not Sitebin's
+//     own and the reclaimer could not change that (SetReclaimer), is
+//     ErrReadOnly and stays as it is;
+//  4. the staging directory is renamed into the site folder as one unit; if
 //     that fails (a mount that cannot rename across), the site is untouched;
-//  4. only then is the content root emptied — Sitebin's own markers excepted,
+//  5. the site's settings name the dumps that came with the upload, and those
+//     that waited go (expectDatabases): a start could load them over content
+//     they do not belong to;
+//  6. only then is the content root emptied — Sitebin's own markers excepted,
 //     as ClearFiles does — and each staged entry renamed into it. Should one
 //     of those steps fail, the part of the upload not yet in place stays in
 //     the site's .replace-commit-* directory (the error names it; the next
-//     replace of the site removes it) instead of being thrown away.
+//     replace of the site removes it) instead of being thrown away;
+//  7. last, the new dumps wait, and only they are named (takeDumps). When a
+//     step from 5 on failed, the next start finds a name without its dump and
+//     says so.
+//
+// A running test of the site says between 5 and 6 that a take-over of the other
+// version began, and after 6 that no take-over is unfinished any more
+// (noteEnding).
 //
 // The content directory itself is never renamed or replaced: a container
 // site's bind mounts point INTO it (files/<folder>), and swapping it would
 // leave the running containers on a deleted tree.
-func (r *Replacement) Commit() error {
+func (r *Replacement) Commit() error { return r.finish(r.commit) }
+
+// finish ends the replacement with try, which runs commit. A folder that
+// refuses does so before anything is moved, so the staged files are all still
+// there the second time (reclaiming). try takes every lock it needs itself:
+// nothing is held while the reclaimer works.
+func (r *Replacement) finish(try func() error) error {
 	if r.finished {
 		return errReplaceFinished
 	}
 	r.finished = true
-	// Released last, once the lock is: a new replacement of the site cannot
+	// Released last, once the locks are: a new replacement of the site cannot
 	// begin until this commit, however it ends, is completely over.
 	defer r.s.releaseReplace(r.site.ViewID)
 	// Closed before any rename: Windows refuses to move a directory with an
 	// open handle, and nothing is written to the staging tree from here on.
 	r.root.Close()
-	// Whatever happens below, the staging directory does not outlive Commit;
+	// Whatever happens below, the staging directory does not outlive this;
 	// once it has been moved this is a no-op.
 	defer r.s.staging.Delete(filepath.Base(r.dir))
 	defer os.RemoveAll(r.dir)
+	if r.dumps != "" {
+		defer os.RemoveAll(r.dumps)
+	}
+	var first error
+	return r.s.reclaiming(r.site, func() error {
+		if !r.moved {
+			first = try()
+		}
+		return first
+	})
+}
 
+// commit is one try of Commit.
+func (r *Replacement) commit() error {
 	// The commit is an op of its own: the upload streamed outside any.
 	o, err := r.s.begin()
 	if err != nil {
@@ -400,7 +523,9 @@ func (r *Replacement) Commit() error {
 	}
 	defer o.done()
 	l := o.lockSite(r.site.ViewID)
-	l.Lock()
+	if !l.lockUntil(r.until) {
+		return errLockWait
+	}
 	defer l.Unlock()
 
 	if r.failed {
@@ -429,8 +554,22 @@ func (r *Replacement) Commit() error {
 	// The mode decides where the content lives; take it as it is now, not as
 	// it was when the upload began.
 	r.site.Meta = meta
+	if r.refuseHeld && len(r.pending) > 0 {
+		if err := r.s.wouldHold(r.site, r.pending); err != nil {
+			return err
+		}
+	}
 	if r.merge {
 		return r.commitMerge(&o)
+	}
+	root, err := r.s.openContent(r.site)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	// Before the verdict, which would hold the site for files it never got.
+	if err := o.change(func() error { return checkClear(root, r.site) }); err != nil {
+		return err
 	}
 	if err := r.fits(meta, nil); err != nil {
 		return err
@@ -453,6 +592,7 @@ func (r *Replacement) Commit() error {
 		if err := commitRename(r.dir, moved); err != nil {
 			return fmt.Errorf("commit replacement: %w", err)
 		}
+		r.moved = true
 		// Until the live content is touched, the moved staging directory
 		// goes when Commit does. Once clearing has begun it is the only copy
 		// of the part of the upload not yet in place, so a failure from
@@ -469,17 +609,22 @@ func (r *Replacement) Commit() error {
 			return fmt.Errorf("commit replacement: %w", err)
 		}
 
-		// The site folder is known to exist; the content directory (and, in
-		// viewer mode, files/ above it) is recreated if it went missing, but
-		// never the site folder itself.
 		dst := r.site.ContentDir()
-		for _, d := range []string{r.site.FilesDir(), dst} {
-			if err := os.Mkdir(d, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
-				return err
+		// First, so that no end of this commit leaves the dumps of the files
+		// before beside the new ones, or the new ones without a word.
+		names, err := r.s.expectDatabases(r.site, r.dumps)
+		if err != nil {
+			return err
+		}
+		// Every refusal lies behind. The next step ends what the site was, so
+		// the site says first what is to become of it.
+		if r.end != nil {
+			if err := r.noteEnding(&o, "b"); err != nil {
+				return fmt.Errorf("commit replacement: %w", err)
 			}
 		}
-		keep = true
-		if err := clearContentDir(dst); err != nil {
+		keep, r.cleared = true, true
+		if err := clearContentDir(root, dst); err != nil {
 			return fmt.Errorf("commit replacement: %w (the upload is kept in %s)", err, moved)
 		}
 		staged, err := os.OpenRoot(moved)
@@ -487,29 +632,40 @@ func (r *Replacement) Commit() error {
 			return fmt.Errorf("commit replacement: %w (the upload is kept in %s)", err, moved)
 		}
 		defer staged.Close()
-		content, err := os.OpenRoot(dst)
-		if err != nil {
-			return fmt.Errorf("commit replacement: %w (the upload is kept in %s)", err, moved)
-		}
-		defer content.Close()
 		for _, e := range entries {
-			if err := fsx.Into(staged, e.Name(), content, e.Name(), func() error {
-				return commitRename(filepath.Join(moved, e.Name()), filepath.Join(dst, e.Name()))
+			if err := fsx.ChangeIn(root, e.Name(), func() error {
+				return fsx.Into(staged, e.Name(), root, e.Name(), func() error {
+					return commitRename(filepath.Join(moved, e.Name()), filepath.Join(dst, e.Name()))
+				})
 			}); err != nil {
 				return fmt.Errorf("commit replacement: %w (the rest of the upload is kept in %s)", err, moved)
 			}
 		}
-		keep = false
-		return nil
+		keep, r.placed = false, true
+		// The files are in place, so what follows is done whatever becomes of
+		// the other.
+		var noted error
+		if r.end == nil {
+			// Whatever a take-over left behind, the site has files of its own.
+			noted = r.noteEnding(&o, "")
+		}
+		return errors.Join(noted, r.s.takeDumps(r.site, r.dumps, names))
 	})
-	if err != nil {
+	if err != nil && !r.placed {
 		return err
 	}
+	// The site has its new files, whatever failed after them.
 	r.s.acct.note(r.site, r.used+r.gitBytes, true)
 	if held != nil {
+		if err != nil {
+			return errors.Join(held, err)
+		}
 		return held
 	}
-	return r.s.renewExpiryLocked(&o, r.site)
+	if renewed := r.s.renewExpiryLocked(&o, r.site); err != nil || renewed != nil || r.end == nil {
+		return errors.Join(err, renewed)
+	}
+	return r.end(&o)
 }
 
 // fits is asked right before a commit changes the site. Where the file system
@@ -560,6 +716,23 @@ func (r *Replacement) fits(meta Meta, live *os.Root) error {
 // in order (a test's window on the order).
 var mergeMoved func(rel string)
 
+// noteEnding writes into the site's running test that the files of its version
+// key are replacing the site's own, or with "" that none are any more
+// (Test.Ending), as a change of o. The caller holds the site lock.
+func (r *Replacement) noteEnding(o *op, key string) error {
+	meta, err := readMeta(r.site.dir)
+	if err != nil || !meta.Test.Running() || meta.Test.Ending == key {
+		return err
+	}
+	test := *meta.Test
+	test.Ending, meta.Test = key, &test
+	if err := o.change(func() error { return writeMeta(r.site.dir, meta) }); err != nil {
+		return err
+	}
+	r.site.Meta = meta
+	return nil
+}
+
 // commitMerge is Commit for an atomic upload, under the site lock, with
 // meta.json read: nothing is moved unless everything can be.
 //
@@ -567,7 +740,8 @@ var mergeMoved func(rel string)
 //     content's os.Root: a folder or a link where a file goes, a path
 //     through something that is not a folder, or one that leaves the content
 //     (a link a container planted could lead to the site's meta.json)
-//     refuses the whole upload.
+//     refuses the whole upload, and so does a folder that cannot be changed,
+//     or an entry of it that cannot be replaced (ErrReadOnly).
 //  2. The caps are checked against the site as it is now: the bytes of the
 //     files the upload overwrites leave, the staged bytes arrive, and only
 //     new paths count as files.
@@ -606,7 +780,18 @@ func (r *Replacement) commitMerge(o *op) error {
 	}
 	var leaving int64
 	adding := 0
+	checked := map[string]bool{} // folders in which everything can be changed
 	for _, rel := range r.order {
+		if d := path.Dir(rel); !checked[d] {
+			all, err := fsx.CheckChange(root, rel)
+			if errors.Is(err, fs.ErrPermission) {
+				return readOnly(err)
+			}
+			if err != nil { // no folder, or a link out of the site or to nothing
+				return fmt.Errorf("%w: %s", ErrBadPath, rel)
+			}
+			checked[d] = all
+		}
 		fi, err := root.Lstat(filepath.FromSlash(rel))
 		switch {
 		case err == nil && fi.Mode().IsRegular():
@@ -649,6 +834,7 @@ func (r *Replacement) commitMerge(o *op) error {
 		if err := commitRename(r.dir, filepath.Join(r.site.dir, moved)); err != nil {
 			return fmt.Errorf("commit upload: %w", err)
 		}
+		r.moved = true
 		keep := false
 		defer func() {
 			if !keep {
@@ -663,12 +849,16 @@ func (r *Replacement) commitMerge(o *op) error {
 		keep = true
 		for _, rel := range r.order {
 			p := filepath.FromSlash(rel)
-			if d := filepath.Dir(p); d != "." {
-				if err := root.MkdirAll(d, 0o755); err != nil {
-					return fmt.Errorf("commit upload: %w (the rest of the upload is kept in %s)", err, moved)
+			// Not changeIn: refused here, after the check above, the upload
+			// is half in place, and that is an internal error.
+			if err := fsx.ChangeIn(root, rel, func() error {
+				if d := filepath.Dir(p); d != "." {
+					if err := root.MkdirAll(d, 0o755); err != nil {
+						return err
+					}
 				}
-			}
-			if err := fsx.Rename(staged, p, root, p); err != nil {
+				return fsx.Rename(staged, p, root, p)
+			}); err != nil {
 				return fmt.Errorf("commit upload: %w (the rest of the upload is kept in %s)", err, moved)
 			}
 			if mergeMoved != nil {
@@ -704,6 +894,9 @@ func (r *Replacement) Abort() {
 	r.finished = true
 	r.root.Close()
 	os.RemoveAll(r.dir)
+	if r.dumps != "" {
+		os.RemoveAll(r.dumps)
+	}
 	r.s.staging.Delete(filepath.Base(r.dir))
 	r.s.releaseReplace(r.site.ViewID)
 }

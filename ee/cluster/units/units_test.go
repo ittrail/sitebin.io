@@ -422,7 +422,7 @@ func TestDivergedIsNodeLocal(t *testing.T) {
 func TestNodeLocalNeverAUnit(t *testing.T) {
 	for _, rel := range []string{
 		"cluster/cluster.json", "cluster/node/node.key", "cluster/node", "cluster/lock", "cluster/left",
-		"cluster/inbox/x.json", "caddy/Caddyfile", "caddy/locks/x", "caddy-home/x", "gitstate/empty.gitconfig", "tmp/x", "tmp",
+		"cluster/inbox/x.json", "caddy/Caddyfile", "caddy/locks/x", "caddy-home/x", "gitstate/empty.gitconfig", "tmp/x", "tmp", "db-dumps/x", "db-dumps", "db-restore/x", "db-restore",
 		units.JournalDir + "/00000001.seg", units.StagingDir + "/abc/plan.json", units.AppliedFile, units.InboxDir,
 	} {
 		_, class, err := units.Of(rel, false)

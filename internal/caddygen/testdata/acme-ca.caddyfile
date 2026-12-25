@@ -1,5 +1,6 @@
 {
 	admin off
+	grace_period 5s
 	log {
 		format filter {
 			request>uri regexp [?].* ?REDACTED
@@ -33,6 +34,7 @@ sitebin.example {
 			request_header -X-Sitebin-Mount
 			request_header -X-Sitebin-NotFound
 			request_header -X-Sitebin-Type
+			request_header -X-Sitebin-Canonical
 			request_header -X-Forwarded-Prefix
 			request_header -X-Sitebin-View
 			forward_auth 127.0.0.1:9000 {
@@ -94,6 +96,7 @@ sitebin.example {
 		request_header -X-Sitebin-Mount
 		request_header -X-Sitebin-NotFound
 		request_header -X-Sitebin-Type
+		request_header -X-Sitebin-Canonical
 		request_header -X-Forwarded-Prefix
 		request_header -X-Sitebin-View
 		reverse_proxy 127.0.0.1:8080
@@ -144,6 +147,7 @@ https:// {
 		request_header -X-Sitebin-Mount
 		request_header -X-Sitebin-NotFound
 		request_header -X-Sitebin-Type
+		request_header -X-Sitebin-Canonical
 		request_header -X-Forwarded-Prefix
 		request_header -X-Sitebin-View
 		reverse_proxy 127.0.0.1:8080
@@ -157,12 +161,13 @@ https:// {
 			request_header -X-Sitebin-Mount
 			request_header -X-Sitebin-NotFound
 			request_header -X-Sitebin-Type
+			request_header -X-Sitebin-Canonical
 			request_header -X-Forwarded-Prefix
 			request_header -X-Sitebin-View
 			forward_auth 127.0.0.1:9000 {
 				uri /internal/authz
 				header_up X-Forwarded-Host {host}
-				copy_headers Set-Cookie X-Sitebin-Upstream X-Sitebin-Cache X-Sitebin-Site X-Sitebin-Strip X-Sitebin-Mount X-Sitebin-NotFound X-Sitebin-Type
+				copy_headers Set-Cookie X-Sitebin-Upstream X-Sitebin-Cache X-Sitebin-Site X-Sitebin-Strip X-Sitebin-Mount X-Sitebin-NotFound X-Sitebin-Type X-Sitebin-Canonical
 			}
 			root * /data/sites/{http.request.header.X-Sitebin-Site}/files
 			@strip header X-Sitebin-Strip *
@@ -207,6 +212,13 @@ https:// {
 			@filetype header X-Sitebin-Type *
 			header @filetype {
 				Content-Type {http.request.header.X-Sitebin-Type}
+				match {
+					status 2xx
+				}
+			}
+			@canonical header X-Sitebin-Canonical *
+			header @canonical {
+				Link "<{http.request.header.X-Sitebin-Canonical}>; rel=\"canonical\""
 				match {
 					status 2xx
 				}

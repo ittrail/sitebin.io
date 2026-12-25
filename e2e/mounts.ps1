@@ -43,7 +43,7 @@ New-Item -ItemType Directory -Force $work | Out-Null
 
 # Every assertion must run; the count is checked at the end. Update it when
 # you add or remove one.
-$ExpectedAssertions = 36
+$ExpectedAssertions = 38
 if (-not $NoContainers) { $ExpectedAssertions += 11 }
 
 $script:pass = 0; $script:fail = 0
@@ -200,6 +200,11 @@ $r = Visit "m.e2e.test" "/app.css" @("-H", "X-Sitebin-Site: $($k1.id)", "-H", "X
 Assert "client-sent folder and prefix headers change nothing" ($r.body -notmatch "k1-css") "got $($r.code): $($r.body)"
 $r = Visit "$($k1.id).$base" "/app.css" @("-H", "X-Sitebin-View: $($root.id)")
 Assert "a client-sent X-Sitebin-View does not open a protected generated address" ($r.code -eq 401 -and $r.body -notmatch "k1-css") "got $($r.code): $($r.body)"
+foreach ($asked in @($k1.id, $root.id)) {
+    $plain = Visit "$asked.$base" "/app.css"
+    $r = Visit "$asked.$base" "/app.css" @("-H", "X-Sitebin-Site: $($k1.id)")
+    Assert "a client-sent folder changes nothing on a generated address" ($r.code -eq $plain.code -and $r.body -eq $plain.body -and $r.body -notmatch "k1-css") "got $($r.code): $($r.body), without it $($plain.code): $($plain.body)"
+}
 $vjar = Join-Path $work "mt-view.jar"
 Remove-Item $vjar -ErrorAction SilentlyContinue
 $r = Req "POST" "http://127.0.0.1:$Port/demos/k1/_sitebin/unlock" @("-H", "Host: m.e2e.test", "-c", $vjar,

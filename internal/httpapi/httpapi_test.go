@@ -24,15 +24,16 @@ import (
 )
 
 var testFS = fstest.MapFS{
-	"static/index.html":     {Data: []byte("<html>landing</html>")},
-	"static/edit.html":      {Data: []byte("<html>edit</html>")},
-	"static/app.css":        {Data: []byte("body{}")},
-	"viewer/viewer.js":      {Data: []byte("// viewer")},
-	"static/favicon.svg":    {Data: []byte("<svg/>")},
-	"static/embed.js":       {Data: []byte("// sitebin-drop")},
-	"vendor/markdown-it.js": {Data: []byte("// md")},
-	"vendor/altcha.min.js":  {Data: []byte("// altcha")},
-	"vendor/qrcode.min.js":  {Data: []byte(qrcodeHead + "\nvar qrcode = function(){};\n")},
+	"static/index.html":         {Data: []byte("<html>landing</html>")},
+	"static/edit.html":          {Data: []byte("<html>edit</html>")},
+	"static/app.css":            {Data: []byte("body{}")},
+	"viewer/viewer.js":          {Data: []byte("// viewer")},
+	"static/favicon.svg":        {Data: []byte("<svg/>")},
+	"static/embed.js":           {Data: []byte("// sitebin-drop")},
+	"vendor/markdown-it.js":     {Data: []byte("// md")},
+	"vendor/altcha.i18n.min.js": {Data: []byte("// altcha")},
+	"static/altcha-language.js": {Data: []byte("// before\n/* altcha.i18n.min.js */\n// after\n")},
+	"vendor/qrcode.min.js":      {Data: []byte(qrcodeHead + "\nvar qrcode = function(){};\n")},
 }
 
 // qrcodeHead is how web/vendor/qrcode.min.js begins.
@@ -42,9 +43,12 @@ type env struct {
 	api *API
 	st  *store.Store
 	cfg config.Config
+	// handler, when set, answers every public request, as the server's one
+	// handler does. Otherwise each request gets a fresh one.
+	handler http.Handler
 }
 
-func newEnv(t *testing.T, over map[string]string) *env {
+func newEnv(t testing.TB, over map[string]string) *env {
 	t.Helper()
 	vars := map[string]string{
 		"SITEBIN_BASE_DOMAIN": "sitebin.example",
@@ -77,8 +81,12 @@ func (e *env) public(t *testing.T, req *http.Request) *httptest.ResponseRecorder
 	if req.Host == "" || req.Host == "example.com" {
 		req.Host = "sitebin.example"
 	}
+	h := e.handler
+	if h == nil {
+		h = e.api.Public()
+	}
 	w := httptest.NewRecorder()
-	e.api.Public().ServeHTTP(w, req)
+	h.ServeHTTP(w, req)
 	return w
 }
 

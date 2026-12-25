@@ -1,4 +1,5 @@
-The ALTCHA widget (web/vendor/altcha.min.js, npm altcha@3.2.3) and the ALTCHA
+The ALTCHA widget with its official translations (web/vendor/altcha.i18n.min.js,
+the unchanged dist/main/altcha.i18n.min.js of npm altcha@3.2.3) and the ALTCHA
 Go library (github.com/altcha-org/altcha-lib-go/v2, whose module archive
 carries no licence file) are used under the MIT License:
 

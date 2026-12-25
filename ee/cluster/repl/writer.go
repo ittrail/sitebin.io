@@ -18,6 +18,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -95,6 +96,8 @@ type Writer struct {
 	walks    atomic.Int64           // walks made, for tests
 	walkHook atomic.Pointer[func()] // tests: called inside a walk, after its head was read
 	waitHook atomic.Pointer[func()] // tests: called by every digests request right before it takes digestMu
+
+	repoHook atomic.Pointer[func(rel string)] // tests: called as a repository's listing reaches a path
 }
 
 type lockBox struct{ l Locks }
@@ -124,6 +127,16 @@ func (w *Writer) setDigestWaitHook(fn func()) {
 		return
 	}
 	w.waitHook.Store(&fn)
+}
+
+// setRepoHook sets the hook a repository's listing calls for every path it
+// reaches, before it goes on (nil: none). Tests only.
+func (w *Writer) setRepoHook(fn func(rel string)) {
+	if fn == nil {
+		w.repoHook.Store(nil)
+		return
+	}
+	w.repoHook.Store(&fn)
 }
 
 // DropDigests forgets the cached walk, so the next digests request walks
@@ -778,6 +791,85 @@ func siteKind(u units.Unit) bool {
 	return u.Kind == units.Site || u.Kind == units.SiteStats || u.Kind == units.SiteGit
 }
 
+// The bounds of a repository's listing: at most repoListings listings with
+// repoListPause between them, about a second and the time they take.
+const (
+	repoListings  = 20
+	repoListPause = 50 * time.Millisecond
+)
+
+// errUnsettled: a repository changed under every listing of it. The answer
+// is BUSY, which a follower of any release asks again after.
+var errUnsettled = errors.New("repl: the repository keeps changing while it is listed")
+
+// list lists u. Every unit but a repository is listed once, under the lock
+// that guards it, if it has one.
+//
+// Git takes no lock of ours, and no listing may hold up a push or a
+// collection, so files move while a repository is listed. One listing can
+// then show what never was: it passes packed-refs before git renames the new
+// one into place and reaches refs/ after git removed the loose refs, and a
+// branch is in neither; it passes objects/ before a push's pack and reaches
+// refs/ after the branch moved, and the branch names a commit that is not
+// there. Nothing else says so: every file such a listing names is right, and
+// the follower that applies it counts the repository as complete.
+//
+// So a repository is listed until two listings in a row are equal. Two things
+// make the equal pair the repository as it was at the moment between them:
+//
+//   - Each path in them had the same size and time on both sides of that
+//     moment, and a file with the same size and time is the same file, here as
+//     everywhere in replication. (Git replaces no ref twice within a tick of
+//     the clock: writes to one repository come one after another, each by a
+//     process of its own.)
+//   - No path came and went unseen. A push's pack could: a collection that
+//     starts after the push packs the new ref, which both listings then show,
+//     and takes the pack away before the second one looks at it. What gives it
+//     away is gc.pid, which git keeps in the repository from before it packs
+//     the refs until the packs are replaced: the second listing has it, the
+//     first does not. So gc.pid is listed, although it is a scratch file.
+//
+// Git keeps a repository whole at every moment: objects come before the refs
+// that need them, and go only once they are elsewhere. That holds in the
+// middle of a collection too; its end is reported as any change is, and the
+// repository is copied again.
+//
+// A list whose paths take more than max bytes is fsx.ErrTooLarge.
+func (w *Writer) list(ctx context.Context, root *os.Root, u units.Unit, max int64) (store.Manifest, error) {
+	skip := units.SkipAt(w.o.Now()) // no temp file, and no salt past its life
+	if u.Kind != units.SiteGit {
+		return store.WalkUnitWithin(root, u.Name, u.Roots(), skip, max)
+	}
+	once := func() (store.Manifest, error) {
+		return store.WalkUnitWithin(root, u.Name, u.Roots(), func(rel string) bool {
+			if fn := w.repoHook.Load(); fn != nil {
+				(*fn)(rel)
+			}
+			return skip(rel)
+		}, max)
+	}
+	last, err := once()
+	for n := 1; err == nil && n < repoListings; n++ {
+		var m store.Manifest
+		if m, err = once(); err != nil {
+			break
+		}
+		if m.Exists == last.Exists && slices.Equal(m.Entries, last.Entries) {
+			return m, nil
+		}
+		last = m
+		select {
+		case <-ctx.Done():
+			return store.Manifest{}, ctx.Err()
+		case <-time.After(repoListPause):
+		}
+	}
+	if err != nil {
+		return store.Manifest{}, err
+	}
+	return store.Manifest{}, errUnsettled
+}
+
 // handleManifest: GET manifest?unit=U, the unit's manifest read under its
 // lock; for a site unit with the site's state from the same hold.
 func (w *Writer) handleManifest(rw http.ResponseWriter, r *http.Request) {
@@ -836,10 +928,7 @@ func (w *Writer) handleManifest(rw http.ResponseWriter, r *http.Request) {
 				return err
 			}
 		}
-		// SkipAt: no temp file, and no salt past its life.
-		list := func(max int) (store.Manifest, error) {
-			return store.WalkUnitWithin(root, u.Name, u.Roots(), units.SkipAt(w.o.Now()), int64(max))
-		}
+		list := func(max int) (store.Manifest, error) { return w.list(r.Context(), root, u, int64(max)) }
 		m, err := list(min(w.smallManifest, w.maxManifest))
 		if errors.Is(err, fsx.ErrTooLarge) && w.smallManifest < w.maxManifest {
 			if large = w.large.TryLock(); !large {
@@ -860,6 +949,11 @@ func (w *Writer) handleManifest(rw http.ResponseWriter, r *http.Request) {
 		}
 		return nil
 	})
+	if errors.Is(err, errUnsettled) {
+		rw.Header().Set("Retry-After", "1")
+		fail(rw, http.StatusServiceUnavailable, CodeBusy, "the unit is being written; try again")
+		return
+	}
 	if errors.Is(err, errLargeBusy) {
 		busy(rw, false)
 		return

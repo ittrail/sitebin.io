@@ -160,6 +160,62 @@ func TestPrepareVolume(t *testing.T) {
 	}
 }
 
+// Where the runtime mounts something inside a volume, the folders are made
+// beforehand, as Sitebin's own.
+func TestPrepareMountPoint(t *testing.T) {
+	s, r := observed(t)
+	site, _, _ := s.Create()
+	write(t, site, "app/file", "x")
+	r.take()
+	for _, p := range []string{"var/data", ".next/cache", "file/x"} {
+		err := s.PrepareMountPoint(site, "app", p)
+		if (err != nil) != (p == "file/x") {
+			t.Errorf("PrepareMountPoint(%q) = %v", p, err)
+		}
+		if fi, err := os.Stat(filepath.Join(site.FilesDir(), "app", filepath.FromSlash(p))); p != "file/x" && (err != nil || !fi.IsDir()) {
+			t.Errorf("%s was not made: %v", p, err)
+		}
+	}
+	sameSet(t, "new mount points", r.take(), want(SiteUnit(site.ViewID)))
+	if err := s.PrepareMountPoint(site, "app", "var/data"); err != nil {
+		t.Errorf("the second time = %v", err)
+	}
+	if got := r.take(); len(got) != 0 {
+		t.Errorf("a mount point that was there marked %v", got)
+	}
+	for _, bad := range [][2]string{{"app", ""}, {"app", "."}, {"app", "../x"}, {"app", "/x"}, {"..", "x"}, {"", "x"}, {"_raw", "x"}} {
+		if err := s.PrepareMountPoint(site, bad[0], bad[1]); !errors.Is(err, ErrBadPath) {
+			t.Errorf("PrepareMountPoint(%q, %q) = %v, want ErrBadPath", bad[0], bad[1], err)
+		}
+	}
+	if err := s.PrepareMountPoint(site, "app", strings.Repeat("d/", MaxFolderDepth)+"d"); !errors.Is(err, ErrTooDeep) {
+		t.Errorf("a mount point nested too deep = %v, want ErrTooDeep", err)
+	}
+}
+
+// A link in the volume leads to a place inside the container, not here: what
+// it seems to lead to on this disk is never touched.
+func TestPrepareMountPointStaysInTheVolume(t *testing.T) {
+	s := newTestStore(t)
+	site, _, _ := s.Create()
+	write(t, site, "app/file", "x")
+	write(t, site, "other/file", "x")
+	outside := t.TempDir()
+	for name, to := range map[string]string{"abs": outside, "up": "../other"} {
+		if err := os.Symlink(to, filepath.Join(site.FilesDir(), "app", name)); err != nil {
+			t.Skip("no symlinks here:", err)
+		}
+		if err := s.PrepareMountPoint(site, "app", name+"/data"); err == nil {
+			t.Errorf("a mount point behind the link %s -> %s was made", name, to)
+		}
+	}
+	for _, d := range []string{outside, filepath.Join(site.FilesDir(), "other")} {
+		if _, err := os.Lstat(filepath.Join(d, "data")); !os.IsNotExist(err) {
+			t.Errorf("a folder was made in %s", d)
+		}
+	}
+}
+
 func TestPrepareVolumeRefusesLink(t *testing.T) {
 	s := newTestStore(t)
 	site, _, _ := s.Create()
@@ -267,6 +323,7 @@ func TestContainerRanWith(t *testing.T) {
 		"recorded":                 {&ContainerMeta{RanHash: "f1", AppliedHash: "f2", AppliedAt: &at}, "f1"},
 		"from before, ran":         {&ContainerMeta{AppliedHash: "f1", AppliedAt: &at}, "f1"},
 		"from before, never ran":   {&ContainerMeta{AppliedHash: "f1", Status: ContainerError}, ""},
+		"nobody knows with which":  {&ContainerMeta{RanHash: "unknown", AppliedHash: "f2", AppliedAt: &at}, "unknown"},
 		"new":                      {&ContainerMeta{Enabled: true}, ""},
 		"a site without a project": {nil, ""},
 	} {

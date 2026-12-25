@@ -154,7 +154,7 @@ func (a *API) handleCSPReport(w http.ResponseWriter, r *http.Request) {
 	if u, err := url.Parse(doc); err == nil && strings.EqualFold(hostWithoutPort(u.Host), hostWithoutPort(host)) {
 		reqPath = requestPath(u.RequestURI())
 	}
-	site, _, _, err := a.siteByRequest(host, reqPath)
+	site, _, mount, err := a.siteByRequest(host, reqPath)
 	if err != nil {
 		return // a report about nothing we serve
 	}
@@ -164,7 +164,7 @@ func (a *API) handleCSPReport(w http.ResponseWriter, r *http.Request) {
 	// Counted first, whatever follows: the report is evidence either way.
 	// Then the tripwire: a known exfiltration destination sends the site's
 	// own files to verification (abuse.go).
-	a.tripwire(site, blocked, doc)
+	a.tripwire(r, site, mount, blocked, doc)
 }
 
 // reportFields pulls the blocked destination and the reporting page out of

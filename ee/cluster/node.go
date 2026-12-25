@@ -237,6 +237,9 @@ type Node struct {
 	// edgeReady: serve() said this node's Caddy listens (EdgeReady). The
 	// health listener answers 503 on both paths until then (health.go).
 	edgeReady atomic.Bool
+	// stopping: this process was asked to stop (Stopping); stopServed, set
+	// before it, whether /serve then answered 200 or 404 (stopping.go).
+	stopping, stopServed atomic.Bool
 
 	// runCtx is Start's context (under mu); spawn runs tasks on it, counted
 	// in bg, and Done waits for them. bgClosed (under mu) refuses new ones

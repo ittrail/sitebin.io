@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"net/url"
 	"regexp"
 	"sort"
@@ -213,6 +214,7 @@ func (a *API) siteLines(b *strings.Builder, viewID string) {
 	if len(site.Meta.CustomDomains) > 0 {
 		fmt.Fprintf(b, "Domains:   %s\n", defang(strings.Join(site.Meta.CustomDomains, ", ")))
 	}
+	a.testLines(b, site)
 	fmt.Fprintf(b, "Owner:     %s\n", a.ownerLabel(site.Meta.OwnerAccountID))
 	trust := "untrusted tier"
 	if a.st.Trusted(site) {
@@ -233,6 +235,77 @@ func (a *API) siteLines(b *strings.Builder, viewID string) {
 	} else {
 		b.WriteString("State:     served (not locked)\n")
 	}
+}
+
+// testLines names the other site of a test the site is in, and where the two
+// are visible. They share the tested site's addresses, and which of them a
+// visitor sees there depends on the visitor, so whoever judges one has to look
+// at both.
+//
+// A running test comes first: that is where the site shows now. The site's own
+// last test stays named after its end while there is none, because what was
+// reported may have been the other version.
+func (a *API) testLines(b *strings.Builder, site *store.Site) {
+	const at, testEnding = "2006-01-02 15:04 UTC", ", ending with version B"
+	own, ok := site.Meta.Test.Other()
+	running := site.Meta.Test.Running()
+	if ok && running {
+		state, otherwise, who := "", "", "some visitors get"
+		if endingWithB(site) {
+			state, who = testEnding, "everybody gets"
+		}
+		if _, why := a.testInEffect(site); why != "" {
+			state, otherwise = state+", paused now ("+string(why)+")", "otherwise "
+		}
+		fmt.Fprintf(b, "Test:      version A of a test running since %s%s; %s%s version B, %s (%s)\n",
+			site.Meta.Test.StartedAt.UTC().Format(at), state, otherwise, who, own.Site, defang(a.otherVersionURLs(own.Site)))
+	}
+	tested, err := a.st.RunningTestOf(site.ViewID, site.Meta.TestOf)
+	switch {
+	case err != nil:
+		fmt.Fprintf(b, "Test:      may be version B of a test on version A, %s, which cannot be read right now\n", site.Meta.TestOf)
+	case tested != nil:
+		state, who, when := "", "some", ""
+		if endingWithB(tested) {
+			state, who = testEnding, "all"
+		}
+		if _, why := a.testInEffect(tested); why != "" {
+			state, when = state+", paused now ("+string(why)+")", ", once the test is no longer paused"
+		}
+		fmt.Fprintf(b, "Test:      version B of a test running since %s on version A, %s%s\n",
+			tested.Meta.Test.StartedAt.UTC().Format(at), tested.ViewID, state)
+		if urls := a.servingURLs(tested); len(urls) > 0 {
+			fmt.Fprintf(b, "Seen at:   %s (by %s of the visitors%s)\n", defang(strings.Join(urls, ", ")), who, when)
+		}
+	case ok && !running:
+		fmt.Fprintf(b, "Test:      version A of a test that ended %s; some visitors got version B, %s (%s)\n",
+			site.Meta.Test.EndedAt.UTC().Format(at), own.Site, defang(a.otherVersionURLs(own.Site)))
+	}
+}
+
+// servingURLs are the addresses that serve the site itself rather than
+// redirect: its generated address and its domains. A path view is left out: it
+// is never part of a test.
+func (a *API) servingURLs(site *store.Site) []string {
+	var urls []string
+	if a.cfg.SubdomainViews() && site.Meta.ViewRule().Mode == store.ViewServe {
+		urls = append(urls, a.cfg.ViewURL(site.ViewID))
+	}
+	for _, d := range site.Meta.ServingDomains() {
+		urls = append(urls, a.cfg.SiteURL(d))
+	}
+	return urls
+}
+
+// otherVersionURLs are the addresses of the other version viewID in one line,
+// its generated one when the site cannot be read or serves nowhere else.
+func (a *API) otherVersionURLs(viewID string) string {
+	if site, err := a.st.ByViewID(viewID); err == nil {
+		if urls := a.servingURLs(site); len(urls) > 0 {
+			return strings.Join(urls, ", ")
+		}
+	}
+	return a.cfg.ViewURL(viewID)
 }
 
 // onLockPurged is the store's purge hook: the cleanup sweep deleted a
@@ -559,7 +632,11 @@ const (
 // destination sends the site's own files to verification (store.CheckExfil),
 // which holds the site only when they reference it. doc is the report's
 // document URL; when there is one it must be a page of this same site.
-func (a *API) tripwire(site *store.Site, blocked, doc string) {
+//
+// site and mount are those of the address the report came from. While the
+// site runs a test, the files verified, and the site held, are those of the
+// version that answered this reporter.
+func (a *API) tripwire(r *http.Request, site *store.Site, mount, blocked, doc string) {
 	if blocked == "" {
 		return
 	}
@@ -576,6 +653,13 @@ func (a *API) tripwire(site *store.Site, blocked, doc string) {
 			a.log.Info("csp tripwire: report's document is not this site's; ignored", "site", site.ViewID, "destination", d.ID)
 			return
 		}
+	}
+	if version, b := a.versionFor(r, site); b != nil {
+		page := "/"
+		if u, err := url.Parse(doc); err == nil {
+			page = u.RequestURI()
+		}
+		site = a.servedVersion(site, b, version, page, mount)
 	}
 	if !a.tripLimiter.Allow(site.ViewID) {
 		return

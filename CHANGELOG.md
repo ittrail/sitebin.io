@@ -6,7 +6,194 @@ All notable changes to Sitebin are listed here. The format follows
 the images `X.Y.Z` and `X.Y` (and `X.Y.Z-ee` / `X.Y-ee` for the Enterprise
 edition) and a GitHub release carrying this section as its notes.
 
-## [Unreleased]
+## [1.3.0] - 2026-12-26
+
+A/B tests between two sites, webhooks for forms, and consistent copies of the
+databases in container sites. A site is deleted whole or stays listed until it
+is.
+
+**Before you update:**
+
+- **In a cluster, update the followers first and the writer last.** This
+  version changes what a node must know to serve a site: a running A/B test
+  gives some visitors another site's files, and a site whose own folder was
+  closed is shown to nobody. A follower on an older version therefore applies
+  nothing from a writer on this one, not even locks and deletes, and leaves
+  the rotation until it is updated. Update every node before you restore a
+  backup: a writer on an older version drops the note that a restored
+  database still waits for its consistent copy.
+- *(Enterprise)* Update the snapshots agent together with the instance. An
+  older one does not show which copy of a database a version holds. A Docker
+  socket proxy must allow `exec` in containers, and creating, starting,
+  waiting for and removing them.
+- Form webhooks are on when forms are. If machines in your network have public
+  addresses, which is usual with IPv6, name those ranges in
+  `SITEBIN_FORMS_WEBHOOK_BLOCK` for the first start of this version, or set
+  `SITEBIN_FORMS_WEBHOOKS=false`. In a cluster both settings must be the same
+  on every node. While the writer still runs an older version, an updated
+  follower that has one of them cannot take over its role.
+- *(Enterprise)* Give the container of a cluster node a stop timeout of 150
+  seconds (`stop_grace_period: 150s`), see below.
+- **Going back to an earlier version** opens closed sites to visitors, shows a deleted site
+  of which files remain as locked by the operator, gives every visitor of an
+  A/B test the site's own files, and drops a form's webhook with the next
+  change of its site. Before you go back:
+  - Finish every take-over of version B that was broken off; the test on the
+    site's edit page says so. An earlier version serves the mix of both sites'
+    files that is there, and says nothing.
+  - *(Enterprise)* Start every restored project whose database still waits for
+    its consistent copy. An earlier version starts it on the copied files and
+    never loads the copy, but keeps it: a whole database as plain text, which
+    goes into its backups too. Then stop Sitebin and remove the folders `db-restore` and
+    `db-dumps` from the data folder, in a cluster on every node.
+  - *(Enterprise)* In a cluster, take the writer back first and the followers
+    after it. A follower on an earlier version applies nothing from a writer on this
+    version and leaves the rotation.
+
+### Added
+
+- **A/B tests between two of your sites.** Put a change on a second site and
+  let part of the first one's visitors see it, at the same address. Sitebin
+  counts which version brings more of them to a goal: a page opened, an event
+  such as a sent form, or a saved goal. Before the start it says what stands
+  in the way, what could spoil the test and how small a difference the test
+  could show. The result is a range, not a single number, and may be read at
+  any time. End the test by keeping the site as it is, or let version B's
+  files replace the site's own; if a server stops while they do, the test says
+  so afterwards and is finished with one click.
+  The version follows from the visitor's network address, worked out on each
+  request: no cookie is set, no address is stored, and everybody behind one
+  address gets the same version. Both sites must be plain websites without a
+  view password, with statistics turned on for the first one, and with
+  accounts both must be trusted. A test pauses by itself while that is not so.
+  Both sites say that they are in a test: on the edit page, in the API
+  (`ab_test`) and over MCP.
+  *(Enterprise)* A plan allows tests with `"ab_tests": true`, together with
+  `"analytics": true` and `"trusted": true`; absent means off.
+- **Webhooks for forms.** A form can post each submission to a
+  [webhook](https://sitebin.io/docs/forms/#webhooks) besides mailing it: a
+  signed JSON request with the content of the mail's `submission.json`. It
+  works once its owner enters the code its endpoint received. It is set on the
+  edit page, in the workspace, through the API (`webhook_url`) or over MCP
+  (`manage_form_webhook`). The email is always sent, a submission is never
+  stored, and a delivery that fails is repeated twice within about five
+  minutes. A webhook is removed when the site moves to another account.
+  Requests go to public addresses only, and the log says at startup which
+  ranges are closed (`form webhooks`). The signing secrets hang on the instance
+  secret: when that is replaced, as it is when a node is removed from a
+  cluster, every webhook needs a new secret on its site's edit page.
+- *(Enterprise)* **Backups hold a consistent copy of a container site's
+  database.** Each running MySQL and PostgreSQL database writes a dump of
+  itself while the app goes on, with its users, routines and events, and the
+  backup keeps it beside the files. A MyISAM table and a change of a table's
+  structure wait until the dump is done. Restoring a version or the whole
+  instance rebuilds the database from it before the project starts, and gives
+  MySQL a new `server_uuid`. The Backups tab says which copy a version holds,
+  and why when there are only the copied files. A database that takes longer
+  than ten minutes to dump is tried once a day and has no consistent copy. A
+  dump that cannot be made never fails a backup, and one that cannot be loaded
+  leaves the project on the copied files, as before, and the project's state
+  says so.
+  In a cluster this copy stays on the node that took the restore: let the
+  project start before you change the writer. `sitebin cluster switch` and the
+  console name the sites where one still waits.
+- *(Enterprise)* `sitebin databases dump` and `sitebin databases clear`, to run
+  before and after another tool copies the data directory. `sitebin backup`
+  needs neither.
+- *(Enterprise)* **A cluster node that is asked to stop finishes what is open
+  on it.** For a restart or an upgrade it leaves the load balancer's rotation
+  first, lets downloads and uploads end for up to `SITEBIN_CLUSTER_STOP_GRACE`
+  (2 minutes by default, `0` for the old behaviour), and then stops. The
+  writer waits at most 10 seconds, because nobody can write until it is back:
+  switch to another node first. A node that knows of no other that could serve
+  stops at once. Docker kills a container after 10 seconds unless its stop
+  timeout is longer.
+- The [forms](https://sitebin.io/docs/forms/#captcha-language) captcha speaks
+  the page's language: `<html lang="de">` shows it in German, and all of
+  ALTCHA's other translations come with it, more than 60 languages and regional
+  versions. A page without a language, or with one that has no translation,
+  shows English as before. Strings a site sets itself win on its pages in that
+  language.
+- A folder that cannot be read, because a project took its permissions away,
+  can be deleted in the edit page's file list, over the API and with the MCP
+  tool `delete_file`. The file list marks it, and an upload or a download that
+  fails because of it says what to do.
+- `sitebin restore` and an instance restore check the restored Git
+  repositories and name the damaged ones. A push does not repair such a
+  repository: delete it on the site's edit page and push again from a complete
+  clone.
+- The operator's console names the sites that the last backup holds without
+  their Git repository, and since when.
+
+### Changed
+
+- **Deleted sites of which files remain are listed.** `sitebin list`, the
+  account and the console show them as deleted, with the folder that is in the
+  way. After the update the cleanup sweep also looks for site folders without
+  settings. One that a delete of an earlier version certainly left behind is
+  logged and removed; any other is only named, and
+  `sitebin delete --force <id>` removes it.
+- *(Enterprise)* Where the Docker Engine made folders as root in a project's
+  files, Sitebin starts a short-lived container of its own image that gives
+  them back. It runs as root, sees the files of that one site and nothing
+  else, and has no network.
+- In the analytics API, a filter `variant` that names no version of a test is
+  refused with 400.
+- The published images for arm64 are built and tested on arm64 machines, no
+  longer under emulation. A version's tags are set only once the images for
+  both platforms have passed.
+
+### Fixed
+
+- **A site is deleted whole, or stays known until it is.** A delete that could
+  not remove everything took the site's settings first and left its files on
+  the disk, where no list named them and nobody could delete them. Now such a
+  site is served to nobody, its domains are free, its owner and the operator
+  are told which folder is in the way, and the cleanup sweep tries again until
+  it is gone.
+- *(Enterprise)* **A volume inside another volume no longer blocks a container
+  site.** With `app:/srv` and `data:/srv/var/data`, Docker made the folder
+  `app/var` as root, and the site's files could neither be replaced nor
+  deleted any more. Sitebin now makes such folders itself.
+- *(Enterprise)* An account is not reported as deleted while files of its
+  sites are still there. The erasure order is answered with an error that lists
+  these sites.
+- **An FTP client can no longer close its site's own folder.** The command
+  `SITE CHMOD 000 /` was accepted and could not be undone, and from then on
+  every backup of the instance failed. It is refused now, and the sweep opens
+  a folder closed earlier for Sitebin again. Visitors go on seeing
+  nothing of such a site until its owner opens it, on the edit page or with
+  `"closed": false` in the API. An agent reads `closed` over MCP.
+- A backup holds a site's Git repository as it was at one moment. A push or a
+  collection during `sitebin backup` could leave a repository in the archive
+  with commits missing, without a message. A repository that never rests, or
+  that cannot be read, is left out by name and no longer stops the backup of
+  the whole instance.
+- *(Enterprise)* In a cluster, a follower no longer takes a Git repository for
+  complete that was read in the middle of a push or a collection. A follower
+  promoted at that moment could be without a branch, or have one whose commit
+  was missing.
+- Uploads to a read-only folder and deletes in it no longer fail with an
+  internal error, and an atomic upload that includes one no longer stops half
+  way.
+- Replacing all files changes nothing when something in the site cannot be
+  removed. Until now part of the site was gone afterwards. The answer names
+  the folder.
+- *(Enterprise)* Further addresses of a trusted container site, one per HTTP
+  port, get the security headers of a trusted site, like its first address.
+  Before, theirs blocked forms and requests to other hosts. Such an address
+  can now also be found by search engines and embedded as the first one can. If
+  a port is not meant for visitors, take it out of `http:` in the compose
+  file, or set a view password, which covers the whole site.
+- *(Enterprise)* A project whose start fails keeps the time of its last start.
+- A domain that moved to another site stays with that site, also when the one
+  that had it before loses its proof, removes the domain or is deleted.
+- *(Enterprise)* Restoring an earlier version of a container site no longer
+  replaces the files of a project that somebody started in the meantime. The
+  restore is refused and changes nothing.
+- *(Enterprise)* When a site is deleted, the account log of everybody it was
+  shared with says within about an hour that the share has ended. So far it
+  said so only when the owner deleted the whole account.
 
 ## [1.2.4] - 2026-12-25
 

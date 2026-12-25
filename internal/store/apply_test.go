@@ -41,7 +41,7 @@ var (
 func applyOptions() ApplierOptions {
 	return ApplierOptions{StagingRel: applyStaging, Deny: []string{
 		"cluster/cluster.json", "cluster/node", "cluster/lock", "cluster/left", "cluster/inbox",
-		"caddy/Caddyfile", "caddy/locks", "caddy-home", "gitstate", "tmp",
+		"caddy/Caddyfile", "caddy/locks", "caddy-home", "gitstate", "tmp", "db-dumps", "db-restore",
 	}}
 }
 
@@ -339,6 +339,31 @@ func TestCommitOrderPasswordOff(t *testing.T) {
 		if v := views[s]; v.has(priv) && !v.meta.ViewPasswordProtected {
 			t.Errorf("after %s the private file is there without the password", s)
 		}
+	}
+}
+
+// A field of the test that this version does not know is no reason to refuse a
+// site: it is kept as the writer wrote it, and what is known counts.
+func TestAFollowerKeepsAFieldItDoesNotKnow(t *testing.T) {
+	f := newApplyFixture(t, applyOptions())
+	f.writeMeta(testMeta(nil))
+	test := aTest(testSiteB)
+	test.Ending = "b"
+	final := metaWrite(t, testMeta(func(m *Meta) { m.Test = &test }), applyT0.Add(time.Minute))
+	final.Bytes = bytes.Replace(final.Bytes, []byte(`"ending": "b"`), []byte(`"of_a_later_version": {"x": 1}`), 1)
+	if !bytes.Contains(final.Bytes, []byte("later_version")) {
+		t.Fatalf("the test says nothing of its end:\n%s", final.Bytes)
+	}
+	p := sitePlan(nil, nil)
+	p.Final = final
+	if err := f.stage(SiteUnit(applySite)).Commit(p, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.read(siteMetaRel); got != string(final.Bytes) {
+		t.Errorf("meta.json is\n%s", got)
+	}
+	if m, _ := f.meta(); !m.Test.Running() || m.Test.ID != test.ID {
+		t.Errorf("the test is %+v", m.Test)
 	}
 }
 

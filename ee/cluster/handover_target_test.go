@@ -1567,7 +1567,7 @@ func TestConfirmWhenThePromotionFails(t *testing.T) {
 		}
 		ended(t, w, tn, id, req, a, "cannot tell whether it did")
 	})
-	t.Run("written then failed", func(t *testing.T) { // no comma: mklink /J on Windows
+	t.Run("written then failed", func(t *testing.T) {
 		t.Parallel()
 		var target atomic.Pointer[Node]
 		w, tn, _ := targetPair(t, func(o *Options) {

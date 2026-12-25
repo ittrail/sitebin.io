@@ -91,9 +91,17 @@ addresses.
 - [Not-found pages](https://sitebin.io/docs/using/#not-found): the site's own `404.html` or a
   page it names, never a folder listing.
 - [Forms](https://sitebin.io/docs/forms/): a site's plain HTML forms are mailed to a
-  recipient who confirmed first, with a captcha and attachments. Nothing is stored.
+  recipient who confirmed first, with attachments and a captcha that speaks the page's
+  language. A verified [webhook](https://sitebin.io/docs/forms/#webhooks) can get each
+  submission too, as a signed JSON POST. Nothing is stored.
 - [Analytics](https://sitebin.io/docs/analytics/): cookie-free visit statistics per site,
   recorded by the server or by one same-origin script, and an import of Umami history.
+  An A/B test gives part of a site's visitors another site of the same owner, at the same
+  address, and counts which of the two brings more of them to a goal, such as a sent form.
+  The version is worked out from the visitor's network address on each request, so a test
+  sets no cookie and stores no address; everybody behind one address, as in an office, gets
+  the same version. It takes two plain websites without a view password, the statistics of
+  the site turned on and, with accounts, a plan that includes tests.
 
 **Accounts and operations** ([Operations and security](https://sitebin.io/docs/operations/))
 
@@ -111,7 +119,14 @@ addresses.
   can make without end: beside what a site has on the disk, a backup writes at most 4 GB for
   it (and 3 bytes for each on the disk) of holes in files and further names of a file, and it
   goes through 4 million files and folders. `sitebin restore` ends with 3 too when something of
-  a site could not be written: it names that and restores everything else.
+  a site could not be written: it names that and restores everything else. A container site's
+  MySQL or PostgreSQL database is in a backup as a consistent dump too, and a restore
+  rebuilds the database from it *(Enterprise)*. Around a backup that another tool makes of
+  the data volume, `sitebin databases dump` and `sitebin databases clear` do the same. A
+  database that takes longer than 10 minutes to dump has no such copy; it is tried again
+  once a day, and the Backups tab says so. In a cluster the dump a restore brings back stays
+  on the writer that took the restore: let the project start before you change the writer, or
+  restore the version again afterwards. `sitebin cluster switch` and the site say so.
 - [Abuse handling](https://sitebin.io/docs/operations/#abuse-detection): every upload is
   scanned before it is visible, and findings can be mailed to the operator; a public report
   page; locks that keep a site as evidence. With accounts, an untrusted site with a blocking
@@ -163,6 +178,9 @@ server-side code or a database outside container sites.
   pages and for each way in.
 - **The file system is the database.** No schema and no migrations. Back up `/data` and you
   have backed up the instance; the container is disposable.
+- **A deleted site is gone, or says what is not.** Its files go before its settings. When
+  something in it cannot be removed, the site stays in the lists as deleted, with the folder
+  that is in the way; it is served to nobody, and the cleanup sweep tries again.
 - **The Enterprise code** in `ee/` is compiled in only with the `ee` build tag, so the
   community binary does not contain it.
 
@@ -171,7 +189,10 @@ Sitebin starts each container site's project through the Docker Engine, and whoe
 the Docker socket controls the host. The mode is off by default. Customer containers run as
 Sitebin's own uid with no capabilities, a read-only root file system, fixed memory, CPU and
 process limits, and no published port. A link, a named pipe or a socket a container makes in
-its folders is never followed out of the site, waited for or served. A project's storage cap is
+its folders is never followed out of the site, waited for or served. Folders the Engine made
+as root in a project's files are given back to Sitebin by a short-lived container of Sitebin's
+own image: it runs as root, sees the files of that one site and nothing else, has no network,
+and of root's rights only `CHOWN` and `DAC_READ_SEARCH`. A project's storage cap is
 checked at each start and every five minutes. The disk itself keeps it too with
 `SITEBIN_CONTAINER_QUOTA=on`, which needs `/data` on an ext4 with project quotas and `sitebin agent` on the host
 ([how to](docs/container-quota.md)); without it, give `/data` a file system
@@ -201,7 +222,7 @@ docker run -d --name sitebin \
   -e SITEBIN_DNS_TOKEN=<your-dns-api-token> \
   -e SITEBIN_ACME_EMAIL=you@example.com \
   --restart unless-stopped \
-  ghcr.io/ittrail/sitebin.io:1.2.4
+  ghcr.io/ittrail/sitebin.io:1.3.0
 ```
 
 Open `https://sitebin.example.com` and drop files. Everything durable (sites, indexes,
@@ -221,7 +242,7 @@ The [quickstart](https://sitebin.io/docs/quickstart/) covers path mode, the vari
 first steps; [Configuration](https://sitebin.io/docs/configuration/) lists every setting.
 
 **Which tag.** `latest` (and `latest-ee`) is the head of `main`, rebuilt every week so that
-it picks up the base image's security fixes. A version tag pins a release: `1.2.4` never
+it picks up the base image's security fixes. A version tag pins a release: `1.3.0` never
 changes; `1.0` moves to the newest 1.0.x. Each has an `-ee` twin. Pin one in production and
 read the [changelog](CHANGELOG.md) before you move on. The images are built for `linux/amd64` and
 `linux/arm64`; [Development](docs/development.md) shows how to build them yourself.
@@ -229,7 +250,7 @@ read the [changelog](CHANGELOG.md) before you move on. The images are built for 
 ## Editions and licences
 
 - **Community**: everything outside `ee/`, under the [MIT licence](LICENSE). Its images
-  (`1.2.4`, `latest`) contain no `ee/` code at all. No accounts, no feature gates, no
+  (`1.3.0`, `latest`) contain no `ee/` code at all. No accounts, no feature gates, no
   licence key.
 - **Enterprise**: the `ee/` directory, under the [Elastic License 2.0](ee/LICENSE). It is
   source-available: you may read, self-host, modify and use it, commercially too, but not
@@ -261,7 +282,7 @@ read the [changelog](CHANGELOG.md) before you move on. The images are built for 
 
 ## Status
 
-Version 1.2.4; the first versioned release was 1.0.0. In production at app.sitebin.io since
+Version 1.3.0; the first versioned release was 1.0.0. In production at app.sitebin.io since
 September 2026. Versions follow Semantic Versioning, and [`CHANGELOG.md`](CHANGELOG.md) says
 what each one changed.
 

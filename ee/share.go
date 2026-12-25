@@ -51,7 +51,7 @@ const (
 
 	inviteUnavailable = "This invitation is not available right now."
 	inviteGone        = "This invitation is no longer available."
-	msgSiteLockedNow  = "This site is locked by the operator, so its admins cannot be changed right now."
+	msgSiteLockedNow  = "The operator has locked this site, or it was deleted, so its admins cannot be changed right now."
 )
 
 func (p *provider) shareRoutes(routes map[string]http.Handler) {
@@ -289,7 +289,7 @@ func (p *provider) canInvite(acc *account.Account, viewID, email string, now tim
 		return &refusal{retry: true}
 	}
 	if locked {
-		return refuse("This site is locked by the operator and cannot be shared.")
+		return refuse("This site is locked by the operator or was deleted, and cannot be shared.")
 	}
 	admins, err := p.siteAdmins(viewID)
 	if err != nil {
@@ -682,7 +682,7 @@ func (p *provider) endShare(w http.ResponseWriter, r *http.Request, actor *accou
 		http.NotFound(w, r)
 		return false
 	case errors.Is(err, ext.ErrSiteLocked):
-		p.renderShareMessage(w, http.StatusForbidden, "This site is locked by the operator", msgSiteLockedNow)
+		p.renderShareMessage(w, http.StatusForbidden, "This site cannot be changed", msgSiteLockedNow)
 		return false
 	case errors.Is(err, ext.ErrSiteGone):
 		http.NotFound(w, r)
@@ -971,7 +971,7 @@ func (p *provider) sharedRows(acc *account.Account, token string, owned map[stri
 		}
 		if info.Locked != nil {
 			row.LockedText = info.Locked.At.Local().Format("2006-01-02")
-			row.ExpiryText = "kept while locked"
+			row.ExpiryText = keptText(info.Locked)
 		}
 		rows = append(rows, row)
 	}

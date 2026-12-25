@@ -2,12 +2,27 @@
 // runs this file too): the versions of the site's files the instance's
 // snapshots hold, newest first, each downloadable as a ZIP or restorable.
 // Loaded after edit.js, which owns api(), authHeaders(), site, editID, tabs,
-// render() and toast(). Shown only when the site payload says
-// backups_available. Text from the server enters the DOM as text only.
+// render(), toast(), ask() and versionBReplaceQuestion(). Shown only when the
+// site payload says backups_available. Text from the server enters the DOM as
+// text only.
 "use strict";
 
 const backupsTab = (() => {
   const KIND = { hourly: "Hourly", nightly: "Nightly", predeploy: "Before a deploy", archive: "Backup" };
+  // Why a version holds a database only as its files (the reasons of the
+  // backup's own markers).
+  const FILES_ONLY = {
+    "access-denied": "the password in the compose file does not open it",
+    "unreachable": "it did not answer",
+    "timeout": "it did not finish in time",
+    "too-slow": "it takes longer than 10 minutes, and only the nightly backup tries again",
+    "incomplete": "the copy lost its end",
+    "outdated": "the consistent copy beside it is from an earlier time",
+    "restored": "a restore brought its files back without one",
+    "too-large": "its copy grew too large",
+    "no-room": "the server had too little free disk space",
+    "other-folder": "it keeps its data in another folder than its image does",
+  };
   let data = null, loading = false, busy = "";
 
   const el = (tag, attrs, ...kids) => {
@@ -23,12 +38,20 @@ const backupsTab = (() => {
   const when = (iso) => new Date(iso).toLocaleString(undefined, { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
   const panel = () => $("panel-backups");
 
-  // The workspace has its own dialog; the classic page asks the browser.
-  // WS is a top-level const of the workspace's shell.js: visible to this
-  // script, but not a property of window.
-  async function ask(title, body, ok) {
-    if (typeof WS !== "undefined" && typeof WS.confirm === "function") return WS.confirm(title, body, ok, true);
-    return window.confirm(title + "\n\n" + body);
+  // databaseLine says what a version holds of one database.
+  function databaseLine(d) {
+    const name = "Database “" + d.service + "”: ";
+    if (!d.reason) return name + "consistent copy, " + fmtSize(d.bytes || 0);
+    if (d.reason === "stopped") return name + "its files, copied while the project was stopped";
+    return name + "no consistent copy (" + (FILES_ONLY[d.reason] || "it did not finish its copy") + "), only its files, copied while it was running";
+  }
+
+  // databaseWarning is what a restore of a version means for its databases.
+  function databaseWarning(dbs) {
+    let s = "";
+    if (dbs.some((d) => !d.reason)) s += " When it starts, " + (dbs.length > 1 ? "each database with a consistent copy" : "its database") + " is rebuilt from that copy: a large one takes several minutes.";
+    if (dbs.some((d) => d.reason && d.reason !== "stopped")) s += " This version holds " + (dbs.length > 1 ? "a database" : "the database") + " only as files copied while it was running: check the data afterwards.";
+    return s;
   }
 
   async function load() {
@@ -50,7 +73,7 @@ const backupsTab = (() => {
       el("p", { class: "sub", text: "Snapshots of this site’s files: every hour for the last two days, and every night for 30 days. Restoring one replaces the site’s files with those of that time. Settings, addresses, forms, sharing and the Git repository stay as they are." }),
       el("p", { class: "sub", text: "Before a restore, a snapshot of the files as they are now is taken, so a restore can be undone for two days: they are the newest version in this list afterwards." }));
     if (s.mode === "container") {
-      box.append(el("p", { class: "sub", text: "The project stops while its files are restored and starts again afterwards. A database the app was writing when a snapshot was taken may not be consistent in it: keep your own export of anything you cannot lose." }));
+      box.append(el("p", { class: "sub", text: "The project stops while its files are restored and starts again afterwards. A version with a consistent copy of a MySQL or PostgreSQL database holds what the database server itself exported, and a restore rebuilds the database from it. Any other version holds only the database’s files, which may have been copied in the middle of a write: keep your own export of anything you cannot lose." }));
     }
     return box;
   }
@@ -78,6 +101,7 @@ const backupsTab = (() => {
       if (v.first && when(v.first) !== when(v.at)) sub.push("unchanged since " + when(v.first));
       if (v.current) sub.push("the files now");
       label.append(el("div", { class: "sub", text: sub.join(" · ") }));
+      for (const d of v.databases || []) label.append(el("div", { class: "sub", text: databaseLine(d) }));
       const acts = el("td", { style: "text-align:right;white-space:nowrap" },
         el("button", { class: "btn small", type: "button", "data-backups": "download", "data-snapshot": v.snapshot, text: "Download ZIP" }), " ",
         el("button", { class: "btn small" + (v.current ? "" : " primary"), type: "button", "data-backups": "restore", "data-snapshot": v.snapshot, "data-at": v.at, "data-files": String(v.files), text: "Restore…" }));
@@ -105,9 +129,12 @@ const backupsTab = (() => {
 
   async function restore(snap, at, files) {
     const n = Number(files) || 0;
+    const version = ((data && data.versions) || []).find((v) => v.snapshot === snap) || {};
+    const question = await versionBReplaceQuestion();
     const ok = await ask("Restore the files of " + when(at) + "?",
       "The site’s files are replaced by the " + n.toLocaleString("en") + (n === 1 ? " file" : " files") + " of that time. A snapshot of the files as they are now is taken first, so you can undo this for two days." +
-      (site.mode === "container" ? " The project stops while the files are restored and starts again afterwards." : ""),
+      (site.mode === "container" ? " The project stops while the files are restored and starts again afterwards." + databaseWarning(version.databases || []) : "") +
+      (question ? " " + question : ""),
       "Restore");
     if (!ok) return;
     busy = "Restoring… this can take a minute for a large site.";
@@ -116,7 +143,7 @@ const backupsTab = (() => {
       const res = await api("POST", "/backups/" + encodeURIComponent(snap) + "/restore");
       site = res;
       if (typeof render === "function") render();
-      toast("Restored the files of " + when(at) + ".");
+      toast("Restored the files of " + when(at) + "." + ((res.restored || {}).databases ? " The project rebuilds its database before it starts." : ""));
     } catch (err) {
       toast(err.message, true);
     }

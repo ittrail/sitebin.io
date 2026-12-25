@@ -5,10 +5,12 @@ package ee
 import (
 	"errors"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/ittrail/sitebin.io/ee/account"
 	"github.com/ittrail/sitebin.io/ee/ownership"
 	"github.com/ittrail/sitebin.io/internal/ext"
 )
@@ -178,5 +180,108 @@ func TestConcurrentDeletionsOfMutualAdminsComplete(t *testing.T) {
 		if _, ok := e.fs.infos[id]; ok {
 			t.Errorf("%s outlived its owner", id)
 		}
+	}
+}
+
+// ---- the admins of a site that is deleted and not gone yet ----
+
+// endsSaid is how often the account's log says that its share of the site ended
+// with the site. Lines of one burst are merged, details and all.
+func (e *gdprEnv) endsSaid(acc *account.Account, site string) (n int) {
+	e.t.Helper()
+	log, err := e.p.accounts.Provenance(acc.ID)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	for _, en := range log {
+		if en.Site == site {
+			n += strings.Count(en.Detail, "the site was deleted")
+		}
+	}
+	return n
+}
+
+// A site whose files cannot all be removed forgets its admins with the first
+// try, and the account's deletion is ordered again until the files are gone.
+// Its admins are told once, by the first, also when Sitebin was started again
+// before the next.
+func TestTheAdminsOfASiteThatIsNotGoneYetAreToldOnce(t *testing.T) {
+	e := newGDPREnv(t)
+	owner, adm := e.oidc("sub-owner", "owner@example.com"), e.oidc("sub-adm", "adm@example.com")
+	const site = "aaaaaaaaaaaaaaaaaaaaaaaaba"
+	e.own(owner, site)
+	e.makeAdmin(owner, adm, site, nil)
+	e.tag(adm, site)
+	told := func(when string) {
+		t.Helper()
+		if mails, said := len(e.mailsTo(adm.Email, "A Sitebin share has ended")), e.endsSaid(adm, site); mails != 1 || said != 1 {
+			t.Errorf("%s: %d mails and %d lines in the log, want one of each", when, mails, said)
+		}
+	}
+
+	e.fs.remains = map[string]string{site: "app/var"}
+	if w := e.gdprDelete(owner); w.Code != http.StatusInternalServerError || e.gone(owner) {
+		t.Fatalf("with files left = %d (%s)", w.Code, w.Body)
+	}
+	told("after the first try")
+	if ids, _ := e.p.owner.SharedSites(adm.ID); len(ids) != 0 {
+		t.Errorf("the former admin's marker remains: %v", ids)
+	}
+	if reg, _ := e.p.accounts.Tags(adm.ID); len(reg.Sites) != 0 {
+		t.Errorf("the former admin's tags remain: %v", reg.Sites)
+	}
+
+	again := newProvider()
+	if err := initT(t, again, e.p.host); err != nil {
+		t.Fatal(err)
+	}
+	again.cfg.GDPRSecret, again.mailer = testGDPRSecret, e.p.mailer
+	e.p = again
+	if w := e.gdprDelete(owner); w.Code != http.StatusInternalServerError {
+		t.Fatalf("with files left, after a restart = %d (%s)", w.Code, w.Body)
+	}
+	told("after the second try")
+	e.fs.remains = nil
+	if w := e.gdprDelete(owner); w.Code != http.StatusOK || !e.gone(owner) {
+		t.Fatalf("with nothing in the way = %d (%s)", w.Code, w.Body)
+	}
+	told("at the end")
+	e.p.reconcileMarkers(later())
+	told("an hour later")
+}
+
+// Sitebin can stop between the delete, with which a site forgets its admins,
+// and the word to them. The marker of the share is still there then, and
+// whoever removes it says why.
+func TestTheLogSaysThatAShareEndedAlsoAfterACrash(t *testing.T) {
+	for name, left := range map[string]map[string]string{"gone": nil, "not gone yet": {"aaaaaaaaaaaaaaaaaaaaaaaaba": "app/var"}} {
+		t.Run(name, func(t *testing.T) {
+			e := newGDPREnv(t)
+			owner, adm := e.oidc("sub-owner", "owner@example.com"), e.oidc("sub-adm", "adm@example.com")
+			const site, other = "aaaaaaaaaaaaaaaaaaaaaaaaba", "aaaaaaaaaaaaaaaaaaaaaaaabb"
+			e.own(owner, site)
+			e.makeAdmin(owner, adm, site, nil)
+			// A marker of a site that is there and is not shared says nothing.
+			e.own(owner, other)
+			if err := e.p.owner.LinkShare(adm.ID, other); err != nil {
+				t.Fatal(err)
+			}
+			e.fs.remains = left
+			if err := e.sites.DeleteSiteIfOwner(site, owner.ID); (err != nil) != (left != nil) {
+				t.Fatal(err)
+			}
+			for range 2 {
+				e.p.reconcileMarkers(later())
+			}
+			if n := e.endsSaid(adm, site); n != 1 {
+				t.Errorf("the log says %d times that the share ended, want once", n)
+			}
+			if n := e.endsSaid(adm, other); n != 0 {
+				t.Error("the log says that a site was deleted that is there")
+			}
+			if ids, _ := e.p.owner.SharedSites(adm.ID); len(ids) != 0 {
+				t.Errorf("markers remain: %v", ids)
+			}
+		})
 	}
 }

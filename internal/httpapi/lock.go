@@ -21,12 +21,16 @@ import (
 const (
 	msgSuspendedTitle = "Site suspended"
 	msgSuspendedBody  = "This site has been suspended by the operator for violating the terms of use."
+
+	// Also for a site whose delete is not finished: to a visitor it is gone.
+	msgNoSiteTitle = "Site not found"
+	msgNoSiteBody  = "There is no site at this address. It may have been deleted."
 )
 
 // lockedMessage is the lock as act is told it.
 func lockedMessage(l *store.SiteLock, act actor) string {
 	if act.writeOnly {
-		l = nil
+		return store.LockedBrief(l)
 	}
 	return store.LockedMessage(l)
 }
@@ -34,7 +38,7 @@ func lockedMessage(l *store.SiteLock, act actor) string {
 // lockedRefusal is the lock as an MCP tool answers it: the server picks the
 // form its caller may see.
 func lockedRefusal(l *store.SiteLock) error {
-	return &mcp.DetailError{Msg: store.LockedMessage(l), Brief: store.LockedMessage(nil)}
+	return &mcp.DetailError{Msg: store.LockedMessage(l), Brief: store.LockedBrief(l)}
 }
 
 // refuseLocked answers act's request for a locked site with 403 and the
@@ -52,9 +56,12 @@ func refuseLocked(w http.ResponseWriter, site *store.Site, act actor) bool {
 // a caller that may not read the site.
 const msgFolderUnreadable = "a folder of this site cannot be read"
 
+// msgFolderReadOnly is a store.ErrReadOnly without it.
+const msgFolderReadOnly = "a folder on the way to this file cannot be changed" + readOnlyHelp
+
 // errorFor is err as act is told it: a hold the abuse guard placed on act's
 // own write loses its reason like any other lock, and a folder that cannot be
-// read its name.
+// read or changed its name.
 func errorFor(err error, act actor) error {
 	switch {
 	case !act.writeOnly:
@@ -62,6 +69,12 @@ func errorFor(err error, act actor) error {
 		return store.ErrLocked
 	case errors.Is(err, store.ErrUnreadable):
 		return &apiError{403, msgFolderUnreadable}
+	case errors.Is(err, store.ErrReadOnly):
+		return &apiError{403, msgFolderReadOnly}
+	case errors.As(err, new(*store.RemainsError)):
+		var rem *store.RemainsError
+		errors.As(err, &rem)
+		return &apiError{409, rem.Brief()}
 	}
 	return err
 }
@@ -73,6 +86,10 @@ func lockPayload(l *store.SiteLock) map[string]any {
 		return nil
 	}
 	out := map[string]any{"at": l.At.UTC().Format(time.RFC3339)}
+	if l.By == store.LockByDelete {
+		// Not a lock anybody placed: the owner's own delete, unfinished.
+		out["deleted"] = true
+	}
 	if l.Reason != "" {
 		out["reason"] = l.Reason
 	}

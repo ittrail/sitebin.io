@@ -214,6 +214,16 @@ func Build(t testing.TB, dir string, o Options) *Root {
 			t.Fatalf("featured: form %q is %+v", f.Name, f)
 		}
 	}
+	// The known form also posts to a webhook, verified and with a secret that
+	// was changed since.
+	known := trusted.Meta.Forms[1]
+	hook := store.NewFormWebhook("https://hooks.example.com/known")
+	_, _, err = st.UpdateForm(trusted, known.Key, store.FormPatch{Webhook: hook})
+	must(t, err)
+	_, err = st.VerifyFormWebhook(trusted, known.Key, hook.URL, hook.CodeID)
+	must(t, err)
+	_, err = st.RotateFormWebhookSecret(trusted, known.Key, hook.SecretID)
+	must(t, err)
 
 	private := site("private")
 	save(private, "index.html", []byte("<!doctype html><title>private</title>"))
@@ -251,7 +261,8 @@ func Build(t testing.TB, dir string, o Options) *Root {
 	}
 	update(container, func(m *store.Meta) {
 		m.Mode = store.ModeContainer
-		m.Container = &store.ContainerMeta{Enabled: true, Status: store.ContainerRunning}
+		m.Container = &store.ContainerMeta{Enabled: true, Status: store.ContainerRunning,
+			Restoring: map[string]time.Time{"db": time.Date(2026, 12, 1, 2, 3, 4, 500, time.UTC)}}
 	})
 	must(t, st.SyncAddresses(container, []string{"web:8080", "admin:9090"}))
 
@@ -387,7 +398,7 @@ func (r *Root) Junk(t testing.TB) {
 		// node-local
 		"cluster/node/node.json", "cluster/node/staging/abc/plan.json", units.JournalDir + "/00000001.seg", units.AppliedFile,
 		"cluster/lock", "cluster/inbox/x.json", "caddy/Caddyfile", "caddy/locks/x.lock", "caddy-home/x",
-		"gitstate/empty.gitconfig", "tmp/x", "tmp/replace-" + plain.ViewID + "-1/f",
+		"gitstate/empty.gitconfig", "db-dumps/" + plain.ViewID + "/db.mysql.sql", "db-restore/" + plain.ViewID + "/db.mysql.sql", "tmp/x", "tmp/replace-" + plain.ViewID + "-1/f",
 		// a stray no rule names
 		"lost+found/x",
 	} {

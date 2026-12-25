@@ -49,6 +49,7 @@ type formsState struct {
 	confirmAddr     *auth.Limiter // confirmation mails per address (confirmAddrKey)
 	confirmCaller   *auth.Limiter // confirmation mails per caller IP
 	confirmInstance *auth.Limiter // confirmation mails, all of them
+	hooks           *formHooks    // the forms' webhooks (New), never nil
 }
 
 func newFormsState(cfg config.Config, secret []byte) *formsState {
@@ -174,6 +175,8 @@ type formJSON struct {
 	ConfirmedVia string     `json:"confirmed_via,omitempty"`
 	StoppedAt    *time.Time `json:"stopped_at,omitempty"`
 	Snippet      string     `json:"snippet"`
+	// Webhook is where submissions go besides the recipient; nil without one.
+	Webhook *webhookJSON `json:"webhook,omitempty"`
 }
 
 type formsJSON struct {
@@ -181,16 +184,19 @@ type formsJSON struct {
 	Limit    int        `json:"limit"`
 	Used     int        `json:"used"`
 	MaxFiles int        `json:"max_files"`
+	Webhooks bool       `json:"webhooks"` // whether a form here can have one
 	Forms    []formJSON `json:"forms"`
 	Warnings []string   `json:"warnings,omitempty"`
-	added    string     // the key of the form an add created
+
+	added      string // the key of the form an add created
+	webhookDid string // what a write did to the form's webhook, for the activity
 }
 
 // formsListing is the site's forms as the API, MCP and the edit page see
 // them. Tokens never appear here.
 func (a *API) formsListing(site *store.Site) formsJSON {
 	limit := a.formsLimit(site)
-	out := formsJSON{Enabled: a.forms != nil, Limit: limit, Used: len(site.Meta.Forms), MaxFiles: a.cfg.FormsMaxFiles, Forms: []formJSON{}}
+	out := formsJSON{Enabled: a.forms != nil, Limit: limit, Used: len(site.Meta.Forms), MaxFiles: a.cfg.FormsMaxFiles, Webhooks: a.webhooksOn(), Forms: []formJSON{}}
 	for i, f := range site.Meta.Forms {
 		status := f.Status
 		if store.FormPaused(i, limit) {
@@ -201,6 +207,7 @@ func (a *API) formsListing(site *store.Site) formsJSON {
 			Redirect: f.Redirect, Status: status, CreatedAt: f.CreatedAt,
 			ConfirmedAt: f.ConfirmedAt, ConfirmedVia: f.ConfirmedVia, StoppedAt: f.StoppedAt,
 			Snippet: forms.Snippet(forms.SnippetOptions{Key: f.Key, Captcha: f.Captcha, Files: f.Files, SiteQuery: a.formSiteQuery(site)}),
+			Webhook: a.webhookListing(site, f.Key, f.Webhook),
 		})
 	}
 	return out
@@ -223,6 +230,8 @@ type formInput struct {
 	Captcha   *bool   `json:"captcha"`
 	Files     *bool   `json:"files"`
 	Redirect  *string `json:"redirect"`
+	// WebhookURL sets the webhook; "" removes it.
+	WebhookURL *string `json:"webhook_url"`
 }
 
 func (a *API) cleanFormInput(in formInput, create bool) (store.FormPatch, error) {
@@ -251,6 +260,13 @@ func (a *API) cleanFormInput(in formInput, create bool) (store.FormPatch, error)
 			return p, &apiError{400, err.Error()}
 		}
 		p.Redirect = &r
+	}
+	if in.WebhookURL != nil {
+		w, err := a.cleanWebhookURL(*in.WebhookURL)
+		if err != nil {
+			return p, err
+		}
+		p.Webhook = w
 	}
 	if in.Files != nil && *in.Files && a.cfg.FormsMaxFiles == 0 {
 		return p, &apiError{400, "this instance accepts no attachments (SITEBIN_FORMS_MAX_FILES=0)"}
@@ -394,7 +410,7 @@ func (a *API) confirmedByAccount(site *store.Site, f store.Form) {
 // recipient the owner's account already holds, an active form and no mail.
 // The cap and the mail throttles are checked first, so a refusal creates
 // nothing; a mail that fails after the form exists is a warning, and the
-// owner can resend.
+// owner can resend. So is a webhook's code (webhookSet).
 func (a *API) addForm(ctx context.Context, site *store.Site, in formInput, by formCaller) (formsJSON, error) {
 	if a.forms == nil {
 		return formsJSON{}, errFormsOff
@@ -410,11 +426,14 @@ func (a *API) addForm(ctx context.Context, site *store.Site, in formInput, by fo
 	if len(site.Meta.Forms) >= limit {
 		return formsJSON{}, &apiError{403, tooManyFormsMsg(limit)}
 	}
+	if asksWebhook(nil, p.Webhook, by) && !a.allowWebhookCode(site, p.Webhook.URL, by.ip) {
+		return formsJSON{}, errWebhookThrottled
+	}
 	sc := a.knownRecipient(site, by.owner, *p.Recipient)
 	if by.paysFor(sc) && !a.allowConfirmation(site, *p.Recipient, by.ip) {
 		return formsJSON{}, errConfirmThrottled
 	}
-	spec := store.Form{Name: *p.Name, Recipient: *p.Recipient}
+	spec := store.Form{Name: *p.Name, Recipient: *p.Recipient, Webhook: p.Webhook}
 	if p.Captcha != nil {
 		spec.Captcha = *p.Captcha
 	}
@@ -435,6 +454,7 @@ func (a *API) addForm(ctx context.Context, site *store.Site, in formInput, by fo
 	out := a.formsListing(site)
 	out.added = f.Key
 	a.mailUnlessConfirmed(ctx, site, f, sc, by, &out)
+	a.webhookWritten(ctx, site, f, nil, p.Webhook, &out)
 	return out, nil
 }
 
@@ -484,6 +504,9 @@ func (a *API) updateForm(ctx context.Context, site *store.Site, key string, in f
 	if !ok {
 		return formsJSON{}, store.ErrFormNotFound
 	}
+	if asksWebhook(cur.Webhook, p.Webhook, by) && !a.allowWebhookCode(site, p.Webhook.URL, by.ip) {
+		return formsJSON{}, errWebhookThrottled
+	}
 	if p.Recipient != nil && (by.writeOnly || *p.Recipient != cur.Recipient) {
 		p.Shortcut = a.knownRecipient(site, by.owner, *p.Recipient)
 		if by.paysFor(p.Shortcut) && !a.allowConfirmation(site, *p.Recipient, by.ip) {
@@ -499,6 +522,7 @@ func (a *API) updateForm(ctx context.Context, site *store.Site, key string, in f
 		a.log.Info("form recipient changed", "id", site.ViewID, "form", f.Key)
 		a.mailUnlessConfirmed(ctx, site, f, p.Shortcut, by, &out)
 	}
+	a.webhookWritten(ctx, site, f, cur.Webhook, p.Webhook, &out)
 	return out, nil
 }
 

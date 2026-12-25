@@ -28,6 +28,8 @@ type fakeOps struct {
 	// gotRedirect is "<domain or mode>→<to> <code>" as the redirect tools passed it.
 	gotRedirect string
 	gotForm     FormInput
+	gotAction   string
+	gotCode     string
 	gotKey      string
 	replace     bool
 	calls       []string
@@ -180,6 +182,12 @@ func (f *fakeOps) ResendFormConfirmation(_ context.Context, a Auth, ref SiteRef,
 	return f.forms(), f.err
 }
 
+func (f *fakeOps) ManageFormWebhook(_ context.Context, a Auth, ref SiteRef, key, action, code string) (*FormsResult, error) {
+	f.note("manage_form_webhook", a, ref)
+	f.gotKey, f.gotAction, f.gotCode = key, action, code
+	return f.forms(), f.err
+}
+
 func (f *fakeOps) OpenUpload(_ context.Context, a Auth, ref SiteRef) (*UploadResult, error) {
 	f.note("open_upload", a, ref)
 	return &UploadResult{EditID: ref.EditID, Token: "sbu_test", UploadURL: "https://x.example/api/sites/e1/files", Examples: []string{}}, f.err
@@ -252,7 +260,8 @@ func TestToolCatalog(t *testing.T) {
 		"delete_site": true, "add_domain": true, "remove_domain": true, "download_site": true,
 		"set_domain_redirect": true, "set_view_address": true, "set_domain_target": true,
 		"list_forms": true, "add_form": true, "update_form": true, "remove_form": true, "resend_form_confirmation": true,
-		"open_upload": true,
+		"manage_form_webhook": true,
+		"open_upload":         true,
 	}
 	got := map[string]bool{}
 	for _, tool := range res.Tools {
@@ -635,6 +644,7 @@ func TestEveryToolIsScoped(t *testing.T) {
 		"update_form":              {"edit_id": "e1", "key": "k1", "form": map[string]any{}},
 		"remove_form":              {"edit_id": "e1", "key": "k1"},
 		"resend_form_confirmation": {"edit_id": "e1", "key": "k1"},
+		"manage_form_webhook":      {"edit_id": "e1", "key": "k1", "action": "test"},
 		"open_upload":              {"edit_id": "e1"},
 	}
 	for _, tool := range tools.Tools {
@@ -666,6 +676,14 @@ func TestFormToolsPassTheirArguments(t *testing.T) {
 	call(t, cs, "update_form", map[string]any{"edit_id": "e1", "key": "k9", "form": map[string]any{"recipient": "b@example.com"}})
 	if ops.gotKey != "k9" || ops.gotForm.Recipient == nil || *ops.gotForm.Recipient != "b@example.com" || ops.gotForm.Name != nil {
 		t.Fatalf("update_form passed key %q form %+v", ops.gotKey, ops.gotForm)
+	}
+	call(t, cs, "update_form", map[string]any{"edit_id": "e1", "key": "k9", "form": map[string]any{"webhook_url": ""}})
+	if ops.gotForm.WebhookURL == nil || *ops.gotForm.WebhookURL != "" || ops.gotForm.Name != nil {
+		t.Fatalf("update_form lost the empty webhook_url that removes it: %+v", ops.gotForm)
+	}
+	call(t, cs, "manage_form_webhook", map[string]any{"edit_id": "e1", "key": "k9", "action": "verify", "code": "ABCD-EFGH"})
+	if ops.gotKey != "k9" || ops.gotAction != WebhookVerify || ops.gotCode != "ABCD-EFGH" {
+		t.Fatalf("manage_form_webhook passed key %q action %q code %q", ops.gotKey, ops.gotAction, ops.gotCode)
 	}
 }
 

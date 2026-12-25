@@ -197,7 +197,14 @@ func (r *FormsResult) forWriter(in any) any {
 			if f.Key == a.Key {
 				out.Forms = append(out.Forms, f.echo(FormInput{}))
 			}
+		case formWebhookArgs:
+			if f.Key == a.Key {
+				out.Forms = append(out.Forms, f.hooked(a.Action))
+			}
 		}
+	}
+	if a, ok := in.(formWebhookArgs); ok && a.Action == WebhookTest {
+		out.WebhookTest = r.WebhookTest
 	}
 	return out
 }
@@ -226,6 +233,27 @@ func (f FormResult) echo(sent FormInput) FormResult {
 	// that carries it shows every visitor.
 	if sent.Captcha != nil || sent.Files != nil {
 		out.Snippet = f.Snippet
+	}
+	// The address is the one sent, and a secret is in a result only when this
+	// call drew it. When the webhook was made, verified or last delivered to
+	// may be from before: the form may have had this address already.
+	if w := f.Webhook; w != nil && sent.WebhookURL != nil {
+		out.Webhook = &FormWebhookResult{URL: w.URL, Status: w.Status, Secret: w.Secret}
+	}
+	return out
+}
+
+// hooked is the form as far as a call that worked with its webhook knows it:
+// the state the call left the webhook in, and with new_secret the secret it
+// drew, which nobody could read anywhere else. The address is not the
+// caller's, who named only the form; it often holds an access token.
+func (f FormResult) hooked(action string) FormResult {
+	out := FormResult{Key: f.Key}
+	if w := f.Webhook; w != nil {
+		out.Webhook = &FormWebhookResult{Status: w.Status}
+		if action == WebhookNewSecret {
+			out.Webhook.Secret, out.Webhook.OldSecretUntil = w.Secret, w.OldSecretUntil
+		}
 	}
 	return out
 }

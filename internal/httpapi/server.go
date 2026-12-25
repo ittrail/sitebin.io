@@ -27,8 +27,10 @@ import (
 	"github.com/ittrail/sitebin.io/internal/config"
 	"github.com/ittrail/sitebin.io/internal/ext"
 	"github.com/ittrail/sitebin.io/internal/forms"
+	"github.com/ittrail/sitebin.io/internal/fsx"
 	"github.com/ittrail/sitebin.io/internal/gitrepo"
 	"github.com/ittrail/sitebin.io/internal/ids"
+	"github.com/ittrail/sitebin.io/internal/netguard"
 	"github.com/ittrail/sitebin.io/internal/provenance"
 	"github.com/ittrail/sitebin.io/internal/snapshots"
 	"github.com/ittrail/sitebin.io/internal/store"
@@ -50,6 +52,7 @@ type API struct {
 	st            *store.Store
 	signer        auth.TokenSigner
 	webFS         fs.FS
+	altcha        func() ([]byte, error) // the captcha script, built once
 	log           *slog.Logger
 
 	verifyCache    *auth.VerifyCache
@@ -65,6 +68,8 @@ type API struct {
 	domainChecks   *auth.Limiter // DNS checks an owner asks for, per claim
 	domainSites    *auth.Limiter // DNS checks an owner asks for, per site
 	davLockSystems *davLocks
+	reclaimTold    sync.Map     // what reclaimFolders has logged, by site
+	engineSilent   atomic.Int64 // until when (Unix nanoseconds) it asks for no site
 	uploads        *uploadTokens
 	downloads      *downloadLinks
 	assets         assetCache
@@ -78,6 +83,8 @@ type API struct {
 	git            *gitrepo.Runner // nil: Git is turned off, or no git binary
 	gitInspect     pushInspector   // nil: git; a test's stand-in for the push bookkeeping
 	sharingWarn    *auth.Limiter   // one "plan unknown" log line per account a minute
+	testWarn       *auth.Limiter   // one "other site of a test unreadable" log line per site a minute
+	checks         *checkTurns     // the checks before a start of a test that read files right now
 	authzMisses    *authzReport    // what authz answered "not found" or could not look up
 	analytics      *analytics.Recorder
 	analyticsSalts *analytics.Salts  // the one salt store: the recorder hashes with it, the sweep prunes it
@@ -87,15 +94,16 @@ type API struct {
 
 	// receipts and diskFree bound the bodies on their way in (receive.go);
 	// diskFree is the data volume's free space, set by tests only.
-	receipts receipts
-	diskFree func() (uint64, error)
+	receipts  receipts
+	diskFree  func() (uint64, error)
+	uploading uploadsInto // those under way, which a take-over does not mix with
 	// gitInput stands between a push that has arrived and git; tests only.
 	gitInput func(io.Reader) io.Reader
 
 	analyticsLimiter *auth.Limiter // the script's records per (site, client network)
 
 	snap            *snapshots.Client // nil: no snapshots agent (SITEBIN_SNAPSHOTS_AGENT)
-	backupRestores  *auth.Limiter     // restores per site: each snapshots the whole instance first
+	backupRestores  *auth.Limiter     // restores and take-overs per site: each snapshots the whole instance first
 	backupDownloads *auth.Limiter     // backup downloads per site: each reads the repository
 
 	cluster    ext.ClusterNode   // nil: a single instance (SetCluster, clustergate.go)
@@ -147,9 +155,15 @@ func New(cfg config.Config, st *store.Store, secret []byte, webFS fs.FS) (*API, 
 		tripSlots:      make(chan struct{}, tripSlots),
 		reportKey:      reportTicketKey(secret),
 		sharingWarn:    auth.NewLimiter(60, 1),
+		testWarn:       auth.NewLimiter(60, 1),
+		checks:         newCheckTurns(),
 		authzMisses:    newAuthzReport(time.Now),
 
 		analyticsLimiter: auth.NewLimiter(analyticsSendPerHour, analyticsSendBurst),
+	}
+	a.altcha = sync.OnceValues(a.buildAltcha)
+	if a.forms != nil {
+		a.forms.hooks = a.newFormHooks(secret, forms.NewWebhookClient(netguard.New(cfg.FormsWebhookBlock)))
 	}
 	var send forms.Sender
 	if s := cfg.FormsSMTP; s != nil {
@@ -163,6 +177,9 @@ func New(cfg config.Config, st *store.Store, secret []byte, webFS fs.FS) (*API, 
 	// Every retention purge of a locked site (the cleanup sweep, in this
 	// process) becomes a line in the operator's digest.
 	st.SetPurgeHook(a.onLockPurged)
+	// What the container runtime's Engine made in a site's files as root,
+	// only the runtime can give back.
+	st.SetReclaimer(a.reclaimFolders)
 	a.git = newGitRunner(cfg, a.log)
 	if cfg.SnapshotsAgent != "" {
 		a.snap = snapshots.NewClient(cfg.SnapshotsAgent)
@@ -268,7 +285,7 @@ func (a *API) Public() http.Handler {
 	mux.HandleFunc("GET /api/sites/{editID}/content/{path...}", a.withEditAuth(a.getFileContent))
 	mux.HandleFunc("GET /api/sites/{editID}/dir", a.withEditAuth(a.listDir))
 	mux.HandleFunc("PUT /api/sites/{editID}", a.withEditAuth(a.recorded(provenance.ActionSettings, a.updateSite)))
-	mux.HandleFunc("DELETE /api/sites/{editID}", a.withEditAuth(a.recorded(provenance.ActionSiteDelete, a.deleteSite)))
+	mux.HandleFunc("DELETE /api/sites/{editID}", a.withEditAuthEvenLocked(a.recorded(provenance.ActionSiteDelete, a.deleteSite)))
 	mux.HandleFunc("POST /api/sites/{editID}/files", a.withUploadAuth(a.recorded(provenance.ActionUpload, a.uploadFiles)))
 	mux.HandleFunc("DELETE /api/sites/{editID}/files/{path...}", a.withEditAuth(a.recorded(provenance.ActionDeleteFile, a.deleteFile)))
 	mux.HandleFunc("POST /api/sites/{editID}/domains", a.withEditAuth(a.recorded(provenance.ActionDomainAdd, a.addDomain)))
@@ -290,6 +307,7 @@ func (a *API) Public() http.Handler {
 	mux.HandleFunc("PUT /api/sites/{editID}/forms/{key}", a.withEditAuth(a.recorded(provenance.ActionFormUpdate, a.patchForm)))
 	mux.HandleFunc("DELETE /api/sites/{editID}/forms/{key}", a.withEditAuth(a.recorded(provenance.ActionFormRemove, a.removeForm)))
 	mux.HandleFunc("POST /api/sites/{editID}/forms/{key}/confirmation", a.withEditAuth(a.recorded(provenance.ActionFormResend, a.resendFormConfirmation)))
+	mux.HandleFunc("POST /api/sites/{editID}/forms/{key}/webhook/{action}", a.withEditAuth(a.recorded(provenance.ActionFormWebhook, a.formWebhook)))
 
 	mux.HandleFunc("GET /api/sites/{editID}/git", a.withEditAuth(gitOwned(a.gitInfo)))
 	mux.HandleFunc("GET /api/sites/{editID}/git/refs", a.withEditAuth(gitOwned(a.gitRefs)))
@@ -308,6 +326,11 @@ func (a *API) Public() http.Handler {
 	mux.HandleFunc("GET /api/sites/{editID}/analytics/realtime", a.withEditAuth(a.analyticsRealtime))
 	mux.HandleFunc("GET /api/sites/{editID}/analytics/funnels", a.withEditAuth(a.analyticsFunnels))
 	mux.HandleFunc("GET /api/sites/{editID}/analytics/goals", a.withEditAuth(a.analyticsGoals))
+
+	mux.HandleFunc("GET /api/sites/{editID}/test", a.withEditAuth(a.getTest))
+	mux.HandleFunc("POST /api/sites/{editID}/test", a.withEditAuth(a.recorded(provenance.ActionTestStart, a.startTest)))
+	mux.HandleFunc("POST /api/sites/{editID}/test/end", a.withEditAuth(a.recorded(provenance.ActionTestEnd, a.endTest)))
+	mux.HandleFunc("GET /api/sites/{editID}/test/candidates", a.withEditAuth(a.testCandidates))
 
 	mux.Handle("/dav/", http.HandlerFunc(a.webdav))
 
@@ -514,7 +537,9 @@ func storeError(w http.ResponseWriter, err error) {
 	case errors.Is(err, store.ErrBadPath):
 		writeError(w, 400, "invalid file path")
 	case errors.Is(err, store.ErrUnreadable):
-		writeError(w, 403, err.Error())
+		writeError(w, 403, unreadableMessage(err))
+	case errors.Is(err, store.ErrReadOnly):
+		writeError(w, 403, readOnlyMessage(err))
 	case errors.Is(err, store.ErrBadArchive):
 		writeError(w, 400, err.Error())
 	case errors.Is(err, errUploadCutOff):
@@ -536,6 +561,10 @@ func storeError(w http.ResponseWriter, err error) {
 		writeError(w, 403, err.Error())
 	case errors.Is(err, store.ErrFormActive):
 		writeError(w, 409, err.Error())
+	case errors.Is(err, store.ErrNoWebhook):
+		writeError(w, 404, err.Error())
+	case errors.Is(err, store.ErrWebhookActive), errors.Is(err, store.ErrWebhookNotActive), errors.Is(err, store.ErrWebhookStale):
+		writeError(w, 409, err.Error())
 	case errors.Is(err, store.ErrFormStale):
 		writeError(w, 410, err.Error())
 	case errors.Is(err, store.ErrReplaceBusy):
@@ -547,6 +576,14 @@ func storeError(w http.ResponseWriter, err error) {
 		var held *store.HeldError
 		errors.As(err, &held)
 		writeError(w, 403, held.Error())
+	case errors.Is(err, store.ErrRemains):
+		// The delete's own text says what is in the way; the store logged
+		// why it could not go.
+		var rem *store.RemainsError
+		if errors.As(err, &rem) {
+			err = rem
+		}
+		writeError(w, 409, err.Error())
 	case errors.Is(err, store.ErrLocked):
 		// A lock placed while the request was on its way (a replace commit,
 		// a delete): the gate let it in, the store held the line.
@@ -569,6 +606,29 @@ func storeError(w http.ResponseWriter, err error) {
 		writeError(w, 500, "internal error")
 	}
 }
+
+// unreadableMessage says what to do about a store.ErrUnreadable, whose own
+// text names the folder. The file list deletes a closed folder as a whole
+// (deleteFile), but not one that is nested too deep, and not the site's own.
+func unreadableMessage(err error) string {
+	if store.OwnFolder(err) {
+		return err.Error() + ownFolderHelp
+	}
+	if errors.Is(err, fsx.ErrTooDeep) {
+		return err.Error() + ". It is nested too deep. Replace all files, or let the app that made it remove it."
+	}
+	return err.Error() + ". Delete it in the file list, or replace all files."
+}
+
+// ownFolderHelp says what becomes of a site whose own content folder cannot
+// be read: the sweep opens it, not to visitors though (store.ReopenContent).
+const ownFolderHelp = ". It is the site's own folder. Sitebin makes it readable again by itself within a few minutes, if it may; if not, ask the operator of this instance. Visitors see the site once you open it to them on its edit page."
+
+// readOnlyHelp says what to do about a folder that is not Sitebin's own.
+const readOnlyHelp = ". Its permissions are not Sitebin's to set; ask the operator of this instance."
+
+// readOnlyMessage does the same for a store.ErrReadOnly.
+func readOnlyMessage(err error) string { return err.Error() + readOnlyHelp }
 
 // standing is what an account is to a site: nothing, its owner, or an admin
 // the owner shared it with. An admin may do everything the owner may with the
@@ -808,7 +868,8 @@ func (a *API) withEditAuth(next func(http.ResponseWriter, *http.Request, *store.
 // withEditAuthEvenLocked is withEditAuth for the reads that answer a locked
 // site: GET /api/sites/{editID}, the edit page's load, which is how the owner
 // learns about the lock (its payload then carries no file list), and the
-// analytics state, which carries no record.
+// analytics state, which carries no record. And for the delete, which refuses
+// a locked site itself and goes on with one whose delete is not finished.
 func (a *API) withEditAuthEvenLocked(next func(http.ResponseWriter, *http.Request, *store.Site)) http.HandlerFunc {
 	return a.editAuth(next, true)
 }

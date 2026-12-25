@@ -102,6 +102,8 @@ func TestWritingCommand(t *testing.T) {
 		{[]string{"backup"}, true},
 		{[]string{"backup", "/tmp/b.tar.gz"}, true},
 		{[]string{"restore", "f"}, true},
+		{[]string{"databases", "dump"}, true},
+		{[]string{"databases", "clear"}, false},
 		{[]string{"list"}, false},
 		{[]string{"provenance", "x"}, false},
 		{[]string{"reports"}, false},

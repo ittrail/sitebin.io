@@ -488,6 +488,79 @@ func TestExtractZipBudgetAcrossEntries(t *testing.T) {
 	}
 }
 
+// The marker of a single-page app is gone when RemoveSPAMarker says so, and a
+// file of the site's own named like the viewer's folder hinders nothing.
+func TestRemoveSPAMarkerSaysWhatItCannotRemove(t *testing.T) {
+	s := newTestStore(t)
+	site, _, err := s.Create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(site.FilesDir(), rawDirName), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RemoveSPAMarker(site); err != nil {
+		t.Errorf("without a marker: %v", err)
+	}
+	if err := s.WriteSPAMarker(site); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(site.FilesDir(), SPAMarker)
+	if err := s.RemoveSPAMarker(site); err != nil {
+		t.Error(err)
+	}
+	if _, err := os.Lstat(marker); !os.IsNotExist(err) {
+		t.Errorf("the marker is still there: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(marker, "x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RemoveSPAMarker(site); err == nil {
+		t.Error("a marker that stays was reported removed")
+	}
+}
+
+// A file on its way into a site is named by its own path, from its first byte
+// until it is whole, and only for its site. A replacement is none.
+func TestArrivingNamesTheFileOnItsWay(t *testing.T) {
+	s := newTestStore(t)
+	site, _, err := s.Create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, _, err := s.Create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := s.BeginReplace(site)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rep.Abort()
+	want := func(when, rel string) {
+		t.Helper()
+		if got, ok := s.Arriving(site.ViewID); got != rel || ok != (rel != "") {
+			t.Errorf("%s: Arriving = %q %v, want %q", when, got, ok, rel)
+		}
+	}
+	if err := s.SaveFile(site, "docs/index.html", strings.NewReader("x")); err != nil {
+		t.Fatal(err)
+	}
+	want("before", "")
+	f, err := s.OpenStaged(site, "docs/film.mp4", os.O_CREATE|os.O_WRONLY, 0o644, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want("open", "docs/film.mp4")
+	if rel, ok := s.Arriving(other.ViewID); ok {
+		t.Errorf("another site's file %q", rel)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	want("closed", "")
+}
+
 // folderZip is an archive that lists n folders.
 func folderZip(t *testing.T, n int, comment string) []byte {
 	t.Helper()

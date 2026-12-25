@@ -119,7 +119,7 @@ func createFile(dst restoreDest, name string, perm fs.FileMode) (f *os.File, rep
 // perm and closes it. keptPerm says that it has others: not every file system
 // takes them. buf is as in copyWithHoles.
 func fillFile(f *os.File, r io.Reader, perm fs.FileMode, buf []byte) (keptPerm bool, err error) {
-	src := &entrySource{r: r}
+	src := &repoSource{r: r}
 	err = copyWithHoles(f, src, buf)
 	if fi, serr := f.Stat(); serr == nil && fi.Mode().Perm() != perm {
 		keptPerm = f.Chmod(perm) != nil

@@ -78,8 +78,14 @@ type fakeEngine struct {
 	// removeHook runs before a container's removal (by name), outside the
 	// lock: a test blocks a removal in it, or fails one.
 	removeHook func(ctx context.Context, name string) error
+	// waitHook is what a container did until its end, and its exit code.
+	waitHook func(ctx context.Context, c fakeContainer) (int, error)
 	// existsHook runs before an image check, outside the lock.
 	existsHook func(ctx context.Context, ref string) error
+	// importHook is what a container that is not restarted does, and how it
+	// ends: a database's rebuild. Asked once a container, on its first
+	// inspection, outside the lock; "" as the status is that it still runs.
+	importHook func(name string, body CreateBody) ContainerState
 	volumes    map[string]bool // the volumes Docker made that are still there
 	inspectErr error           // ContainerInspect fails for a project's container
 }
@@ -224,6 +230,23 @@ func (f *fakeEngine) ContainerStats(_ context.Context, id string) (Stats, error)
 	}
 	return f.stats[c.name], nil
 }
+func (f *fakeEngine) ContainerWait(ctx context.Context, id string) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	c := f.byID(id)
+	if c == nil {
+		return 0, &engineError{404, "No such container: " + id}
+	}
+	if c.state != "running" {
+		return 0, errors.New("waited for a container nobody started")
+	}
+	if hook, seen := f.waitHook, *c; hook != nil {
+		f.mu.Unlock() // the Engine goes on while somebody waits
+		defer f.mu.Lock()
+		return hook(ctx, seen)
+	}
+	return 0, nil
+}
 func (f *fakeEngine) ContainerStart(ctx context.Context, id string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -302,13 +325,27 @@ func (f *fakeEngine) remove(ctx context.Context, id string, keep bool) error {
 	}
 	return nil
 }
-func (f *fakeEngine) ContainerInspect(_ context.Context, id string) (Inspect, error) {
+func (f *fakeEngine) ContainerInspect(ctx context.Context, id string) (Inspect, error) {
+	in := Inspect{ID: "self-" + id, Name: f.selfName, Image: "sha256:self"}
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	if c := f.byID(id); c != nil {
+	c, hook := f.byID(id), f.importHook
+	if c != nil && c.body.HostConfig.RestartPolicy.Name != "no" {
+		defer f.mu.Unlock()
 		return f.inspectProject(c)
 	}
-	in := Inspect{ID: "self-" + id, Name: f.selfName}
+	f.mu.Unlock()
+	if c != nil {
+		if err := ctx.Err(); err != nil {
+			return Inspect{}, err
+		}
+		in.State = ContainerState{Status: "running", Running: true}
+		if hook != nil {
+			if st := hook(c.name, c.body); st.Status != "" {
+				in.State = st
+			}
+		}
+		return in, nil
+	}
 	in.NetworkSettings.Networks = f.selfNets
 	for _, m := range f.mounts {
 		in.Mounts = append(in.Mounts, struct {
@@ -427,16 +464,20 @@ type fakeSites struct {
 	gitBytes  map[string]int64
 	uncounted map[string]string // why Info's bytes are not all, by site
 	endpoints map[string][]string
-	listErr   error                                  // ContainerSites fails
-	onSet     func(id string, st ext.ContainerState) // after each recorded state, outside the lock
-	onGet     func(id string)                        // before ContainerSite answers, outside the lock
-	getErr    error                                  // ContainerSite fails
-	onInfo    func(id string)                        // before Info answers, outside the lock
-	entries   map[string]int                         // how many files and folders Info counts, by site
-	infoGone  bool                                   // Info has no answer
-	onList    func()                                 // after ContainerSites read the sites, outside the lock
-	links     map[string]int                         // links at the top of a site's files, which SetAsideLinks takes away
-	asked     []string                               // the sites it was asked for, in order
+	// mountPoints are the folders PrepareMountPoint was asked for, in volume
+	// and path; mountPointErr fails it.
+	mountPoints   []string
+	mountPointErr func(at string) error
+	listErr       error                                  // ContainerSites fails
+	onSet         func(id string, st ext.ContainerState) // after each recorded state, outside the lock
+	onGet         func(id string)                        // before ContainerSite answers, outside the lock
+	getErr        error                                  // ContainerSite fails
+	onInfo        func(id string)                        // before Info answers, outside the lock
+	entries       map[string]int                         // how many files and folders Info counts, by site
+	infoGone      bool                                   // Info has no answer
+	onList        func()                                 // after ContainerSites read the sites, outside the lock
+	links         map[string]int                         // links at the top of a site's files, which SetAsideLinks takes away
+	asked         []string                               // the sites it was asked for, in order
 }
 
 func newFakeSites() *fakeSites {
@@ -539,6 +580,15 @@ func (s *fakeSites) PrepareVolume(id, folder string) (string, error) {
 		return "", store.ErrBadPath
 	}
 	return "sites/" + id + "/files/" + folder, nil
+}
+func (s *fakeSites) PrepareMountPoint(id, folder, sub string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mountPoints = append(s.mountPoints, folder+" "+sub)
+	if s.mountPointErr != nil {
+		return s.mountPointErr(folder + " " + sub)
+	}
+	return nil
 }
 func (s *fakeSites) SetContainerState(id string, st ext.ContainerState) error {
 	s.mu.Lock()
@@ -1098,7 +1148,8 @@ func TestAnOlderRecordGetsTheWholeHash(t *testing.T) {
 }
 
 // An older version could leave a record that says a project ran, but not
-// with which file. A file refused then is not taken for that one later.
+// with which file. A file refused then is not taken for that one later, and
+// the project still counts as one that ran.
 func TestARefusedFileNeverCountsAsOneThatRan(t *testing.T) {
 	for name, hold := range map[string]func(r *rig){
 		"refused": func(r *rig) { r.m.reconcileID(context.Background(), siteA, true) },
@@ -1109,14 +1160,18 @@ func TestARefusedFileNeverCountsAsOneThatRan(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			r := newRigCfg(t, func(c *Config) { c.Hosts = func() []string { return []string{"mailer"} } })
 			r.sites.add(siteA, "acct", mailerFile)
+			at := time.Now()
 			r.sites.update(siteA, func(cs *ext.ContainerSite) {
-				cs.Observed = ext.ContainerState{Status: store.ContainerError, Message: "could not start", AppliedAt: time.Now()}
+				cs.Observed = ext.ContainerState{Status: store.ContainerError, Message: "could not start", AppliedAt: at}
 			})
 			hold(r)
 			r.start(t)
 			r.wantRefused(t, "started")
 			r.start(t)
 			r.wantRefused(t, "started again")
+			if got := r.sites.get(siteA).Observed; !got.AppliedAt.Equal(at) {
+				t.Errorf("last started at %s, want %s: it did run", got.AppliedAt, at)
+			}
 		})
 	}
 }
@@ -1168,6 +1223,41 @@ func TestUnmountedDataPathIsATmpfs(t *testing.T) {
 	}
 }
 
+// What the Engine would have to make in a volume to mount something there, or
+// to start in, is made beforehand: the Engine makes it as root.
+func TestMountPointsInsideAVolumeAreMadeFirst(t *testing.T) {
+	r := newRig(t)
+	r.sites.add(siteA, "acct", `services:
+  app:
+    image: alpine-node-22
+    working_dir: /srv/api/src
+    volumes: ['data:/srv/var/data', 'app:/srv', 'cache:/srv/var/data/x/cache:ro', 'other:/srvice']
+`)
+	r.sites.mountPointErr = func(p string) error { return errors.New("a link leads out of it: " + p) }
+	log := logged(func() { r.reconcile(t, siteA, true) })
+	if w := warnings(log, siteA); len(w) == 0 || strings.Contains(log, "api") || strings.Contains(log, "cache") {
+		t.Errorf("the log must say that a mount point could not be made, and name no folder of the project's:\n%s", log)
+	}
+	if r.eng.containers["sb-"+siteA+"-app"] == nil {
+		t.Fatal("a mount point that could not be made kept the project from starting")
+	}
+	slices.Sort(r.sites.mountPoints)
+	if got, want := strings.Join(r.sites.mountPoints, "; "), "app api/src; app var/data; data x/cache"; got != want {
+		t.Errorf("made %q, want %q", got, want)
+	}
+}
+
+// A scratch mount inside a volume needs its folder there too, and what lies in
+// a scratch mount needs none.
+func TestMountPointsOfScratchMounts(t *testing.T) {
+	r := newRig(t)
+	r.sites.add(siteA, "acct", "services:\n  app:\n    image: alpine-node-22\n    working_dir: /tmp/x\n    volumes: ['app:/srv', 'in:/tmp/in']\n  db:\n    image: mysql-8.4\n    volumes: ['lib:/var/lib/mysql', 'run:/var/run']\n")
+	r.reconcile(t, siteA, true)
+	if got, want := strings.Join(r.sites.mountPoints, "; "), "run mysqld"; got != want {
+		t.Errorf("made %q, want %q", got, want)
+	}
+}
+
 // A folder mounted above the data path leaves that path to Docker, which would
 // keep it in a volume of its own that no storage cap sees. Such a project does
 // not start, whether or not it ran before, and no container is ever created
@@ -1188,7 +1278,7 @@ func TestAFolderAboveTheDataPathDoesNotCoverIt(t *testing.T) {
 	}
 	img, _ := Lookup("mysql-8.4")
 	for target, want := range map[string]bool{"/var/lib": true, "/var/lib/mysql": false} {
-		body, err := r.m.createBody(siteA, Service{Name: "db", Image: img, Volumes: []Volume{{Folder: "x", Target: target}}}, r.m.mount, ext.ContainerLimits{MemoryMB: 512, CPUs: 1, Pids: 10}, "net")
+		body, err := r.m.createBody(context.Background(), siteA, Service{Name: "db", Image: img, Volumes: []Volume{{Folder: "x", Target: target}}}, r.m.mount, ext.ContainerLimits{MemoryMB: 512, CPUs: 1, Pids: 10}, "net")
 		if err != nil {
 			t.Fatal(err)
 		}

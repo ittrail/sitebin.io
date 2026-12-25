@@ -20,6 +20,21 @@ func off() *ViewAddress { return &ViewAddress{Mode: ViewOff} }
 
 func TestStrictestRules(t *testing.T) {
 	lock := &SiteLock{At: t0, By: "operator", Reason: "abuse"}
+	running := func(id, ending string) *Test {
+		return &Test{ID: id, StartedAt: t0, Ending: ending, Versions: []TestVersion{{Key: "b", Site: "site-of-" + id, Share: 50}}}
+	}
+	ended := func(id, outcome string) *Test {
+		x := running(id, "")
+		x.EndedAt, x.Outcome = tp(time.Hour), outcome
+		return x
+	}
+	testIs := func(want *Test) func(*testing.T, Meta) {
+		return func(t *testing.T, o Meta) {
+			if !reflect.DeepEqual(o.Test, want) {
+				t.Fatalf("the test is %+v, want %+v", o.Test, want)
+			}
+		}
+	}
 	cases := []struct {
 		name     string
 		old, new Meta
@@ -44,6 +59,26 @@ func TestStrictestRules(t *testing.T) {
 		{"visitors' warning kept when new has none", Meta{VisitorWarning: tp(0)}, Meta{}, func(t *testing.T, o Meta) {
 			if o.VisitorWarning == nil {
 				t.Fatal("warning lost")
+			}
+		}, false},
+		{"a test that started waits for the final meta", Meta{}, Meta{Test: running("aaaaaa", "")}, testIs(nil), false},
+		{"a test kept with version a goes on until the final meta", Meta{Test: running("aaaaaa", "")}, Meta{Test: ended("aaaaaa", "a")}, testIs(running("aaaaaa", "")), false},
+		{"a test that is ending with version b", Meta{Test: running("aaaaaa", "")}, Meta{Test: running("aaaaaa", "b")}, testIs(running("aaaaaa", "b")), true},
+		{"a test that ended with version b is ending with it", Meta{Test: running("aaaaaa", "")}, Meta{Test: ended("aaaaaa", "b")}, testIs(running("aaaaaa", "b")), true},
+		{"a test keeps ending with version b until the final meta", Meta{Test: running("aaaaaa", "b")}, Meta{Test: running("aaaaaa", "")}, testIs(running("aaaaaa", "b")), false},
+		{"a test ending with version b where old has it ended", Meta{Test: ended("aaaaaa", "b")}, Meta{Test: running("aaaaaa", "b")}, testIs(running("aaaaaa", "b")), true},
+		{"a test ending with version b where old has none", Meta{}, Meta{Test: running("aaaaaa", "b")}, testIs(running("aaaaaa", "b")), true},
+		{"another test that is ending with version b", Meta{Test: running("aaaaaa", "")}, Meta{Test: running("bbbbbb", "b")}, testIs(running("bbbbbb", "b")), true},
+		{"another test that ended with version b says nothing of old's", Meta{Test: running("aaaaaa", "")}, Meta{Test: ended("bbbbbb", "b")}, testIs(running("aaaaaa", "")), false},
+		{"an ended test stays ended", Meta{Test: ended("aaaaaa", "a")}, Meta{Test: ended("bbbbbb", "b")}, testIs(ended("aaaaaa", "a")), false},
+		{"closed from new", Meta{}, Meta{Closed: tp(0)}, func(t *testing.T, o Meta) {
+			if o.Closed == nil || !o.Closed.Equal(t0) {
+				t.Fatalf("not closed: %v", o.Closed)
+			}
+		}, true},
+		{"closed stays when new is open", Meta{Closed: tp(0)}, Meta{}, func(t *testing.T, o Meta) {
+			if o.Closed == nil {
+				t.Fatal("open")
 			}
 		}, false},
 		{"view password from new", Meta{}, Meta{ViewPasswordProtected: true, ViewPasswordHash: "n"}, func(t *testing.T, o Meta) {
@@ -158,6 +193,9 @@ func TestStrictestRules(t *testing.T) {
 			if !reflect.DeepEqual(c.old, before) {
 				t.Fatal("old was modified")
 			}
+			if again, more := Strictest(out, c.new); more {
+				t.Fatalf("the result is tightened again, to %+v", again)
+			}
 		})
 	}
 }
@@ -222,6 +260,9 @@ func randMeta(r *rand.Rand) Meta {
 	}
 	if r.Intn(3) == 0 {
 		m.VisitorWarning = tp(time.Duration(r.Intn(3)) * time.Second)
+	}
+	if r.Intn(3) == 0 {
+		m.Closed = tp(time.Duration(r.Intn(3)) * time.Second)
 	}
 	if r.Intn(2) == 0 {
 		m.ViewPasswordProtected = true
@@ -290,6 +331,9 @@ func TestStrictestNeverLooserThanEither(t *testing.T) {
 		}
 		if (old.VisitorWarning != nil || nw.VisitorWarning != nil) && out.VisitorWarning == nil {
 			fail("visitors' warning lost")
+		}
+		if (old.Closed != nil || nw.Closed != nil) && out.Closed == nil {
+			fail("a closed site is open")
 		}
 		if (old.ViewPasswordProtected || nw.ViewPasswordProtected) && !out.ViewPasswordProtected {
 			fail("view password lost")

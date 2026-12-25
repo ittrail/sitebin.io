@@ -76,6 +76,18 @@ func TestRecordDoesNotMergeAcrossDifferences(t *testing.T) {
 
 // Origin events and token mints always stand alone: "minted twice" is a
 // different fact from "minted once".
+// A webhook that is set and removed again within minutes must not read as set.
+func TestRecordKeepsWebhookChangesApart(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "p.jsonl")
+	for i, d := range []string{"k9 set hooks.example.com", "k9 test", "k9 test", "k9 remove"} {
+		Record(p, Entry{Time: t0.Add(time.Duration(i) * time.Second), Action: ActionFormWebhook, Detail: d})
+	}
+	got, _ := Read(p)
+	if len(got) != 3 || got[0].Detail != "k9 set hooks.example.com" || got[1].Times() != 2 || got[2].Detail != "k9 remove" {
+		t.Fatalf("want set, two tests in one line, and remove; got %+v", got)
+	}
+}
+
 func TestRecordNeverMergesOriginsOrMints(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "p.jsonl")
 	for _, a := range []string{ActionTokenMint, ActionTokenMint, ActionSignup, ActionSiteCreate, ActionSiteCreate} {

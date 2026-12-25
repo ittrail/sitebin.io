@@ -283,6 +283,10 @@ func (p *provider) clusterView() (clusterView, error) {
 		v.Warnings = append(v.Warnings, "A switchover's record ("+cluster.HandoverFile+") is left on this node: the cluster state stays frozen until it is resolved. sitebin cluster status says more.")
 	}
 
+	if st.Writer == me.NodeID {
+		v.Warnings = append(v.Warnings, cluster.RestoreWarnings(p.host.DataDir())...)
+	}
+
 	// This node's set-asides from its own folder, every other member's from
 	// its report.
 	own, dirs, err := cluster.ListSetAside(p.host.DataDir())

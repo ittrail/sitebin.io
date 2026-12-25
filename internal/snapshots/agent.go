@@ -1,6 +1,7 @@
 package snapshots
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,9 +11,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ittrail/sitebin.io/internal/dbdump"
+	"github.com/ittrail/sitebin.io/internal/store"
 )
 
 // AgentConfig is what `sitebin agent` runs with, on the instance's host.
@@ -98,6 +103,7 @@ func (a *Agent) Handler() http.Handler {
 	m.HandleFunc("GET /v1/sites/{view}/versions", a.handleVersions)
 	m.HandleFunc("GET /v1/snapshots/{id}/sites/{view}/meta", a.handleMeta)
 	m.HandleFunc("GET /v1/snapshots/{id}/sites/{view}/files", a.handleFiles)
+	m.HandleFunc("GET /v1/snapshots/{id}/sites/{view}/databases", a.handleDatabases)
 	m.HandleFunc("GET /v1/quota", a.handleQuotaSites)
 	m.HandleFunc("PUT /v1/quota/{view}", a.handleQuota)
 	m.HandleFunc("POST /v1/backup-now", a.handleBackupNow)
@@ -157,6 +163,14 @@ func (a *Agent) IndexNow(ctx context.Context) {
 		}
 		if err := a.idx.Put(s.ID, m); err != nil {
 			a.cfg.Log.Warn("snapshots: index not saved", "snapshot", s.ID, "err", err)
+		}
+		if _, without := copies(m); len(without) > 0 {
+			var names []string
+			for _, d := range without[:min(len(without), maxNamed)] {
+				names = append(names, d.Site+"/"+d.Service+": "+d.Reason)
+			}
+			a.cfg.Log.Warn("snapshots: databases without a consistent copy, only their files are in it", "snapshot", s.ID,
+				"count", len(without), "databases", strings.Join(names, ", "))
 		}
 	}
 }
@@ -263,6 +277,11 @@ func (a *Agent) handleStatus(w http.ResponseWriter, r *http.Request) {
 		}
 		out["runs"] = runs
 	}
+	// What the last `sitebin backup` says of itself: a run counts as done
+	// that holds a site without its repository.
+	if m, ok, err := store.ReadBackupMark(a.cfg.DataDir); err == nil && ok {
+		out["last_backup"] = m
+	}
 	out["restore"] = a.restoreState()
 	writeJSON(w, 200, out)
 }
@@ -273,6 +292,43 @@ type snapshotRow struct {
 	Indexed bool  `json:"indexed"`
 	Sites   int   `json:"sites"`
 	Bytes   int64 `json:"bytes"`
+	// Dumped are the databases the snapshot holds a dump of, FilesOnly those
+	// it holds as files copied while they ran.
+	Dumped    int `json:"databases_dumped"`
+	FilesOnly int `json:"databases_files_only"`
+	// WithoutCopy says which the latter are, and why: the first maxNamed.
+	WithoutCopy []databaseRow `json:"databases_without_copy,omitempty"`
+}
+
+// databaseRow is a database a snapshot holds no consistent copy of.
+type databaseRow struct {
+	Site    string `json:"site"`
+	Service string `json:"service"`
+	Kind    string `json:"kind"`
+	Reason  string `json:"reason"`
+}
+
+// maxNamed is how many databases a list or a log line names.
+const maxNamed = 20
+
+// copies counts the databases of a snapshot's sites: those it holds a dump
+// of, and those it holds as files copied while they ran, by site and service.
+func copies(sites map[string]SiteSummary) (dumped int, without []databaseRow) {
+	for view, s := range sites {
+		for _, d := range s.Databases {
+			switch d.Reason {
+			case "":
+				dumped++
+			case dbdump.ReasonStopped:
+			default:
+				without = append(without, databaseRow{view, d.Service, d.Kind, d.Reason})
+			}
+		}
+	}
+	slices.SortFunc(without, func(a, b databaseRow) int {
+		return cmp.Or(strings.Compare(a.Site, b.Site), strings.Compare(a.Service, b.Service))
+	})
+	return dumped, without
 }
 
 func (a *Agent) handleSnapshots(w http.ResponseWriter, r *http.Request) {
@@ -289,6 +345,9 @@ func (a *Agent) handleSnapshots(w http.ResponseWriter, r *http.Request) {
 			for _, x := range m {
 				row.Bytes += x.Bytes
 			}
+			row.Dumped, row.WithoutCopy = copies(m)
+			row.FilesOnly = len(row.WithoutCopy)
+			row.WithoutCopy = row.WithoutCopy[:min(row.FilesOnly, maxNamed)]
 		}
 		rows = append(rows, row)
 	}
@@ -354,8 +413,28 @@ func (a *Agent) handleFiles(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	a.sendTar(w, r, s, view, "sites/"+view+"/files")
+}
+
+// handleDatabases answers a tar of the dumps the snapshot holds of the
+// site's databases, 404 when it holds none.
+func (a *Agent) handleDatabases(w http.ResponseWriter, r *http.Request) {
+	s, view, ok := a.siteRequest(w, r)
+	if !ok {
+		return
+	}
+	// The index knows, without a walk of the archive.
+	if m, _ := a.idx.Get(s.ID); !Dumps(m[view].Databases) {
+		a.failed(w, ErrNotFound)
+		return
+	}
+	a.sendTar(w, r, s, view, dbdump.Dir+"/"+view)
+}
+
+// sendTar answers a tar of path in the snapshot.
+func (a *Agent) sendTar(w http.ResponseWriter, r *http.Request, s Snapshot, view, path string) {
 	cw := &countWriter{w: w}
-	if err := a.cfg.Source.Tar(r.Context(), s.ID, []string{"sites/" + view + "/files"}, cw); err != nil {
+	if err := a.cfg.Source.Tar(r.Context(), s.ID, []string{path}, cw); err != nil {
 		if cw.n == 0 {
 			a.failed(w, err)
 			return

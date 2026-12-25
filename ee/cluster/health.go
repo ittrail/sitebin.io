@@ -27,12 +27,12 @@ import (
 // which no distributor needs for a check.
 //
 //   - /serve: 200 while the node is in rotation (InRotation) and does not
-//     drain; 404 while it would answer 200 but drains for a role change
-//     (serveStatus); 503 for every other reason it is out, also while it
-//     drains. A distributor that reads 404 as a soft stop (HAProxy's
-//     http-check disable-on-404) sends a draining node no new connections
-//     and keeps the ones open on it; one that reads it as 503 takes the
-//     node out as before.
+//     drain; 404 while it would answer 200 but drains, for a role change or
+//     a planned stop (serveStatus); 503 for every other reason it is out,
+//     also while it drains. A distributor that reads 404 as a soft stop
+//     (HAProxy's http-check disable-on-404) sends a draining node no new
+//     connections and keeps the ones open on it; one that reads it as 503
+//     takes the node out as before.
 //   - /writer: 200 only on the writer of the current epoch, while its
 //     serving switch is on, else 503. Everything that must reach the writer
 //     directly (FTP, its passive range) is sent where it answers 200.
@@ -62,6 +62,7 @@ const (
 	healthInRotation    = "in rotation\n"
 	healthNotInRotation = "not in rotation\n"
 	healthDraining      = "draining for a role change\n"
+	healthStopping      = "draining to stop\n"
 	healthWriter        = "writer\n"
 	healthNotWriter     = "not the writer\n"
 	healthNotFound      = "not found\n"
@@ -99,7 +100,11 @@ func (n *Node) HealthHandler() http.Handler {
 			case http.StatusOK:
 				healthAnswer(w, r, code, healthInRotation)
 			case http.StatusNotFound:
-				healthAnswer(w, r, code, healthDraining)
+				body := healthDraining
+				if n.stopping.Load() {
+					body = healthStopping
+				}
+				healthAnswer(w, r, code, body)
 			default:
 				healthAnswer(w, r, code, healthNotInRotation)
 			}
@@ -122,7 +127,9 @@ func (n *Node) HealthHandler() http.Handler {
 //     switchover from its holding until it ends or the switch aborts, its
 //     target from the writer's notice or its prepare until it ends or the
 //     drain lifts, and a follower promoted outside a handover from the
-//     moment the state names it the writer until it ends.
+//     moment the state names it the writer until it ends; and any node that
+//     was asked to stop while /serve did not answer 503, until it ends
+//     (Stopping).
 //   - 503 for every other reason it is out: its edge does not run, its
 //     serving switch is off, it is stale or not current. A drain at the
 //     same time changes nothing: the distributor marks such a node down,
@@ -147,7 +154,9 @@ func (n *Node) serveStatus() int {
 	switch {
 	case !in || !n.edgeReady.Load():
 		return http.StatusServiceUnavailable
-	case handing:
+	case n.stopping.Load() && !n.stopServed.Load():
+		return http.StatusServiceUnavailable
+	case handing, n.stopping.Load():
 		return http.StatusNotFound
 	case n.draining.Load():
 		if !n.drainWaitsNow() {
@@ -170,13 +179,13 @@ func (n *Node) ownServing() bool {
 }
 
 // servesVisitors reports whether /serve answers 200 for a node whose
-// rotation decision is in: its edge runs, and no drain for a role change
-// takes it out. From a switchover's holding on, on its target from the
+// rotation decision is in: its edge runs, it was not asked to stop, and no
+// drain for a role change takes it out. From a switchover's holding on, on its target from the
 // writer's notice or the prepare on, and on a follower from the moment the
 // state names it the writer, the distributor takes this node out before it
 // refuses or ends: the gate itself still serves (InRotation) what it holds.
 func (n *Node) servesVisitors(in bool) bool {
-	return in && n.edgeReady.Load() && !n.sw.handing.Load() && !n.draining.Load()
+	return in && n.edgeReady.Load() && !n.stopping.Load() && !n.sw.handing.Load() && !n.draining.Load()
 }
 
 // healthAnswer writes one answer; a HEAD gets its headers only.

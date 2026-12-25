@@ -34,11 +34,12 @@ func LockRetentionEnds(l *SiteLock, r time.Duration) (time.Time, bool) {
 }
 
 // LockPurgeAt is when the sweep purges a site under lock l with retention r,
-// and false when it never does: no lock, an evidence hold, or no retention.
+// and false when it never does: no lock, an evidence hold, no retention, or a
+// deleted site, which goes as soon as it can.
 // The one statement of the rule — the sweep, the register and the CLI all
 // ask it.
 func LockPurgeAt(l *SiteLock, r time.Duration) (time.Time, bool) {
-	if l != nil && l.Hold != nil {
+	if l != nil && (l.Hold != nil || l.By == LockByDelete) {
 		return time.Time{}, false
 	}
 	return LockRetentionEnds(l, r)
@@ -101,6 +102,9 @@ func (s *Store) PurgeLocked(site *Site, now time.Time) (bool, error) {
 	r := s.lockRetention
 	var gone Meta
 	err = s.deleteChecked(site, func(m *Meta) error {
+		if gone.Locked != nil && m != nil && m.Deleting() {
+			return nil // decided, and begun
+		}
 		if m == nil || !lockPurgeDue(m.Locked, r, now) {
 			// An unreadable meta.json is not a lock past its retention:
 			// the purge never deletes on a guess.
@@ -112,7 +116,8 @@ func (s *Store) PurgeLocked(site *Site, now time.Time) (bool, error) {
 	if errors.Is(err, errNotDue) {
 		return false, nil
 	}
-	if err != nil {
+	remains := errors.Is(err, ErrRemains)
+	if err != nil && !remains {
 		return false, err
 	}
 	if s.purgeHook != nil {
@@ -126,5 +131,5 @@ func (s *Store) PurgeLocked(site *Site, now time.Time) (bool, error) {
 			At:        now,
 		})
 	}
-	return true, nil
+	return !remains, err
 }

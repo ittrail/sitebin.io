@@ -88,6 +88,37 @@ type receipts struct {
 	bytes map[string]int64
 }
 
+// uploadsInto counts the uploads that put file after file into a site as it
+// serves, by view id. The site's lock does not say that one is under way: a file
+// takes it only once it has arrived, and those before it are in the site then.
+type uploadsInto struct {
+	mu sync.Mutex
+	n  map[string]int
+}
+
+// begin counts one more until end is called.
+func (u *uploadsInto) begin(viewID string) (end func()) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.n == nil {
+		u.n = make(map[string]int)
+	}
+	u.n[viewID]++
+	return sync.OnceFunc(func() {
+		u.mu.Lock()
+		defer u.mu.Unlock()
+		if u.n[viewID]--; u.n[viewID] == 0 {
+			delete(u.n, viewID)
+		}
+	})
+}
+
+func (u *uploadsInto) underWay(viewID string) bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.n[viewID] > 0
+}
+
 // receivingFile is the temp file a large body goes to. What all of one site's
 // hold together is bounded by twice what the site may hold, and none grows
 // once the volume is short of space.

@@ -271,9 +271,15 @@ func (n *Node) serveHandover(w http.ResponseWriter, r *http.Request) {
 		n.refuse(w, r, http.StatusConflict, codeNotPromotable, strings.Join(reasons, "; "))
 		return
 	}
-	// 6. One handover at a time: none prepared or claimed, and no other
-	// prepare catching up.
+	// 6. This node goes on running (asked under the lock Stopping asks for a
+	// handover under), and one handover at a time: none prepared or claimed,
+	// and no other prepare catching up.
 	n.handoverMu.Lock()
+	if n.stopping.Load() {
+		n.handoverMu.Unlock()
+		n.refuse(w, r, http.StatusConflict, codeNotPromotable, nodeStopping)
+		return
+	}
 	if n.preparing || n.liveHandoverLocked(n.o.Now()) {
 		n.handoverMu.Unlock()
 		n.refuse(w, r, http.StatusConflict, codeHandoverBusy, "another handover is running on this node")

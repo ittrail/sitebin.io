@@ -954,6 +954,30 @@ func TestBackupIsWholeWhenOnlyTheWayInCloses(t *testing.T) {
 	}
 }
 
+// Nobody misses the files of a site that was deleted and could not be removed
+// yet, and they fail no backup.
+func TestBackupMissesNothingOfADeletedSite(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission bits do not bind root")
+	}
+	src := t.TempDir()
+	writeTree(t, src, map[string]string{
+		"sites/abc/meta.json":   `{"locked":{"at":"2026-12-20T10:00:00Z","by":"` + store.LockByDelete + `"}}`,
+		"sites/abc/files/a.txt": "a",
+	})
+	closed := filepath.Join(src, "sites", "abc", "files")
+	if err := os.Chmod(closed, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(closed, 0o755) })
+	if err := backupData(src, filepath.Join(t.TempDir(), "backup.tar.gz")); err != nil {
+		t.Errorf("the backup said %v", err)
+	}
+	if mark, _, _ := store.ReadBackupMark(src); len(mark.NoFiles) != 0 || mark.Skipped != 1 {
+		t.Errorf("the note is %+v", mark)
+	}
+}
+
 // What stands in an entry's place may be a file its owner may not write to, as
 // every object of a Git repository is: the archive's comes back all the same.
 func TestRestoreOverReadOnlyFiles(t *testing.T) {

@@ -14,6 +14,7 @@ import (
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/ittrail/sitebin.io/internal/ext"
+	"github.com/ittrail/sitebin.io/internal/forms"
 	"github.com/ittrail/sitebin.io/internal/mcp"
 	"github.com/ittrail/sitebin.io/internal/store"
 )
@@ -775,6 +776,141 @@ func TestMCPFormsLifecycle(t *testing.T) {
 	if !res.IsError || !strings.Contains(mcpText(res), "list_forms") {
 		t.Fatalf("removing twice = %s", mcpText(res))
 	}
+}
+
+func TestMCPFormWebhook(t *testing.T) {
+	e, rs, p := webhookEnv(t, nil)
+	cs := mcpClient(t, e, nil)
+	id, pw := mcpCreate(t, cs, "<h1>hi</h1>")
+	do := func(tool string, args map[string]any) (map[string]any, map[string]any) {
+		t.Helper()
+		args["edit_id"], args["edit_password"] = id, pw
+		res := mcpCall(t, cs, tool, args)
+		if res.IsError {
+			t.Fatalf("%s: %s", tool, mcpText(res))
+		}
+		m := res.StructuredContent.(map[string]any)
+		f := m["forms"].([]any)[0].(map[string]any)
+		hook, _ := f["webhook"].(map[string]any)
+		return m, hook
+	}
+	// A form without a webhook carries no field a cached schema would refuse.
+	m, _ := do("add_form", map[string]any{"form": map[string]any{"name": "Contact", "recipient": "office@example.com"}})
+	if s := fmt.Sprint(m); strings.Contains(s, "webhook") {
+		t.Errorf("a form without a webhook names one: %s", s)
+	}
+	key := m["forms"].([]any)[0].(map[string]any)["key"].(string)
+	_, hook := do("update_form", map[string]any{"key": key, "form": map[string]any{"webhook_url": testHook}})
+	if hook["status"] != "pending" || !strings.HasPrefix(fmt.Sprint(hook["secret"]), "whsec_") {
+		t.Fatalf("update_form = %v, want pending with the secret", hook)
+	}
+	if _, hook = do("list_forms", map[string]any{}); hook["secret"] != nil || hook["url"] != testHook {
+		t.Errorf("list_forms = %v, want the webhook without its secret", hook)
+	}
+	do("manage_form_webhook", map[string]any{"key": key, "action": "send_code"})
+	if n := len(p.events("verification")); n != 2 {
+		t.Errorf("%d codes were sent, want 2", n)
+	}
+	if _, hook = do("manage_form_webhook", map[string]any{"key": key, "action": "verify", "code": p.code(t)}); hook["status"] != "active" {
+		t.Fatalf("verify = %v", hook)
+	}
+	if m, _ = do("manage_form_webhook", map[string]any{"key": key, "action": "test"}); m["webhook_test"].(map[string]any)["delivered"] != true {
+		t.Errorf("test = %v", m["webhook_test"])
+	}
+	if _, hook = do("manage_form_webhook", map[string]any{"key": key, "action": "new_secret"}); hook["secret"] == nil || hook["old_secret_until"] == nil {
+		t.Errorf("new_secret = %v", hook)
+	}
+	if res := mcpCall(t, cs, "manage_form_webhook", map[string]any{"edit_id": id, "edit_password": pw, "key": key, "action": "launch"}); !res.IsError || !strings.Contains(mcpText(res), "send_code, verify, new_secret or test") {
+		t.Errorf("an unknown action = %s", mcpText(res))
+	}
+	if res := mcpCall(t, cs, "manage_form_webhook", map[string]any{"edit_id": id, "edit_password": pw, "key": key, "action": "verify", "code": "x"}); !res.IsError || !strings.Contains(mcpText(res), "already verified") {
+		t.Errorf("verifying twice = %s", mcpText(res))
+	}
+	p.answer(410)
+	if m, hook = do("manage_form_webhook", map[string]any{"key": key, "action": "test"}); hook["status"] != "stopped" || hook["stopped_by"] != "endpoint" {
+		t.Errorf("a test the endpoint answers with 410 = %v, webhook %v, want it stopped", m["webhook_test"], hook)
+	}
+	if _, hook = do("update_form", map[string]any{"key": key, "form": map[string]any{"webhook_url": ""}}); hook != nil {
+		t.Errorf("webhook after its removal = %v", hook)
+	}
+	if rs.count() != 1 {
+		t.Errorf("%d mails, want the confirmation alone", rs.count())
+	}
+}
+
+// A test takes as long as its endpoint does. A webhook that a submission's 410
+// stopped in the meantime is shown as stopped, whatever the test was answered.
+func TestMCPWebhookStoppedDuringATest(t *testing.T) {
+	for _, bearer := range []string{"jwt-rw", "jwt-wo"} {
+		for _, status := range []int{204, 410, 500} {
+			t.Run(fmt.Sprintf("%s and the test gets %d", bearer, status), func(t *testing.T) {
+				e := writeOnlyEnv(t)
+				site, key := canarySite(t, e)
+				e.api.forms.hooks.post = endpointFunc(func(r forms.WebhookRequest) forms.WebhookResult {
+					// What the queue does when a submission is answered 410.
+					e.api.webhookGone(forms.WebhookEvent{ID: "evt_submission", SiteID: site.ViewID, FormKey: key, URL: r.URL})
+					return forms.WebhookResult{Status: status}
+				})
+				got := webhookTestAnswer(t, e, bearer, site, key)
+				if got.WebhookTest == nil || got.WebhookTest.HTTPStatus != status || got.Forms[0].Webhook.Status != store.WebhookStopped {
+					t.Errorf("answer = %s, want the webhook stopped", wholeAnswer(t, got))
+				}
+			})
+		}
+	}
+}
+
+// A test that is still under way when the site gets a new owner shows nothing
+// of what they have set since, not even when it stops their webhook because
+// it has the same address.
+func TestMCPWebhookTestShowsNothingOfANewOwner(t *testing.T) {
+	for _, status := range []int{204, 410, 500} {
+		t.Run(fmt.Sprintf("the test gets %d", status), func(t *testing.T) {
+			e := writeOnlyEnv(t)
+			site, key := canarySite(t, e)
+			e.api.forms.hooks.post = endpointFunc(func(forms.WebhookRequest) forms.WebhookResult {
+				transferred(t, e, site)
+				now, err := e.st.ByViewID(site.ViewID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				name, recipient := "New owner's form", "new-owner@example.com"
+				if _, _, err := e.st.UpdateForm(now, key, store.FormPatch{Name: &name, Recipient: &recipient, Webhook: store.NewFormWebhook(canaryHook)}); err != nil {
+					t.Fatal(err)
+				}
+				return forms.WebhookResult{Status: status}
+			})
+			got := webhookTestAnswer(t, e, "jwt-rw", site, key)
+			if f := got.Forms[0]; f.Name != "canary form" || f.Recipient != canaryRecipient || f.Webhook.Status != store.WebhookActive {
+				t.Errorf("answer = %s, want the form as it was", wholeAnswer(t, got))
+			}
+			now, _ := e.st.ByViewID(site.ViewID)
+			want := store.WebhookPending
+			if status == 410 {
+				want = store.WebhookStopped
+			}
+			if f, _, _ := store.FindForm(now.Meta, key); f.Webhook == nil || f.Webhook.Status != want {
+				t.Errorf("the new owner's webhook = %+v, want it %s", f.Webhook, want)
+			}
+		})
+	}
+}
+
+// webhookTestAnswer is what manage_form_webhook answers to a test.
+func webhookTestAnswer(t *testing.T, e *env, bearer string, site *store.Site, key string) mcp.FormsResult {
+	t.Helper()
+	res := mcpCall(t, mcpClient(t, e, bearerHeader(bearer)), "manage_form_webhook", map[string]any{"edit_id": site.EditID, "key": key, "action": mcp.WebhookTest})
+	if res.IsError {
+		t.Fatal(mcpText(res))
+	}
+	var out mcp.FormsResult
+	if err := json.Unmarshal([]byte(wholeAnswer(t, res.StructuredContent)), &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Forms) != 1 || out.Forms[0].Webhook == nil {
+		t.Fatalf("answer = %s, want the form with its webhook", wholeAnswer(t, out))
+	}
+	return out
 }
 
 // The adapter hands the MCP caller's IP to the confirmation throttle, for

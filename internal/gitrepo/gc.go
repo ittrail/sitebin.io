@@ -121,6 +121,28 @@ var (
 	packLeftovers   = []string{"tmp_", ".tmp-"}
 )
 
+// Scratch reports whether segs[i], a component of a path inside a repository,
+// is a scratch file or folder of git's, which no copy of the repository may
+// hold. Git forbids a ref name ending in ".lock", so a "*.lock" anywhere is
+// git's lock and no user's ref; the "tmp_*" and ".tmp-*" names are git's only
+// below objects/ (refs/heads/tmp_fix is a branch); "incoming-*" and
+// "tmp_objdir-*" are objects/'s quarantine folders. gc.pid is git's too and is
+// not among them on purpose: whoever reads a repository twice to see whether
+// it changed sees by it that a collection ran meanwhile.
+func Scratch(segs []string, i int) bool {
+	base := segs[i]
+	if strings.HasSuffix(base, ".lock") {
+		return true
+	}
+	if len(segs) < 2 || segs[0] != "objects" || i < 1 {
+		return false
+	}
+	if strings.HasPrefix(base, "tmp_") || strings.HasPrefix(base, ".tmp-") {
+		return true
+	}
+	return i == 1 && (strings.HasPrefix(base, "incoming-") || strings.HasPrefix(base, "tmp_objdir-"))
+}
+
 // pushKeep starts the .keep file receive-pack holds on a pushed pack until
 // its refs are updated. A receive-pack killed in between leaves the pack kept,
 // and gc never repacks or prunes a kept pack.

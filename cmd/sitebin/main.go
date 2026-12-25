@@ -19,6 +19,9 @@
 //	                            but lacks the files of a site, 1 when there is none
 //	sitebin restore <file>      restore the data dir from a backup; exit code 3 when something
 //	                            of a site could not be written, 1 when it stopped
+//	sitebin databases dump      write a dump of every container project's database into the data dir,
+//	                            for a backup another tool makes of it (Enterprise)
+//	sitebin databases clear     remove those dumps, once that tool has read the data dir
 //	sitebin cluster …           cluster mode (Enterprise)
 //
 // On a cluster follower the writing commands (writingCommand) refuse before
@@ -199,6 +202,14 @@ func main() {
 			}
 			complain(what, err)
 			os.Exit(code)
+		}
+	case "databases":
+		if err := databases(os.Args[2:], os.Stderr); errors.Is(err, ext.ErrUsage) {
+			fmt.Fprintln(os.Stderr, databasesUsage)
+			os.Exit(2)
+		} else if err != nil {
+			complain("databases failed:", err)
+			os.Exit(1)
 		}
 	case "agent":
 		if err := runAgent(os.Args[2:]); err != nil {
@@ -415,17 +426,25 @@ func clusterNode(p ext.Provider) ext.ClusterNode {
 // the forward listener and runs the cluster Caddyfile, whose storage module
 // reaches the backend with the storage token Caddy alone is handed
 // (listenersFor, openEdge, caddyEnv), and its health listener says it takes
-// visitors only once that Caddy listens (awaitEdge).
+// visitors only once that Caddy listens (awaitEdge). A signal is a planned
+// end: a cluster node leaves the rotation and finishes what is open first
+// (leaveRotation); everything else ends the run at once.
 func serve() error {
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stdout, nil)))
 	cfg := mustConfig()
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	// asked ends with the signal, ctx with the run: Caddy and the cluster
+	// node run on ctx, so that a planned end can let them finish first
+	// (leaveRotation). Until this run is up, the signal is its end.
+	asked, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	ctx, end := context.WithCancel(context.Background())
+	defer end()
+	up := context.AfterFunc(asked, end)
 	// The extension acts first: before the store, .secret or any listener.
 	if err := bootExtension(ctx, cfg.DataDir); err != nil {
 		return err
 	}
-	if ctx.Err() != nil { // a Boot that blocked until the signal started nothing else
+	if asked.Err() != nil { // a Boot that blocked until the signal started nothing else
 		return nil
 	}
 	// A cluster node, when Boot started one; nil on a single instance. A
@@ -528,6 +547,11 @@ func serve() error {
 	default:
 		slog.Info("abuse alerts", "to", strings.Join(cfg.AbuseAlertsTo, ","))
 	}
+	own, err := net.InterfaceAddrs()
+	if err != nil {
+		slog.Warn("this machine's networks could not be read", "err", err)
+	}
+	logFormWebhooks(slog.Default(), cfg, os.Environ(), own)
 	if cfg.DomainVerification == config.DomainVerifyOff {
 		slog.Warn("SITEBIN_DOMAIN_VERIFICATION=off: custom domains are attached without proof of ownership; only safe when every account holder is trusted")
 	}
@@ -544,8 +568,8 @@ func serve() error {
 	}
 
 	// The background jobs: the writer and a single instance run the sweep,
-	// the analytics writer and FTP; a follower the salts prune and its hits
-	// queue.
+	// the analytics writer and FTP; a follower the salts prune, the prune of
+	// its own dumps and its hits queue.
 	run := loopsFor(cfg, st.Follower())
 	public := newPublicServer(cfg.PublicAddr, api.Public())
 	internal := newInternalServer(cfg.InternalAddr, api.Internal())
@@ -555,7 +579,7 @@ func serve() error {
 	if run.Sweep {
 		sweep := sweepOptions(cfg, api.AnalyticsSalts())
 		sweep.Writer = sweepGate(node) // the writer of the current epoch alone sweeps
-		go cleanup.Run(ctx, st, cfg.CleanupInterval, api.GitRunner(), sweep)
+		go cleanup.Run(asked, st, cfg.CleanupInterval, api.GitRunner(), sweep)
 		// The account storage cap's figures, measured once now; every sweep
 		// measures them again, and every write keeps its own site's current.
 		// A follower takes no writes and runs no sweep, so nothing would keep
@@ -569,7 +593,10 @@ func serve() error {
 	if run.SaltsPrune {
 		// It needs no contact with the writer: a salt past its two days goes
 		// on every node, whatever replication is doing.
-		go analytics.RunPrune(ctx, api.AnalyticsSalts(), analytics.PruneCheckEvery, time.Now)
+		go analytics.RunPrune(asked, api.AnalyticsSalts(), analytics.PruneCheckEvery, time.Now)
+	}
+	if run.DumpsPrune {
+		go cleanup.RunLocalDumps(asked, st, cfg.CleanupInterval)
 	}
 	// The analytics writer. It stops after the listeners (below), so a page
 	// view authz admits while they shut down is still written, and it drains
@@ -651,14 +678,14 @@ func serve() error {
 	if forward != nil {
 		slog.Info("cluster: forward listener up", "addr", lis.Forward)
 	}
-	caddyDone, err := supervisor.StartCaddy(ctx, caddyfile, caddyEnv(api.StorageToken())...)
+	caddy, err := supervisor.StartCaddy(ctx, caddyfile, caddyEnv(api.StorageToken())...)
 	if err != nil {
 		return fmt.Errorf("start caddy: %w", err)
 	}
 	slog.Info("caddy started", "caddyfile", caddyfile, "https", !cfg.HTTPOnly)
 	// A cluster node's health listener says it takes visitors only once this
 	// Caddy listens; a single instance waits for nothing.
-	go awaitEdge(ctx, node, intakeProbe, edgePollEvery, edgeWaitMax, edgeSlowEvery, slog.Default())
+	go awaitEdge(asked, node, intakeProbe, edgePollEvery, edgeWaitMax, edgeSlowEvery, slog.Default())
 
 	// The node's end (it left, was removed, or its role changed) ends the
 	// run; without a node the channel is nil and never ready.
@@ -666,13 +693,20 @@ func serve() error {
 	if cb != nil {
 		ended = cb.Ended()
 	}
+	planned := up() // false: the signal came first, and ctx has ended with it
 	var runErr error
 	select {
-	case <-ctx.Done():
+	case <-asked.Done():
 		slog.Info("shutting down (signal)")
+		if planned {
+			again := make(chan os.Signal, 1)
+			signal.Notify(again, os.Interrupt, syscall.SIGTERM)
+			runErr = leaveRotation(node, caddy, again, errs, ended, slog.Default())
+			signal.Stop(again)
+		}
 	case err := <-errs:
 		runErr = err
-	case err := <-caddyDone:
+	case err := <-caddy.Done():
 		runErr = fmt.Errorf("caddy exited: %w", err)
 	case err := <-ended:
 		if err == nil {
@@ -681,7 +715,8 @@ func serve() error {
 		runErr = err
 	}
 
-	stop() // also asks the caddy child and the cluster node to stop via ctx
+	stop()
+	end() // asks the caddy child and the cluster node to stop via ctx
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	public.Shutdown(shutdownCtx)
@@ -695,6 +730,14 @@ func serve() error {
 	if cb != nil {
 		cb.Drain(5 * time.Second) // the cluster listener's in-flight requests
 	}
+	// Form webhooks that wait for another attempt get it now. The mails are
+	// out, and a delivery that hangs must not take the stop's time from the
+	// writers below.
+	hooksDone := make(chan struct{})
+	go func() {
+		defer close(hooksDone)
+		api.CloseFormWebhooks(5 * time.Second)
+	}()
 	stopAnalytics()
 	if analyticsDone != nil {
 		select { // the analytics writer's last records
@@ -714,8 +757,9 @@ func serve() error {
 	case <-reportDone:
 	case <-time.After(time.Second):
 	}
+	<-hooksDone
 	select { // give caddy a moment to drain
-	case <-caddyDone:
+	case <-caddy.Done():
 	case <-time.After(15 * time.Second):
 	}
 	if runErr != nil && !errors.Is(runErr, http.ErrServerClosed) {
@@ -928,8 +972,8 @@ func listSites(st *store.Store, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "%-26s  %-9s  %5s  %-10s  %-20s  %-15s  %-6s  %s\n", "VIEW-ID", "SIZE", "FILES", "MODE", "CREATED", "FROM", "LOCK", "OWNER/DOMAINS")
-	locked := 0
+	fmt.Fprintf(out, "%-26s  %-9s  %5s  %-10s  %-20s  %-15s  %-7s  %s\n", "VIEW-ID", "SIZE", "FILES", "MODE", "CREATED", "FROM", "LOCK", "OWNER/DOMAINS")
+	locked, deleted := 0, 0
 	for _, site := range sites {
 		bytes, files, _ := st.Usage(site)
 		owner := site.Meta.OwnerAccountID
@@ -937,18 +981,39 @@ func listSites(st *store.Store, out io.Writer) error {
 			owner += " " + strings.Join(site.Meta.CustomDomains, ",")
 		}
 		lock := "-"
-		if site.Meta.IsLocked() {
+		switch {
+		case site.Meta.Deleting():
+			lock = "DELETED"
+			deleted++
+		case site.Meta.IsLocked():
 			lock = "LOCKED"
 			locked++
 		}
-		fmt.Fprintf(out, "%-26s  %-9s  %5d  %-10s  %-20s  %-15s  %-6s  %s\n",
+		fmt.Fprintf(out, "%-26s  %-9s  %5d  %-10s  %-20s  %-15s  %-7s  %s\n",
 			site.ViewID, humanSize(bytes), files, site.Meta.Mode,
 			site.Meta.CreatedAt.Format("2006-01-02 15:04"), creatorIP(st, site), lock, termtext.Line(strings.TrimSpace(owner)))
-		if l := site.Meta.Locked; l != nil {
+		if l := site.Meta.Locked; site.Meta.Deleting() {
+			fmt.Fprintf(out, "    deleted %s%s · the running server tries again by itself\n", l.At.Format("2006-01-02 15:04"), reasonSuffix(l.Reason))
+		} else if l != nil {
 			fmt.Fprintf(out, "    locked %s by %s%s · %s\n", l.At.Format("2006-01-02 15:04"), l.By, reasonSuffix(l.Reason), retentionState(st, l))
 		}
 	}
-	fmt.Fprintf(out, "\n%d site(s), %d locked.\n", len(sites), locked)
+	fmt.Fprintf(out, "\n%d site(s), %d locked", len(sites), locked)
+	if deleted > 0 {
+		fmt.Fprintf(out, ", %d deleted with files that could not be removed", deleted)
+	}
+	fmt.Fprintln(out, ".")
+	left, err := st.Leftovers(time.Now())
+	if err != nil {
+		return err
+	}
+	for _, l := range left {
+		what := "left by the delete of an earlier version; the running server removes it"
+		if !l.Sure {
+			what = l.Why
+		}
+		fmt.Fprintf(out, "%s  no meta.json, changed %s: %s\n", termtext.Line(l.ViewID), l.Changed.Format("2006-01-02 15:04"), termtext.Line(what))
+	}
 	return nil
 }
 
@@ -1036,9 +1101,12 @@ func forceFlag(args []string) (bool, []string) {
 func deleteSite(st *store.Store, out io.Writer, key string, force bool) error {
 	site, err := findSite(st, key)
 	if err != nil {
+		if gone, lerr := deleteLeftover(st, out, key, force); gone || lerr != nil {
+			return lerr
+		}
 		return err
 	}
-	if site.Meta.IsLocked() && !force {
+	if site.Meta.Held() && !force {
 		return fmt.Errorf("site %s is locked%s — unlock it first, or delete it anyway with: sitebin delete --force %s",
 			site.ViewID, reasonSuffix(site.Meta.Locked.Reason), site.ViewID)
 	}
@@ -1047,10 +1115,43 @@ func deleteSite(st *store.Store, out io.Writer, key string, force bool) error {
 		del = st.ForceDelete
 	}
 	if err := del(site); err != nil {
-		return err
+		return asRootHint(err)
 	}
 	fmt.Fprintln(out, "deleted site", site.ViewID)
 	return nil
+}
+
+// asRootHint adds to an unfinished delete what finishes it: root may remove
+// what a container's root made.
+func asRootHint(err error) error {
+	if errors.Is(err, store.ErrRemains) {
+		return fmt.Errorf("%w To remove what is left now, run the same command as root (docker exec -u 0 ...)", err)
+	}
+	return err
+}
+
+// deleteLeftover removes the folder of a site that has no meta.json, named by
+// its view id. Unless a delete surely left it, that takes --force: its files
+// may be all that is left of somebody's site.
+func deleteLeftover(st *store.Store, out io.Writer, viewID string, force bool) (gone bool, err error) {
+	left, err := st.Leftovers(time.Now())
+	if err != nil {
+		return false, err
+	}
+	for _, l := range left {
+		if l.ViewID != viewID {
+			continue
+		}
+		if !l.Sure && !force {
+			return false, fmt.Errorf("site folder %s has no meta.json, and it may be no leftover of a deleted site: %s — look at it first, or delete it anyway with: sitebin delete --force %s", viewID, l.Why, viewID)
+		}
+		if err := st.ClearLeftover(viewID, time.Now(), force); err != nil {
+			return false, asRootHint(err)
+		}
+		fmt.Fprintln(out, "deleted the folder of site", viewID)
+		return true, nil
+	}
+	return false, nil
 }
 
 // lockSite places the operator's lock on a site from the command line: it is

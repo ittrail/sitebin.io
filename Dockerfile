@@ -26,19 +26,18 @@ ARG VERSION=dev
 # to start. The release pipeline passes the stack's root; e2e/license.ps1 passes
 # a throwaway one it minted itself.
 ARG LICENSE_ROOTS=""
-# -timeout 30m, not go test's default 10m: the release builds arm64 under
-# QEMU, where internal/httpapi alone takes 5-6 minutes, and a build whose
-# Caddy stage is not cached compiles Caddy beside it. That pushed the package
-# past 10 minutes on 2026-11-28 (enterprise, arm64) with no test hanging. The
-# enterprise edition's cluster replication tests take minutes even natively,
-# hence 30 rather than 20.
+# -timeout 30m, not go test's default 10m: under QEMU internal/httpapi alone
+# takes 5-14 minutes, and a build whose Caddy stage is not cached compiles
+# Caddy beside it. The enterprise edition's cluster replication tests take
+# minutes even natively, hence 30 rather than 20.
 # Built for another platform than the builder's (arm64 under QEMU on an amd64
-# runner), the build leaves out the tests of ee/cluster and ee/cluster/repl.
-# Each drives several nodes against wall-clock deadlines, and on GitHub's
-# runner they run about ten times slower under QEMU than natively: each ran
-# past 30 minutes there on 2026-12-22, where the other packages took about
-# 4 times their native time. CI's test job runs them natively before any image
-# is built, and every other package still runs here.
+# machine), the build leaves out the tests of ee/cluster and ee/cluster/repl.
+# Each drives several nodes against wall-clock deadlines, and under QEMU they
+# run about ten times slower than natively: each ran past 30 minutes on
+# GitHub's runner on 2026-12-22, where the other packages took about 4 times
+# their native time. Every other package still runs here. The published images
+# are each built on a machine of their own platform (release.yml), so they pass
+# the whole suite.
 # Any EDITION but the two fails the whole build: "FROM caddy-${EDITION}" below
 # would otherwise read another value as an image to pull and ship its caddy.
 ARG BUILDPLATFORM
@@ -95,11 +94,12 @@ RUN xcaddy build \
     --with github.com/caddy-dns/porkbun@v0.3.1
 
 # ---- caddy for the enterprise image: the same build, plus the sitebin storage
-# module (caddy/sitebinstorage, its own MIT Go module), which cluster mode's
-# Caddyfile names. Its vet and tests run here, against the Caddy it builds into,
-# and adapt the cluster goldens (SITEBIN_GOLDENS). -short skips the tests that
-# hold leases of a few hundred ms against the clock: this stage runs beside the
-# whole build stage, and under QEMU for arm64; local verification runs them.
+# module and the sitebin_linger listener wrapper (caddy/sitebinstorage, its own
+# MIT Go module), which cluster mode's Caddyfile names. Their vet and tests run
+# here, against the Caddy they build into, and adapt the cluster goldens
+# (SITEBIN_GOLDENS). -short skips the tests that hold leases of a few hundred ms
+# against the clock: this stage runs beside the whole build stage unless the
+# builder takes one step at a time; CI's test job runs them.
 # The builder digest, the replace and the raised modules are the community
 # stage's, for the same reasons: keep the two stages' lines equal.
 FROM caddy:2-builder@sha256:409a9e515de42fb07fda78ac23b0c37f75d6a039858c399cad3de5c1c97eeeeb AS caddy-enterprise

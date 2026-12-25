@@ -122,7 +122,7 @@ func (p *provider) lockHolds(acc *account.Account) (locked, caseOpen bool, err e
 		return false, false, err
 	}
 	for _, info := range infos {
-		if info.Locked != nil {
+		if info.Locked.Holds() {
 			locked = true
 			if info.Locked.Hold != nil {
 				return true, true, nil
@@ -146,7 +146,7 @@ func (p *provider) lockHolds(acc *account.Account) (locked, caseOpen bool, err e
 		case !listsAccount(admins, acc.ID):
 			continue
 		}
-		if info, ok := p.host.Sites().Info(id); ok && info.Locked != nil {
+		if info, ok := p.host.Sites().Info(id); ok && info.Locked.Holds() {
 			locked = true
 			if info.Locked.Hold != nil {
 				return true, true, nil

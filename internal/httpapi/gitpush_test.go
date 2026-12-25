@@ -105,10 +105,11 @@ func TestGitPushForcedUnknown(t *testing.T) {
 }
 
 // countingInspector is flakyInspector that also notes each query's
-// deadline and how often the force check ran.
+// deadline, when the first query came and how often the force check ran.
 type countingInspector struct {
 	flakyInspector
 	mu        sync.Mutex
+	first     time.Time
 	deadlines []time.Time
 	ancestors int
 }
@@ -119,6 +120,9 @@ func (c *countingInspector) note(ctx context.Context) {
 		d = time.Time{}
 	}
 	c.mu.Lock()
+	if c.first.IsZero() {
+		c.first = time.Now()
+	}
 	c.deadlines = append(c.deadlines, d)
 	c.mu.Unlock()
 }
@@ -153,7 +157,6 @@ func TestGitPushBookkeepingHasOneDeadline(t *testing.T) {
 	ins := &countingInspector{flakyInspector: flakyInspector{r: e.api.git, ancestorErr: gitrepo.ErrBusy}}
 	e.api.gitInspect = ins
 	second := cl.commit(wd, "b.txt", []byte("b"))
-	start := time.Now()
 	cl.mustGit(wd, "-c", "http.userAgent=busy", "push", "-q", remote, "HEAD:main", "HEAD:refs/heads/side", "HEAD:refs/heads/third")
 
 	if ins.ancestors != 1 {
@@ -167,8 +170,10 @@ func TestGitPushBookkeepingHasOneDeadline(t *testing.T) {
 			t.Errorf("query %d has deadline %v, want the bookkeeping's one %v", i, d, ins.deadlines[0])
 		}
 	}
-	if d := ins.deadlines[0]; d.After(start.Add(postPushBookkeeping + 5*time.Second)) {
-		t.Errorf("deadline %v is more than %v after the push began (%v)", d, postPushBookkeeping, start)
+	// Measured from the bookkeeping's first query, not from the client's
+	// start: how long git and the client take to get there is the machine's.
+	if d := ins.deadlines[0]; d.After(ins.first.Add(postPushBookkeeping)) {
+		t.Errorf("deadline %v is more than %v after the bookkeeping's first query (%v)", d, postPushBookkeeping, ins.first)
 	}
 	ps := gitPushes(t, e, site)
 	en := ps[len(ps)-1]

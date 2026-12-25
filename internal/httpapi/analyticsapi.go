@@ -128,19 +128,7 @@ func (a *API) getAnalytics(w http.ResponseWriter, r *http.Request, site *store.S
 // its funnels edited.
 func (a *API) putAnalytics(w http.ResponseWriter, r *http.Request, site *store.Site) {
 	var s store.Analytics
-	r.Body = http.MaxBytesReader(w, r.Body, maxAnalyticsSettings)
-	dec := json.NewDecoder(r.Body)
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&s); err != nil {
-		var tooBig *http.MaxBytesError
-		switch name, unknown := unknownJSONField(err); {
-		case errors.As(err, &tooBig):
-			writeError(w, 413, fmt.Sprintf("the settings are at most %d bytes", maxAnalyticsSettings))
-		case unknown:
-			writeJSON(w, 422, map[string]string{"error": fmt.Sprintf("unknown field %q", name), "field": name})
-		default:
-			writeError(w, 400, "invalid JSON body")
-		}
+	if !strictBody(w, r, "the settings are", maxAnalyticsSettings, &s) {
 		return
 	}
 	if field, err := s.Validate(a.siteAddresses(site)); err != nil {
@@ -153,6 +141,29 @@ func (a *API) putAnalytics(w http.ResponseWriter, r *http.Request, site *store.S
 		return
 	}
 	writeJSON(w, 200, a.analyticsStateOf(site))
+}
+
+// strictBody decodes a JSON body of at most limit bytes into v. It answers
+// and returns false for a body that is larger (413; what starts the sentence
+// that says so), is no JSON (400), or has a field v does not (422, naming it).
+func strictBody(w http.ResponseWriter, r *http.Request, what string, limit int64, v any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	err := dec.Decode(v)
+	if err == nil {
+		return true
+	}
+	var tooBig *http.MaxBytesError
+	switch name, unknown := unknownJSONField(err); {
+	case errors.As(err, &tooBig):
+		writeError(w, 413, fmt.Sprintf("%s at most %d bytes", what, limit))
+	case unknown:
+		writeJSON(w, 422, map[string]string{"error": fmt.Sprintf("unknown field %q", name), "field": name})
+	default:
+		writeError(w, 400, "invalid JSON body")
+	}
+	return false
 }
 
 // unknownJSONField names the field a decoder with DisallowUnknownFields

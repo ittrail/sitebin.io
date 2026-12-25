@@ -220,6 +220,18 @@ type Entry struct {
 //
 // func WalkEntries(root *os.Root, maxNames int, fn func(e Entry) error, skip func(path string, err error) error) error
 
+// Closed names the folder that keeps a walk from rel (a clean slash path
+// below root): the first one on the way, rel itself included, that may not be
+// read or not be searched. "" when there is none, also where the way ends
+// before: at a name that is not there, or at a file or a link.
+//
+// func Closed(root *os.Root, rel string) string
+
+// ClosedIn is Closed for the entry name of the open folder dir, whatever the
+// way to that folder: how deep it lies does not count.
+//
+// func ClosedIn(dir *os.File, name string) bool
+
 // Special reports whether mode is a named pipe, a socket or a device: what a
 // container can make in a folder it mounts, beside files, folders and links,
 // and what no surface of Sitebin reads, serves or counts.
@@ -275,27 +287,46 @@ type unlocked struct {
 // permBits is what of a mode chmod sets.
 const permBits = fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky
 
-// unlock gives the owner of the entry at p, whose Lstat is info, what it lacks
-// of read, write and search on a folder, or of read on a regular file. nil:
-// there was nothing to change, or it cannot be changed.
-func unlock(root *os.Root, p string, info fs.FileInfo) *unlocked {
-	var need fs.FileMode
-	switch mode := info.Mode(); {
+// lacks is what the owner of an entry of that mode lacks of read, write and
+// search on a folder, or of read on a regular file.
+func lacks(mode fs.FileMode) fs.FileMode {
+	switch {
 	case mode.IsDir():
-		need = 0o700
+		return 0o700 &^ mode
 	case mode.IsRegular():
-		need = 0o400
+		return 0o400 &^ mode
 	}
-	if info.Mode()&need == need {
+	return 0
+}
+
+// afterUnlock, when set (tests only), runs after unlock changed permissions:
+// a test puts something else at the path there.
+var afterUnlock func(path string)
+
+// unlock gives the owner of the entry at p, which was seen as info, what it
+// lacks. nil: there was nothing to change, or it cannot be changed, or
+// something else has taken its place, which must not get its permissions. A
+// link at p stands for what it leads to inside root.
+func unlock(root *os.Root, p string, info fs.FileInfo) *unlocked {
+	if lacks(info.Mode()) == 0 {
 		return nil
 	}
-	name, was := filepath.FromSlash(p), info.Mode()&permBits
-	if root.Chmod(name, was|need) != nil {
+	name := filepath.FromSlash(p)
+	found, err := root.Stat(name)
+	if err != nil || !sameEntry(found, info) {
 		return nil
 	}
-	now, err := root.Lstat(name)
-	if err != nil {
-		return nil // gone meanwhile
+	// Its permissions now, which somebody may have set since it was seen.
+	was, need := found.Mode()&permBits, lacks(found.Mode())
+	if need == 0 || root.Chmod(name, was|need) != nil {
+		return nil
+	}
+	if afterUnlock != nil {
+		afterUnlock(p)
+	}
+	now, err := root.Stat(name)
+	if err != nil || !os.SameFile(now, found) {
+		return nil // gone or swapped meanwhile
 	}
 	return &unlocked{path: p, was: was, now: now}
 }
@@ -303,9 +334,12 @@ func unlock(root *os.Root, p string, info fs.FileInfo) *unlocked {
 // lock gives the entry its old permissions back. One that is gone, that
 // something else took the place of, or whose permissions somebody set since is
 // left alone.
-func (u *unlocked) lock(root *os.Root) error {
-	name := filepath.FromSlash(u.path)
-	fi, err := root.Lstat(name)
+func (u *unlocked) lock(root *os.Root) error { return u.lockAt(root, u.path) }
+
+// lockAt is lock for the entry at p below another root than the first.
+func (u *unlocked) lockAt(root *os.Root, p string) error {
+	name := filepath.FromSlash(p)
+	fi, err := root.Stat(name)
 	if err == nil {
 		if !os.SameFile(fi, u.now) || fi.Mode() != u.now.Mode() {
 			return nil
@@ -318,6 +352,66 @@ func (u *unlocked) lock(root *os.Root) error {
 	return err
 }
 
+// UnlockEntry gives the owner of the entry at p, a slash path below root that
+// was seen as info, what it lacks, for as long as it is needed: lock gives the
+// entry its old permissions back, below the same folder as root is. It leaves
+// one alone that is gone, that something else took the place of, or whose
+// permissions somebody set since. lock is nil when nothing was changed: the
+// owner lacks nothing, or the entry cannot be opened, or is another one now.
+func UnlockEntry(root *os.Root, p string, info fs.FileInfo) (lock func(root *os.Root) error) {
+	if u := unlock(root, p, info); u != nil {
+		return u.lock
+	}
+	return nil
+}
+
+// nearby is unlock and lock by way of the folder an entry is in, which stays
+// open for the next one: thousands in one folder cost no more deep down, and
+// each is found again when the folder was moved meanwhile.
+type nearby struct {
+	root *os.Root
+	dir  string   // the path of the folder that is open
+	in   *os.Root // the folder; nil: none is
+}
+
+// find is where the entry at p is reached: a root and the path there.
+func (n *nearby) find(p string) (*os.Root, string) {
+	dir := path.Dir(p)
+	if dir == "." {
+		return n.root, p
+	}
+	if n.in == nil || n.dir != dir {
+		n.close()
+		in, err := openFolder(n.root, filepath.FromSlash(dir))
+		if err != nil {
+			return n.root, p
+		}
+		n.dir, n.in = dir, in
+	}
+	return n.in, path.Base(p)
+}
+
+func (n *nearby) unlock(p string, info fs.FileInfo) *unlocked {
+	if lacks(info.Mode()) == 0 {
+		return nil
+	}
+	root, name := n.find(p)
+	u := unlock(root, name, info)
+	if u != nil {
+		u.path = p
+	}
+	return u
+}
+
+func (n *nearby) lock(u *unlocked) error { return u.lockAt(n.find(u.path)) }
+
+func (n *nearby) close() {
+	if n.in != nil {
+		n.in.Close()
+		n.in = nil
+	}
+}
+
 // WalkUnlocked is WalkAll for a tree with folders their owner is locked out
 // of: each has read, write and search for its owner while the walk is below
 // it, and with files a regular file has read while fn runs for it. fn is given
@@ -327,8 +421,10 @@ func (u *unlocked) lock(root *os.Root) error {
 func WalkUnlocked(root *os.Root, files bool, fn WalkFunc, skip func(path string, err error) error) (err error) {
 	var open []*unlocked // the folders the walk is in, the innermost last
 	var failed []error
+	near := &nearby{root: root}
+	defer near.close()
 	lock := func(u *unlocked) {
-		if err := u.lock(root); err != nil {
+		if err := near.lock(u); err != nil {
 			failed = append(failed, err)
 		}
 	}
@@ -348,53 +444,101 @@ func WalkUnlocked(root *os.Root, files bool, fn WalkFunc, skip func(path string,
 	return WalkAll(root, func(p string, info fs.FileInfo, readlink func() (string, error)) error {
 		leave(p)
 		if files && info.Mode().IsRegular() {
-			if u := unlock(root, p, info); u != nil {
+			if u := near.unlock(p, info); u != nil {
 				defer lock(u)
 			}
 		}
 		if err := fn(p, info, readlink); err != nil || !info.IsDir() {
 			return err
 		}
-		if u := unlock(root, p, info); u != nil {
+		if u := near.unlock(p, info); u != nil {
 			open = append(open, u)
 		}
 		return nil
 	}, skip)
 }
 
-// RemoveAll is root.RemoveAll for a tree a container may have written: a
-// folder in it that its owner is locked out of does not keep it. What stays
-// all the same has the permissions it had.
+// openFolder is root.OpenRoot for the folder at name. What takes its place
+// meanwhile, a pipe say, cannot block it: with the "." behind it the name is
+// only ever opened as a folder.
+func openFolder(root *os.Root, name string) (*os.Root, error) { return root.OpenRoot(name + "/.") }
+
+// RemoveAll is root.RemoveAll for a tree a container may have written:
+// neither a folder in it that its owner is locked out of nor its depth keeps
+// it. What stays all the same has the permissions it had.
 func RemoveAll(root *os.Root, name string) error {
 	err := root.RemoveAll(name)
-	if !errors.Is(err, fs.ErrPermission) {
-		return err
+	if err == nil {
+		return nil
 	}
 	info, lerr := root.Lstat(name)
 	if lerr != nil || !info.IsDir() {
 		return err
 	}
 	var open []*unlocked
+	near := &nearby{root: root}
+	defer near.close()
 	look := func(p string, info fs.FileInfo) {
 		if !info.IsDir() {
 			return
 		}
-		if u := unlock(root, p, info); u != nil {
+		if u := near.unlock(p, info); u != nil {
 			open = append(open, u)
 		}
 	}
 	top := filepath.ToSlash(name)
 	look(top, info)
-	if below, berr := root.OpenRoot(name); berr == nil {
-		WalkAll(below, func(p string, info fs.FileInfo, _ func() (string, error)) error {
-			look(top+"/"+p, info)
-			return nil
-		}, func(string, error) error { return nil })
+	if below, berr := openFolder(root, name); berr == nil {
+		// A folder too deep for the walk is moved up to the top and walked
+		// from there: so the tree is never deeper than the walk goes.
+		moved := 0
+		moveUp := func(p string) (string, bool) {
+			for {
+				moved++
+				to := fmt.Sprintf(".deep-%d", moved)
+				if _, err := below.Lstat(to); errors.Is(err, fs.ErrNotExist) {
+					return to, below.Rename(filepath.FromSlash(p), to) == nil
+				} else if err != nil {
+					return "", false
+				}
+			}
+		}
+		for todo := []string{"."}; len(todo) > 0; todo = todo[1:] {
+			at, err := openFolder(below, todo[0])
+			if err != nil {
+				continue
+			}
+			var deep []string
+			WalkAll(at, func(p string, info fs.FileInfo, _ func() (string, error)) error {
+				look(path.Join(top, todo[0], p), info)
+				return nil
+			}, func(p string, err error) error {
+				if errors.Is(err, ErrTooDeep) {
+					deep = append(deep, path.Join(todo[0], p))
+				}
+				return nil
+			})
+			at.Close()
+			for _, p := range deep {
+				to, ok := moveUp(p)
+				if !ok {
+					continue
+				}
+				for _, u := range open {
+					if u.path == path.Join(top, p) {
+						u.path = path.Join(top, to)
+					}
+				}
+				todo = append(todo, to)
+			}
+		}
 		below.Close()
 	}
-	err = root.RemoveAll(name)
+	if err = root.RemoveAll(name); err == nil {
+		return nil
+	}
 	for _, u := range slices.Backward(open) { // a folder closes after what is in it
-		if lerr := u.lock(root); lerr != nil {
+		if lerr := near.lock(u); lerr != nil {
 			err = errors.Join(err, lerr)
 		}
 	}
@@ -426,6 +570,228 @@ func RenameUnlocked(root *os.Root, from, to string) error {
 	}
 	return err
 }
+
+// folderOf is the folder a change of the entry at p is made in ("." for
+// root's own) and what is known of it: the last one there on the way to p,
+// because the change may make the others. A link there is followed inside
+// root; one that leads out of it, or to nothing, is an error, and so is
+// something that is no folder.
+func folderOf(root *os.Root, p string) (dir string, info fs.FileInfo, err error) {
+	for dir = path.Dir(p); ; dir = path.Dir(dir) {
+		name := filepath.FromSlash(dir)
+		info, err = root.Lstat(name)
+		if errors.Is(err, fs.ErrNotExist) && dir != "." {
+			continue
+		}
+		if err == nil && info.Mode()&fs.ModeSymlink != 0 {
+			info, err = root.Stat(name)
+		}
+		if err == nil && !info.IsDir() {
+			err = &fs.PathError{Op: "change", Path: dir, Err: ErrNotDir}
+		}
+		return dir, info, err
+	}
+}
+
+// access is what the server may do in a folder: add and remove entries, with
+// sticky only its own.
+type access struct{ writable, sticky bool }
+
+// accessTo is the access to the folder at dir, seen as info: any where its
+// permissions are the server's to set.
+func accessTo(root *os.Root, dir string, info fs.FileInfo) access {
+	if owns(info) {
+		return access{writable: true}
+	}
+	return access{writable: mayWrite(root, dir), sticky: info.Mode()&fs.ModeSticky != 0}
+}
+
+// lets reports whether entry can be removed from the folder, or replaced;
+// nil: whether one can be made in it.
+func (a access) lets(entry fs.FileInfo) bool {
+	return a.writable && (!a.sticky || entry == nil || owns(entry))
+}
+
+// ChangeIn runs change, which makes, moves or removes the entry at p (a slash
+// path) and may make the folders on the way to it. Refused by the permissions
+// of the folder it is made in, it is run once more with that folder opened to
+// its owner, which has its old permissions back when ChangeIn returns. change
+// must bear running twice. One refused all the same is an *fs.PathError with
+// the folder's path, and fs.ErrPermission.
+func ChangeIn(root *os.Root, p string, change func() error) (err error) {
+	if err = change(); !errors.Is(err, fs.ErrPermission) {
+		return err
+	}
+	dir, info, ferr := folderOf(root, p)
+	if ferr != nil {
+		return err
+	}
+	if u := unlock(root, dir, info); u != nil {
+		defer func() {
+			if lerr := u.lock(root); lerr != nil {
+				err = errors.Join(err, lerr)
+			}
+		}()
+		err = change()
+	}
+	if errors.Is(err, fs.ErrPermission) {
+		return &fs.PathError{Op: "change", Path: dir, Err: err}
+	}
+	return err
+}
+
+// CheckChange says before a change whether ChangeIn could make it: nil, or
+// the error it would answer. It changes nothing. all: the answer nil goes for
+// every entry of the folder, not only for the one at p.
+func CheckChange(root *os.Root, p string) (all bool, err error) {
+	dir, info, err := folderOf(root, p)
+	if err != nil {
+		return false, err
+	}
+	a := accessTo(root, dir, info)
+	var entry fs.FileInfo
+	if a.sticky {
+		if fi, err := root.Lstat(filepath.FromSlash(p)); err == nil {
+			entry = fi
+		}
+	}
+	if !a.lets(entry) {
+		return false, &fs.PathError{Op: "change", Path: dir, Err: fs.ErrPermission}
+	}
+	return !a.sticky, nil
+}
+
+// CheckRemove says before ChangeIn and RemoveAll remove the folder at name (a
+// slash path; "." for everything in root's own) whether all of it can go: nil,
+// or an *fs.PathError with fs.ErrPermission and the path of the folder that
+// keeps something. Folders their owner is locked out of are opened for the
+// look, as in WalkUnlocked. One that cannot be opened counts as keeping
+// something, although it may be empty; what is nested too deep is not looked
+// at.
+func CheckRemove(root *os.Root, name string) (err error) {
+	refused := func(p string) error {
+		return &fs.PathError{Op: "remove", Path: path.Join(name, p), Err: fs.ErrPermission}
+	}
+	info, err := root.Lstat(filepath.FromSlash(name))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if name != "." {
+		if _, err := CheckChange(root, name); err != nil || !info.IsDir() {
+			return err
+		}
+	}
+	if u := unlock(root, name, info); u != nil {
+		defer func() {
+			if lerr := u.lock(root); lerr != nil {
+				err = errors.Join(err, lerr)
+			}
+		}()
+	}
+	below, err := openFolder(root, filepath.FromSlash(name))
+	if errors.Is(err, fs.ErrPermission) {
+		return refused(".")
+	}
+	if err != nil {
+		return err
+	}
+	defer below.Close()
+	bound := map[string]access{} // the folders not everything can be removed from
+	look := func(p string, info fs.FileInfo) {
+		if a := accessTo(below, p, info); !a.writable || a.sticky {
+			bound[p] = a
+		}
+	}
+	look(".", info)
+	return WalkUnlocked(below, false, func(p string, info fs.FileInfo, _ func() (string, error)) error {
+		if a, is := bound[path.Dir(p)]; is && !a.lets(info) {
+			return refused(path.Dir(p))
+		}
+		if info.IsDir() {
+			look(p, info)
+		}
+		return nil
+	}, func(p string, err error) error {
+		if errors.Is(err, fs.ErrPermission) {
+			return refused(p)
+		}
+		return nil
+	})
+}
+
+// errFree ends Stuck's walk.
+var errFree = errors.New("free")
+
+// Stuck tells what a plain removal of everything in root leaves: stuck is the
+// first folder whose entries it is refused, "" when there is none, and free
+// the first entry beside folders that it would have removed, "" when there is
+// none. It changes nothing, no permissions either, and so does not see what a
+// closed folder holds: that is stuck. The path of a folder nested too deep to
+// look into is free: nobody can say.
+func Stuck(root *os.Root) (stuck, free string, err error) {
+	in := ""                     // the folder whose entries stay that the walk is in
+	bound := map[string]access{} // those only some of whose entries stay
+	hold := func(p string) {
+		in = p
+		if stuck == "" {
+			stuck = p
+		}
+	}
+	err = WalkAll(root, func(p string, info fs.FileInfo, _ func() (string, error)) error {
+		if in != "" && strings.HasPrefix(p, in+"/") {
+			return nil
+		}
+		in = ""
+		if a, is := bound[path.Dir(p)]; is && !a.lets(info) {
+			hold(p)
+			return nil
+		}
+		if !info.IsDir() {
+			free = p
+			return errFree
+		}
+		switch a := accessTo(root, p, info); {
+		case lacks(info.Mode()) != 0, !a.writable:
+			hold(p)
+		case a.sticky:
+			bound[p] = a
+		}
+		return nil
+	}, func(p string, err error) error {
+		switch {
+		case in != "" && (p == in || strings.HasPrefix(p, in+"/")):
+			return nil
+		case errors.Is(err, ErrTooDeep):
+			free = p
+			return errFree
+		}
+		return err
+	})
+	if err == errFree {
+		err = nil
+	}
+	return stuck, free, err
+}
+
+// Owns reports whether the entry seen as info is the server's own, or the
+// server is root: its permissions are the server's to set. Without such
+// owners it always is.
+func Owns(info fs.FileInfo) bool { return owns(info) }
+
+// GiveFolders gives every folder that belongs to root, the user 0, from the
+// root's own folder down, to uid and gid, and answers how many. Whoever has a
+// folder can remove everything in it, so nothing else needs a new owner.
+//
+// It is for a process with root's rights in a tree others change meanwhile:
+// each folder is opened below the one it was listed in, never through a link,
+// and asked and given by that descriptor. It goes on past what it cannot open
+// or give; err is the first such. There is no bound on the depth but the
+// number of files the process may have open.
+//
+// func GiveFolders(root *os.Root, uid, gid int) (n int, err error)
 
 // Rename moves the file at from, below src, to the path to, below dst,
 // replacing a file, a link or a special file there. Links on the way are

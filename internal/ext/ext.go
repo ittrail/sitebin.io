@@ -32,6 +32,13 @@ var ErrSiteGone = errors.New("ext: site no longer exists")
 // in SiteInfo.Locked; see SiteLock.
 var ErrSiteLocked = errors.New("ext: site is locked by the operator")
 
+// ErrSiteRemains reports a delete that could not remove everything: the site
+// is deleted for everybody (served to nobody, its domains free), and it stays
+// known until its last file is gone. The cleanup sweep tries again, and so
+// does another delete. A caller erasing what an account owns has not finished
+// while it gets this. The error's text tells the owner what is in the way.
+var ErrSiteRemains = errors.New("ext: the site was deleted, but not everything of it could be removed")
+
 // ErrSiteNotLocked refuses an evidence hold on a site that is not locked:
 // there would be nothing for it to hold.
 var ErrSiteNotLocked = errors.New("ext: site is not locked")
@@ -58,7 +65,18 @@ const (
 	// matched a blocking rule, or a CSP report proved an exfiltration
 	// attempt.
 	LockByScanner = "scanner"
+	// LockByDelete marks a site whose delete could not remove everything
+	// (ErrSiteRemains). It is no hold: SetLock neither lifts nor replaces it,
+	// and every delete goes past it.
+	LockByDelete = "delete"
 )
+
+// Deleted reports whether the lock says that the site was deleted and some of
+// it is still there. A nil lock says no such thing.
+func (l *SiteLock) Deleted() bool { return l != nil && l.By == LockByDelete }
+
+// Holds reports whether somebody holds the site: any lock but Deleted's.
+func (l *SiteLock) Holds() bool { return l != nil && !l.Deleted() }
 
 // SiteLock is the operator's hold on a site: it is served to nobody,
 // changed by nobody but the operator, and outlives its expiry — every tier
@@ -326,6 +344,7 @@ type CreateGrant struct {
 	WebDAV          *bool // nil = inherit global
 	Git             *bool // nil = no git repository for the site
 	Analytics       *bool // nil = no site analytics
+	ABTests         *bool // nil = no tests between two sites
 	// MaxForms caps the site's email forms (tier max_forms). nil = inherit the
 	// instance default; a value, 0 included, is an explicit cap.
 	MaxForms *int
@@ -456,7 +475,7 @@ type SiteService interface {
 	// stop" — the second must never be reported as the first. A locked site
 	// is refused with ErrSiteLocked: the lock is an evidence hold, and an
 	// owner's delete — of the site or of their whole account — must not end
-	// it.
+	// it. ErrSiteRemains is a delete that is not finished.
 	Delete(viewID string) error
 	// ForceDelete is Delete for a locked site too: the operator's explicit
 	// takedown. Only the admin console calls it, after its own confirmation.
@@ -467,7 +486,8 @@ type SiteService interface {
 	// repeated one keeps the first date; the operator's lock replaces any,
 	// keeping the lock's date (the retention clock) and its evidence hold.
 	// Locking also ends the site's upload tokens and stops its containers.
-	// A site that no longer exists is ErrSiteGone.
+	// A site that no longer exists is ErrSiteGone. A deleted one that is not
+	// gone yet is ErrSiteRemains, but for an account lock, which it ignores.
 	SetLock(viewID string, lock *SiteLock) error
 	// ReleaseLock lifts the site's lock only when it was placed by by, and
 	// reports whether it did — how an unsuspension lifts its own locks and
@@ -518,6 +538,11 @@ type SiteService interface {
 	// directory, slash-separated. The core owns the layout; the runtime only
 	// turns the answer into a mount.
 	PrepareVolume(viewID, folder string) (string, error)
+	// PrepareMountPoint makes sure the folder at the slash path sub in such a
+	// root folder is there, made by Sitebin: what the Engine has to make
+	// itself to mount something inside a volume belongs to root. One of
+	// root's that is there already is store.ErrReadOnly.
+	PrepareMountPoint(viewID, folder, sub string) error
 	// SetAsideLinks takes every link at the top of the site's files out of the
 	// way of a mount, logs each with the site, and returns how many there were.
 	// The core lets none in, so one is left from an earlier version, and a
@@ -746,6 +771,19 @@ type ContainerRuntime interface {
 	Usage(viewID string) (u ContainerUsage, ok bool)
 }
 
+// ContainerReclaimer is optional for a ContainerRuntime. The Engine makes some
+// folders in a project's files as root, and the core can neither remove nor
+// replace them.
+type ContainerReclaimer interface {
+	// Reclaim gives those of the site to Sitebin's own user and returns when
+	// that is done. files is the folder with the site's files, or one that a
+	// load of a database set aside from them, relative to the data directory
+	// and slash-separated; nothing outside it is touched.
+	// The project may be running. It waits for whatever else the runtime does
+	// with the site.
+	Reclaim(ctx context.Context, viewID, files string) error
+}
+
 // StopRefused is ContainerRuntime.Stop's answer for a project it left running,
 // because its owner would lose data with it. The reason is for the owner.
 type StopRefused struct{ Reason string }
@@ -814,6 +852,10 @@ type ContainerSite struct {
 	// console's order. A field not set in them comes from the instance
 	// default.
 	Limits map[string]ContainerLimits
+	// Restoring are the databases, by service, that a restore brought a
+	// consistent copy of which no start has dealt with yet, with the copy's
+	// time. The copy itself may be on another node of the cluster.
+	Restoring map[string]time.Time
 	// Observed is what the runtime last recorded.
 	Observed ContainerState
 }
@@ -852,8 +894,9 @@ type ContainerState struct {
 	AppliedAt time.Time
 	// RanHash is the compose file the project last ran with, by its whole
 	// SHA-256 ("" = none); a record from before it was kept answers the
-	// shorter AppliedHash. A refusal or a failed start leaves it alone, so
-	// the runtime carries it into every state it records.
+	// shorter AppliedHash. When nobody knows the file, it is a word that is no
+	// hash. A refusal or a failed start leaves it alone, so the runtime
+	// carries it into every state it records.
 	RanHash  string
 	Services []ContainerService
 }
@@ -950,6 +993,14 @@ type SiteInfo struct {
 	// ViewPassword is set when the site is behind a view password. It is not
 	// reset by a transfer, so the recipient is told to set a new one.
 	ViewPassword bool
+	// TestVersionB is set while the site is version B of a running A/B test:
+	// part of another site's visitors see it there. Deleting it is asked
+	// about once more. A paused test does not set it.
+	TestVersionB bool
+	// TestTakenOver is set while the tested site's take-over of this site, its
+	// version B, is unfinished, also when the test is paused. It can be finished
+	// from here alone, so deleting the site is asked about in words of its own.
+	TestTakenOver bool
 	// Locked is the operator's hold on the site, or nil. The register shows
 	// and filters it; the owner's dashboard shows it and hides the actions
 	// the lock refuses.
@@ -1093,7 +1144,8 @@ type OwnershipSites interface {
 	// meta.json owner is owner (never empty); otherwise it deletes nothing
 	// and returns ErrNotOwner. Every rule of SiteService.Delete holds: a
 	// locked site is ErrSiteLocked, a running push is stopped, a missing
-	// site is ErrSiteGone. An unreadable meta.json is ErrNotOwner.
+	// site is ErrSiteGone, an unfinished delete ErrSiteRemains. An
+	// unreadable meta.json is ErrNotOwner.
 	DeleteSiteIfOwner(viewID, owner string) error
 	// RotateEditPasswordIfOwner is SiteService.RotateEditPassword with the
 	// owner checked where the write happens: under the site lock, meta.json

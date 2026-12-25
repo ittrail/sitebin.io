@@ -37,6 +37,7 @@ type updateSet struct {
 	Cache         *string            `json:"cache"`          // auto, revalidate, hour, day, week, year or off
 	CacheRules    *[]store.CacheRule `json:"cache_rules"`    // nil = leave alone, [] = clear
 	NotFoundPage  *string            `json:"not_found_page"` // "" = the convention (404.html)
+	Closed        *bool              `json:"closed"`         // false opens a site to visitors that is closed to them
 	ExpiresAt     json.RawMessage    `json:"expires_at"`     // absent=keep, null=clear, string=set
 	Domains       []string           `json:"custom_domains"`
 }
@@ -158,6 +159,9 @@ func (a *API) applySettings(site *store.Site, set updateSet) (err error) {
 	if set.Mode != nil && *set.Mode != store.ModeWebserver && *set.Mode != store.ModeViewer && *set.Mode != store.ModeContainer {
 		return &apiError{400, `mode must be "webserver", "viewer" or "container"`}
 	}
+	if set.Closed != nil && *set.Closed {
+		return &apiError{400, "closed can only be set to false, which opens the site to visitors"}
+	}
 	entering := set.Mode != nil && *set.Mode == store.ModeContainer && site.Meta.Mode != store.ModeContainer
 	leaving := set.Mode != nil && *set.Mode != store.ModeContainer && site.Meta.Mode == store.ModeContainer
 	if entering {
@@ -229,6 +233,9 @@ func (a *API) writeSettings(site *store.Site, set updateSet, expires **time.Time
 				return errProjectStarted
 			}
 			m.Mode = *set.Mode
+		}
+		if set.Closed != nil {
+			m.Closed = nil // applySettings let false through alone
 		}
 		if set.EntryFile != nil {
 			// "" opens the File viewer on its file list.
@@ -396,7 +403,9 @@ func (a *API) layOut(site *store.Site) (entry string, err error) {
 	spaOn := site.Meta.Mode == store.ModeWebserver && site.Meta.SPAFallback
 	// Clear the SPA marker before any viewer move so it isn't swept into _raw.
 	if !spaOn {
-		a.st.RemoveSPAMarker(site)
+		if err := a.st.RemoveSPAMarker(site); err != nil {
+			return "", err
+		}
 	}
 	if err := a.st.ChangeContent(site, true, func() error {
 		if site.Meta.Mode != store.ModeViewer {
@@ -741,6 +750,7 @@ func (a *API) sitePayload(site *store.Site) map[string]any {
 		"not_found_page":          m.NotFoundPage,
 		"not_found_serves":        store.NotFoundServes(site),
 		"start_page_missing":      store.MissingStartPage(site),
+		"closed":                  closedToVisitors(site),
 		"view_password_protected": m.ViewPasswordProtected,
 		"webdav_enabled":          m.WebDAVEnabled,
 		"webdav_available":        webdavAvailable,
@@ -789,6 +799,11 @@ func (a *API) sitePayload(site *store.Site) map[string]any {
 	}
 	if m.FTPEnabled && ftpAvailable {
 		payload["ftp_url"] = a.cfg.FTPURL(m.EditID)
+	}
+	// Only while the site is in a running test: everybody else's document
+	// stays what it was.
+	if part := a.testPart(site); part != nil {
+		payload["ab_test"] = part
 	}
 	a.addressNotes(site, payload)
 	return payload
@@ -1211,16 +1226,25 @@ func (a *API) updateSite(w http.ResponseWriter, r *http.Request, site *store.Sit
 }
 
 func (a *API) deleteSite(w http.ResponseWriter, r *http.Request, site *store.Site) {
+	if site.Meta.Held() && refuseLocked(w, site, a.actorOf(r)) {
+		return
+	}
 	if a.refuseUnlessOwner(w, r) {
 		return
 	}
 	a.stopContainersBeforeDelete(site)
-	if err := a.st.Delete(site); err != nil {
+	err := a.st.Delete(site)
+	noteOf(r).remains = errors.Is(err, store.ErrRemains)
+	if err != nil && !errors.Is(err, store.ErrRemains) {
 		respondErr(w, err)
 		return
 	}
 	a.verifyCache.Drop(site.EditID + ":")
 	a.uploads.revokeSite(site.ViewID)
+	if err != nil {
+		respondErr(w, errorFor(err, a.actorOf(r)))
+		return
+	}
 	a.log.Info("site deleted", "id", site.ViewID)
 	writeJSON(w, 200, map[string]string{"status": "deleted"})
 }
@@ -1270,9 +1294,12 @@ func (a *API) uploadFiles(w http.ResponseWriter, r *http.Request, site *store.Si
 			fail(err)
 			return
 		}
-	} else if _, err := a.consumeUploads(r, site, countingSink{liveSink{a: a, site: site}, note}); err != nil {
-		fail(err)
-		return
+	} else {
+		defer a.uploading.begin(site.ViewID)()
+		if _, err := a.consumeUploads(r, site, countingSink{liveSink{a: a, site: site}, note}); err != nil {
+			fail(err)
+			return
+		}
 	}
 	if err := a.syncViewerLayout(site); err != nil {
 		fail(err)
@@ -1287,6 +1314,8 @@ func (a *API) uploadFiles(w http.ResponseWriter, r *http.Request, site *store.Si
 	writeJSON(w, 200, resp)
 }
 
+// deleteFile removes one file, or a folder that cannot be read, which the
+// folder listing marks as closed.
 func (a *API) deleteFile(w http.ResponseWriter, r *http.Request, site *store.Site) {
 	rel := r.PathValue("path")
 	noteOf(r).detail = rel

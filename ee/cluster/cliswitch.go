@@ -72,6 +72,9 @@ func cliSwitch(ctx context.Context, dataDir string, waits cliWaits, out io.Write
 	}
 	target := rest[0]
 	name := nodeName(st, target)
+	for _, w := range RestoreWarnings(dataDir) {
+		fmt.Fprintf(out, "warning: %s\n", w)
+	}
 	req := SwitchRequest{ID: ids.New(), Target: target, Serve: serve, Force: force, At: time.Now()}
 	if err := withNodeLock(dataDir, func() error {
 		var waiting SwitchRequest

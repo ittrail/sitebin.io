@@ -488,3 +488,50 @@ func TestRPCRefusalPrintsMessage(t *testing.T) {
 		}
 	}
 }
+
+// A push starts no maintenance in the repository that takes it: git would pack
+// and remove files beside a backup or a collection, after the push is answered
+// and outside the server's process slots. Since 2.29 git does that on its own
+// (git maintenance, gc before) unless receive.autogc is off.
+func TestPushStartsNoMaintenance(t *testing.T) {
+	NeedGit(t)
+	r, state := newRunner(t, 4)
+	dir := filepath.Join(t.TempDir(), "git")
+	if err := r.Init(dir); err != nil {
+		t.Fatal(err)
+	}
+	// git writes down every process it starts, where the server's own git
+	// configuration says so.
+	trace := filepath.Join(t.TempDir(), "trace")
+	config := "[trace2]\n\teventTarget = " + filepath.ToSlash(trace) + "\n"
+	if err := os.WriteFile(filepath.Join(state, "empty.gitconfig"), []byte(config), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srv, _ := serveRepo(t, r, dir, 0)
+	c := newClient(t)
+	wd := filepath.Join(t.TempDir(), "w")
+	if err := os.MkdirAll(wd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	c.mustGit(wd, "init", "-q")
+	commitFile(t, c, wd, "page.txt", "one")
+	c.mustGit(wd, "push", "-q", srv.URL+"/repo.git", "HEAD:refs/heads/main")
+	srv.Close() // waits for the request, and so for receive-pack
+	said, err := os.ReadFile(trace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var children int
+	for line := range strings.Lines(string(said)) {
+		if !strings.Contains(line, `"event":"child_start"`) {
+			continue
+		}
+		children++
+		if strings.Contains(line, `"maintenance"`) || strings.Contains(line, `"gc"`) {
+			t.Errorf("a push started %s", line)
+		}
+	}
+	if children == 0 {
+		t.Fatalf("the trace shows nothing git started:\n%s", said)
+	}
+}

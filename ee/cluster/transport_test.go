@@ -296,8 +296,11 @@ func TestRoleString(t *testing.T) {
 
 func TestStartRetriesBusyPort(t *testing.T) {
 	dir := t.TempDir()
-	blocker := listenLoopback(t)
-	addr := blocker.Addr().String()
+	addr := freeAddr(t) // nobody else gets it once the blocker is gone
+	blocker, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := Init(dir, InitOptions{Name: "node-w", Address: addr, Now: time.Now()}); err != nil {
 		t.Fatal(err)
 	}

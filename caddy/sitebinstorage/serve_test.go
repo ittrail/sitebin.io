@@ -1,6 +1,7 @@
 package sitebinstorage
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -37,11 +38,58 @@ const (
 // edgeRun is a running Caddy with what stands behind it.
 type edgeRun struct {
 	public, intake string // its addresses: :80's and the cluster intake's
-	logFile        string
+	log            *edgeLog
 
 	mu    sync.Mutex
 	authz http.Header // what the gate was last asked with
 	back  http.Header // what the backend or an app was last asked with
+}
+
+// edgeLog holds the log of one run in memory. Caddy does not close the log
+// file of a configuration it stopped, and Windows removes no open file, so a
+// file would outlive the test there.
+type edgeLog struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *edgeLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+func (l *edgeLog) Close() error { return nil }
+
+func (l *edgeLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
+}
+
+// edgeLogs has every run's *edgeLog by the run's folder.
+var edgeLogs sync.Map
+
+// edgeLogWriter is the log output that opens the edgeLog of its name.
+type edgeLogWriter struct {
+	Name string `json:"name"`
+}
+
+func init() { caddy.RegisterModule(edgeLogWriter{}) }
+
+func (edgeLogWriter) CaddyModule() caddy.ModuleInfo {
+	return caddy.ModuleInfo{ID: "caddy.logging.writers.edge_test", New: func() caddy.Module { return new(edgeLogWriter) }}
+}
+
+func (w edgeLogWriter) String() string    { return w.Name }
+func (w edgeLogWriter) WriterKey() string { return "edge_test:" + w.Name }
+
+func (w edgeLogWriter) OpenWriter() (io.WriteCloser, error) {
+	l, ok := edgeLogs.Load(w.Name)
+	if !ok {
+		return nil, fmt.Errorf("no log named %q", w.Name)
+	}
+	return l.(*edgeLog), nil
 }
 
 func (e *edgeRun) seen() (authz, back http.Header) {
@@ -61,25 +109,48 @@ func endless(w http.ResponseWriter) {
 	}
 }
 
-// freeAddr is a loopback address nobody listens on.
-func freeAddr(t *testing.T) string {
+// holdAddr takes a loopback address nobody listens on. Nobody else gets it
+// until free, or the test's end: it is the near end of a connection of this
+// test. An address that is only looked up and left free may go to another
+// process at any time, such as the tests of another package.
+func holdAddr(t *testing.T) (addr string, free func()) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
-	return ln.Addr().String()
+	t.Cleanup(func() { ln.Close() })
+	d := net.Dialer{LocalAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}}
+	c, err := d.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	free = func() {
+		c.(*net.TCPConn).SetLinger(0) // a reset leaves no TIME_WAIT on the address
+		c.Close()
+	}
+	t.Cleanup(free)
+	return c.LocalAddr().String(), free
+}
+
+// silentAddr is a loopback address nobody listens on for the whole test.
+func silentAddr(t *testing.T) string {
+	t.Helper()
+	addr, _ := holdAddr(t)
+	return addr
 }
 
 // runEdge runs Caddy with the golden, its ports and folders moved to where a
 // test may have them, and its log at the debug level, access lines included,
-// in a file. With encoder set, that encoder writes the log instead of the
+// in memory. With encoder set, that encoder writes the log instead of the
 // golden's.
 func runEdge(t *testing.T, dir string, encoder map[string]any) *edgeRun {
 	t.Helper()
 	tmp := t.TempDir()
-	e := &edgeRun{public: freeAddr(t), intake: freeAddr(t), logFile: filepath.Join(tmp, "caddy.log")}
+	public, freePublic := holdAddr(t)
+	intake, freeIntake := holdAddr(t)
+	e := &edgeRun{public: public, intake: intake, log: &edgeLog{}}
+	edgeLogs.Store(tmp, e.log)
 	for site, files := range map[string][]string{
 		trustedSite:   {"index.html", "own.html", ".sitebin-trusted"},
 		untrustedSite: {"index.html"},
@@ -119,7 +190,7 @@ func runEdge(t *testing.T, dir string, encoder map[string]any) *edgeRun {
 	}))
 	t.Cleanup(back.Close)
 	backAddr := back.Listener.Addr().String()
-	broken := freeAddr(t)
+	broken := silentAddr(t)
 	gate := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		e.mu.Lock()
 		e.authz = r.Header.Clone()
@@ -182,7 +253,7 @@ func runEdge(t *testing.T, dir string, encoder map[string]any) *edgeRun {
 	}
 	log := cfg["logging"].(map[string]any)["logs"].(map[string]any)["default"].(map[string]any)
 	log["level"] = "DEBUG"
-	log["writer"] = map[string]any{"output": "file", "filename": e.logFile, "roll": false}
+	log["writer"] = map[string]any{"output": "edge_test", "name": tmp}
 	if encoder != nil {
 		log["encoder"] = encoder
 	}
@@ -193,6 +264,8 @@ func runEdge(t *testing.T, dir string, encoder map[string]any) *edgeRun {
 	if err != nil {
 		t.Fatal(err)
 	}
+	freePublic()
+	freeIntake()
 	if err := caddy.Load(js, true); err != nil {
 		t.Fatalf("Caddy does not run the golden: %v", err)
 	}
@@ -232,21 +305,18 @@ func (e *edgeRun) logLines(t *testing.T, want ...string) string {
 	t.Helper()
 	deadline := time.Now().Add(15 * time.Second)
 	for {
-		b, err := os.ReadFile(e.logFile)
-		if err != nil {
-			t.Fatal(err)
-		}
+		text := e.log.String()
 		missing := ""
 		for _, w := range want {
-			if !strings.Contains(string(b), w) {
+			if !strings.Contains(text, w) {
 				missing = w
 			}
 		}
 		if missing == "" {
-			return string(b)
+			return text
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("no line with %q in Caddy's log:\n%s", missing, b)
+			t.Fatalf("no line with %q in Caddy's log:\n%s", missing, text)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}

@@ -273,6 +273,10 @@ func TestUploadTokenRefusedEverywhereElse(t *testing.T) {
 		{"DELETE", "/api/sites/" + edit + "/files/index.html", ""},
 		{"POST", "/api/sites/" + edit + "/domains", `{"domain":"d.example.com"}`},
 		{"GET", "/api/sites/" + edit + "/forms", ""},
+		{"GET", "/api/sites/" + edit + "/test", ""},
+		{"GET", "/api/sites/" + edit + "/test/candidates", ""},
+		{"POST", "/api/sites/" + edit + "/test", `{"check":true}`},
+		{"POST", "/api/sites/" + edit + "/test/end", `{"use":"a"}`},
 		{"POST", "/api/sites", ""},
 	}
 	channels := []struct {

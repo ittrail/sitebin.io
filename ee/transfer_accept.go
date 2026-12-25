@@ -184,9 +184,9 @@ func (p *provider) pauseReason(o ownership.Offer, infos map[string]ext.SiteInfo)
 			return "", fmt.Errorf("read the lock of %s: %w", id, err)
 		case locked:
 			if info, ok := infos[id]; ok {
-				return siteLabel(info) + " is locked by the operator", nil
+				return siteLabel(info) + " is locked by the operator or was deleted", nil
 			}
-			return p.labelOf(id) + " is locked by the operator", nil
+			return p.labelOf(id) + " is locked by the operator or was deleted", nil
 		}
 	}
 	rcpt, err := p.accounts.ByEmail(o.ToEmail)
@@ -467,7 +467,7 @@ func (p *provider) recordMoved(run *acceptRun, from, to *account.Account, by ext
 func (p *provider) transferGrant(acc *account.Account) (ext.CreateGrant, error) {
 	if p.cfg.Mode != eeconfig.ModeTiers {
 		on := true
-		return ext.CreateGrant{OwnerAccountID: acc.ID, Git: &on, Analytics: &on}, nil
+		return ext.CreateGrant{OwnerAccountID: acc.ID, Git: &on, Analytics: &on, ABTests: &on}, nil
 	}
 	t, err := p.effectiveTierStrict(acc)
 	if err != nil {

@@ -5,8 +5,8 @@ import (
 	"testing"
 )
 
-// The custom-domain block takes the folder and the prefix from authz's
-// answer.
+// The custom-domain block takes the prefix from authz's answer, and like
+// every content route the folder (TestTheFolderIsAuthzsAnswerOnEveryHost).
 
 // block is the text of the site block that starts with header.
 func siteBlock(t *testing.T, out, header string) string {
@@ -68,8 +68,8 @@ func TestCustomDomainBlockRoutesMounts(t *testing.T) {
 		t.Error("the custom-domain root must come from authz, not from the host")
 	}
 	view := siteBlock(t, out, "*.sitebin.app")
-	if !strings.Contains(view, "root * /data/sites/{labels.2}/files") || strings.Contains(view, "strip_prefix {http.request.header") {
-		t.Errorf("the view wildcard must keep its label root and strip nothing:\n%s", view)
+	if !strings.Contains(view, authzFolder) || strings.Contains(view, "strip_prefix {http.request.header") {
+		t.Errorf("the view wildcard must serve the folder authz names and strip nothing:\n%s", view)
 	}
 	// Client copies of every internal header go before the gate in the view
 	// block too.
@@ -96,9 +96,8 @@ func TestBackendHandleStripsMount(t *testing.T) {
 	}
 }
 
-// A client's X-Sitebin-View would make authz check another site than the one
-// whose folder the view wildcard serves (its root keys on the label): every
-// content block removes it before the gate (review, 2026-11-02).
+// A client's X-Sitebin-View would make authz answer for another site than
+// the host's: every content block removes it before the gate.
 func TestContentBlocksStripTheViewHeader(t *testing.T) {
 	cfg := mustLoad(t, map[string]string{
 		"SITEBIN_BASE_DOMAIN":  "app.sitebin.io",

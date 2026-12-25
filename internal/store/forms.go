@@ -72,6 +72,8 @@ type Form struct {
 	// form again: a resend moves the form back to pending and keeps it, so an
 	// owner's account never skips a recipient who said stop.
 	StoppedAt *time.Time `json:"stopped_at,omitempty"`
+	// Webhook gets each mailed submission too; nil without one.
+	Webhook *FormWebhook `json:"webhook,omitempty"`
 }
 
 // FormPatch changes a form's settings. A nil field is left alone.
@@ -84,6 +86,9 @@ type FormPatch struct {
 	// Shortcut activates the form at once when its recipient changes to an
 	// address the owner's account already holds. Nothing else uses it.
 	Shortcut *FormShortcut
+	// Webhook sets the webhook (NewFormWebhook), or removes it when its URL is
+	// "". The URL the form already has changes nothing.
+	Webhook *FormWebhook
 }
 
 var (
@@ -144,6 +149,7 @@ func (s *Store) AddFormKnown(site *Site, spec Form, limit int, sc *FormShortcut)
 			Status:    FormPending,
 			CreatedAt: time.Now().UTC(),
 		}
+		out.setWebhook(spec.Webhook)
 		if sc.applies(m) {
 			sc.activate(&out)
 		}
@@ -190,6 +196,7 @@ func (s *Store) UpdateForm(site *Site, key string, p FormPatch) (f Form, recipie
 		if p.Redirect != nil {
 			g.Redirect = *p.Redirect
 		}
+		g.setWebhook(p.Webhook)
 		if p.Recipient != nil && *p.Recipient != g.Recipient {
 			g.Recipient = *p.Recipient
 			g.Status = FormPending

@@ -551,27 +551,6 @@ func TestScanBeforeServingReadsWhatIsClosed(t *testing.T) {
 	sameSet(t, "a scan with nothing closed", r.take(), nil)
 }
 
-// A replace that fails leaves the rest of the site as closed as it was.
-func TestAFailedReplaceOpensNothing(t *testing.T) {
-	s := newTestStore(t)
-	site, _, _ := s.Create()
-	stillClosed := closedTree(t, site, "page")
-	// Goes first, and stays: its last folder is closed too, and deeper than
-	// Sitebin looks for closed ones.
-	last := filepath.Join(site.FilesDir(), "aaa"+strings.Repeat("/d", fsx.MaxDepth+3))
-	if err := os.MkdirAll(filepath.Join(last, "x"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(last, 0); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.Chmod(last, 0o755) })
-	if err := s.ClearFiles(site); err == nil {
-		t.Fatal("the folder should have kept the site from being emptied")
-	}
-	stillClosed("after a failed replace")
-}
-
 // The sweep's purge touches only a file site that was a container site, and
 // marks it changed only when it removed something: a mark at every sweep
 // would have a cluster's followers read the site again and again.

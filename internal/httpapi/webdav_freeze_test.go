@@ -399,3 +399,37 @@ func TestWebDAVNewFoldersAreMarkedOrNeverMade(t *testing.T) {
 		}
 	})
 }
+
+// A file on its way over WebDAV counts as an upload under way, which a
+// take-over of the site's files asks for: until it has arrived, neither the
+// site's lock nor its folder says so.
+func TestAWebDAVPutIsAnUploadUnderWay(t *testing.T) {
+	e := newEnv(t, nil)
+	s := e.createSite(t, map[string]string{"webdav": "true"}, map[string]string{"index.html": "x"})
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	answered := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		req := httptest.NewRequest("PUT", "/dav/"+editIDFrom(t, s.EditURL)+"/page.html", pr)
+		req.SetBasicAuth("u", s.EditPassword)
+		answered <- e.public(t, req)
+	}()
+	wrote := make(chan error, 1)
+	go func() {
+		_, err := pw.Write([]byte("<p>"))
+		wrote <- err
+	}()
+	if err := waitDAV(t, "the body's first bytes", wrote); err != nil {
+		t.Fatal(err)
+	}
+	if !e.api.uploading.underWay(s.ID) {
+		t.Error("the file is on its way, and nothing says so")
+	}
+	pw.Close()
+	if w := waitDAV(t, "the answer", answered); w.Code != 201 {
+		t.Errorf("PUT = %d %s", w.Code, w.Body)
+	}
+	if e.api.uploading.underWay(s.ID) {
+		t.Error("the file has arrived, and still counts as under way")
+	}
+}

@@ -182,7 +182,10 @@ type SiteResult struct {
 	// Locked is present only on a site the operator has locked. omitempty on
 	// purpose: every other site's result is exactly what it was before locks
 	// existed, so a client that cached this schema earlier never sees it.
-	Locked *SiteLock `json:"locked,omitempty" jsonschema:"present only when the operator has locked the site: it is not served to anyone, its files cannot be read, and it cannot be changed or deleted"`
+	Locked *SiteLock `json:"locked,omitempty" jsonschema:"present only when the operator has locked the site, or when it was deleted and not everything could be removed yet: it is not served to anyone, its files cannot be read, and it cannot be changed"`
+	// Closed is present only on a site that is shown to nobody because its
+	// own folder was closed, for the same reason.
+	Closed bool `json:"closed,omitempty" jsonschema:"present only when visitors see nothing of the site because its own folder was closed; its owner can open it to them again on the edit page"`
 	// DomainRedirects and ViewAddress are present only on a site that uses
 	// them, for the same reason Locked is omitempty: a result for any other
 	// site is exactly what it was before they existed.
@@ -285,7 +288,8 @@ type SiteSummary struct {
 	CreatedAt time.Time  `json:"created_at"`
 	ExpiresAt *time.Time `json:"expires_at,omitempty"`
 	Origin    string     `json:"origin,omitempty" jsonschema:"which surface created the site: mcp, or empty for the web UI and the JSON API"`
-	Locked    *SiteLock  `json:"locked,omitempty" jsonschema:"present only when the operator has locked the site: it is not served, and no tool but get_site can open it"`
+	Locked    *SiteLock  `json:"locked,omitempty" jsonschema:"present only when the operator has locked the site, or when it was deleted and not everything could be removed yet: it is not served, and no tool but get_site can open it"`
+	Closed    bool       `json:"closed,omitempty" jsonschema:"present only when visitors see nothing of the site because its own folder was closed; its owner can open it to them again on the edit page"`
 	// Role is "admin" on a site another account shared with the caller, and
 	// absent on the caller's own: every row a client saw before sharing
 	// existed reads exactly as it did.
@@ -309,6 +313,8 @@ type FormInput struct {
 	Captcha   *bool   `json:"captcha,omitempty" jsonschema:"require an ALTCHA proof-of-work captcha; the snippet then includes the widget"`
 	Files     *bool   `json:"files,omitempty" jsonschema:"accept file attachments; the snippet then posts multipart/form-data"`
 	Redirect  *string `json:"redirect,omitempty" jsonschema:"a path on this site to send visitors to after a successful submission, e.g. /thanks.html; empty for the default page"`
+	// WebhookURL sets the webhook; "" removes it.
+	WebhookURL *string `json:"webhook_url,omitempty" jsonschema:"an https URL on port 443 or 8443 that also gets every submission, as a signed JSON POST; empty removes it. A new URL starts pending: it receives a verification code, which the user enters with manage_form_webhook"`
 }
 
 // FormResult is one form.
@@ -324,7 +330,46 @@ type FormResult struct {
 	ConfirmedAt *time.Time `json:"confirmed_at,omitempty"`
 	StoppedAt   *time.Time `json:"stopped_at,omitempty"`
 	Snippet     string     `json:"snippet" jsonschema:"the HTML to paste into a page of this site"`
+	// Webhook is omitted without one: a client that cached this schema before
+	// the field existed refuses a result that carries it.
+	Webhook *FormWebhookResult `json:"webhook,omitempty" jsonschema:"where submissions go besides the recipient"`
 }
+
+// FormWebhookResult is a form's webhook.
+type FormWebhookResult struct {
+	URL            string          `json:"url"`
+	Status         string          `json:"status" jsonschema:"pending (waiting for its verification code: nothing is posted), active, stopped (see stopped_by; send_code starts it again), or disabled (this instance has webhooks switched off)"`
+	StoppedBy      string          `json:"stopped_by,omitempty" jsonschema:"endpoint: it answered HTTP 410"`
+	CreatedAt      time.Time       `json:"created_at"`
+	VerifiedAt     *time.Time      `json:"verified_at,omitempty"`
+	StoppedAt      *time.Time      `json:"stopped_at,omitempty"`
+	OldSecretUntil *time.Time      `json:"old_secret_until,omitempty" jsonschema:"until then requests also carry a signature with the secret before the last change"`
+	Delivery       *DeliveryResult `json:"delivery,omitempty"`
+	Secret         string          `json:"secret,omitempty" jsonschema:"the signing secret, shown only in the answer that made it: give it to the user now, it cannot be read again"`
+}
+
+// DeliveryResult is how a webhook's last deliveries went.
+type DeliveryResult struct {
+	LastSuccessAt *time.Time `json:"last_success_at,omitempty"`
+	LastFailureAt *time.Time `json:"last_failure_at,omitempty"`
+	LastError     string     `json:"last_error,omitempty"`
+	FailedInARow  int        `json:"failed_in_a_row" jsonschema:"submissions in a row that reached the recipient by email only"`
+}
+
+// WebhookTestResult is what became of a test.
+type WebhookTestResult struct {
+	Delivered  bool   `json:"delivered"`
+	HTTPStatus int    `json:"http_status,omitempty"`
+	Error      string `json:"error,omitempty"`
+}
+
+// What manage_form_webhook can do.
+const (
+	WebhookSendCode  = "send_code"
+	WebhookVerify    = "verify"
+	WebhookNewSecret = "new_secret"
+	WebhookTest      = "test"
+)
 
 // FormsResult is what every form tool returns: the site's forms after the call.
 type FormsResult struct {
@@ -333,7 +378,9 @@ type FormsResult struct {
 	Used     int          `json:"used"`
 	Forms    []FormResult `json:"forms"`
 	Warnings []string     `json:"warnings,omitempty"`
-	Own      Own          `json:"-"`
+	// WebhookTest is manage_form_webhook's answer to a test.
+	WebhookTest *WebhookTestResult `json:"webhook_test,omitempty"`
+	Own         Own                `json:"-"`
 }
 
 // UploadResult is what open_upload returns: a short-lived credential for one
@@ -403,6 +450,9 @@ type Ops interface {
 	UpdateForm(ctx context.Context, a Auth, ref SiteRef, key string, in FormInput) (*FormsResult, error)
 	RemoveForm(ctx context.Context, a Auth, ref SiteRef, key string) (*FormsResult, error)
 	ResendFormConfirmation(ctx context.Context, a Auth, ref SiteRef, key string) (*FormsResult, error)
+	// ManageFormWebhook does one of WebhookSendCode … WebhookTest; code is
+	// WebhookVerify's.
+	ManageFormWebhook(ctx context.Context, a Auth, ref SiteRef, key, action, code string) (*FormsResult, error)
 }
 
 // ErrTooLarge reports that a call's content exceeds MaxContentBytes.

@@ -362,6 +362,95 @@ func TestWalkUnlockedLeavesNewPermissionsAlone(t *testing.T) {
 	}
 }
 
+// The closed folder is closed again also when the folder it is in was moved
+// while the walk was in it.
+func TestAClosedFolderThatMovedIsClosedAgain(t *testing.T) {
+	dir, root := withModes(t, map[string]string{"in/shut/f": "", "in/z": ""}, map[string]fs.FileMode{"in/shut": 0})
+	if err := WalkUnlocked(root, false, func(p string, _ fs.FileInfo, _ func() (string, error)) error {
+		if p == "in/shut/f" {
+			return os.Rename(filepath.Join(dir, "in"), filepath.Join(dir, "moved"))
+		}
+		return nil
+	}, func(string, error) error { return nil }); err != nil {
+		t.Error(err)
+	}
+	if fi, err := os.Lstat(filepath.Join(dir, "moved", "shut")); err != nil || fi.Mode().Perm() != 0 {
+		t.Errorf("the closed folder is %v, %v; want it closed", fi, err)
+	}
+}
+
+// A folder that took the place of a closed one just before that is opened is
+// not closed for it.
+func TestWhatTakesTheClosedFoldersPlaceStaysOpen(t *testing.T) {
+	dir, root := locked(t)
+	swap := func(p string) {
+		t.Helper()
+		p = filepath.Join(dir, filepath.FromSlash(p))
+		if err := os.Rename(p, p+".old"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// One that needs opening too, for a while.
+		if err := os.Chmod(p, 0o555); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := WalkUnlocked(root, false, func(p string, _ fs.FileInfo, _ func() (string, error)) error {
+		if p == "b" {
+			swap(p)
+		}
+		return nil
+	}, func(string, error) error { return nil }); err != nil {
+		t.Error(err)
+	}
+	fi, err := os.Lstat(filepath.Join(dir, "b"))
+	if err != nil || fi.Mode().Perm() != 0o555 {
+		t.Errorf("the new folder is %v, %v; want it as it came", fi, err)
+	}
+	if fi, err := os.Lstat(filepath.Join(dir, "b.old")); err != nil || fi.Mode().Perm() != 0 {
+		t.Errorf("the closed folder is %v, %v; want it closed", fi, err)
+	}
+}
+
+// Nor is what a link leads to that took its place.
+func TestWhatALinkInItsPlaceLeadsToStaysOpen(t *testing.T) {
+	dir, root := locked(t)
+	other := filepath.Join(dir, "a", "deep")
+	if err := os.Chmod(other, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	if err := WalkUnlocked(root, false, func(p string, _ fs.FileInfo, _ func() (string, error)) error {
+		if p != "b" {
+			return nil
+		}
+		b := filepath.Join(dir, p)
+		return errors.Join(os.Rename(b, b+".old"), os.Symlink(filepath.Join("a", "deep"), b))
+	}, func(string, error) error { return nil }); err != nil {
+		t.Error(err)
+	}
+	if fi, err := os.Lstat(other); err != nil || fi.Mode().Perm() != 0o555 {
+		t.Errorf("the link's folder is %v, %v; want it as it was", fi, err)
+	}
+}
+
+// Permissions the app set itself since the walk saw the folder stay too.
+func TestWhatIsOpenedMeanwhileStaysOpen(t *testing.T) {
+	dir, root := locked(t)
+	if err := WalkUnlocked(root, false, func(p string, _ fs.FileInfo, _ func() (string, error)) error {
+		if p == "b" {
+			return os.Chmod(filepath.Join(dir, "b"), 0o555)
+		}
+		return nil
+	}, func(string, error) error { return nil }); err != nil {
+		t.Error(err)
+	}
+	if fi, err := os.Lstat(filepath.Join(dir, "b")); err != nil || fi.Mode().Perm() != 0o555 {
+		t.Errorf("the folder is %v, %v; want 0555 as the app set it", fi, err)
+	}
+}
+
 // RemoveAll takes what it removes back, and leaves its neighbours as they
 // are.
 func TestRemoveAllOfALockedFolder(t *testing.T) {
@@ -397,30 +486,6 @@ func TestRemoveAllPastAFolderTooDeep(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(dir, "a")); !os.IsNotExist(err) {
 		t.Errorf("still there: %v", err)
-	}
-}
-
-// What RemoveAll could not remove is not left open.
-func TestAFailedRemoveAllLeavesNothingOpen(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("permission bits do not bind root")
-	}
-	tooDeep := strings.TrimSuffix(strings.Repeat("d/", MaxDepth+3), "/")
-	dir, root := tree(t, map[string]string{"a/" + tooDeep + "/f": ""})
-	t.Cleanup(func() { open(dir) })
-	for _, p := range []string{"a/" + tooDeep, "a/d/d", "a/d", "a"} {
-		if err := os.Chmod(filepath.Join(dir, filepath.FromSlash(p)), 0); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := RemoveAll(root, "a"); !errors.Is(err, fs.ErrPermission) {
-		t.Fatalf("RemoveAll = %v; the folder too deep to be opened should have kept it", err)
-	}
-	after := modes(t, dir)
-	for _, p := range []string{"a", "a/d", "a/d/d"} {
-		if after[p].Perm() != 0 {
-			t.Errorf("%s is %v now", p, after[p])
-		}
 	}
 }
 

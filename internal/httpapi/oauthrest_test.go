@@ -55,8 +55,13 @@ func siteRoutes(editID string) []restCall {
 		{"PUT", base + "/forms/k1", "application/json", jsonBody(`{"name":"x"}`)},
 		{"DELETE", base + "/forms/k1", "", jsonBody("")},
 		{"POST", base + "/forms/k1/confirmation", "", jsonBody("")},
+		{"POST", base + "/forms/k1/webhook/secret", "", jsonBody("")},
 		{"PUT", base + "/analytics", "application/json", jsonBody(`{"enabled":true}`)},
 		{"GET", base + "/analytics/overview?range=last24h", "", jsonBody("")},
+		{"GET", base + "/test", "", jsonBody("")},
+		{"GET", base + "/test/candidates", "", jsonBody("")},
+		{"POST", base + "/test", "application/json", jsonBody(`{"site":"x","goal":{"type":"event","value":"e","name":"E"},"check":true}`)},
+		{"POST", base + "/test/end", "application/json", jsonBody(`{"use":"a"}`)},
 		{"DELETE", base, "", jsonBody("")},
 	}
 }

@@ -1021,7 +1021,7 @@ func TestResumePending(t *testing.T) {
 	if err := writeMarker(dir, PendingFile, pendingMarker{Since: time.Now().UTC(), Why: "it reaches no other member"}); err != nil {
 		t.Fatal(err)
 	}
-	go func(dir string) {
+	go func(dir string) { // its own: dir names another folder below
 		for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
 			if took, _ := takeMarker(dir, ResumeFile); took {
 				return

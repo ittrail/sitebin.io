@@ -1763,6 +1763,25 @@ func TestManifestEncodingBounded(t *testing.T) {
 	if st, code := small.getJSON(t, ManifestPath, q("unit", store.UnitSecret), &a); st != 200 {
 		t.Fatalf("a small manifest = %d %s", st, code)
 	}
+	// A repository is listed until it rests, and never for longer than that.
+	git, listings := small.root.Sites["git"].ViewID, 0
+	small.w.setRepoHook(func(rel string) {
+		if rel == "sites/"+git+"/git/HEAD" {
+			listings++
+		}
+	})
+	for n := range 40 {
+		p := filepath.Join(small.root.Dir, "sites", git, "git", "refs", "heads", fmt.Sprintf("a-branch-with-a-long-name-%d", n))
+		if err := errors.Join(os.MkdirAll(filepath.Dir(p), 0o755), os.WriteFile(p, []byte("x"), 0o644)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if st, code := small.getJSON(t, ManifestPath, q("unit", store.SiteGitUnit(git)), &a); st != 500 || code != CodeWalkFailed {
+		t.Errorf("an oversized repository = %d %s", st, code)
+	}
+	if listings > 1 {
+		t.Errorf("it was listed %d times", listings)
+	}
 }
 
 // A large manifest is answered one at a time; the others hear BUSY, and small

@@ -40,6 +40,22 @@ var ErrLocked = errors.New("site is locked by the operator")
 // msgLocked is what an owner who runs into a lock is told, on every surface.
 const msgLocked = "This site is locked by the operator"
 
+// LockedBrief is LockedMessage without the lock's reason, for a caller that
+// may not read the site.
+func LockedBrief(l *SiteLock) string {
+	if l == nil {
+		return LockedMessage(nil)
+	}
+	brief := &SiteLock{By: l.By}
+	if l.By == LockByDelete {
+		brief.Reason = reasonRemains
+	}
+	return LockedMessage(brief)
+}
+
+// msgDeleted is the same for a site whose delete is not finished.
+const msgDeleted = "This site was deleted"
+
 // SiteLock is the lock record in meta.json. Nil (the value every meta.json
 // written before locks existed has) means unlocked.
 type SiteLock struct {
@@ -79,7 +95,16 @@ func (m Meta) IsLocked() bool { return m.Locked != nil }
 // LockedMessage is what an owner who runs into the lock is told: the fixed
 // sentence, and the lock's reason when there is one.
 func LockedMessage(l *SiteLock) string {
-	if l == nil || l.Reason == "" {
+	switch {
+	case l == nil:
+		return msgLocked
+	case l.By == LockByDelete && l.Reason == "":
+		return msgDeleted
+	case l.By == LockByDelete && l.Reason == reasonNoSettings:
+		return msgDeleted + "; " + l.Reason + "."
+	case l.By == LockByDelete:
+		return msgDeleted + "; " + l.Reason + ". Sitebin tries again by itself."
+	case l.Reason == "":
 		return msgLocked
 	}
 	return msgLocked + ": " + l.Reason
@@ -124,6 +149,11 @@ func (s *Store) SetLock(site *Site, lock *SiteLock) (changed bool, err error) {
 	defer o.done()
 	err = s.Update(site, func(m *Meta) error {
 		changed = false
+		if m.Deleting() && (lock == nil || lock.By == LockByAdmin || lock.By == "") {
+			// Its files are gone or going: there is nothing to serve again
+			// and nothing to hold.
+			return ErrRemains
+		}
 		if lock == nil {
 			changed = unlockMeta(m)
 			if reviewMeta(m) {
@@ -222,7 +252,7 @@ func (s *Store) SetHold(site *Site, hold *LockHold) (changed bool, err error) {
 	defer o.done()
 	err = s.Update(site, func(m *Meta) error {
 		changed = false
-		if m.Locked == nil {
+		if !m.Held() {
 			return ErrNotLocked
 		}
 		switch {

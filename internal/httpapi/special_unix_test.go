@@ -669,6 +669,16 @@ func TestALinkAtTheTopIsSetAsideBeforeAMount(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(site.FilesDir(), "other")); !os.IsNotExist(err) {
 		t.Errorf("the other link is still there: %v", err)
 	}
+	// Nor is one taken for the volume a folder is made in.
+	if err := os.Symlink("app", filepath.Join(site.FilesDir(), "volume")); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.api.SiteService().PrepareMountPoint(c.ID, "volume", "in"); !os.IsNotExist(err) {
+		t.Errorf("PrepareMountPoint through a link = %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(site.FilesDir(), "app", "in")); !os.IsNotExist(err) {
+		t.Errorf("app/in: %v", err)
+	}
 	if err := os.Symlink("../../..", filepath.Join(site.FilesDir(), "late")); err != nil {
 		t.Fatal(err)
 	}
@@ -678,7 +688,7 @@ func TestALinkAtTheTopIsSetAsideBeforeAMount(t *testing.T) {
 		}
 	}
 	log := logged.String()
-	if n := strings.Count(log, "set aside"); n != 3 || !strings.Contains(log, "level=WARN") || !strings.Contains(log, c.ID) || !strings.Contains(log, "target=../../..") {
+	if n := strings.Count(log, "set aside"); n != 4 || !strings.Contains(log, "level=WARN") || !strings.Contains(log, c.ID) || !strings.Contains(log, "target=../../..") {
 		t.Errorf("logged %d lines:\n%s", n, log)
 	}
 }

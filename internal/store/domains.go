@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -220,10 +221,25 @@ func (o *op) attach(site *Site, d string, now time.Time, viaHost bool) error {
 
 // removeLink drops the index entry for d, tolerating its absence. A path
 // address's host folder goes with its last link.
-func (o *op) removeLink(d string) error {
-	s := o.s
-	link := s.addrLink(d)
-	rel, err := s.relOf(link)
+func (o *op) removeLink(d string) error { return o.dropLink(o.s.addrLink(d)) }
+
+// removeLinkOf is removeLink for an address that site gives up. A site can
+// name or claim one that another site has by now, and then the link is that
+// one's and stays. A link that leads to no site is nobody's and goes. Where
+// whose it is cannot be told, that is the error.
+func (o *op) removeLinkOf(site *Site, d string) error {
+	switch got, err := o.s.siteAtLink(d); {
+	case err == nil && got.ViewID != site.ViewID:
+		return nil
+	case err != nil && !errors.Is(err, ErrNotFound):
+		return fmt.Errorf("the site at %s: %w", d, err)
+	}
+	return o.removeLink(d)
+}
+
+// dropLink is removeLink for the link at an absolute path.
+func (o *op) dropLink(link string) error {
+	rel, err := o.s.relOf(link)
 	if err != nil {
 		return err
 	}
@@ -231,8 +247,8 @@ func (o *op) removeLink(d string) error {
 		if err := o.unlink(rel); err != nil {
 			return err
 		}
-		if pathOf(d) != "" {
-			os.Remove(filepath.Dir(link)) // only succeeds once it is empty
+		if host := filepath.Dir(link); filepath.Dir(host) == o.s.pathIndexDir() {
+			os.Remove(host) // only succeeds once it is empty
 		}
 		return nil
 	})
@@ -280,16 +296,11 @@ func (s *Store) RemoveDomain(site *Site, domain string) error {
 // stored rule that mentions it are pruned. ErrNotFound when the site neither
 // holds nor claims d.
 func (o *op) removeDomainLocked(site *Site, m *Meta, d string) error {
-	s := o.s
 	if !slices.Contains(m.CustomDomains, d) && claimIndex(m, d) < 0 {
 		return ErrNotFound
 	}
-	// The link is this site's, or nobody's (dangling): a pending claim here
-	// says nothing about the site another claim attached on the address.
-	if got, err := s.siteAtLink(d); err != nil || got.ViewID == site.ViewID {
-		if err := o.removeLink(d); err != nil {
-			return err
-		}
+	if err := o.removeLinkOf(site, d); err != nil {
+		return err
 	}
 	m.CustomDomains = slices.DeleteFunc(m.CustomDomains, func(x string) bool { return x == d })
 	m.DomainClaims = slices.DeleteFunc(m.DomainClaims, func(c DomainClaim) bool { return c.Domain == d })

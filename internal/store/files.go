@@ -87,8 +87,9 @@ func HumanBytes(n int64) string {
 // viewer mode holds the generated wrapper beside _raw/ — as an os.Root. Unlike
 // OpenContentRoot it never creates the folder: it is for a reader that may run
 // after the site was deleted (authz's cache and analytics page checks), which
-// must not bring the folder back. The caller closes it.
-func OpenServedRoot(site *Site) (*os.Root, error) { return os.OpenRoot(site.FilesDir()) }
+// must not bring the folder back. One that Sitebin may not read is
+// ErrUnreadable (OwnFolder). The caller closes it.
+func OpenServedRoot(site *Site) (*os.Root, error) { return openReadable(site.FilesDir()) }
 
 // walkedPast is the content walks' answer to a folder they cannot go
 // through (fsx.WalkAll's skip). One that a container swapped for something
@@ -99,19 +100,47 @@ func walkedPast(p string, err error) error {
 	switch {
 	case errors.Is(err, fsx.ErrNotDir):
 		return nil
-	case errors.Is(err, fs.ErrPermission), errors.Is(err, fsx.ErrTooDeep):
+	case errors.Is(err, fs.ErrPermission):
 		return unreadable(p)
+	case errors.Is(err, fsx.ErrTooDeep):
+		return tooDeepToRead{unreadable(p)}
 	}
 	return err
 }
+
+// WalkFiles calls fn for everything below root, a site's folder, as
+// fsx.WalkAll does. A folder in it that cannot be read, or lies deeper than a
+// walk goes, ends the walk with ErrUnreadable and its path. With passBy it is
+// passed by instead: passBy is told, and what is in the folder is left out.
+func WalkFiles(root *os.Root, fn fsx.WalkFunc, passBy func(folder string)) error {
+	return fsx.WalkAll(root, fn, func(p string, err error) error {
+		if err = walkedPast(p, err); passBy != nil && errors.Is(err, ErrUnreadable) {
+			passBy(p)
+			return nil
+		}
+		return err
+	})
+}
+
+// tooDeepToRead is an unreadable folder that is not closed (DirEntry.Closed)
+// but nested deeper than a walk goes. DeleteFile does not take it, so whoever
+// says what to do about it has to know: it is an fsx.ErrTooDeep as well.
+type tooDeepToRead struct{ error }
+
+func (e tooDeepToRead) Unwrap() error        { return e.error }
+func (e tooDeepToRead) Is(target error) bool { return target == fsx.ErrTooDeep }
 
 // unreadable is ErrUnreadable with the path p, cut: a container may have
 // chosen it, and the text ends up in answers, in logs and in a project's
 // state, which every request reads.
 func unreadable(p string) error { return fmt.Errorf("%w: %s", ErrUnreadable, cutPath(p)) }
 
-// cutPath is p, cut after 200 characters.
+// cutPath is p for a message: cut after 200 characters, and "/" for the
+// content folder itself.
 func cutPath(p string) string {
+	if p == "" || p == "." {
+		return "/"
+	}
 	n := 0
 	for i := range p {
 		if n++; n > 200 {
@@ -136,7 +165,7 @@ func isMarker(p string) bool { return p == SPAMarker || p == TrustedMarker }
 // that cannot be read there may be any number of bytes: the count goes on
 // with the rest, and returns it with ErrUnreadable, never as if it were all.
 func usage(dir string) (bytes int64, files, entries int, err error) {
-	root, err := os.OpenRoot(dir)
+	root, err := openReadable(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return 0, 0, 0, nil
@@ -316,6 +345,9 @@ func (c *cutReader) Read(p []byte) (int, error) {
 // byte and before the rename, so nothing it holds is ever visible under its
 // real name. The verdict and the rename are g's commit; a refused commit
 // removes the temp file and changes nothing.
+//
+// A folder an app left read-only is opened for each of the steps alone
+// (changeIn), never while the bytes stream.
 func writeFileIn(root *os.Root, rel string, r io.Reader, used int64, count int, maxBytes int64, maxFiles int, g fileGuard) (written, existing int64, err error) {
 	if err := CheckFileDepth(rel); err != nil {
 		return 0, 0, err
@@ -339,15 +371,19 @@ func writeFileIn(root *os.Root, rel string, r io.Reader, used int64, count int, 
 		return 0, existing, ErrTooLarge
 	}
 	if dir := filepath.Dir(dst); dir != "." {
-		if err := root.MkdirAll(dir, 0o755); err != nil {
-			return 0, existing, noRoom(fmt.Errorf("create dirs: %w", err))
+		if err := changeIn(root, rel, func() error { return root.MkdirAll(dir, 0o755) }); err != nil {
+			return 0, existing, noRoom(err)
 		}
 	}
 	tmp := dst + ".sbtmp"
-	f, err := createTemp(root, tmp)
-	if err != nil {
-		return 0, existing, noRoom(fmt.Errorf("create file: %w", err))
+	var f *os.File
+	if err := changeIn(root, rel, func() (err error) {
+		f, err = createTemp(root, tmp)
+		return err
+	}); err != nil {
+		return 0, existing, noRoom(err)
 	}
+	discard := func() { changeIn(root, rel, func() error { return root.Remove(tmp) }) }
 	sc := g.scan(rel)
 	var w io.Writer = f
 	if sc != nil {
@@ -363,7 +399,7 @@ func writeFileIn(root *os.Root, rel string, r io.Reader, used int64, count int, 
 		err = cerr
 	}
 	if err != nil {
-		root.Remove(tmp)
+		discard()
 		return 0, existing, noRoom(err)
 	}
 	var held error
@@ -376,13 +412,15 @@ func writeFileIn(root *os.Root, rel string, r io.Reader, used int64, count int, 
 				held = err
 			}
 		}
-		if err := renameBeside(root, tmp, dst); err != nil {
-			return fmt.Errorf("commit file: %w", err)
-		}
-		return nil
+		return changeIn(root, rel, func() error {
+			if err := renameBeside(root, tmp, dst); err != nil {
+				return fmt.Errorf("commit file: %w", err)
+			}
+			return nil
+		})
 	})
 	if err != nil {
-		root.Remove(tmp)
+		discard()
 		return 0, existing, err
 	}
 	return written, existing, held
@@ -402,13 +440,21 @@ func createTemp(root *os.Root, name string) (*os.File, error) {
 			return nil, err
 		}
 		if rerr := root.Remove(name); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
-			return nil, err
+			return nil, rerr
 		}
 	}
 }
 
-// DeleteFile removes one file and prunes now-empty parent directories.
+// DeleteFile removes one file and prunes now-empty parent directories. A
+// folder is ErrBadPath, except one that cannot be read (DirEntry.Closed): its
+// files cannot be removed one by one, so it goes with everything in it, or not
+// at all when something in it cannot be removed (ErrReadOnly). What lies below
+// such a folder is ErrUnreadable with its path.
 func (s *Store) DeleteFile(site *Site, relPath string) error {
+	return s.reclaiming(site, func() error { return s.deleteFile(site, relPath) })
+}
+
+func (s *Store) deleteFile(site *Site, relPath string) error {
 	o, err := s.begin()
 	if err != nil {
 		return err
@@ -433,21 +479,44 @@ func (s *Store) DeleteFile(site *Site, relPath string) error {
 	}
 	defer root.Close()
 	dst := filepath.FromSlash(rel)
-	if fi, err := root.Lstat(dst); err != nil {
-		if os.IsNotExist(err) {
-			return ErrNotFound
-		}
-		return ErrBadPath
-	} else if fi.IsDir() {
+	fi, err := root.Lstat(dst)
+	switch closed := fsx.Closed(root, rel); {
+	case err != nil && os.IsNotExist(err):
+		return ErrNotFound
+	case err == nil && (!fi.IsDir() || closed == rel):
+		// a file, or a folder nobody can look into
+	case closed != "":
+		return unreadable(closed)
+	default:
 		return ErrBadPath
 	}
 	if err := o.change(func() error {
-		if err := root.Remove(dst); err != nil {
+		if fi.IsDir() {
+			// Whether one that cannot be looked into is empty only its
+			// removal tells, which takes nothing else.
+			if err := fsx.CheckRemove(root, rel); err != nil && changeIn(root, rel, func() error { return root.Remove(dst) }) != nil {
+				return readOnly(err)
+			}
+		}
+		err := changeIn(root, rel, func() error {
+			if fi.IsDir() {
+				return fsx.RemoveAll(root, dst)
+			}
+			return root.Remove(dst)
+		})
+		if err != nil {
+			if fi.IsDir() && errors.Is(err, ErrReadOnly) {
+				// What refused is the folder itself, or something in it.
+				err = fmt.Errorf("%w: %s", ErrReadOnly, cutPath(rel))
+			}
 			return err
 		}
-		for d := filepath.Dir(dst); d != "."; d = filepath.Dir(d) {
-			if root.Remove(d) != nil { // fails when non-empty — that's the stop signal
-				break
+		for d := path.Dir(rel); d != "."; d = path.Dir(d) {
+			if fi, err := root.Lstat(filepath.FromSlash(d)); err != nil || !fi.IsDir() {
+				break // a link to the folder, which would go whatever is in there
+			}
+			if changeIn(root, d, func() error { return root.Remove(filepath.FromSlash(d)) }) != nil {
+				break // fails when non-empty — that's the stop signal
 			}
 		}
 		return nil
@@ -457,7 +526,8 @@ func (s *Store) DeleteFile(site *Site, relPath string) error {
 	return s.renewExpiryLocked(&o, site)
 }
 
-// ClearFiles wipes the site's content root.
+// ClearFiles wipes the site's content root, or nothing when something in it
+// cannot be removed (ErrReadOnly).
 func (s *Store) ClearFiles(site *Site) error {
 	o, err := s.begin()
 	if err != nil {
@@ -467,35 +537,81 @@ func (s *Store) ClearFiles(site *Site) error {
 	l := o.lockSite(site.ViewID)
 	l.Lock()
 	defer l.Unlock()
-	if err := o.change(func() error { return clearContentDir(site.ContentDir()) }); err != nil {
+	root, err := s.openContent(site)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if err := o.change(func() error {
+		if err := checkClear(root, site); err != nil {
+			return err
+		}
+		// First, so that no dump of the files before is loaded beside none.
+		names, err := s.expectDatabases(site, "")
+		if err != nil {
+			return err
+		}
+		if err := clearContentDir(root, site.ContentDir()); err != nil {
+			return err
+		}
+		return s.takeDumps(site, "", names)
+	}); err != nil {
 		return err
 	}
 	return s.renewExpiryLocked(&o, site)
 }
 
-// clearContentDir empties a content root. The caller holds the site lock.
-func clearContentDir(dir string) error {
-	entries, err := os.ReadDir(dir)
+// checkClear says before the site's content root is emptied whether everything
+// in it can go, and what a swap of a database set aside beside it: a site is
+// replaced as a whole or stays as it is. nil, or ErrReadOnly with the folder
+// that keeps something. The caller holds the site lock.
+func checkClear(root *os.Root, site *Site) error {
+	if err := fsx.CheckRemove(root, "."); err != nil {
+		return readOnly(err)
+	}
+	folder, err := os.OpenRoot(site.dir)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
 		return err
 	}
-	for _, e := range entries {
-		// Sitebin's own markers survive a replace. They are not the caller's
-		// files, and dropping them would silently change how the site is served
-		// — a replace upload would strip the trust marker and harden the site
-		// until the next cleanup sweep put it back, which for a site that
-		// deploys on every push means breaking itself on every push.
-		if e.Name() == SPAMarker || e.Name() == TrustedMarker {
-			continue
-		}
-		if err := removeUnlocked(filepath.Join(dir, e.Name())); err != nil {
-			return err
+	defer folder.Close()
+	aside, err := databaseSwaps(folder)
+	if err != nil {
+		return err
+	}
+	for _, name := range aside {
+		if err := fsx.CheckRemove(folder, name); err != nil {
+			return readOnly(err)
 		}
 	}
 	return nil
+}
+
+// clearContentDir empties the content root at dir, also one an FTP client
+// left read-only. The caller holds the site lock.
+func clearContentDir(root *os.Root, dir string) error {
+	return fsx.ChangeIn(root, "any", func() error {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		for _, e := range entries {
+			// Sitebin's own markers survive a replace. They are not the caller's
+			// files, and dropping them would silently change how the site is served
+			// — a replace upload would strip the trust marker and harden the site
+			// until the next cleanup sweep put it back, which for a site that
+			// deploys on every push means breaking itself on every push.
+			if e.Name() == SPAMarker || e.Name() == TrustedMarker {
+				continue
+			}
+			if err := removeUnlocked(filepath.Join(dir, e.Name())); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // removeUnlocked removes the tree at p. A folder in it that a container left
@@ -605,10 +721,11 @@ func (s *Store) ZipContent(site *Site, w io.Writer) error {
 }
 
 // ListFiles returns the site's user files sorted by path. What lies in a
-// folder that cannot be read is left out; ListDir names such a folder.
+// folder that cannot be read is left out; ListDir names such a folder. When
+// it is the content folder itself there is nothing to list: ErrUnreadable.
 func (s *Store) ListFiles(site *Site) ([]FileInfo, error) {
 	out := []FileInfo{}
-	root, err := os.OpenRoot(site.ContentDir())
+	root, err := openReadable(site.ContentDir())
 	if err != nil {
 		if os.IsNotExist(err) {
 			return out, nil

@@ -70,6 +70,12 @@ services:
 
     restart: unless-stopped
 
+    # A cluster node (Enterprise) that is asked to stop leaves the load
+    # balancer's rotation and finishes what is open on it, for up to
+    # SITEBIN_CLUSTER_STOP_GRACE (2m). Docker kills it after 10 s unless it
+    # may take longer: the grace plus 30 s.
+    # stop_grace_period: 150s
+
     # Request logs carry client IPs. Bound what the container keeps: three
     # files of 50 MB is a few days on a busy instance, well inside the 14
     # days a privacy notice typically promises. Journald/Loki shippers need
@@ -252,6 +258,11 @@ services:
       # The ORDER of this array is the order the plans are shown in (on the
       # dashboard, and on the stack's hosted pricing page); "featured": true
       # marks the one a pricing page leads with.
+      #
+      # "ab_tests": true lets an account run A/B tests between two of its sites.
+      # A test counts with a site's statistics and runs between trusted sites
+      # only, so the plan needs "analytics": true and "trusted": true as well.
+      # Without plans there is nothing to set.
       #
       # SITEBIN_TIERS: '[
       #   {"id":"drop","label":"Drop","max_sites":0,"max_site_bytes":26214400,"max_files":200,"webdav":false,"custom_domains":0,"max_expiry_days":1},

@@ -263,8 +263,8 @@ func TestLoopsFor(t *testing.T) {
 	}{
 		{"writer or single instance, FTP off", false, false, loops{Sweep: true, Recorder: true}},
 		{"writer or single instance, FTP on", true, false, loops{Sweep: true, FTP: true, Recorder: true}},
-		{"follower, FTP off", false, true, loops{SaltsPrune: true, Hits: true}},
-		{"follower, FTP on", true, true, loops{SaltsPrune: true, Hits: true}},
+		{"follower, FTP off", false, true, loops{SaltsPrune: true, DumpsPrune: true, Hits: true}},
+		{"follower, FTP on", true, true, loops{SaltsPrune: true, DumpsPrune: true, Hits: true}},
 	} {
 		if got := loopsFor(config.Config{FTPEnabled: c.ftp}, c.follower); got != c.want {
 			t.Errorf("%s: loopsFor = %+v, want %+v", c.name, got, c.want)
