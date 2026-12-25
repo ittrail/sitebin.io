@@ -96,6 +96,7 @@ like product bugs, because a community binary has no accounts at all.
 | `tiers.ps1` | tiers and quotas | enterprise | `sitebin:dev-ee` | no |
 | `mounts.ps1` | custom domains with a path; without `-NoContainers` it also drives the host's Docker Engine and pulls images | enterprise | `sitebin:dev-ee` | no |
 | `containers.ps1` | container sites against the host's Docker Engine: node + MySQL behind Caddy, an address per HTTP port, domains pointed at ports, redirects and off, egress, the plan cap, restarts, symlink confinement (pulls images, needs internet) | enterprise | `sitebin:dev-ee` | no |
+| `quota.ps1` | a storage limit the file system keeps: the data on an ext4 of its own with project quotas (a loop device, a privileged helper), an agent beside the instance, and an app that tries to get past its limit. `quota-fs.sh` runs the Go tests of the same on such a file system; the CI skips them, so run both before a release | enterprise | `sitebin:dev-ee` | no |
 | `snapshots.ps1` | snapshots and restore: an agent beside the instance (dir source), a site's versions, ZIP download, site restore with a snapshot first, the instance restore and switching back (uses the Docker socket) | enterprise | `sitebin:dev-ee` | no |
 | `redirects.ps1` | custom-domain redirects and the generated address through Caddy | enterprise | `sitebin:e2e-redirects` | yes |
 | `license.ps1` | licensing; self-contained: mints a throwaway root and bakes it into its own image | enterprise | `sitebin:e2e-license` | yes |

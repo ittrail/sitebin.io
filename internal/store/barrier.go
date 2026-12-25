@@ -1,10 +1,13 @@
 package store
 
 import (
+	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -314,7 +317,17 @@ func (o *op) refuse(err error) error {
 // holds is dirty afterwards: its release marks its unit, and it keeps the
 // read side until then.
 func (o *op) change(fn func() error) error {
-	return o.changeIf(func() (bool, error) { return true, fn() })
+	return o.changeIf(func() (bool, error) { return true, noRoom(fn()) })
+}
+
+// noRoom is err, as ErrTooLarge too when the file system refused a write
+// because the site's folder is at its own limit there (the host's agent sets
+// one for a container site): to the one who uploads it is the same thing.
+func noRoom(err error) error {
+	if errors.Is(err, syscall.EDQUOT) {
+		return fmt.Errorf("%w: %w", ErrTooLarge, err)
+	}
+	return err
 }
 
 // changeIf is change for a write that may find nothing to do: the op's

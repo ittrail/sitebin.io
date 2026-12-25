@@ -1,0 +1,72 @@
+# Storage limits the file system keeps
+
+*(Enterprise, container sites)*
+
+Sitebin adds up the files of every container project at its start and every
+five minutes, and stops one above its storage limit. A file that an app has
+deleted and still holds open is in no folder and in no sum, yet it takes its
+place on the disk. With `SITEBIN_CONTAINER_QUOTA=on` the file system counts too
+and refuses the write.
+
+## What it needs
+
+- The data directory on **ext4 with project quotas**, mounted with `prjquota`.
+  A disk of its own is the simplest way. Mount it at the folder **above** the
+  data directory: an instance restore puts the restored data in the place of
+  the old by renaming folders, which a mount point does not let it do.
+
+  ```bash
+  mkfs.ext4 -O quota,project /dev/<disk>
+  # /etc/fstab, for the data in /opt/sitebin/data
+  UUID=<uuid>  /opt/sitebin  ext4  defaults,prjquota  0 2
+  ```
+
+  An existing ext4 takes the features with
+  `tune2fs -O project,quota /dev/<disk>`, while it is not mounted.
+- **`sitebin agent`** of this version on the host, as root: setting a quota is
+  not a right Sitebin's container should have. `SITEBIN_SNAPSHOTS_AGENT` names
+  its socket. Linux 5.14 or newer.
+- Docker without `userns-remap` and not rootless: in a user namespace of its
+  own, Sitebin may not move an upload into a site with a quota.
+
+Then set `SITEBIN_CONTAINER_QUOTA=on` and start Sitebin again. Without
+`SITEBIN_SNAPSHOTS_AGENT` it does not start.
+
+## What happens
+
+- Before each start of a project, and within five minutes of a change of its
+  owner's plan, Sitebin
+  asks the agent for the limit. It covers the site's files, not Sitebin's own
+  records beside them. A site without a storage limit in its plan has none here
+  either.
+- The limit is above the plan's: a tenth, plus one disk block (4 KB) for every
+  file the project may have. So Sitebin's own check, which tells the owner why,
+  comes first.
+- The containers of a project with a limit run with Docker's default seccomp
+  profile, less the calls with which a file's owner takes it out of a quota.
+  Projects that already run are created again once, one after another.
+- Folders nested more than 512 deep, or more than twice the entries the plan
+  allows, cannot be counted. A project with such files does not start, and its
+  edit page says why.
+- An upload that no longer fits is answered as one over the site's size limit.
+  While a project runs, the files it holds open count on after they are deleted.
+  So a replacement of the whole site, or an atomic upload, that does not fit
+  beside them is refused before anything changes: stop the project first. A
+  single file is written beside the one it replaces and needs room for both.
+- A symbolic link or a socket that was there before the limit cannot be renamed
+  in place (`EXDEV`). `mv` and npm then make it anew, and so does deleting it;
+  new ones are not affected.
+- When the agent does not answer, or the file system keeps no quotas, projects
+  start all the same. The log says once per site
+  `the file system does not keep a project's storage limit`, and Sitebin asks
+  again every five minutes.
+
+To switch it off, remove the setting and start Sitebin again while the agent
+runs: Sitebin has every limit taken away, and a project runs without the
+profile from its next start on.
+
+In a cluster only the writer keeps limits, and any node may become the writer: give
+every node such a disk, the agent and the setting. `sitebin cluster status` names a
+node whose setting differs (`containers`).
+
+`repquota -P /opt/sitebin` shows what is set.

@@ -361,18 +361,39 @@ func TestCLIRemoveAndLeave(t *testing.T) {
 	cst, _ := NewStateStore(cdir).Current()
 	ce, _ := cst.Find("node-c")
 
+	pollOnce(t, w.node)
 	out := mustCLI(t, w.dir, nil, "remove", "node-c")
-	if out != "removed node-c ("+ce.ID+"); its certificate is refused from now on.\n"+removedKeeps("node-c") ||
-		!strings.Contains(out, "delete the file .secret") {
+	if !strings.HasPrefix(out, "removed node-c ("+ce.ID+"); its certificate is refused from now on.\n"+removedKeeps("node-c")) ||
+		!strings.Contains(out, "gets a new instance secret") || strings.Contains(out, "NOT replaced") {
 		t.Fatalf("remove: %q", out)
+	}
+	if ok, err := takeMarker(w.dir, NewSecretFile); !ok || err != nil {
+		t.Fatalf("remove asked for no new secret: %v", err)
 	}
 	listMember(t, w, "node-d", "127.0.0.1:1") // nothing listens there
 	listMember(t, w, "node-e", "")
 	pollOnce(t, w.node)
-	if out := mustCLI(t, w.dir, nil, "remove", "node-e"); !strings.Contains(out, "node-d was not reached") || strings.Contains(out, "node-b was not") {
+	if out := mustCLI(t, w.dir, nil, "remove", "node-e"); !strings.Contains(out, "node-d was not reached") || strings.Contains(out, "node-b was not") ||
+		!strings.Contains(out, "NOT replaced: node-d could not be reached") || !strings.Contains(out, "delete the file .secret") {
 		t.Fatalf("remove with a member out of reach: %q", out)
 	}
-	mustCLI(t, w.dir, nil, "remove", "node-d")
+	// One without an address is never polled, and has not polled this node.
+	listMember(t, w, "node-f", "")
+	if out := mustCLI(t, w.dir, nil, "remove", "node-d"); !strings.Contains(out, "NOT replaced: node-f could not be reached") {
+		t.Fatalf("remove with a member never heard from: %q", out)
+	}
+	if ok, err := takeMarker(w.dir, NewSecretFile); ok || err != nil {
+		t.Fatalf("a new secret was asked for all the same: %v, %v", ok, err)
+	}
+	if out := mustCLI(t, w.dir, nil, "remove", "node-f"); !strings.Contains(out, "gets a new instance secret") {
+		t.Fatalf("remove with every member in contact: %q", out)
+	}
+	if err := os.WriteFile(abs(w.dir, PeersFile), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if u, err := AskNewSecret(w.dir); err == nil {
+		t.Fatalf("a peer book nobody can read counts as contact: %v", u)
+	}
 	if _, err := runCLI(t, w.dir, nil, "remove", "node-a"); !errors.Is(err, ErrIsWriter) {
 		t.Fatalf("remove writer: %v", err)
 	}

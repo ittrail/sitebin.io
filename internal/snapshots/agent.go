@@ -45,7 +45,8 @@ type AgentConfig struct {
 	Writer func() error
 }
 
-// Agent serves the instance's snapshots to the instance and restores it.
+// Agent serves the instance's snapshots to the instance and restores it. It
+// also has the file system keep the storage limit of a container site.
 type Agent struct {
 	cfg  AgentConfig
 	idx  Index
@@ -97,6 +98,8 @@ func (a *Agent) Handler() http.Handler {
 	m.HandleFunc("GET /v1/sites/{view}/versions", a.handleVersions)
 	m.HandleFunc("GET /v1/snapshots/{id}/sites/{view}/meta", a.handleMeta)
 	m.HandleFunc("GET /v1/snapshots/{id}/sites/{view}/files", a.handleFiles)
+	m.HandleFunc("GET /v1/quota", a.handleQuotaSites)
+	m.HandleFunc("PUT /v1/quota/{view}", a.handleQuota)
 	m.HandleFunc("POST /v1/backup-now", a.handleBackupNow)
 	m.HandleFunc("POST /v1/instance/restore", a.handleInstanceRestore)
 	m.HandleFunc("GET /v1/instance/restore", a.handleRestoreState)

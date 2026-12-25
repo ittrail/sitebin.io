@@ -16,6 +16,7 @@ import (
 	"github.com/ittrail/sitebin.io/ee/cluster/journal"
 	"github.com/ittrail/sitebin.io/ee/cluster/repl"
 	"github.com/ittrail/sitebin.io/internal/ids"
+	"github.com/ittrail/sitebin.io/internal/store"
 )
 
 // The target's side of a planned switchover. The
@@ -388,7 +389,8 @@ func (n *Node) endNotice() {
 }
 
 // notPromotableFrom says why this node cannot take over from a writer of
-// the request's release and configuration; nothing when it can.
+// the request's release and configuration, or with its own copy; nothing when
+// it can.
 func (n *Node) notPromotableFrom(req HandoverRequest) []string {
 	var reasons []string
 	switch cmp, ok := compareVersions(n.o.Version, req.Version); {
@@ -405,6 +407,9 @@ func (n *Node) notPromotableFrom(req HandoverRequest) []string {
 		reasons = append(reasons, "the writer's configuration is not known")
 	} else if d := fp.Differs(n.fp); len(d) > 0 {
 		reasons = append(reasons, "configuration differs from the writer's: "+strings.Join(d, ", "))
+	}
+	if err := store.CheckSites(n.dir); err != nil {
+		reasons = append(reasons, err.Error())
 	}
 	return reasons
 }

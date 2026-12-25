@@ -54,6 +54,12 @@ type Config struct {
 	// single instance, which always is. Only the writer runs projects: Run
 	// waits for it, and every apply asks first.
 	Writer func() bool
+	// Quotas has the file system keep the projects' storage limits, by way of
+	// the host's agent; nil: there is none. Without KeepQuotas
+	// (SITEBIN_CONTAINER_QUOTA is off) only what an earlier start set is taken
+	// away, and Sitebin adds up alone.
+	Quotas     Quotas
+	KeepQuotas bool
 }
 
 // engine is the part of the Docker Engine the manager uses; *Client
@@ -85,13 +91,14 @@ type engine interface {
 // own objects by them and touches nothing else on the host. labelNode is set
 // in a cluster only: it names the node that created the object. labelVolumes
 // says that the container's folders were looked at before they were mounted
-// (see renew).
+// (see renew), labelConfined that it has the seccomp profile (see quota.go).
 const (
-	labelManaged = "io.sitebin.managed"
-	labelSite    = "io.sitebin.site"
-	labelService = "io.sitebin.service"
-	labelNode    = "io.sitebin.node"
-	labelVolumes = "io.sitebin.volumes"
+	labelManaged  = "io.sitebin.managed"
+	labelSite     = "io.sitebin.site"
+	labelService  = "io.sitebin.service"
+	labelNode     = "io.sitebin.node"
+	labelVolumes  = "io.sitebin.volumes"
+	labelConfined = "io.sitebin.confined"
 )
 
 // ownObject reports whether one of Sitebin's objects, labelled so, is the
@@ -254,7 +261,8 @@ type Manager struct {
 	cancels   map[string]context.CancelFunc // the running applies, by site
 	updateErr map[string]string             // the last failed limits update, by site
 	lastQuota time.Time
-	uncounted map[string]bool // projects the last storage measurement could not count
+	quotas    map[string]*siteQuota // the limits the file system keeps, by site
+	uncounted map[string]bool       // projects the last storage measurement could not count
 	kick      chan string
 	suspended bool            // Suspend's: nothing applies until Unsuspend
 	stopped   map[string]bool // the projects Suspend stopped, until Unsuspend
@@ -291,6 +299,7 @@ func newManager(cfg Config, eng engine, sites ext.SiteService, capFor func(strin
 		locks: map[string]siteMutex{}, owners: map[string]*sync.Mutex{}, cancels: map[string]context.CancelFunc{},
 		stopped:  map[string]bool{},
 		renewals: map[string]renewal{},
+		quotas:   map[string]*siteQuota{},
 		kick:     make(chan string, 64),
 	}
 }
@@ -603,6 +612,7 @@ func (m *Manager) Run(ctx context.Context) {
 		case <-time.After(setupRetry):
 		}
 	}
+	go m.quotaLoop(ctx)
 	if !m.awaitWriter(ctx) {
 		return
 	}
@@ -1233,7 +1243,12 @@ func (m *Manager) apply(ctx context.Context, cs ext.ContainerSite, hash string) 
 		m.teardownLogged(ctx, id)
 		return
 	}
-	if err := m.deploy(ctx, id, spec, limits, services); err != nil {
+	if m.setQuota(ctx, id, true) != nil {
+		m.teardownLogged(ctx, id)
+		fail("the project's files cannot all be counted, so it was not started: its folders are nested too deep or hold far too many entries; delete some and press Start", true)
+		return
+	}
+	if err := m.deploy(ctx, id, spec, limits, services, m.confined(cs)); err != nil {
 		m.teardownLogged(context.Background(), id)
 		if ctx.Err() != nil {
 			return // stopped or superseded while starting; Stop records the state
@@ -1318,7 +1333,7 @@ func describe(spec *Spec, limits map[string]ext.ContainerLimits) []ext.Container
 
 // deploy replaces the project's containers with ones built from spec, each
 // with its service's limits, and writes into services where each is reached.
-func (m *Manager) deploy(ctx context.Context, id string, spec *Spec, limits map[string]ext.ContainerLimits, services []ext.ContainerService) error {
+func (m *Manager) deploy(ctx context.Context, id string, spec *Spec, limits map[string]ext.ContainerLimits, services []ext.ContainerService, confined bool) error {
 	if err := m.pullImages(ctx, spec); err != nil {
 		return err
 	}
@@ -1368,6 +1383,14 @@ func (m *Manager) deploy(ctx context.Context, id string, spec *Spec, limits map[
 		body, err := m.createBody(id, sv, mount, limits[sv.Name], net)
 		if err != nil {
 			return err
+		}
+		if confined {
+			profile, err := seccompProfile()
+			if err != nil {
+				return err
+			}
+			body.HostConfig.SecurityOpt = append(body.HostConfig.SecurityOpt, profile)
+			body.Labels[labelConfined] = "1"
 		}
 		cid, err := m.eng.ContainerCreate(ctx, containerName(id, sv.Name), body)
 		if err != nil {
@@ -1719,7 +1742,7 @@ func (m *Manager) refresh(ctx context.Context, cs ext.ContainerSite, present []C
 			return
 		}
 	}
-	if beforeVolumes(cs, present) {
+	if beforeVolumes(cs, present) || m.beforeConfined(cs, present) {
 		m.queueRenewal(id, false)
 	}
 	m.mu.Lock()

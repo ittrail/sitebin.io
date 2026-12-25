@@ -432,6 +432,9 @@ func (r *Replacement) Commit() error {
 	if r.merge {
 		return r.commitMerge(&o)
 	}
+	if err := r.fits(meta, nil); err != nil {
+		return err
+	}
 	// The abuse guard's verdict on what is about to go live, settled in
 	// meta.json before a single staged file moves in: a held replacement is
 	// committed, as evidence, into a site nobody is served.
@@ -479,8 +482,20 @@ func (r *Replacement) Commit() error {
 		if err := clearContentDir(dst); err != nil {
 			return fmt.Errorf("commit replacement: %w (the upload is kept in %s)", err, moved)
 		}
+		staged, err := os.OpenRoot(moved)
+		if err != nil {
+			return fmt.Errorf("commit replacement: %w (the upload is kept in %s)", err, moved)
+		}
+		defer staged.Close()
+		content, err := os.OpenRoot(dst)
+		if err != nil {
+			return fmt.Errorf("commit replacement: %w (the upload is kept in %s)", err, moved)
+		}
+		defer content.Close()
 		for _, e := range entries {
-			if err := commitRename(filepath.Join(moved, e.Name()), filepath.Join(dst, e.Name())); err != nil {
+			if err := fsx.Into(staged, e.Name(), content, e.Name(), func() error {
+				return commitRename(filepath.Join(moved, e.Name()), filepath.Join(dst, e.Name()))
+			}); err != nil {
 				return fmt.Errorf("commit replacement: %w (the rest of the upload is kept in %s)", err, moved)
 			}
 		}
@@ -495,6 +510,50 @@ func (r *Replacement) Commit() error {
 		return held
 	}
 	return r.s.renewExpiryLocked(&o, r.site)
+}
+
+// fits is asked right before a commit changes the site. Where the file system
+// limits the site's files, a staged one counts as it moves in, and one the
+// project holds open counts on after it was deleted. A commit that stopped for
+// that halfway would leave neither the old site nor the new one.
+//
+// A replacement (live is nil) clears the content first, so without a running
+// project it has the room its caps promise. An atomic upload into live gets the
+// room of each file it overwrites only after the new one is in.
+func (r *Replacement) fits(meta Meta, live *os.Root) error {
+	runs := meta.Container != nil && meta.Container.Enabled
+	if live == nil && !runs {
+		return nil
+	}
+	room, entries, limited := fsx.Room(r.site.FilesDir(), r.site.dir)
+	if !limited {
+		return nil
+	}
+	const block = 4 << 10 // a file takes whole blocks
+	if live == nil {
+		if r.used+int64(r.count)*block > room || int64(r.count) > entries {
+			return ErrNoRoom
+		}
+		return nil
+	}
+	for _, rel := range r.order {
+		p := filepath.FromSlash(rel)
+		fi, err := os.Lstat(filepath.Join(r.dir, p)) // Sitebin's own folder, no project's
+		if err != nil {
+			return err
+		}
+		if room -= fi.Size() + block; room < 0 {
+			return ErrNoRoom
+		}
+		if old, err := live.Lstat(p); err != nil {
+			if entries--; entries < 0 {
+				return ErrNoRoom
+			}
+		} else if !runs {
+			room += old.Size()
+		}
+	}
+	return nil
 }
 
 // mergeMoved, when set, is told each path a merge commit moved into place,
@@ -570,6 +629,9 @@ func (r *Replacement) commitMerge(o *op) error {
 	}
 	if u.Files+adding > r.s.EffMaxFiles(r.site) {
 		return ErrTooManyFiles
+	}
+	if err := r.fits(r.site.Meta, root); err != nil {
+		return err
 	}
 
 	var held error

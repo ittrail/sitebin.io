@@ -147,15 +147,17 @@ func (s *Store) HostAddressesStrict(host string) ([]HostAddress, error) {
 }
 
 // HostKnown reports whether any address on host is served: its index link
-// exists AND its site's meta.json lists it. This is what Caddy's on-demand
-// TLS asks before issuing its certificate.
-func (s *Store) HostKnown(host string) bool {
+// exists AND its site's meta.json lists it.
+func (s *Store) HostKnown(host string) bool { return s.servedOn(host) != nil }
+
+// servedOn is the site of the first address served on host, or nil.
+func (s *Store) servedOn(host string) *Site {
 	for _, ha := range s.HostAddresses(host) {
 		if slices.Contains(ha.Site.Meta.CustomDomains, ha.Addr) {
-			return true
+			return ha.Site
 		}
 	}
-	return false
+	return nil
 }
 
 // pathLinks lists every link in the path index, for counting and pruning.

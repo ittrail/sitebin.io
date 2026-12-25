@@ -71,6 +71,9 @@ func (p *provider) containerConfig() containers.Config {
 		Runtime: c.Runtime, MemoryMB: c.MemoryMB, CPUs: c.CPUs, Pids: c.Pids,
 	}
 	cfg.Hosts = p.configuredHosts
+	if agent := p.snapshotsClient(); agent != nil {
+		cfg.Quotas, cfg.KeepQuotas = agent, c.Quota
+	}
 	if p.cluster != nil {
 		cfg.Node = p.cluster.Self().NodeID
 		cfg.Writer = p.writer

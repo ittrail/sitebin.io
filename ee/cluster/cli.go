@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -35,7 +36,9 @@ const Usage = `usage: sitebin cluster <command>
   promote --accept-loss [--confirm <old writer>]
                                       make this node the writer while the writer is gone (on the target)
   resume [--yes]                      resume as the writer: a node that waits after a restart, or after a switchover whose outcome is unknown
-  remove <node>               remove a node; its certificate is refused from now on (on the writer)
+  remove <node>               remove a node; its certificate is refused from now on (on the writer).
+                              The cluster gets a new instance secret: every node starts again and
+                              everybody signs in again. --keep-secret leaves it as it is.
   leave [--force]             leave the cluster (--force: without asking the writer)`
 
 // CommandDeps are what the cluster commands need from the rest of the
@@ -178,7 +181,9 @@ func dispatch(ctx context.Context, version string, deps CommandDeps, waits cliWa
 	case "resume":
 		return cliResume(ctx, env.DataDir, waits, env, out, rest)
 	case "remove":
-		if len(rest) != 1 {
+		keep := slices.Contains(rest, "--keep-secret")
+		rest = slices.DeleteFunc(rest, func(a string) bool { return a == "--keep-secret" })
+		if len(rest) != 1 || strings.HasPrefix(rest[0], "-") {
 			return usageErr("remove takes one node")
 		}
 		gone, err := Remove(env.DataDir, rest[0])
@@ -186,10 +191,20 @@ func dispatch(ctx context.Context, version string, deps CommandDeps, waits cliWa
 			return mapNotWriter(env.DataDir, err)
 		}
 		fmt.Fprintf(out, "removed %s (%s); its certificate is refused from now on.\n", gone.Name, gone.ID)
-		for _, name := range unreachedMembers(env.DataDir) {
+		away, _ := unreachedMembers(env.DataDir) // AskNewSecret says why it cannot tell
+		for _, name := range away {
 			fmt.Fprintf(out, "%s was not reached at the last contact: until it is, it does not know that %s is removed.\n", name, gone.Name)
 		}
 		fmt.Fprint(out, removedKeeps(gone.Name))
+		if keep {
+			fmt.Fprintln(out, "the instance secret stays as it is (--keep-secret): erase that folder.")
+			return nil
+		}
+		if unreached, err := AskNewSecret(env.DataDir); err != nil || len(unreached) > 0 {
+			fmt.Fprintln(out, SecretNotReplaced(gone.Name, unreached, err))
+			return nil
+		}
+		fmt.Fprintln(out, "so this cluster gets a new instance secret: Sitebin on this node ends now and starts again with it, the other nodes follow, and everybody signs in again.")
 		return nil
 	case "leave":
 		return cliLeave(ctx, version, env.DataDir, out, rest)
@@ -197,32 +212,41 @@ func dispatch(ctx context.Context, version string, deps CommandDeps, waits cliWa
 	return usageErr("unknown command %q", cmd)
 }
 
-// removedKeeps says what a removed node still has, and how to end the part of
-// it that would let its holder in again.
-func removedKeeps(name string) string {
-	return "its folder still holds a copy of this cluster's data, its instance secret and its CA key. " +
-		"With the secret, whoever has that folder can sign in here as any account, and as an operator order a join token.\n" +
-		"unless " + name + "'s folder is erased or in good hands: stop Sitebin on this node, delete the file " + SecretFile + " in its data folder and start it again. " +
-		"It makes a new secret, the other nodes restart with it, and everybody signs in again.\n"
-}
-
-// unreachedMembers names the members this node's last poll did not reach.
-func unreachedMembers(dataDir string) []string {
+// unreachedMembers names the other members this node has no contact with now:
+// not heard from within PromotableContact, or not reached by its last poll.
+// Every member needs a contact on record: one without an address is never
+// polled, so nothing would tell that it is away.
+func unreachedMembers(dataDir string) ([]string, error) {
+	id, err := LoadIdentity(dataDir)
+	if err != nil {
+		return nil, err
+	}
 	st, err := NewStateStore(dataDir).Current()
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	p, err := LoadPeers(dataDir)
 	if err != nil {
-		return nil // no poll yet
+		return nil, err
 	}
 	var out []string
-	for _, s := range p.Peers {
-		if e, ok := st.Node(s.NodeID); ok && s.LastErrorAt.After(s.LastReached) {
+	for _, e := range st.Nodes {
+		if e.ID == id.NodeID {
+			continue
+		}
+		var s PeerStatus
+		if i := slices.IndexFunc(p.Peers, func(s PeerStatus) bool { return s.NodeID == e.ID }); i >= 0 {
+			s = p.Peers[i]
+		}
+		heard := s.LastReached
+		if s.LastPolledUs.After(heard) {
+			heard = s.LastPolledUs
+		}
+		if time.Since(heard) > PromotableContact || s.LastErrorAt.After(s.LastReached) {
 			out = append(out, e.Name)
 		}
 	}
-	return out
+	return out, nil
 }
 
 // override answers the given variables from m and every other from getenv.

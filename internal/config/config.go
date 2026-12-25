@@ -88,8 +88,9 @@ type Config struct {
 	OperatorDomains []string
 	// ZoneNamesPerHour throttles how many NEW names one account attaches
 	// through its own account zones per hour (SITEBIN_ZONE_NAMES_PER_HOUR,
-	// default 50, 0 = off). It guards the instance's shared ACME order budget;
-	// the number of names in a zone stays unlimited.
+	// default 50, 0 = off), and how many certificates are ordered for its names
+	// per hour, tries that fail included. It guards the instance's shared ACME
+	// order budget; the number of names in a zone stays unlimited.
 	ZoneNamesPerHour int
 	// MCPOAuthIssuer is the authorization server whose access tokens /mcp
 	// accepts. Empty disables OAuth entirely and the endpoint authenticates

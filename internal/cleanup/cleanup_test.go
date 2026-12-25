@@ -1,8 +1,10 @@
 package cleanup
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -70,6 +72,7 @@ func TestSweepPrunesDanglingLinks(t *testing.T) {
 		t.Fatal(err)
 	}
 	site, _, _ := st.Create()
+	st.Create() // stays: without any site the others would be missing, not gone
 	// simulate a crash that removed the site dir but left index links behind
 	if err := os.RemoveAll(site.Dir()); err != nil {
 		t.Fatal(err)
@@ -989,5 +992,74 @@ func TestRunClearsWhatTheLastRunLeft(t *testing.T) {
 	<-passes
 	if !gone(young) {
 		t.Error("a pass left it")
+	}
+}
+
+// While the sites are missing a sweep does nothing, and says so once. The first
+// one after they are back sweeps as before.
+func TestRunDoesNothingWhileTheSitesAreMissing(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.New(dir, "sitebin.example", 1<<20, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expired, _, err := st.Create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	kept, _, err := st.Create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	past := time.Now().Add(-72 * time.Hour)
+	if err := st.Update(expired, func(m *store.Meta) error { m.ExpiresAt = &past; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(dir, "sites"), filepath.Join(dir, "sites-away")); err != nil {
+		t.Fatal(err)
+	}
+	if st, err = store.New(dir, "sitebin.example", 1<<20, 100); err != nil {
+		t.Fatal(err)
+	}
+
+	var logs bytes.Buffer // read only between two passes
+	oldLog := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	ticks, passes := make(chan time.Time), make(chan bool)
+	oldTicker, oldAfter := newTicker, afterPass
+	newTicker = func(time.Duration) (<-chan time.Time, func()) { return ticks, func() {} }
+	afterPass = func(ran bool) { passes <- ran }
+	t.Cleanup(func() { newTicker, afterPass = oldTicker, oldAfter; slog.SetDefault(oldLog) })
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { Run(ctx, st, time.Hour, nil, Options{}); close(done) }()
+	defer func() { cancel(); <-done }()
+
+	for range 3 {
+		ticks <- time.Now()
+		<-passes
+	}
+	if n := strings.Count(logs.String(), "the sites are missing"); n != 1 {
+		t.Errorf("said %d times, want once:\n%s", n, logs.String())
+	}
+	for _, site := range []*store.Site{expired, kept} {
+		if _, err := os.Lstat(filepath.Join(dir, "edit-index", site.EditID)); err != nil {
+			t.Errorf("a link was removed while the sites were missing: %v", err)
+		}
+	}
+
+	if err := os.Remove(filepath.Join(dir, "sites")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(dir, "sites-away"), filepath.Join(dir, "sites")); err != nil {
+		t.Fatal(err)
+	}
+	ticks <- time.Now()
+	<-passes
+	if _, err := st.ByViewID(expired.ViewID); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("with the sites back, the expired site: %v, want ErrNotFound", err)
+	}
+	if _, err := st.ByEditID(kept.EditID); err != nil {
+		t.Errorf("with the sites back, the other site: %v", err)
 	}
 }

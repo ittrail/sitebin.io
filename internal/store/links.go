@@ -24,8 +24,9 @@ func linkDangling(linkPath string) bool {
 // PruneDanglingLinks removes the index entries DanglingIndexLinks finds,
 // each as a change of its own that marks the entry's unit, and reports how
 // many it removed. A link it cannot remove is logged, and the rest go on; a
-// listing that fails is the error. In follower mode it is ErrFollower and
-// removes nothing: the cleanup sweep calls it.
+// listing that fails is the error. So is ErrSitesLost, while the sites are
+// missing: their links are what finds them once they are back. In follower
+// mode it is ErrFollower and removes nothing: the cleanup sweep calls it.
 func (s *Store) PruneDanglingLinks() (int, error) {
 	o, err := s.begin()
 	if err != nil {
@@ -34,6 +35,9 @@ func (s *Store) PruneDanglingLinks() (int, error) {
 	defer o.done()
 	dangling, err := s.DanglingIndexLinks()
 	if err != nil {
+		return 0, err
+	}
+	if err := s.checkSites(); err != nil {
 		return 0, err
 	}
 	n := 0

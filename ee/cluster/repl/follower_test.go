@@ -2609,3 +2609,54 @@ func TestBusyAnswersAreAskedAgain(t *testing.T) {
 		t.Errorf("%d BUSY answers asked again, want 3:\n%s", asked, r.flogs.String())
 	}
 }
+
+// The writer started without the disk of sites/, and store.New made an empty
+// folder: no answer of the writer's says that a site is gone, and the follower
+// keeps them all. Once the disk is back it goes on by itself, and a site that is
+// really deleted goes, the last one too.
+func TestWriterWithEmptySitesDeletesNothing(t *testing.T) {
+	t.Parallel()
+	r := newFrig(t, frigOpts{})
+	r.sync()
+	before := snap(t, r.fdir)
+	mustDo(t, os.Rename(r.wabs("sites"), r.wabs("sites-unmounted")))
+	_, err := store.New(r.wdir, "sitebin.example", 0, 0)
+	mustDo(t, err)
+	if err := r.reconcile(r.f, 3*time.Second); err == nil {
+		t.Error("ReconcileNow succeeded against a writer without its sites")
+	}
+	kept := func() {
+		t.Helper()
+		if d := storetest.Diff(before, snap(t, r.fdir)); len(d) > 0 {
+			t.Fatalf("the follower changed:\n%s", strings.Join(d, "\n"))
+		}
+	}
+	kept()
+	for _, role := range []string{"plain", "private"} {
+		s := r.site(role)
+		stats := store.SiteStatsUnit(s.ViewID)
+		for unit, key := range map[string]string{store.SiteUnit(s.ViewID): SitePath, stats: of(ManifestPath, stats)} {
+			if err := untilReached(t, unit, func(ctx context.Context) error { return r.f.SyncUnits(ctx, unit) }, r.more(key, 2)); err == nil {
+				t.Errorf("SyncUnits succeeded for %s against a writer without its sites", unit)
+			}
+		}
+	}
+	kept()
+
+	mustDo(t, os.Remove(r.wabs("sites")))
+	mustDo(t, os.Rename(r.wabs("sites-unmounted"), r.wabs("sites")))
+	mustDo(t, r.f.ReconcileNow(t.Context()))
+	r.requireEqual()
+
+	sites, err := r.root.Store.AllSites()
+	mustDo(t, err)
+	for _, s := range sites {
+		mustDo(t, r.root.Store.ForceDelete(s))
+	}
+	mustDo(t, r.f.ReconcileNow(t.Context()))
+	ents, err := os.ReadDir(r.fabs("sites"))
+	mustDo(t, err)
+	if len(sites) == 0 || len(ents) != 0 {
+		t.Errorf("%d sites deleted, and the follower still holds %d", len(sites), len(ents))
+	}
+}

@@ -142,7 +142,7 @@ func TestResolveAddressUnreadablePathDoesNotFallBack(t *testing.T) {
 
 // Not found still means not found, and says which kind.
 func TestResolveAddressNotFoundSaysWhy(t *testing.T) {
-	s, sites := pathStore(t, 2)
+	s, sites := pathStore(t, 3) // the third stays: without any, the sites would be missing, not gone
 	mustAdd(t, s, sites[0], "m.at")
 	mustAdd(t, s, sites[1], "n.at/a")
 	_, _, err := s.ResolveAddress("x.at", "/")

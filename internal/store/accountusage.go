@@ -35,6 +35,19 @@ type accountFull struct{}
 func (accountFull) Error() string        { return "account storage limit exceeded" }
 func (accountFull) Is(target error) bool { return target == ErrTooLarge }
 
+// ErrNoRoom refuses an upload to a container site before anything of the site
+// changes: the file system limits the site's files (the host's agent sets it),
+// and the upload does not fit beside those that count until they are gone, or
+// until the running project closes them. It is ErrTooLarge as well.
+var ErrNoRoom error = noRoomBeside{}
+
+type noRoomBeside struct{}
+
+func (noRoomBeside) Error() string {
+	return "the upload does not fit beside the files it replaces, which take their space until no running project uses them; stop the project first, or upload fewer files at a time"
+}
+func (noRoomBeside) Is(target error) bool { return target == ErrTooLarge }
+
 type indexedSite struct {
 	owner string
 	bytes int64

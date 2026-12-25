@@ -468,6 +468,13 @@ func TestDomains(t *testing.T) {
 	if iw.Code != 404 {
 		t.Fatalf("tls-check no: %d", iw.Code)
 	}
+	// Nothing here gets a certificate, so each question is one more order.
+	e.st.SetZoneNamesPerHour(2)
+	for i, want := range []int{200, 200, 429} {
+		if iw := e.internal(t, httptest.NewRequest("GET", "/internal/tls-check?domain=client.example.org", nil)); iw.Code != want {
+			t.Errorf("tls-check, order %d of 2 allowed: %d, want %d", i+1, iw.Code, want)
+		}
+	}
 
 	// reserved base domain refused
 	req = authed(httptest.NewRequest("POST", "/api/sites/"+edit+"/domains", strings.NewReader(`{"domain":"x.sitebin.example"}`)), c.EditPassword)

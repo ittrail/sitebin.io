@@ -31,6 +31,9 @@ const (
 	// StartContainersFile makes the next writer start bump restart_seq of
 	// every enabled project once; it is removed only after the bump.
 	StartContainersFile = "cluster/node/start-containers"
+	// NewSecretFile asks the writer to start again with a new instance
+	// secret (newsecret.go).
+	NewSecretFile = "cluster/node/new-secret"
 	// HandoverFile records a running switchover on the writer. While it
 	// exists the cluster state is frozen (ErrHandover).
 	HandoverFile = "cluster/node/handover.json"

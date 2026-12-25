@@ -135,6 +135,12 @@ func Boot(ctx context.Context, dataDir string, getenv func(string) string, o Opt
 			return nil, err
 		}
 	}
+	watchSecret := false
+	if n.follower {
+		n.dropNewSecret()
+	} else {
+		watchSecret = n.renewSecret()
+	}
 	if n.follower {
 		st, err := n.store.Current()
 		if err != nil {
@@ -178,6 +184,9 @@ func Boot(ctx context.Context, dataDir string, getenv func(string) string, o Opt
 	if !n.follower {
 		// The CLI's switch requests (switchwatch.go), on the writer only.
 		n.spawn(n.runSwitchWatch)
+		if watchSecret {
+			n.spawn(n.watchNewSecret)
+		}
 		// Only now: a start that failed before this is still the fresh
 		// promotion's, and does not ask the cluster again.
 		n.consumePromotion()

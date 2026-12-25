@@ -11,8 +11,8 @@ const (
 	UnitReports = "reports"
 	// UnitSalts is the analytics salts.
 	UnitSalts = "salts"
-	// UnitSecret is the instance's .secret. It never changes after the first
-	// start, so nothing marks it: replication finds it by reconciliation.
+	// UnitSecret is the instance's .secret. Only a start changes it, so
+	// nothing marks it: replication finds it by reconciliation.
 	UnitSecret = "secret"
 	// UnitAbuseRules is the operator's hand-edited abuse-rules.json. Only the
 	// writer's scanner reads it; reconciliation alone carries it.

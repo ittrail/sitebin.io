@@ -178,8 +178,10 @@ func Rename(src *os.Root, from string, dst *os.Root, to string) error {
 		return err
 	}
 	defer dd.Close()
-	err = ignoringEINTR(func() error {
-		return unix.Renameat(int(sd.Fd()), filepath.Base(from), int(dd.Fd()), filepath.Base(to))
+	err = Into(src, from, dst, to, func() error {
+		return ignoringEINTR(func() error {
+			return unix.Renameat(int(sd.Fd()), filepath.Base(from), int(dd.Fd()), filepath.Base(to))
+		})
 	})
 	if err != nil {
 		return &os.LinkError{Op: "rename", Old: from, New: to, Err: err}

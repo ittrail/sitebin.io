@@ -16,6 +16,7 @@ import (
 	"github.com/ittrail/sitebin.io/ee/cluster/journal"
 	"github.com/ittrail/sitebin.io/ee/cluster/units"
 	"github.com/ittrail/sitebin.io/internal/ext"
+	"github.com/ittrail/sitebin.io/internal/store"
 )
 
 // `sitebin cluster promote --accept-loss` makes this node the
@@ -90,7 +91,9 @@ func posLess(a, b journal.Position) bool {
 //   - this node's version is older than the writer's last known, or either
 //     is unknown (none, or no release version x.y.z);
 //   - this node's configuration differs from the writer's last known;
-//   - there is no applied position.
+//   - there is no applied position;
+//   - the sites are missing from this node's copy (store.CheckSites): it
+//     would not start as the writer.
 //
 // This node's version is the binary's (CommandDeps.selfVersion, set by
 // Command); none is unknown.
@@ -188,6 +191,9 @@ func planPromote(dataDir string, deps CommandDeps, now time.Time) (PromotePlan, 
 		return PromotePlan{}, fmt.Errorf("this node has applied nothing from the writer (no %s): it holds no copy to promote", units.AppliedFile)
 	}
 	plan.Applied = applied
+	if err := store.CheckSites(dataDir); err != nil {
+		return PromotePlan{}, fmt.Errorf("this node holds no copy to promote: %w", err)
+	}
 
 	for _, e := range st.Nodes {
 		if e.ID == id.NodeID || e.ID == st.Writer {

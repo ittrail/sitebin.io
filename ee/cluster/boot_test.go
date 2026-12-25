@@ -25,6 +25,7 @@ import (
 	"github.com/ittrail/sitebin.io/ee/cluster/repl"
 	"github.com/ittrail/sitebin.io/internal/ext"
 	"github.com/ittrail/sitebin.io/internal/ids"
+	"github.com/ittrail/sitebin.io/internal/store"
 )
 
 func freeAddr(t *testing.T) string {
@@ -602,4 +603,63 @@ func TestDrainWaitsForInFlight(t *testing.T) {
 	if got := <-answered; got != "ok" {
 		t.Fatalf("the in-flight request got %q", got)
 	}
+}
+
+// loseSites leaves dir as an unmounted disk of sites/ does: the edit index names
+// a site, and sites/ is empty. back puts the site there again.
+func loseSites(t *testing.T, dir string) (back func()) {
+	t.Helper()
+	for _, d := range []string{"sites", "edit-index"} {
+		if err := os.MkdirAll(abs(dir, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(abs(dir, "edit-index/"+ids.NewEditID()), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		t.Helper()
+		site := abs(dir, "sites/"+ids.NewViewID())
+		if err := os.Mkdir(site, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(site, "meta.json"), []byte("{}"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A writer whose sites are missing does not start, and nothing is written: its
+// followers would delete their copies. With the disk back it starts.
+func TestBootRefusesAWriterWithoutItsSites(t *testing.T) {
+	dir := t.TempDir()
+	addr := freeAddr(t)
+	if _, err := Init(dir, InitOptions{Name: "node-a", Address: addr, Now: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	back := loseSites(t, dir)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	boot := func() (*Node, error) {
+		return Boot(ctx, dir, envOf(map[string]string{"SITEBIN_CLUSTER_LISTEN": addr}), Options{Logger: quietLogger()})
+	}
+	before := treeSnapshot(t, dir)
+	n, err := boot()
+	if n != nil || !errors.Is(err, store.ErrSitesLost) {
+		t.Fatalf("Boot = %v, %v; want ErrSitesLost", n, err)
+	}
+	for _, part := range []string{"sites/", "Mount the disk", "edit-index/"} {
+		if !strings.Contains(err.Error(), part) {
+			t.Errorf("the refusal does not say %q: %v", part, err)
+		}
+	}
+	if after := treeSnapshot(t, dir); after != before {
+		t.Errorf("a refused start changed the folder:\nbefore:\n%s\nafter:\n%s", before, after)
+	}
+	back()
+	if n, err = boot(); err != nil || n == nil {
+		t.Fatalf("with the sites back: Boot = %v, %v", n, err)
+	}
+	cancel()
+	<-n.Done()
 }

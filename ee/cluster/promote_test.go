@@ -17,6 +17,7 @@ import (
 	"github.com/ittrail/sitebin.io/ee/cluster/pki"
 	"github.com/ittrail/sitebin.io/ee/cluster/repl"
 	"github.com/ittrail/sitebin.io/internal/ext"
+	"github.com/ittrail/sitebin.io/internal/store"
 )
 
 // fixture is a cluster's folders, none of them running: the writer
@@ -521,5 +522,25 @@ func TestPromoteWarnsOfAnUnknownConfiguration(t *testing.T) {
 	out, err := cliRun{}.run(t, f.dir["node-t"], "promote", "--accept-loss", "--confirm", "node-w")
 	if err != nil || strings.Contains(out, "does not know") {
 		t.Fatalf("promote = %v\n%s", err, out)
+	}
+}
+
+// A follower whose copy lost its sites is no copy to promote.
+func TestPromoteRefusesACopyWithoutItsSites(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	f := promoteFixture(t, now, nil)
+	dir := f.dir["node-t"]
+	back := loseSites(t, dir)
+	before := treeSnapshot(t, dir)
+	if _, err := (cliRun{}).run(t, dir, "promote", "--accept-loss", "--confirm", "node-w"); !errors.Is(err, store.ErrSitesLost) {
+		t.Fatalf("promote = %v, want ErrSitesLost", err)
+	}
+	if after := treeSnapshot(t, dir); after != before {
+		t.Error("a refused promotion changed the folder")
+	}
+	back()
+	if _, err := planPromote(dir, CommandDeps{selfVersion: "1.2.3"}, now); err != nil {
+		t.Errorf("with the sites back: planPromote = %v", err)
 	}
 }

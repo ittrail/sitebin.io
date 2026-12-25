@@ -8,6 +8,72 @@ edition) and a GitHub release carrying this section as its notes.
 
 ## [Unreleased]
 
+## [1.2.4] - 2026-12-25
+
+A security release. One account can no longer use up the certificate orders of
+the whole instance, removing a cluster node replaces the instance secret, and
+the file system can keep the storage limit of a container site. And when the
+disk with the sites is not mounted, Sitebin now waits for it and deletes
+nothing. There is one new setting, which is off by default, and the data needs
+no migration.
+
+### Before you update
+
+- **Certificate orders.** Names of one account that have no certificate yet are
+  now ordered at most 50 times an hour together. If you attach many new names at
+  once, look at `SITEBIN_ZONE_NAMES_PER_HOUR`.
+- **If you empty `sites/` by hand** to start over, empty `edit-index/` too.
+  Otherwise Sitebin takes the sites for missing and makes no new one.
+- *(Enterprise)* **Clusters.** Update every node, the followers first and the
+  writer last. Only once the writer runs 1.2.4 are the followers' copies safe
+  from a writer whose disk with the sites is not mounted.
+- *(Enterprise)* **Removing a cluster node** now signs everybody out.
+  `sitebin cluster remove --keep-secret` leaves the secret as it is.
+- *(Enterprise)* **The storage limit on the file system** is only for those who
+  switch it on. It needs the `sitebin agent` of this release on the host.
+
+### Security
+
+- **One account no longer uses up the certificate orders of all.** The
+  certificate authority limits the orders of the whole instance. Names of one
+  account that have no certificate yet are now ordered at most 50 times an
+  hour together, failed tries included, and 5 times an hour each. A name with
+  a valid certificate is never held back. The number is
+  `SITEBIN_ZONE_NAMES_PER_HOUR`; 0 turns the limit off, as before. Sites
+  without an account share the limit by registered domain.
+- *(Enterprise)* **Removing a node replaces the cluster's instance secret.**
+  The removed node's folder still holds the old one, which signs every sign-in.
+  `sitebin cluster remove` and the console now make the writer start again with
+  a new one; the other nodes follow, and everybody signs in again. Links in
+  form mails already sent stop working too. When another node cannot be reached,
+  the secret stays and the answer says how to replace it by hand.
+  `--keep-secret` leaves it as it is.
+- *(Enterprise)* **The file system can keep the storage limit of a container
+  site.** Sitebin adds up a project's files and stops it above its limit, but a
+  file the app has deleted and still holds open is in no folder, and so could
+  fill the disk of all. With the new setting `SITEBIN_CONTAINER_QUOTA=on` the
+  agent on the host sets a project quota for the site's files, and the kernel
+  refuses what goes beyond it. The containers of such a project also run with
+  Docker's seccomp profile less the calls that take a file out of its quota.
+  A replacement that does not fit beside the files a running project holds open
+  is refused before anything of the site changes.
+  It is off by default and needs `/data` on ext4 with project quotas; see
+  [docs/container-quota.md](docs/container-quota.md).
+
+### Fixed
+
+- **Sites that are missing no longer pass for deleted.** When `sites/` was
+  empty at the start, because its disk was not mounted or somebody had emptied
+  the folder, the sweep removed what finds the sites once they are back: their
+  edit links and their custom domains. *(Enterprise)* In a cluster it was worse:
+  the followers deleted their copies of all sites. Sitebin now compares `sites/`
+  with `edit-index/`. When only the index still names sites, nothing is swept,
+  no site is made, `sitebin backup` writes no archive, and a site's address
+  answers "temporarily unavailable" instead of "not found". A cluster's writer
+  does not start, and a follower in that state is not promoted. Mount the disk
+  and start Sitebin again, and all is as before. The log says so, and what to
+  do if every site is really gone: empty `edit-index/`.
+
 ## [1.2.3] - 2026-12-24
 
 A security release for backups and clusters. What one site's app does to its

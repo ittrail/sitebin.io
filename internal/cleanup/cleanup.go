@@ -166,7 +166,8 @@ type Options struct {
 // Sweep removes sites expired for longer than the grace period and locked
 // sites past the lock retention, deletes analytics days past the retention
 // and salts whose day is over, and prunes index links whose target no
-// longer exists. It returns the number of sites deleted.
+// longer exists. It returns the number of sites deleted. While the sites are
+// missing (store.ErrSitesLost) it is that error, and does nothing.
 func Sweep(st *store.Store, now time.Time, opts Options) (int, error) {
 	sites, err := st.AllSites()
 	if err != nil {
@@ -473,7 +474,8 @@ var afterPass func(ran bool)
 // non-nil git runner (the one the API pushes through) each sweep is followed
 // by a garbage collection of the changed repositories. A tick while
 // opts.Writer answers false runs no pass; the first one skipped after a pass
-// ran says so in one Debug line.
+// ran says so in one Debug line. While the sites are missing the passes do
+// nothing, and the first one says so.
 //
 // It also clears what the last run left in tmp/, at once and after each sweep.
 // That is no part of Sweep: `sitebin cleanup` runs beside a serving process,
@@ -482,7 +484,7 @@ func Run(ctx context.Context, st *store.Store, interval time.Duration, git *gitr
 	ticks, stop := newTicker(interval)
 	defer stop()
 	st.SweepTmp(time.Now())
-	ranLast := false
+	ranLast, lost := false, false
 	for {
 		select {
 		case <-ctx.Done():
@@ -490,11 +492,16 @@ func Run(ctx context.Context, st *store.Store, interval time.Duration, git *gitr
 		case <-ticks:
 			ran := opts.Writer == nil || opts.Writer()
 			if ran {
-				if _, err := Sweep(st, time.Now(), opts); err != nil {
+				_, err := Sweep(st, time.Now(), opts)
+				said := lost
+				lost = errors.Is(err, store.ErrSitesLost)
+				if err != nil && !(lost && said) {
 					slog.Error("cleanup sweep", "err", err)
 				}
 				st.SweepTmp(time.Now())
-				CollectGit(ctx, st, git)
+				if !lost {
+					CollectGit(ctx, st, git)
+				}
 			} else if ranLast {
 				slog.Debug("cleanup: the sweep is skipped while this node is not the cluster's writer")
 			}

@@ -564,8 +564,9 @@ func (w *Writer) handleJournal(rw http.ResponseWriter, r *http.Request) {
 
 // --- digests -------------------------------------------------------------------
 
-// sitesPresent requires the sites/ folder: a writer without it has lost its
-// data, and must never answer as if every site were gone.
+// sitesPresent requires the sites/ folder with the sites in it: a writer
+// without them has lost its data (store.CheckSites), and must never answer as
+// if every site were gone.
 func sitesPresent(root *os.Root) error {
 	fi, err := root.Lstat("sites")
 	if err != nil {
@@ -574,7 +575,7 @@ func sitesPresent(root *os.Root) error {
 	if !realDir(fi) {
 		return errors.New("repl: sites is no folder")
 	}
-	return nil
+	return store.CheckSites(root.Name())
 }
 
 // errJournalHead wraps a journal head that cannot be read before a walk.

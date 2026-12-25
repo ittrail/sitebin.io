@@ -335,7 +335,8 @@ func namesCompose(p string) bool {
 
 // tlsCheck is Caddy's on-demand TLS ask endpoint: 200 only for domains that
 // exist in the domain index. Mandatory — it prevents certificate-issuance
-// DoS via arbitrary domains pointed at this host. A cluster follower out of
+// DoS via arbitrary domains pointed at this host, and one account from using
+// up the orders of all (store.CertificateAllowed). A cluster follower out of
 // rotation is refused before it (gateInternal).
 func (a *API) tlsCheck(w http.ResponseWriter, r *http.Request) {
 	domain := r.URL.Query().Get("domain")
@@ -343,11 +344,14 @@ func (a *API) tlsCheck(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "missing domain", 400)
 		return
 	}
-	if !a.st.HostKnown(domain) {
+	switch err := a.st.CertificateAllowed(domain, time.Now()); {
+	case errors.Is(err, store.ErrCertOrders):
+		http.Error(w, "too many certificate orders", 429)
+	case err != nil:
 		http.Error(w, "unknown domain", 404)
-		return
+	default:
+		w.WriteHeader(200)
 	}
-	w.WriteHeader(200)
 }
 
 // health answers the container healthcheck, and reports the capabilities an

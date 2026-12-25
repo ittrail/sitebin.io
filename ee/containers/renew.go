@@ -17,7 +17,8 @@ import (
 // top of a site's files, where the folders are. But a container an earlier
 // version created may have been restarted into where a link led then, and it
 // stays there. So every running project from before is created again, once,
-// through PrepareVolume.
+// through PrepareVolume. So is one whose containers lack the seccomp profile
+// they should have (see quota.go).
 
 // Timings of it. Vars so the tests can shorten them.
 var (

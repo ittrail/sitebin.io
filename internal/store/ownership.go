@@ -357,5 +357,8 @@ func (s *Store) SiteOwners() (map[string]SiteOwnership, error) {
 			out[site.ViewID] = so
 		}
 	}
+	if len(out) == 0 {
+		failed = append(failed, s.checkSites())
+	}
 	return out, errors.Join(failed...)
 }

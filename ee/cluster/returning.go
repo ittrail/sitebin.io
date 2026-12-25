@@ -15,6 +15,7 @@ import (
 	"github.com/ittrail/sitebin.io/ee/cluster/repl"
 	"github.com/ittrail/sitebin.io/ee/cluster/units"
 	"github.com/ittrail/sitebin.io/internal/ids"
+	"github.com/ittrail/sitebin.io/internal/store"
 )
 
 // A node whose state names it the writer asks the cluster before it writes:
@@ -105,6 +106,11 @@ func (n *Node) writerStart(ctx context.Context, reopen func() (*Node, error)) (*
 		return nil, fmt.Errorf("cluster: the cluster state %s cannot be read before this node starts as the writer: %w; it does not start", StateFile, err)
 	}
 	n.setCur(onDisk)
+	// Before the first write of the new role, and before a follower asks: a
+	// writer whose sites are missing would hand on that they are deleted.
+	if err := store.CheckSites(n.dir); err != nil {
+		return nil, fmt.Errorf("cluster: this node does not start as the writer: %w", err)
+	}
 	if err := n.takeWriterRole(refusedBy); err != nil {
 		return nil, err
 	}

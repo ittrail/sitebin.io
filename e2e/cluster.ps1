@@ -307,6 +307,13 @@ function NodeArgs([string]$n, [string]$img, [string[]]$extraEnv) {
     foreach ($e in $extraEnv) { $a += @("-e", $e) }
     return ($a + @($img))
 }
+# The first digits of the SHA-256 of a node's instance secret, "" while its
+# container is down.
+function SecretSum([string]$n) {
+    if ((Dx $Nodes[$n].c "sha256sum /data/.secret") -match "^([0-9a-f]{12})") { return $Matches[1] }
+    return ""
+}
+
 function StartNode([string]$n, [string]$img = $Image, [string[]]$extraEnv = @()) {
     $a = NodeArgs $n $img $extraEnv
     $o = Out { docker @a }
@@ -629,8 +636,20 @@ function Step1 {
     } 2000
     $raw = (ClusterCli "w" @("status", "--json")).out
     Assert "a node with another mail password shows config_differs [mail]" $seen $raw
+    # Its removal gives the other three a new instance secret: they start
+    # again with it, and x keeps the old one.
+    $old = SecretSum "w"
+    Assert "every node holds the same instance secret" ($old -ne "" -and (SecretSum "f") -eq $old -and (SecretSum "t") -eq $old -and (SecretSum "x") -eq $old)
     $r = ClusterCli "w" @("remove", "x")
     Assert "the fourth node is removed" ($r.code -eq 0 -and $r.out.StartsWith("removed x")) $r.out
+    Assert "the removal announces a new instance secret" ($r.out.Contains("gets a new instance secret")) $r.out
+    $fresh = WaitUntil 180 { $n = SecretSum "w"; $n -ne "" -and $n -ne $old -and (SecretSum "f") -eq $n -and (SecretSum "t") -eq $n } 2000
+    Assert "w, f and t hold a new secret" $fresh "w $(SecretSum 'w') f $(SecretSum 'f') t $(SecretSum 't') old $old"
+    Assert "x still holds the old one" ((SecretSum "x") -in @($old, "")) (SecretSum "x")
+    $back = WaitUntil 180 { (Health "w") -eq 200 -and (Health "f") -eq 200 -and (HaState "f") -eq "UP" -and (Role "t") -eq "follower" } 2000
+    Assert "w and f serve again, t follows" $back "w $(Health 'w') f $(Health 'f') $(HaState 'f') t $(Role 't')"
+    Start-Sleep 5
+    Assert "nobody starts a second time" ((SecretSum "w") -eq (SecretSum "f") -and (Health "w") -eq 200 -and (Health "f") -eq 200)
     Out { docker rm -f $Nodes.x.c } | Out-Null
     $sx = Status "w"
     Assert "status lists three nodes again" ($sx -and @($sx.nodes).Count -eq 3) (ClusterCli "w" @("status")).out

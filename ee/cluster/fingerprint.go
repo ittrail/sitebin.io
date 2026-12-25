@@ -118,6 +118,7 @@ var writerVars = map[string]string{
 	"SITEBIN_CONTAINER_CPUS":      "containers",
 	"SITEBIN_CONTAINER_MEMORY_MB": "containers",
 	"SITEBIN_CONTAINER_PIDS":      "containers",
+	"SITEBIN_CONTAINER_QUOTA":     "containers",
 
 	// instance: every other writer-relevant name.
 	"SITEBIN_ABUSE_CONTACT":            "instance",

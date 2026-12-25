@@ -357,7 +357,8 @@ func (p asidePlan) copies() bool { return p.recorded == "" && (len(p.set) > 0 ||
 // notes and the segments removed. Any error stops it with nothing removed
 // that was not set aside: a partial folder is removed, the segments and
 // notes stay, and the next start tries again. What an app or an FTP client did
-// to a site's own files is no such error (asideCopy.content).
+// to a site's own files is no such error (asideCopy.content). Missing sites are
+// one (store.CheckSites): what was written to them would be taken for deleted.
 func setAside(dataDir string, st State, nodeID string, now time.Time, log *slog.Logger, before func() error) ([]SetAsideSummary, error) {
 	if log == nil {
 		log = slog.Default()
@@ -375,6 +376,9 @@ func setAside(dataDir string, st State, nodeID string, now time.Time, log *slog.
 	}
 	if len(older) == 0 {
 		return nil, nil
+	}
+	if err := store.CheckSites(dataDir); err != nil {
+		return nil, err
 	}
 	r, err := os.OpenRoot(dataDir)
 	if err != nil {

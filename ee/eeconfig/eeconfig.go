@@ -257,6 +257,7 @@ type ContainersConfig struct {
 	MemoryMB   int     // SITEBIN_CONTAINER_MEMORY_MB
 	CPUs       float64 // SITEBIN_CONTAINER_CPUS
 	Pids       int     // SITEBIN_CONTAINER_PIDS
+	Quota      bool    // SITEBIN_CONTAINER_QUOTA: the file system keeps the storage limits too
 }
 
 // loadContainers parses the SITEBIN_CONTAINERS* variables.
@@ -309,6 +310,16 @@ func loadContainers(getenv func(string) string, mode Mode) (*ContainersConfig, e
 			return nil, fmt.Errorf("SITEBIN_CONTAINER_PIDS %q: a number, at least 16", v)
 		}
 		c.Pids = n
+	}
+	switch v := strings.ToLower(strings.TrimSpace(getenv("SITEBIN_CONTAINER_QUOTA"))); v {
+	case "", "off", "false", "0":
+	case "on", "true", "1":
+		if strings.TrimSpace(getenv("SITEBIN_SNAPSHOTS_AGENT")) == "" {
+			return nil, fmt.Errorf("SITEBIN_CONTAINER_QUOTA=on needs the agent on the host, which sets the limits: SITEBIN_SNAPSHOTS_AGENT")
+		}
+		c.Quota = true
+	default:
+		return nil, fmt.Errorf("SITEBIN_CONTAINER_QUOTA %q is invalid (want on|off)", v)
 	}
 	return c, nil
 }

@@ -165,6 +165,9 @@ type Store struct {
 	isOperator    func(ownerAccountID string) bool
 	// zones are the account zones' configuration and throttle. See zones.go.
 	zones zoneState
+	// certOrders limits the certificates one account has ordered. See
+	// certorders.go.
+	certOrders certOrders
 
 	// reportsN caches the number of files under reports/ (-1 = not yet
 	// counted), so the cap in AddReport costs one listing, not one per report.
@@ -374,6 +377,11 @@ func (s *Store) Create() (*Site, string, error) {
 		return nil, "", err
 	}
 	defer o.done()
+	// A site made while the others are missing would be the only one there,
+	// and theirs would pass for deleted from then on.
+	if err := s.checkSites(); err != nil {
+		return nil, "", err
+	}
 	// The password is hashed first: argon2id takes real time, and the
 	// change below holds the barrier's read side.
 	editID := ids.NewEditID()
@@ -504,12 +512,13 @@ func (s *Store) servedAt(addr string) (*Site, error) {
 }
 
 // load reads meta.json under dir (following index links) and returns a Site
-// handle rooted at the real site directory.
+// handle rooted at the real site directory. While the sites are missing
+// (CheckSites) no site is ErrNotFound: that would say it was deleted.
 func (s *Store) load(dir string) (*Site, error) {
 	meta, err := readMeta(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, ErrNotFound
+			return nil, s.notFound()
 		}
 		return nil, err
 	}
@@ -705,7 +714,8 @@ func (s *Store) deleteChecked(site *Site, check func(*Meta) error) error {
 // cleanup worker; tolerates and reports (skips) unreadable entries.
 //
 // A follower whose copy has no sites/ yet (the applier makes a folder only
-// as the parent of an entry) has no sites.
+// as the parent of an entry) has no sites. Elsewhere, no site is an error
+// while the sites are missing (CheckSites), so nothing takes them for deleted.
 func (s *Store) AllSites() ([]*Site, error) {
 	entries, err := os.ReadDir(s.sitesDir())
 	if err != nil {
@@ -724,6 +734,9 @@ func (s *Store) AllSites() ([]*Site, error) {
 			continue
 		}
 		sites = append(sites, site)
+	}
+	if len(sites) == 0 {
+		return nil, s.checkSites()
 	}
 	return sites, nil
 }

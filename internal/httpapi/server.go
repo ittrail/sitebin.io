@@ -501,6 +501,8 @@ func storeError(w http.ResponseWriter, err error) {
 		writeError(w, 409, "domain already in use by another site")
 	case errors.Is(err, store.ErrAccountFull): // before ErrTooLarge, which it also is
 		writeError(w, 413, msgAccountFull)
+	case errors.Is(err, store.ErrNoRoom): // likewise
+		writeError(w, 413, store.ErrNoRoom.Error())
 	case errors.Is(err, store.ErrTooLarge):
 		writeError(w, 413, "site size limit exceeded")
 	case errors.Is(err, store.ErrTooManyFiles):

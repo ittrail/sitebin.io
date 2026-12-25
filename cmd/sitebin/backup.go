@@ -178,6 +178,10 @@ func isSiteFilesDir(rel string) bool {
 // so such a link leads nowhere: neither into another site nor to the instance's
 // secrets.
 func backupData(root, outPath string) error {
+	// Before outPath is touched: it may name the last good backup.
+	if err := store.CheckSites(root); err != nil {
+		return err
+	}
 	var w io.Writer = os.Stdout
 	var out *os.File
 	skipRel := ""

@@ -65,7 +65,9 @@ var ErrApplyRefused = errors.New("store: replication plan refused")
 // applyRename is every rename the applier makes, swappable so a test can fail
 // one (a disk that fills in the middle of a commit). TestWritePathCensus
 // counts its call sites like any other write.
-var applyRename = func(r *os.Root, from, to string) error { return r.Rename(from, to) }
+var applyRename = func(r *os.Root, from, to string) error {
+	return fsx.Into(r, from, r, to, func() error { return r.Rename(from, to) })
+}
 
 // ApplierOptions configure an Applier.
 type ApplierOptions struct {

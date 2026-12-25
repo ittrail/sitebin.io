@@ -570,5 +570,9 @@ func (p *provider) handleAdminClusterRemove(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	slog.Warn("operator removed a cluster member", "admin", acc.ID, "node", gone.Name, "id", gone.ID)
-	writeJSONStatus(w, http.StatusOK, map[string]any{"ok": true, "removed": gone.Name})
+	ans := map[string]any{"ok": true, "removed": gone.Name}
+	if unreached, err := cluster.AskNewSecret(p.host.DataDir()); err != nil || len(unreached) > 0 {
+		ans["secret_kept"] = cluster.SecretNotReplaced(gone.Name, unreached, err)
+	}
+	writeJSONStatus(w, http.StatusOK, ans)
 }

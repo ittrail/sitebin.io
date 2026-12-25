@@ -1041,12 +1041,14 @@
       } catch (err) { fail(err); }
     };
     const clusterRemove = async (n) => {
-      const v = await dialog({ title: "Remove " + n.name + " from the cluster?", body: "Its certificate is refused from now on, and it leaves the cluster once it learns of it. To join again, it starts from an empty data folder with a new join token. Its folder keeps a copy of this cluster's data and of the instance secret, which signs every sign-in, an operator's too: unless that folder is erased or in good hands, stop Sitebin on the writer afterwards, delete the file .secret in its data folder and start it again. The other nodes follow, and everybody signs in again. Type its name, " + n.name + ", to go on.",
+      const v = await dialog({ title: "Remove " + n.name + " from the cluster?", body: "Its certificate is refused from now on, and it leaves the cluster once it learns of it. To join again, it starts from an empty data folder with a new join token. Its folder keeps a copy of this cluster's data and of the instance secret, which signs every sign-in. So the cluster gets a new secret: every node starts again, and everybody signs in again, you too. Type its name, " + n.name + ", to go on.",
         html: '<div class="field"><input type="text" name="confirm" autocomplete="off" placeholder="' + esc(n.name) + '" aria-label="Type the node\'s name"></div>', actions: [{ label: "Cancel", value: null }, { label: "Remove", value: true, danger: true }] });
       if (!v) return;
       try {
-        if (!(await clusterPost("/account/admin/cluster/remove", { node: n.name, confirm: v.fields.confirm }, "Remove it"))) return;
+        const a = await clusterPost("/account/admin/cluster/remove", { node: n.name, confirm: v.fields.confirm }, "Remove it");
+        if (!a) return;
         toast(n.name + " is removed from the cluster.");
+        if (a.secret_kept) await dialog({ title: n.name + " is removed", body: a.secret_kept, actions: [{ label: "OK", value: true, primary: true }] });
         renderCluster();
       } catch (err) { fail(err); }
     };

@@ -129,8 +129,9 @@ func (s *Store) SetZoneCheck(allowed func(accountID string) (int, error)) {
 }
 
 // SetZoneNamesPerHour sets the per-account throttle on newly attached zone
-// names; 0 turns it off. It protects the instance's shared certificate
-// budget, not a product limit: the total stays unlimited.
+// names, and on the certificates ordered for its names (CertificateAllowed);
+// 0 turns both off. It protects the instance's shared certificate budget, not
+// a product limit: the total stays unlimited.
 func (s *Store) SetZoneNamesPerHour(n int) { s.zones.perHour = n }
 
 func (s *Store) zonesDir() string { return filepath.Join(s.root, zonesDirName) }

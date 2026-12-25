@@ -39,9 +39,17 @@ type AgentError struct {
 
 func (e *AgentError) Error() string { return fmt.Sprintf("agent: %d %s", e.Code, e.Msg) }
 
-// Is makes a 404 ErrNotFound.
+// Is makes a 404 ErrNotFound, a 501 ErrNoQuota and a 422 ErrQuotaPart.
 func (e *AgentError) Is(target error) bool {
-	return target == ErrNotFound && e.Code == http.StatusNotFound
+	switch target {
+	case ErrNotFound:
+		return e.Code == http.StatusNotFound
+	case ErrNoQuota:
+		return e.Code == http.StatusNotImplemented
+	case ErrQuotaPart:
+		return e.Code == http.StatusUnprocessableEntity
+	}
+	return false
 }
 
 func (c *Client) do(ctx context.Context, method, path string, body any) (*http.Response, error) {

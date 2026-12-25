@@ -1968,3 +1968,21 @@ func TestTestHoldOnlyWhenEnabled(t *testing.T) {
 		}
 	})
 }
+
+// A follower whose copy lost its sites does not take over in a switchover: it
+// would not start as the writer.
+func TestATargetWithoutItsSitesIsNotPromotable(t *testing.T) {
+	t.Parallel()
+	w, tn, _ := targetPair(t, nil)
+	req := prepareAt(t, w, headOf(t, w).Seq)
+	if why := tn.node.notPromotableFrom(req); len(why) != 0 {
+		t.Fatalf("before: %v", why)
+	}
+	if err := os.Rename(abs(tn.dir, "sites"), abs(tn.dir, "sites-away")); err != nil {
+		t.Fatal(err)
+	}
+	loseSites(t, tn.dir)
+	if why := strings.Join(tn.node.notPromotableFrom(req), "; "); why != store.ErrSitesLost.Error() {
+		t.Errorf("without its sites: %q", why)
+	}
+}

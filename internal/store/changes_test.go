@@ -270,6 +270,7 @@ func TestReadsMarkNothing(t *testing.T) {
 		"HostAddresses":         func() { s.HostAddresses("client.example.org") },
 		"HostAddressesStrict":   func() { s.HostAddressesStrict("client.example.org") },
 		"HostKnown":             func() { s.HostKnown("client.example.org") },
+		"CertificateAllowed":    func() { s.CertificateAllowed("client.example.org", time.Now()) },
 		"InOperatorZone":        func() { s.InOperatorZone("client.example.org") },
 		"ListDir":               func() { s.ListDir(site, "") },
 		"ListFiles":             func() { s.ListFiles(site) },

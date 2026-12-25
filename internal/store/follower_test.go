@@ -173,7 +173,7 @@ var followerSilent = map[string]func(s *Store, site *Site){
 // fails. The applier and the cluster tests reuse the list.
 var notWriting = []string{
 	"AbuseRules", "AccountBoundAddresses", "AccountUsage", "AllSites", "BasePathWarning", "ByAddress", "ByDomain",
-	"ByEditID", "ByteCap", "ByViewID", "CheckCopy", "CheckMove", "CheckUnlocked", "CountDomains", "DanglingIndexLinks", "Dependents",
+	"ByEditID", "ByteCap", "ByViewID", "CertificateAllowed", "CheckCopy", "CheckMove", "CheckUnlocked", "CountDomains", "DanglingIndexLinks", "Dependents",
 	"EffMaxBytes", "EffMaxFiles", "Follower", "GitWriteRunning", "HostAddresses",
 	"HostAddressesStrict", "HostKnown", "InOperatorZone", "ListDir", "ListFiles", "ListReports",
 	"LockPurgeAt", "LockPurgeDue", "LockRetention", "LockRetentionEnds", "MarkChanged", "MeasureAccounts",

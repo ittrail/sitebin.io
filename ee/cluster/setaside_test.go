@@ -1043,3 +1043,43 @@ func tearSegment(t *testing.T, dir string, epoch, first uint64) {
 		t.Fatal(err)
 	}
 }
+
+// While the sites are missing nothing is set aside, and what names the units
+// written after the cut stays for the start that finds them again.
+func TestSetAsideWaitsForMissingSites(t *testing.T) {
+	t.Parallel()
+	dir, st := asideStore(t)
+	s, _ := newSite(t, st, "<p>s</p>")
+	now := time.Now()
+	at := func(seq uint64) time.Time { return now.Add(-time.Hour + time.Duration(seq)*time.Second) }
+	writeSegment(t, dir, 3, 40, recs(at, 40, store.SiteUnit(s.ViewID), 43, store.SiteUnit(s.ViewID)))
+	for _, step := range []func() error{
+		func() error { return os.Rename(abs(dir, "sites"), abs(dir, "sites-away")) },
+		func() error { return os.Mkdir(abs(dir, "sites"), 0o755) },
+	} {
+		if err := step(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := setAside(dir, takenFrom(4, 3, 42), "node-w-id", now, quietLogger(), nil); !errors.Is(err, store.ErrSitesLost) || len(got) != 0 {
+		t.Fatalf("setAside = %v, %v; want ErrSitesLost", got, err)
+	}
+	if ep, err := journal.Epochs(abs(dir, units.JournalDir)); err != nil || !slices.Equal(ep, []uint64{3}) {
+		t.Fatalf("the journal holds %v (%v), want epoch 3 kept", ep, err)
+	}
+	for _, step := range []func() error{
+		func() error { return os.Remove(abs(dir, "sites")) },
+		func() error { return os.Rename(abs(dir, "sites-away"), abs(dir, "sites")) },
+	} {
+		if err := step(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := setAside(dir, takenFrom(4, 3, 42), "node-w-id", now, quietLogger(), nil)
+	if err != nil || len(got) != 1 {
+		t.Fatalf("with the sites back: setAside = %v, %v", got, err)
+	}
+	if _, err := os.Stat(abs(dir, DivergedDir+"/"+got[0].Dir+"/units/sites/"+s.ViewID+"/meta.json")); err != nil {
+		t.Errorf("the site was not set aside: %v", err)
+	}
+}

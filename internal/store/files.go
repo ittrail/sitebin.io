@@ -340,13 +340,13 @@ func writeFileIn(root *os.Root, rel string, r io.Reader, used int64, count int, 
 	}
 	if dir := filepath.Dir(dst); dir != "." {
 		if err := root.MkdirAll(dir, 0o755); err != nil {
-			return 0, existing, fmt.Errorf("create dirs: %w", err)
+			return 0, existing, noRoom(fmt.Errorf("create dirs: %w", err))
 		}
 	}
 	tmp := dst + ".sbtmp"
 	f, err := createTemp(root, tmp)
 	if err != nil {
-		return 0, existing, fmt.Errorf("create file: %w", err)
+		return 0, existing, noRoom(fmt.Errorf("create file: %w", err))
 	}
 	sc := g.scan(rel)
 	var w io.Writer = f
@@ -364,7 +364,7 @@ func writeFileIn(root *os.Root, rel string, r io.Reader, used int64, count int, 
 	}
 	if err != nil {
 		root.Remove(tmp)
-		return 0, existing, err
+		return 0, existing, noRoom(err)
 	}
 	var held error
 	err = g.commit(func() error {

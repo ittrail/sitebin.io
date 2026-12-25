@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"errors"
 	"io"
 	"io/fs"
 	"net"
@@ -1422,5 +1423,34 @@ func TestRestoreEndsWithoutTheInstancesOwnFiles(t *testing.T) {
 		if endsRestore(err) != want {
 			t.Errorf("%v ends the restore: %v, want %v", err, !want, want)
 		}
+	}
+}
+
+// A backup of a data folder whose sites are missing is refused, and leaves the
+// archive that is there already alone.
+func TestBackupRefusesWhileTheSitesAreMissing(t *testing.T) {
+	src := t.TempDir()
+	st, err := store.New(src, "sitebin.example", 1<<20, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.Create(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(src, "sites"), filepath.Join(t.TempDir(), "sites")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(src, "sites"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	archive := filepath.Join(t.TempDir(), "backup.tar.gz")
+	if err := os.WriteFile(archive, []byte("the last good one"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := backupData(src, archive); !errors.Is(err, store.ErrSitesLost) || backupExit(err) != 1 {
+		t.Fatalf("backupData = %v (exit %d), want ErrSitesLost and 1", err, backupExit(err))
+	}
+	if b, err := os.ReadFile(archive); err != nil || string(b) != "the last good one" {
+		t.Errorf("the archive was touched: %q, %v", b, err)
 	}
 }
