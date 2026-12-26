@@ -43,7 +43,7 @@ func TestAPackThatComesAndGoesBetweenTwoListings(t *testing.T) {
 	unit, base := store.SiteGitUnit(s.ViewID), "sites/"+s.ViewID+"/git/"
 	repo, clone := r.wabs(base), t.TempDir()
 	command := func(dir string, args ...string) *exec.Cmd {
-		c := exec.Command(bin, append([]string{"-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "init.defaultBranch=main", "-c", "pack.threads=1"}, args...)...)
+		c := exec.Command(bin, append([]string{"-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "init.defaultBranch=main", "-c", "pack.threads=1", "-c", "maintenance.auto=false"}, args...)...)
 		c.Dir = dir
 		c.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
 		return c
@@ -78,6 +78,9 @@ func TestAPackThatComesAndGoesBetweenTwoListings(t *testing.T) {
 	mustDo(t, os.MkdirAll(repo, 0o755))
 	git(repo, "init", "-q", "--bare", ".")
 	git(repo, "--git-dir=.", "config", "transfer.unpackLimit", "1")
+	// No maintenance after a push, as on the server: it would take the packs
+	// away before the collection does.
+	git(repo, "--git-dir=.", "config", "receive.autogc", "false")
 	git(clone, "init", "-q")
 	commit()
 	push(repo)

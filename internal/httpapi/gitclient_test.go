@@ -32,15 +32,17 @@ type gitClient struct {
 func newGitClient(t *testing.T) *gitClient {
 	t.Helper()
 	home := t.TempDir()
-	empty := filepath.Join(home, "empty.gitconfig")
-	if err := os.WriteFile(empty, nil, 0o644); err != nil {
+	// No maintenance in the background: it would still write to a clone while
+	// the test's folders are removed.
+	config := filepath.Join(home, "client.gitconfig")
+	if err := os.WriteFile(config, []byte("[maintenance]\n\tauto = false\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	env := []string{
 		"PATH=" + os.Getenv("PATH"),
 		"HOME=" + home,
 		"GIT_CONFIG_NOSYSTEM=1",
-		"GIT_CONFIG_GLOBAL=" + empty,
+		"GIT_CONFIG_GLOBAL=" + config,
 		"GIT_TERMINAL_PROMPT=0",
 	}
 	if runtime.GOOS == "windows" {

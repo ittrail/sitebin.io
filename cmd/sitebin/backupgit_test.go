@@ -45,17 +45,23 @@ func newGitSite(t *testing.T) *gitSite {
 		"sites/abc/files/index.html": "page",
 		"sites/zzz/meta.json":        `{"id":"zzz"}`,
 	})
-	if err := os.MkdirAll(g.repo, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	g.git(g.repo, "init", "-q", "--bare", ".")
-	// As the server has it: a push is kept as the pack it came in.
-	g.git(g.repo, "--git-dir=.", "config", "transfer.unpackLimit", "1")
-	// And no maintenance after a push: it would pack and remove files of its
-	// own accord, in the background, while a test reads or harms them.
-	g.git(g.repo, "--git-dir=.", "config", "receive.autogc", "false")
+	g.init(g.repo)
 	g.git(g.clone, "init", "-q")
 	return g
+}
+
+// init makes an empty repository at repo, as the server does for a push.
+func (g *gitSite) init(repo string) {
+	g.t.Helper()
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		g.t.Fatal(err)
+	}
+	g.git(repo, "init", "-q", "--bare", ".")
+	// As the server has it: a push is kept as the pack it came in.
+	g.git(repo, "--git-dir=.", "config", "transfer.unpackLimit", "1")
+	// And no maintenance after a push: it would pack and remove files of its
+	// own accord, in the background, while a test reads, harms or removes them.
+	g.git(repo, "--git-dir=.", "config", "receive.autogc", "false")
 }
 
 // tryGit runs git in dir.
@@ -297,10 +303,7 @@ func TestBackupNamesARepositoryThatNeverRests(t *testing.T) {
 			t.Error(err)
 		}
 	}
-	if err := os.MkdirAll(repo, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	g.git(repo, "init", "-q", "--bare", ".")
+	g.init(repo)
 	g.git(g.clone, "push", "-q", repo, "HEAD:refs/heads/main")
 	g.git(repo, "--git-dir=.", "fsck", "--full", "--strict")
 }

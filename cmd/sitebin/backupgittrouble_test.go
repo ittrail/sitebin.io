@@ -188,7 +188,7 @@ func TestBackupOfARepositoryThatCannotBeRead(t *testing.T) {
 				t.Errorf("another site: %v", err)
 			}
 			// As the server does it at the next push.
-			g.git(repo, "init", "-q", "--bare", ".")
+			g.init(repo)
 			g.git(g.clone, "push", "-q", repo, "HEAD:refs/heads/main")
 			g.git(repo, "--git-dir=.", "fsck", "--connectivity-only", "--no-dangling")
 		})

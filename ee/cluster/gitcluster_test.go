@@ -38,7 +38,7 @@ func gitIn(dir string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), gitBound)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-c", "user.name=t", "-c", "user.email=t@example.com",
-		"-c", "init.defaultBranch=main"}, args...)...)
+		"-c", "init.defaultBranch=main", "-c", "maintenance.auto=false"}, args...)...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_TERMINAL_PROMPT=0")
 	out, err := cmd.CombinedOutput()
