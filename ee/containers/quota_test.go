@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ittrail/sitebin.io/internal/ext"
@@ -233,13 +234,79 @@ func TestAFollowerKeepsNoLimits(t *testing.T) {
 func TestAFollowerAsksUntilTheAgentAnswers(t *testing.T) {
 	b := &quotaBook{set: map[string]fileQuota{siteA: {1, 1}, siteB: {1, 1}}, err: errors.New("the agent is away")}
 	r := newRigCfg(t, func(c *Config) { c.Quotas, c.KeepQuotas, c.Writer = b, true, func() bool { return false } })
-	if r.m.setQuotas(context.Background()) {
+	if r.m.setQuotas(context.Background()) == nil {
 		t.Error("done, though the agent was away")
 	}
 	b.fail(nil)
-	if !r.m.setQuotas(context.Background()) || len(b.set) != 0 {
+	if err := r.m.setQuotas(context.Background()); err != nil || len(b.set) != 0 {
 		t.Errorf("left: %v", b.set)
 	}
+}
+
+// After a boot of the host Sitebin is up before the agent: it waits for it, and
+// says nothing of a limit that is there a moment later.
+func TestAnAgentThatStartsAfterSitebin(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, b := newQuotaRig(t)
+		r.sites.add(siteA, "acct", example)
+		r.sites.add(siteB, "acct", example)
+		b.fail(snapshots.ErrNoAgent)
+		ctx, cancel := context.WithCancel(context.Background())
+		log := logged(func() {
+			go r.m.quotaLoop(ctx)
+			time.Sleep(20 * time.Second)
+			b.fail(nil)
+			time.Sleep(agentAgain)
+			synctest.Wait()
+			cancel()
+			synctest.Wait()
+		})
+		if (b.of(siteA) == fileQuota{}) || (b.of(siteB) == fileQuota{}) {
+			t.Errorf("limits %v, want one for each site", b.set)
+		}
+		if b.asks != 2 {
+			t.Errorf("the agent was asked for %d limits, want 2: none before it is there", b.asks)
+		}
+		if log != "" {
+			t.Errorf("logged:\n%s", log)
+		}
+	})
+}
+
+// One that stays away is named once, not once for every project, and is asked
+// again and again.
+func TestAnAgentThatStaysAway(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, b := newQuotaRig(t)
+		r.sites.add(siteA, "acct", example)
+		r.sites.add(siteB, "acct", example)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		named := func(d time.Duration) int {
+			log := logged(func() { time.Sleep(d); synctest.Wait() })
+			if n := strings.Count(log, "the host's agent does not answer"); n == strings.Count(log, "\n") {
+				return n
+			}
+			t.Errorf("logged:\n%s", log)
+			return -1
+		}
+		b.fail(snapshots.ErrNoAgent)
+		go r.m.quotaLoop(ctx)
+		if n := named(agentTries*agentAgain - time.Second); n != 0 {
+			t.Errorf("named %d times while it may still be starting", n)
+		}
+		if n := named(time.Hour); n != 1 {
+			t.Errorf("named %d times in an hour, want once", n)
+		}
+		b.fail(nil)
+		if n := named(retryAfter); n != 0 || (b.of(siteA) == fileQuota{}) {
+			t.Errorf("back again: named %d times, limits %v", n, b.set)
+		}
+		b.fail(snapshots.ErrNoAgent)
+		if n := named(time.Hour); n != 1 {
+			t.Errorf("gone again: named %d times in an hour, want once", n)
+		}
+	})
 }
 
 // With the setting off again, what it set goes, and nothing else is asked for.
@@ -257,7 +324,7 @@ func TestSwitchingItOffTakesTheLimitsAway(t *testing.T) {
 	}
 	for _, err := range []error{snapshots.ErrNoQuota, snapshots.ErrNotFound} {
 		b.fail(err)
-		if !r.m.setQuotas(context.Background()) {
+		if r.m.setQuotas(context.Background()) != nil {
 			t.Errorf("%v: asked again and again", err)
 		}
 	}

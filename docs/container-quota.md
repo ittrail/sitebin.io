@@ -78,6 +78,10 @@ Then set `SITEBIN_CONTAINER_QUOTA=on` and start Sitebin again. Without
   start all the same. The log says once per site
   `the file system does not keep a project's storage limit`, and Sitebin asks
   again every five minutes.
+- After a boot of the host Sitebin may be up before the agent. It waits a minute
+  for it without a line in the log, then says once
+  `the host's agent does not answer` and asks again every minute. Limits set
+  before stay in force all the while: the file system keeps them over a reboot.
 
 To switch it off, remove the setting and start Sitebin again while the agent
 runs: Sitebin has every limit taken away, and a project runs without the

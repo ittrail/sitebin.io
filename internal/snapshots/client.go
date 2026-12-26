@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -30,6 +31,10 @@ func NewClient(sock string) *Client {
 
 // NewClientURL answers a client of an agent at base (tests).
 func NewClientURL(base string, hc *http.Client) *Client { return &Client{base: base, hc: hc} }
+
+// ErrNoAgent says that nobody listens on the agent's socket: it is stopped, or
+// not up yet.
+var ErrNoAgent = errors.New("no agent is there")
 
 // AgentError is an answer of the agent other than success.
 type AgentError struct {
@@ -69,6 +74,9 @@ func (c *Client) do(ctx context.Context, method, path string, body any) (*http.R
 		req.Header.Set("Content-Type", "application/json")
 	}
 	res, err := c.hc.Do(req)
+	if op := (*net.OpError)(nil); errors.As(err, &op) && op.Op == "dial" && ctx.Err() == nil {
+		return nil, fmt.Errorf("agent: %w: %w", ErrNoAgent, err)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("agent: %w", err)
 	}

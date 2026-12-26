@@ -32,6 +32,10 @@ type fileQuota struct{ bytes, entries int64 }
 const (
 	quotaTimeout = 2 * time.Minute // a project may have many files to go through
 	fileBlock    = 4 << 10         // a file takes whole blocks of the disk
+
+	// After a boot of the host Sitebin may be up before the agent.
+	agentAgain = 2 * time.Second // it is asked again after this,
+	agentTries = 30              // so many times, before that is worth a line in the log
 )
 
 // quotaOf is a project's limit on the file system. It is above the storage it
@@ -169,12 +173,24 @@ func (m *Manager) quotaLoop(ctx context.Context) {
 	if m.cfg.Quotas == nil {
 		return
 	}
+	tries := 0 // since the agent was there last
 	for {
 		wait := quotaEvery
-		if !m.setQuotas(ctx) {
-			wait = retryAfter
-		} else if !m.cfg.KeepQuotas {
+		switch err := m.setQuotas(ctx); {
+		case errors.Is(err, snapshots.ErrNoAgent):
+			if wait = agentAgain; tries >= agentTries {
+				wait = retryAfter
+			}
+			if tries == agentTries && ctx.Err() == nil {
+				slog.Warn("containers: the host's agent does not answer, so the storage limits on the file system stay as they are", "err", err)
+			}
+			tries++
+		case err != nil:
+			wait, tries = retryAfter, 0
+		case !m.cfg.KeepQuotas:
 			return
+		default:
+			tries = 0
 		}
 		select {
 		case <-ctx.Done():
@@ -186,15 +202,16 @@ func (m *Manager) quotaLoop(ctx context.Context) {
 
 // setQuotas sets every project's limit, a stopped one's too: an upload to it
 // must not meet the limit of an earlier plan. What has a limit and is no
-// project here loses it. It reports whether the agent said which sites have
-// one.
-func (m *Manager) setQuotas(ctx context.Context) bool {
+// project here loses it. An error says that this has to be done again soon:
+// the agent did not say which sites have one. When it is not there at all,
+// no site is asked for.
+func (m *Manager) setQuotas(ctx context.Context) error {
 	var ids []string
 	if m.keepsQuotas() {
 		all, err := m.sites.ContainerSites()
 		if err != nil {
 			slog.Error("containers: list sites", "err", err)
-			return false
+			return err
 		}
 		for _, cs := range all {
 			ids = append(ids, cs.ViewID)
@@ -203,6 +220,9 @@ func (m *Manager) setQuotas(ctx context.Context) bool {
 	call, cancel := context.WithTimeout(ctx, quotaTimeout)
 	limited, err := m.cfg.Quotas.QuotaSites(call)
 	cancel()
+	if errors.Is(err, snapshots.ErrNoAgent) {
+		return err
+	}
 	for _, id := range limited {
 		if !slices.Contains(ids, id) {
 			m.mu.Lock()
@@ -218,9 +238,10 @@ func (m *Manager) setQuotas(ctx context.Context) bool {
 			m.setQuota(ctx, id, false)
 		}
 	}
-	// An agent of an earlier version, and a file system without quotas, have
-	// no limits to take away.
-	return err == nil || errors.Is(err, snapshots.ErrNotFound) || errors.Is(err, snapshots.ErrNoQuota)
+	if errors.Is(err, snapshots.ErrNotFound) || errors.Is(err, snapshots.ErrNoQuota) {
+		return nil // an agent of an earlier version, and a file system without quotas, have no limits to take away
+	}
+	return err
 }
 
 // dockerSeccomp is Docker's default profile, unchanged: seccomp/default.json

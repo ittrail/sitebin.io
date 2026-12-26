@@ -194,6 +194,11 @@ is.
 - *(Enterprise)* When a site is deleted, the account log of everybody it was
   shared with says within about an hour that the share has ended. So far it
   said so only when the owner deleted the whole account.
+- *(Enterprise)* With `SITEBIN_CONTAINER_QUOTA=on`, Sitebin waits for the
+  snapshots agent after a reboot of the host. Before, it logged for every
+  container project that its storage limit is not kept, although the file
+  system keeps the limits over a reboot. An agent that stays away for more
+  than a minute is named once.
 
 ## [1.2.4] - 2026-12-25
 
