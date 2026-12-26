@@ -2507,7 +2507,8 @@ func TestCutOffFollowerPrunesExpiredSalt(t *testing.T) {
 	pruned := make(chan struct{})
 	go func() { analytics.RunPrune(ctx, salts, 10*time.Millisecond, clock.Now); close(pruned) }()
 	t.Cleanup(func() { cancel(); <-pruned })
-	waitFor(t, 30*time.Second, "the cut-off follower's prune", func() bool { return len(saltDates(t, f.dir)) == 0 })
+	// It reports once the files are gone, a moment after the last one.
+	waitFor(t, 30*time.Second, "the cut-off follower's prune", func() bool { return len(saltDates(t, f.dir)) == 0 && removals.Load() > 0 })
 	if n := removals.Load(); n != 1 {
 		t.Fatalf("the prune reported %d removals, want 1", n)
 	}
