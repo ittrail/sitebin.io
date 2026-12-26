@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -56,6 +57,32 @@ func TestFollowerLeaves(t *testing.T) {
 	for _, f := range []string{StateFile, "cluster/ca", NodeDir} {
 		if exists(t, b.dir, f) {
 			t.Fatalf("%s is still there", f)
+		}
+	}
+}
+
+// The node may still run and write into its folder while that is removed.
+func TestRemovingClusterFilesOutlastsARunningNode(t *testing.T) {
+	for range 20 {
+		dir := t.TempDir()
+		if err := os.MkdirAll(abs(dir, NodeDir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		written := make(chan struct{})
+		go func() {
+			defer close(written)
+			for i, end := 0, time.Now().Add(50*time.Millisecond); time.Now().Before(end); i++ {
+				os.WriteFile(abs(dir, NodeDir+"/f"+strconv.Itoa(i)), nil, 0o600) // no folder, no file
+			}
+		}()
+		time.Sleep(time.Millisecond)
+		err := removeClusterFiles(dir)
+		<-written
+		if err != nil {
+			t.Fatal(err)
+		}
+		if exists(t, dir, NodeDir) {
+			t.Fatal("the node folder is still there")
 		}
 	}
 }

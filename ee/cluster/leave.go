@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"time"
@@ -81,13 +82,25 @@ func removeClusterFiles(dataDir string) error {
 		return err
 	}
 	for _, d := range []string{"cluster/ca", NodeDir} {
-		if err := retryTransient(func() error { return os.RemoveAll(abs(dataDir, d)) }); err != nil {
+		if err := removeFolder(abs(dataDir, d)); err != nil {
 			return err
 		}
 	}
 	// Make the removals durable: a ClusterOff must not come back after a
 	// power loss. cluster.json, ca/ and node/ are all entries of cluster/.
 	return syncDir(abs(dataDir, "cluster"))
+}
+
+// removeFolder removes a folder with all it holds. A node that runs on it may
+// write another file while the folder is emptied, until it has seen that it
+// left: the removal is repeated for up to a second.
+func removeFolder(path string) error {
+	for deadline := time.Now().Add(time.Second); ; time.Sleep(5 * time.Millisecond) {
+		err := retryTransient(func() error { return os.RemoveAll(path) })
+		if !errors.Is(err, fs.ErrExist) || time.Now().After(deadline) { // ErrExist: it is not empty
+			return err
+		}
+	}
 }
 
 // Leave takes this folder out of its cluster. The last node (the writer with

@@ -199,6 +199,10 @@ is.
   container project that its storage limit is not kept, although the file
   system keeps the limits over a reboot. An agent that stays away for more
   than a minute is named once.
+- *(Enterprise)* A node that runs while `sitebin cluster leave` takes it out of
+  its cluster no longer stops the clean-up half way. A file the node wrote at
+  that moment could leave its cluster folder behind and end the command with
+  "directory not empty".
 
 ## [1.2.4] - 2026-12-25
 
