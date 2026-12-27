@@ -118,6 +118,7 @@ type writer struct {
 	mgr  *Manager
 	kind string
 	end  func()
+	ran  time.Time // when the manager began to run
 	// blind: nobody told the manager the epoch. off: databases get no settings for a
 	// replica.
 	blind, off bool
@@ -179,6 +180,23 @@ func (n *writer) add(id, compose string) {
 	n.meta(id)
 }
 
+// slowList is an Engine that takes a moment for a list, but for those of the
+// instant its manager began to run in. Every minute the manager's scan falls on
+// the same instant as a tick, whose look at a site is over by the time a real
+// Engine has listed the containers. With none of that moment the scan can find
+// the site busy every time, on a host with little to spare.
+type slowList struct {
+	*world
+	n *writer
+}
+
+func (e slowList) ContainerList(ctx context.Context, labels ...string) ([]ContainerSummary, error) {
+	if !e.n.ran.IsZero() && time.Since(e.n.ran) > 0 {
+		time.Sleep(time.Millisecond)
+	}
+	return e.world.ContainerList(ctx, labels...)
+}
+
 // manager makes a new manager, as a restarted Sitebin does.
 func (n *writer) manager() {
 	cfg := Config{DataDir: n.dir, DataMount: "/srv/data", Self: "sitebin", Node: replicaNode, MemoryMB: 512, CPUs: 1, Pids: 256,
@@ -197,7 +215,7 @@ func (n *writer) manager() {
 	if !n.blind {
 		cfg.Epoch = func() (uint64, string) { n.mu.Lock(); defer n.mu.Unlock(); return n.epoch, n.kind }
 	}
-	n.mgr = newManager(cfg, n.world, n.core, func(string) (int, error) { return 100, nil })
+	n.mgr = newManager(cfg, slowList{n.world, n}, n.core, func(string) (int, error) { return 100, nil })
 	n.mgr.dataFree = func() (uint64, error) { return 1 << 40, nil }
 	n.mgr.takes.step = func(what string) error {
 		n.wmu.Lock()
@@ -214,6 +232,7 @@ func (n *writer) manager() {
 func (n *writer) run() {
 	n.t.Helper()
 	m := n.mgr
+	n.ran = time.Now()
 	ctx, cancel := context.WithCancel(n.t.Context())
 	done := make(chan struct{})
 	go func() { defer close(done); m.Run(ctx) }()

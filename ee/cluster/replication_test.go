@@ -2222,9 +2222,9 @@ func TestFollowerFailingSiteCostsOnlyTheSite(t *testing.T) {
 				f.node.PollOnce(context.Background())
 				return f.node.Currency().Promotable
 			})
-			if d := replDiff(t, w.dir, f.dir); len(d) > 0 {
-				t.Fatalf("the follower differs:\n%s", strings.Join(d, "\n"))
-			}
+			// The statistics of the visits above may still be on their way: they
+			// keep no node from being promotable.
+			waitSynced(t, w, f, time.Minute)
 		})
 	}
 }
