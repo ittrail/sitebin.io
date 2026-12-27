@@ -29,6 +29,7 @@ import (
 	"github.com/ittrail/sitebin.io/ee/cluster/journal"
 	"github.com/ittrail/sitebin.io/ee/cluster/pki"
 	"github.com/ittrail/sitebin.io/ee/cluster/units"
+	"github.com/ittrail/sitebin.io/ee/cluster/wire"
 	"github.com/ittrail/sitebin.io/internal/analytics"
 	"github.com/ittrail/sitebin.io/internal/auth"
 	"github.com/ittrail/sitebin.io/internal/ids"
@@ -126,6 +127,10 @@ type frigOpts struct {
 	reconcile time.Duration
 	wEpoch    uint64        // the writer journal's epoch; 1 when zero
 	digestTTL time.Duration // the writer's digest cache; a nanosecond (a fresh walk per request) when zero
+	folders   *folderRig    // what the follower leaves out of a site's files; nothing when nil
+	// recheckPause is the follower's: none when zero, so that a test may ask
+	// again at once; below zero its default.
+	recheckPause time.Duration
 }
 
 // frig is a featured writer, its journal and routes behind a test server, and
@@ -178,6 +183,12 @@ func newFrig(t *testing.T, o frigOpts) *frig {
 	t.Cleanup(func() { r.j.Close() })
 	r.j = j
 	r.root = featured.Build(t, r.wdir, featured.Options{Observe: j.Mark})
+	// Everything the fixture marked is in the journal before a test begins. On
+	// a loaded host the rest came after the first reconciliation, and what
+	// the journal names is no difference that the next one finds.
+	if err := j.Flush(); err != nil {
+		t.Fatal(err)
+	}
 	r.startWriter()
 	r.srv = httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
 		(*r.h.Load()).ServeHTTP(rw, req)
@@ -240,7 +251,7 @@ func (r *frig) startWriter() {
 
 func (r *frig) newFollower() *Follower {
 	r.t.Helper()
-	f, err := NewFollower(FollowerOptions{
+	fo := FollowerOptions{
 		DataDir: r.fdir,
 		Deny:    units.NodeLocal(),
 		Epoch:   r.fEpoch.Load,
@@ -262,9 +273,16 @@ func (r *frig) newFollower() *Follower {
 			}
 			return nil
 		},
-	})
+	}
+	if r.o.folders != nil {
+		fo.ExcludeFolders, fo.SiteApplied = r.o.folders.exclude, r.o.folders.applied
+	}
+	f, err := NewFollower(fo)
 	if err != nil {
 		r.t.Fatal(err)
+	}
+	if r.o.recheckPause >= 0 {
+		f.recheckPause = r.o.recheckPause
 	}
 	r.t.Cleanup(func() { f.Close() })
 	return f
@@ -794,8 +812,11 @@ func Test410LeadsToFullReconcile(t *testing.T) {
 	})
 	var sawFalse atomic.Bool
 	r.setBetween(func(unit, step string) error {
-		if !r.f.Progress().Reconciled {
+		if p := r.f.Progress(); !p.Reconciled {
 			sawFalse.Store(true)
+			if !p.KnownTo.IsZero() {
+				t.Errorf("KnownTo %v after a gap in a running writer's journal", p.KnownTo)
+			}
 		}
 		return nil
 	})
@@ -844,15 +865,26 @@ func TestWriterRestartMakesFollowerReconcile(t *testing.T) {
 	plain := r.site("plain")
 	mustDo(t, os.WriteFile(filepath.Join(plain.FilesDir(), "lost-mark.txt"), []byte("marked, never flushed"), 0o644))
 
+	// While it compares, the copy counts as known up to the last answer of
+	// the writer that ended, never up to one of the new writer.
+	if p := r.f.Progress(); !p.KnownTo.IsZero() {
+		t.Errorf("a reconciled follower reports KnownTo %v", p.KnownTo)
+	}
 	var sawFalse atomic.Bool
+	var started atomic.Pointer[time.Time]
 	r.setBetween(func(unit, step string) error {
-		if !r.f.Progress().Reconciled {
+		if p := r.f.Progress(); !p.Reconciled {
 			sawFalse.Store(true)
+			if at := started.Load(); p.KnownTo.IsZero() || at == nil || p.KnownTo.After(*at) {
+				t.Errorf("KnownTo %v while it compares with a writer started at %v", p.KnownTo, at)
+			}
 		}
 		return nil
 	})
 	// The writer starts again: same journal folder, a new boot.
 	mustDo(t, r.j.Close())
+	now := time.Now()
+	started.Store(&now)
 	j2, err := journal.Open(filepath.Join(r.wdir, filepath.FromSlash(units.JournalDir)), r.o.wEpoch, r.o.journal)
 	mustDo(t, err)
 	r.j = j2
@@ -1879,6 +1911,76 @@ func TestHigherEpochWaitsForAdoption(t *testing.T) {
 	if p := r.f.Progress(); !p.Reconciled || p.Applied.Epoch != 2 {
 		t.Fatalf("after the adoption: %+v", p)
 	}
+}
+
+// KnownTo is the last answer whose records were taken before the writer
+// started again. A second start before the comparison ended does not move it
+// on. A gap in a running writer's journal, another epoch as soon as it is
+// known, and a process that has not reconciled yet have none.
+func TestKnownToSurvivesARestartOfTheWriterOnly(t *testing.T) {
+	t.Parallel()
+	r := newFrig(t, frigOpts{})
+	take := func(f *Follower, epoch uint64, boot string, status int, wantReset bool) Progress {
+		t.Helper()
+		time.Sleep(20 * time.Millisecond)
+		head := f.Progress().Head.Seq
+		reset, _, _, err := f.accept(JournalAnswer{Protocol: wire.Protocol, Epoch: epoch, Boot: boot, Head: head, Next: head,
+			ServingFormat: store.ServingFormat}, status, true)
+		if err != nil || reset != wantReset {
+			t.Fatalf("epoch %d, boot %s, status %d: reset %v, %v", epoch, boot, status, reset, err)
+		}
+		return f.Progress()
+	}
+	none := func(what string, p Progress) {
+		t.Helper()
+		if p.Reconciled || !p.KnownTo.IsZero() {
+			t.Errorf("%s: reconciled %v, known to %v", what, p.Reconciled, p.KnownTo)
+		}
+	}
+	none("a new process", take(r.f, 1, r.j.Boot(), http.StatusOK, true))
+	compared := func() Progress {
+		t.Helper()
+		r.sync()
+		p := r.f.Progress()
+		if !p.Reconciled || !p.KnownTo.IsZero() {
+			t.Fatalf("after a reconciliation: reconciled %v, known to %v", p.Reconciled, p.KnownTo)
+		}
+		return p
+	}
+	before := compared()
+	// An ordinary answer, without news, moves it on.
+	last := take(r.f, 1, before.WriterBoot, http.StatusOK, false)
+	if !last.Contact.After(before.Contact) {
+		t.Fatalf("the second answer came at %v, the first at %v", last.Contact, before.Contact)
+	}
+	for _, boot := range []string{"second", "third"} {
+		if p := take(r.f, 1, boot, http.StatusOK, true); p.Reconciled || !p.KnownTo.Equal(last.Contact) {
+			t.Errorf("the writer's %s boot: reconciled %v, known to %v; its last answer before was at %v", boot, p.Reconciled, p.KnownTo, last.Contact)
+		}
+	}
+	none("a gap while it compares", take(r.f, 1, "third", http.StatusGone, true))
+
+	compared()
+	none("a gap", take(r.f, 1, r.f.Progress().WriterBoot, http.StatusGone, true))
+
+	// Another epoch, before any answer of its writer was taken.
+	comparing := func() {
+		t.Helper()
+		compared()
+		if p := take(r.f, 1, "again", http.StatusOK, true); p.KnownTo.IsZero() {
+			t.Fatal("the writer started again: known to no time")
+		}
+	}
+	comparing()
+	if _, _, _, err := r.f.accept(JournalAnswer{Protocol: wire.Protocol, Epoch: 2, Boot: "of 2", ServingFormat: store.ServingFormat}, http.StatusOK, true); err == nil {
+		t.Fatal("an answer of an epoch this node has not adopted was taken")
+	}
+	none("an answer of a higher epoch", r.f.Progress())
+	comparing()
+	r.fEpoch.Store(2)
+	r.f.pollFrom()
+	none("another epoch adopted", r.f.Progress())
+	none("its first answer", take(r.f, 2, "of 2", http.StatusOK, true))
 }
 
 // The cursor is an answer's next, never its head: records beyond what

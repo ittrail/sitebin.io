@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -58,6 +59,39 @@ func CheckSites(dataDir string) error {
 		}
 	}
 	return errors.New("store: the edit index changes too fast to be compared with the sites")
+}
+
+// CheckDeleted is for a site that has no folder in sites/: nil when it was
+// deleted, as far as the data folder dataDir can tell, and otherwise why nobody
+// may take it for that. Beside CheckSites it asks whether the edit index still
+// names the site: some of the others may be there again.
+//
+// A cluster's follower may ask, too. While it applies what the writer has, the
+// answer can be an error that ends by itself, and never a wrong nil.
+func CheckDeleted(dataDir, viewID string) error {
+	if err := CheckSites(dataDir); err != nil {
+		return err
+	}
+	dir := filepath.Join(dataDir, editIndexName)
+	var unread error
+	link := ""
+	err := eachEntry(dir, func(e fs.DirEntry) bool {
+		if e.Type().IsRegular() {
+			return false
+		}
+		target, err := os.Readlink(filepath.Join(dir, e.Name()))
+		if err != nil && !errors.Is(err, fs.ErrNotExist) && unread == nil {
+			unread = err
+		}
+		if err == nil && filepath.Base(target) == viewID {
+			link = e.Name()
+		}
+		return link != ""
+	})
+	if err = cmp.Or(err, unread); link == "" {
+		return err
+	}
+	return fmt.Errorf("site %s is missing, but nobody deleted it: %s/%s still names it. Is the disk that holds sites/ mounted?", viewID, editIndexName, link)
 }
 
 // checkSites is CheckSites for the store's own folder; nil on a follower.

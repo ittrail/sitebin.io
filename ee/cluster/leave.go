@@ -7,11 +7,20 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net/http"
+	"net/url"
 	"os"
+	"slices"
+	"strings"
 	"time"
+
+	"github.com/ittrail/sitebin.io/ee/cluster/dbreplica"
+	"github.com/ittrail/sitebin.io/ee/cluster/pki"
+	"github.com/ittrail/sitebin.io/internal/store"
 )
 
 // LeavePath is the route a follower asks the writer to remove it on, behind
@@ -32,12 +41,42 @@ type LeaveOptions struct {
 	// Force leaves without asking the writer (it is gone); the writer keeps
 	// listing the node until it is removed there.
 	Force bool
+	// DeleteCopies leaves although this node has copies of databases that wait
+	// for a decision, or are kept for a reason. Everything the node keeps of the
+	// databases is deleted with it. Force does not say that.
+	DeleteCopies bool
+	// RemoveReplicas removes the containers of the node's database replicas from
+	// its Docker Engine; nil leaves them.
+	RemoveReplicas func(ctx context.Context, node string) error
+}
+
+// removeReplicas runs RemoveReplicas.
+func (lo LeaveOptions) removeReplicas(ctx context.Context, node string) error {
+	if lo.RemoveReplicas == nil {
+		return nil
+	}
+	return lo.RemoveReplicas(ctx, node)
 }
 
 // LeaveResult says what a leave did.
 type LeaveResult struct {
-	ClusterOff bool // a one-node writer turned cluster mode off
+	ClusterOff bool   // a one-node writer turned cluster mode off
+	Node       string // the id the node had
+	// ReplicasLeft says why containers of database replicas may still be on the
+	// node's Engine: ErrContainersOff when nobody looked, and only where the node
+	// had replicas. The node left all the same.
+	ReplicasLeft error
+	// NotHere are the databases, as "<site>/<folder>", that are not completely in the
+	// files of their sites in this folder, sorted.
+	NotHere []string
+	// Unkept says why NotHere may lack one, or a project may start with an empty
+	// database all the same. The node left all the same.
+	Unkept error
 }
+
+// ErrContainersOff: the command runs without containers, so it knows no Engine
+// to ask for the replicas of a node.
+var ErrContainersOff = errors.New("containers are off here (SITEBIN_CONTAINERS), so nobody looked for the containers of this node's database replicas")
 
 // LeftMarker is what cluster/left holds: the folder left its cluster (or was
 // removed from it) and never runs as a node again.
@@ -46,6 +85,8 @@ type LeftMarker struct {
 	NodeID    string    `json:"node_id"`
 	Name      string    `json:"name"`
 	LeftAt    time.Time `json:"left_at"`
+	// NotHere is LeaveResult.NotHere, of a node that left by the command.
+	NotHere []string `json:"databases_not_here,omitempty"`
 }
 
 func encodeLeft(m LeftMarker) ([]byte, error) {
@@ -107,15 +148,24 @@ func removeFolder(path string) error {
 // no other member) turns cluster mode off and keeps its cluster id; a writer
 // with members is refused. A follower asks the writer to remove it (unless
 // Force) and then writes the left marker BEFORE it removes its cluster files,
-// so a crash in between leaves a folder that run refuses.
+// so a crash in between leaves a folder that run refuses. On such a folder, and on
+// that of a node the writer removed, Leave does what is left to do; ErrLeft says
+// that nothing is.
+//
+// The databases that only a replica had are not in the folder afterwards. An empty
+// file keeps the place of each, so that no project starts with an empty one.
+//
+// Once nothing refuses it any more, the servers of its database replicas go, before
+// the files they run on. The running node may start one again until its replicas'
+// records are gone, so they go a second time after that.
 func Leave(ctx context.Context, dataDir string, o Options, lo LeaveOptions) (LeaveResult, error) {
-	store := NewStateStore(dataDir)
+	states := NewStateStore(dataDir)
 	if has, err := fileExists(abs(dataDir, LeftFile)); err != nil {
 		return LeaveResult{}, err
 	} else if has {
-		return LeaveResult{}, ErrLeft
+		return leaveAgain(ctx, dataDir, o, lo)
 	}
-	st, err := store.Current()
+	st, err := states.Current()
 	if err != nil {
 		return LeaveResult{}, err // ErrNoCluster when there is none
 	}
@@ -124,25 +174,38 @@ func Leave(ctx context.Context, dataDir string, o Options, lo LeaveOptions) (Lea
 		return LeaveResult{}, err
 	}
 	if st.Writer == id.NodeID {
-		err := withNodeLock(dataDir, func() error {
-			cur, err := store.readMember()
+		may := func() error {
+			cur, err := states.readMember()
 			if err != nil {
 				return err
 			}
 			if len(cur.Nodes) > 1 {
 				return ErrWriterCannotLeave
 			}
-			return removeClusterFiles(dataDir)
-		})
+			return refuseWaitingCopies(ctx, dataDir, o, lo, nobodyElse)
+		}
+		err := withNodeLock(dataDir, may)
+		var res LeaveResult
+		if err == nil {
+			res, err = lo.clear(ctx, dataDir, id.NodeID, may, nil)
+		}
 		if errors.Is(err, ErrNotMember) {
 			err = ErrNoCluster
 		}
 		if err != nil {
 			return LeaveResult{}, err
 		}
-		return LeaveResult{ClusterOff: true}, nil
+		res.ClusterOff = true
+		return res, nil
 	}
 
+	writer := askWriter
+	if lo.Force {
+		writer = cannotAsk
+	}
+	if err := refuseWaitingCopies(ctx, dataDir, o, lo, writer); err != nil {
+		return LeaveResult{}, err
+	}
 	if !lo.Force {
 		if err := askWriterToRemoveUs(ctx, dataDir, o, st); err != nil {
 			return LeaveResult{}, err
@@ -152,19 +215,343 @@ func Leave(ctx context.Context, dataDir string, o Options, lo LeaveOptions) (Lea
 	if o.Now != nil {
 		now = o.Now
 	}
-	marker, err := encodeLeft(LeftMarker{ClusterID: st.ClusterID, NodeID: id.NodeID, Name: id.Name, LeftAt: now()})
-	if err != nil {
+	return lo.mark(ctx, dataDir, LeftMarker{ClusterID: st.ClusterID, NodeID: id.NodeID, Name: id.Name, LeftAt: now()})
+}
+
+// leaveAgain is Leave on a folder with the left marker.
+func leaveAgain(ctx context.Context, dataDir string, o Options, lo LeaveOptions) (LeaveResult, error) {
+	if left, err := clusterFilesLeft(dataDir); err != nil {
+		return LeaveResult{}, err
+	} else if !left {
+		return LeaveResult{}, ErrLeft
+	}
+	m, err := ReadLeft(dataDir)
+	if err != nil || m.NodeID == "" {
+		id, ierr := LoadIdentity(dataDir)
+		if ierr != nil {
+			return LeaveResult{}, fmt.Errorf("which node this folder belonged to cannot be told: %w", errors.Join(err, ierr))
+		}
+		now := time.Now
+		if o.Now != nil {
+			now = o.Now
+		}
+		m = LeftMarker{ClusterID: id.ClusterID, NodeID: id.NodeID, Name: id.Name, LeftAt: now()}
+	}
+	// The writer does not answer a node it does not know.
+	if err := refuseWaitingCopies(ctx, dataDir, o, lo, cannotAsk); err != nil {
 		return LeaveResult{}, err
 	}
-	err = withNodeLock(dataDir, func() error {
-		// The marker may exist already (a running node adopted the writer's
-		// answer first); writing it again is harmless.
-		if err := writeDurable(abs(dataDir, LeftFile), marker); err != nil {
+	return lo.mark(ctx, dataDir, m)
+}
+
+// clusterFilesLeft reports whether something is there that removeClusterFiles
+// removes.
+func clusterFilesLeft(dataDir string) (bool, error) {
+	for _, f := range []string{StateFile, "cluster/ca", NodeDir} {
+		if has, err := fileExists(abs(dataDir, f)); has || err != nil {
+			return has, err
+		}
+	}
+	return false, nil
+}
+
+// mark is clear for a follower, whose folder no node runs on from then on. The
+// marker may exist already (a running node adopted the writer's answer first);
+// writing it again is harmless.
+func (lo LeaveOptions) mark(ctx context.Context, dataDir string, m LeftMarker) (LeaveResult, error) {
+	return lo.clear(ctx, dataDir, m.NodeID, nil, func(notHere []string) error {
+		m.NotHere = slices.Compact(slices.Sorted(slices.Values(append(notHere, m.NotHere...))))
+		b, err := encodeLeft(m)
+		if err != nil {
 			return err
+		}
+		return writeDurable(abs(dataDir, LeftFile), b)
+	})
+}
+
+// clear takes what the cluster has in the folder, and the node's replicas on the
+// Engine, away. may is asked once more under the node's lock, before anything
+// changes, and mark is told the databases that are not in the folder, before any
+// file goes; both can be nil.
+//
+// The Engine is asked without the lock. The running node may start a replica again,
+// or bring a site's files up to date, until it finds out: both are done twice.
+func (lo LeaveOptions) clear(ctx context.Context, dataDir, node string, may func() error, mark func(notHere []string) error) (LeaveResult, error) {
+	res := LeaveResult{Node: node}
+	all, err := dbreplica.List(dataDir)
+	had := len(all) > 0 || err != nil
+	_ = lo.removeReplicas(ctx, node)
+	var places []place
+	err = withNodeLock(dataDir, func() error {
+		if may != nil {
+			if err := may(); err != nil {
+				return err
+			}
+		}
+		var err error
+		if places, res.Unkept, err = keepPlaces(dataDir); err != nil {
+			return fmt.Errorf("the list of the databases that are not in this folder (%s) cannot be kept, so nothing is removed: %w", dbreplica.NotHereDir, err)
+		}
+		for _, p := range places {
+			res.NotHere = append(res.NotHere, p.site+"/"+p.folder)
+		}
+		if mark != nil {
+			if err := mark(res.NotHere); err != nil {
+				return err
+			}
 		}
 		return removeClusterFiles(dataDir)
 	})
-	return LeaveResult{}, err
+	if err != nil {
+		return LeaveResult{}, err
+	}
+	for _, p := range places {
+		if _, err := p.keep(dataDir); err != nil && res.Unkept == nil {
+			res.Unkept = err
+		}
+	}
+	if err := lo.removeReplicas(ctx, node); had || !errors.Is(err, ErrContainersOff) {
+		res.ReplicasLeft = err
+	}
+	return res, nil
+}
+
+// place is where a site's files have a database.
+type place struct{ site, folder string }
+
+// keep puts the empty file into a place where nothing is, so that no project makes
+// a new database there. kept is whether it stands there.
+func (p place) keep(dataDir string) (kept bool, err error) {
+	kept, err = store.ReserveVolumeAt(dataDir, p.site, p.folder)
+	if err != nil {
+		err = fmt.Errorf("the place of the database %s/%s cannot be kept: %w", p.site, p.folder, err)
+	}
+	return kept, err
+}
+
+// notInFiles are the databases that are not completely in the files of their sites
+// here, as their records say; unsure are those whose record cannot be read.
+func notInFiles(dataDir string) (places, unsure []place, err error) {
+	all, err := dbreplica.List(dataDir)
+	for _, site := range slices.Sorted(maps.Keys(all)) {
+		for _, r := range all[site].Records {
+			if r.Exclude || lacksFiles(r) {
+				places = append(places, place{site, r.Folder})
+			}
+		}
+		for _, folder := range all[site].Unreadable {
+			unsure = append(unsure, place{site, folder})
+		}
+	}
+	return places, unsure, err
+}
+
+// refuseMissingSites refuses to leave while a site is missing, and was not
+// deleted, whose database's place keepPlaces has to keep. It comes before the
+// writer is told. What cannot be read is keepPlaces' to say.
+func refuseMissingSites(dataDir string) error {
+	places, unsure, _ := notInFiles(dataDir)
+	sites := map[string]bool{}
+	for _, p := range append(places, unsure...) {
+		sites[p.site] = true
+	}
+	listed, _ := dbreplica.ListNotHere(dataDir)
+	for site := range listed {
+		sites[site] = true
+	}
+	for _, site := range slices.Sorted(maps.Keys(sites)) {
+		if _, err := os.Lstat(abs(dataDir, "sites/"+site)); !errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err := store.CheckDeleted(dataDir, site); err != nil {
+			return fmt.Errorf("leaving keeps the places of the databases that do not stay on this node, and cannot: %w", err)
+		}
+	}
+	return nil
+}
+
+// keepPlaces keeps the places of notInFiles and answers which databases are not in
+// the folder. One whose record cannot be read is not when nothing is there. A site
+// that is gone, or runs no containers, has none.
+//
+// Each is put on the list of dbreplica.NotHereDir before its place is kept, so a
+// later cluster of this folder knows what the empty file stands for. The list of a
+// leave that was cut short counts as well: the records may be partly gone by now.
+// unkept is why the answer may lack a database. err is that the list cannot be
+// read or written, or that a site is missing and was not deleted, and then nothing
+// may be removed.
+func keepPlaces(dataDir string) (notHere []place, unkept, err error) {
+	places, unsure, rerr := notInFiles(dataDir)
+	listed, err := dbreplica.ListNotHere(dataDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	all := append(slices.Clip(places), unsure...)
+	for _, site := range slices.Sorted(maps.Keys(listed)) {
+		for _, folder := range listed[site] {
+			if p := (place{site, folder}); !slices.Contains(all, p) {
+				all = append(all, p)
+			}
+		}
+	}
+	errs := []error{rerr}
+	for i, p := range all {
+		if err := dbreplica.NoteNotHere(dataDir, p.site, p.folder); err != nil {
+			return nil, nil, err
+		}
+		kept, err := p.keep(dataDir)
+		gone := errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrNotContainerSite)
+		if errors.Is(err, store.ErrNotFound) {
+			if lost := store.CheckDeleted(dataDir, p.site); lost != nil {
+				return nil, nil, lost
+			}
+		}
+		if gone || !kept && err == nil {
+			if err := dbreplica.DropNotHere(dataDir, p.site, p.folder); err != nil {
+				return nil, nil, err
+			}
+		}
+		if gone {
+			continue
+		}
+		errs = append(errs, err)
+		if kept || err != nil || i < len(places) {
+			notHere = append(notHere, p)
+		}
+	}
+	return notHere, errors.Join(errs...), nil
+}
+
+// writersWord is what a node that leaves can hear from the writer of a database.
+type writersWord int
+
+const (
+	askWriter  writersWord = iota
+	cannotAsk              // it is gone, or does not know this node any more
+	nobodyElse             // this node is the last one
+)
+
+// refuseWaitingCopies refuses to leave while the node has copies of databases that
+// somebody has to decide about, or a replica that may be all there is of a
+// database, unless the operator said that they may go. A writer that can be asked
+// says whether it has the databases of those replicas. Whatever the operator said,
+// it refuses while the sites are missing (refuseMissingSites).
+func refuseWaitingCopies(ctx context.Context, dataDir string, o Options, lo LeaveOptions, writer writersWord) error {
+	if err := refuseMissingSites(dataDir); err != nil {
+		return err
+	}
+	if lo.DeleteCopies {
+		return nil
+	}
+	copies, err := listKeptCopies(dataDir)
+	if err != nil {
+		return fmt.Errorf("the copies of databases that are out of use on this node cannot all be listed, and leaving deletes them: %w; "+
+			"repair that, or leave with --delete-copies", err)
+	}
+	copies = slices.DeleteFunc(copies, func(c KeptCopy) bool { return !c.Waits && c.Stays == "" })
+	unknown, err := listUnknownCopies(dataDir)
+	if err != nil {
+		return fmt.Errorf("what lies beside the copies of databases on this node cannot all be listed, and leaving deletes it: %w; "+
+			"repair that, or leave with --delete-copies", err)
+	}
+	only, err := onlyReplicas(dataDir)
+	if err != nil {
+		return fmt.Errorf("the replicas of databases on this node cannot all be read, and leaving deletes them: %w; "+
+			"repair that, or leave with --delete-copies", err)
+	}
+	if writer == askWriter && len(only) > 0 {
+		only = lackedByWriter(ctx, dataDir, o, only)
+	}
+	if len(copies)+len(unknown)+len(only) == 0 {
+		return nil
+	}
+	var b strings.Builder
+	b.WriteString("leaving deletes copies of databases on this node that may hold what no other copy has:\n")
+	what := "this node has a complete copy of this database that is not in the site's files, and the writer did not say that it has the database"
+	if writer == nobodyElse {
+		what = "this node has the only complete copy of this database, and it is not in the site's files"
+	}
+	for _, d := range only {
+		fmt.Fprintf(&b, "  %s: %s, service %s: %s\n", d.site, oneLine(d.folder), oneLine(d.service), what)
+	}
+	for _, c := range copies {
+		fmt.Fprintf(&b, "  %s\n", c.line(time.Now()))
+	}
+	for _, name := range unknown {
+		fmt.Fprintf(&b, "  %s: a name Sitebin does not know\n", name)
+	}
+	b.WriteString("Decide about them first, or leave with --delete-copies; --force alone does not delete them")
+	return errors.New(b.String())
+}
+
+// onlyReplica is a replica of a database that the site's files do not have.
+type onlyReplica struct{ site, folder, service string }
+
+// onlyReplicas lists the complete replicas on this node of databases that are
+// not in the site's files here. One whose record cannot be read counts, whatever
+// copy lies beside it.
+func onlyReplicas(dataDir string) ([]onlyReplica, error) {
+	sites, err := dbreplica.List(dataDir)
+	if sites == nil {
+		return nil, err
+	}
+	var out []onlyReplica
+	for _, site := range slices.Sorted(maps.Keys(sites)) {
+		for _, r := range sites[site].Records {
+			if r.Data == "" || r.Use != dbreplica.UseReplica && r.Files {
+				continue
+			}
+			copies, err := dbreplica.ListCopies(dataDir, site, r.Folder)
+			if err != nil {
+				return nil, err
+			}
+			if slices.Contains(copies, r.Data) {
+				out = append(out, onlyReplica{site, r.Folder, r.Service})
+			}
+		}
+		if sites[site].Err == nil {
+			continue
+		}
+		held, err := dbreplica.Held(dataDir, site)
+		if err != nil {
+			return nil, err
+		}
+		for _, h := range held {
+			if h.Reason != dbreplica.ReasonUnreadable {
+				continue
+			}
+			copies, err := dbreplica.ListCopies(dataDir, site, h.Folder)
+			if err != nil {
+				return nil, err
+			}
+			if len(copies) > 0 {
+				out = append(out, onlyReplica{site, h.Folder, "unknown"})
+			}
+		}
+	}
+	return out, nil
+}
+
+// lackedByWriter is those of the replicas whose database the writer does not say
+// that it has.
+func lackedByWriter(ctx context.Context, dataDir string, o Options, only []onlyReplica) []onlyReplica {
+	n, err := Open(dataDir, Config{}, o)
+	if err != nil {
+		return only
+	}
+	var lacked []onlyReplica
+	for i, d := range only {
+		a, err := n.askWriterLacks(ctx, d.site)
+		// A writer that cannot be reached is not tried for each database again.
+		var unreachable *url.Error
+		if errors.As(err, &unreachable) {
+			return append(lacked, only[i:]...)
+		}
+		if err != nil || a.lacks {
+			lacked = append(lacked, d)
+		}
+	}
+	return lacked
 }
 
 func askWriterToRemoveUs(ctx context.Context, dataDir string, o Options, st State) error {
@@ -267,7 +654,13 @@ func Remove(dataDir, nameOrID string) (NodeEntry, error) {
 		if e.ID == id.NodeID {
 			return ErrIsWriter
 		}
+		ca, err := LoadCA(dataDir)
+		if err != nil {
+			return fmt.Errorf("the cluster's CA cannot be read, so nobody could tell later that it has to be replaced: %w", err)
+		}
 		gone = e
+		s.Removed = append(slices.Clip(s.Removed), RemovedNode{ID: e.ID, Fingerprint: e.Fingerprint,
+			RemovedAt: time.Now().UTC(), CA: pki.Fingerprint(ca.Cert)})
 		for i := range s.Nodes {
 			if s.Nodes[i].ID == e.ID {
 				s.Nodes = append(s.Nodes[:i:i], s.Nodes[i+1:]...)

@@ -61,9 +61,9 @@ func (p *provider) initContainers() error {
 }
 
 // containerConfig is the runtime's configuration. In a cluster it names
-// this node, whose label every object it creates carries, and the writer
-// gate every apply asks; a single instance has neither and labels nothing,
-// as before.
+// this node, whose label every object it creates carries, the writer
+// gate every apply asks, and what the projects' databases need there; a single
+// instance has none of it and labels nothing, as before.
 func (p *provider) containerConfig() containers.Config {
 	c := p.cfg.Containers
 	cfg := containers.Config{
@@ -77,6 +77,7 @@ func (p *provider) containerConfig() containers.Config {
 	if p.cluster != nil {
 		cfg.Node = p.cluster.Self().NodeID
 		cfg.Writer = p.writer
+		p.wireDatabases(&cfg)
 	}
 	return cfg
 }
@@ -141,9 +142,15 @@ func (p *provider) removeOwnContainers(ctx context.Context, unlabelled bool, why
 // node labelled, when this node was the writer before), then keeps
 // the enabled projects' images pulled, so that a switchover to this node
 // starts them without a pull. What is still missing is a warning in the
-// node's report, never a cost to its promotability.
+// node's report, never a cost to its promotability. Beside that it runs the
+// projects' database replicas (followDatabases), which that removal leaves
+// alone. With containers off only the copies of the sites are arranged for.
 func (p *provider) startFollowerContainers() {
-	if p.cfg.Containers == nil || p.cluster == nil {
+	if p.cluster == nil {
+		return
+	}
+	replicas := p.followDatabases()
+	if p.cfg.Containers == nil {
 		return
 	}
 	former := p.cluster.FormerWriter()
@@ -156,6 +163,14 @@ func (p *provider) startFollowerContainers() {
 	}
 	p.puller = puller
 	ctx := p.clusterCtx
+	if replicas != nil {
+		done := make(chan struct{})
+		p.replicasDone = done
+		go func() {
+			defer close(done)
+			runReplicas(ctx, replicas)
+		}()
+	}
 	go func() {
 		p.removeOwnContainers(ctx, former, "follower start")
 		if puller != nil {

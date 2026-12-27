@@ -10,9 +10,11 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/ittrail/sitebin.io/ee/cluster/dbreplica"
 	"github.com/ittrail/sitebin.io/ee/cluster/journal"
 	"github.com/ittrail/sitebin.io/ee/cluster/units"
 	"github.com/ittrail/sitebin.io/internal/ext"
@@ -30,18 +32,31 @@ import (
 
 // PromotePlan is what an emergency promotion of this node would take over:
 // the position it applied, the writer it replaces and when that last
-// answered, the lag of its oldest pending change, the members that applied
-// more, and the container sites whose databases start from a hot copy.
+// answered, the lag of its oldest pending change, what its copy may lack, the
+// members that applied more, and the container sites whose databases start
+// from a hot copy.
 type PromotePlan struct {
 	Applied     journal.Position
 	Writer      NodeEntry
 	LastContact time.Time
 	Lag         time.Duration
+	// Lacks are the reasons of this node's last report that say its copy may
+	// lack something (lackReason): a site it could not copy, by name.
+	Lacks []string
 	// Higher are the members whose last report (this node's peers.json)
 	// has a higher applied position.
 	Higher []NodeStatus
-	// Databases are CommandDeps.DatabaseSites.
+	// Databases are CommandDeps.DatabaseSites, without the sites in NotStarting
+	// and those whose databases all have a replica: these start from a hot copy.
 	Databases []string
+	// Replicas are the databases that start from this node's replica. Unknown
+	// are the sites of which a record of one cannot be read.
+	Replicas []ReplicaPlan
+	Unknown  []string
+	// NotStarting are the databases, as <site>/<folder> or only the site, that do
+	// not start here by themselves: this node has no copy of them that it knows to
+	// be complete (notStarting).
+	NotStarting []string
 
 	self NodeEntry
 	// checked is the state the plan was made on, which the promotion
@@ -49,8 +64,11 @@ type PromotePlan struct {
 	checked StateMark
 	// configUnknown: this node does not know the writer's configuration.
 	configUnknown bool
-	// databasesErr is why the database sites could not be listed.
-	databasesErr error
+	// databasesErr is why the database sites could not be listed, notStartingErr
+	// why the ones that do not start could not.
+	databasesErr, notStartingErr error
+	// replicasErr is why the replicas could not be listed at all.
+	replicasErr error
 }
 
 // readAppliedPosition reads units.AppliedFile: the position this node
@@ -147,6 +165,11 @@ func planPromote(dataDir string, deps CommandDeps, now time.Time) (PromotePlan, 
 			plan.LastContact = sc.LastContact
 		}
 		plan.Lag = sc.Lag
+		for _, r := range sc.Reasons {
+			if lackReason(r) {
+				plan.Lacks = append(plan.Lacks, r)
+			}
+		}
 	}
 	if !plan.LastContact.IsZero() {
 		if d := now.Sub(plan.LastContact); d <= PromotableContact {
@@ -209,15 +232,62 @@ func planPromote(dataDir string, deps CommandDeps, now time.Time) (PromotePlan, 
 		}
 	}
 
+	held, err := notStarting(dataDir, deps.ComposeServices, peers)
+	plan.notStartingErr = err
+	for _, h := range held {
+		plan.NotStarting = append(plan.NotStarting, h.name())
+	}
+	plan.Replicas, plan.Unknown, plan.replicasErr = planReplicas(dataDir, held)
+	root, err := os.OpenRoot(dataDir)
+	if err != nil {
+		return PromotePlan{}, err
+	}
+	defer root.Close()
 	if deps.DatabaseSites != nil {
 		dbs, err := deps.DatabaseSites(dataDir)
 		if err != nil {
 			plan.databasesErr = err
 		} else if dbs != nil {
-			plan.Databases = dbs
+			plan.Databases = slices.DeleteFunc(dbs, func(site string) bool {
+				return slices.ContainsFunc(held, func(h HeldSite) bool { return h.Site == site }) ||
+					!needsHotCopy(root, site, plan.Replicas)
+			})
 		}
 	}
 	return plan, nil
+}
+
+// notStarting lists the databases that this node would hold back as the writer,
+// by what its disk says now. The start after the promotion looks for itself, and
+// changes the records: a command that did so would change them under the running
+// node. When that has not gone over all of them since an older version ran here,
+// the start will, and then none of those counts (olderversion.go).
+func notStarting(dataDir string, read ComposeServices, p Peers) ([]HeldSite, error) {
+	r, err := openHolds(dataDir, read)
+	if err != nil {
+		return nil, err
+	}
+	defer r.close()
+	r.looking = true // as the start's look is
+	list, err := r.all()
+	if err != nil {
+		return nil, err
+	}
+	list = slices.DeleteFunc(list, func(h HeldSite) bool { // these are here
+		return h.Reason == dbreplica.ReasonTakingOver || h.Reason == dbreplica.ReasonNoContainerSite
+	})
+	trust := replicaTrust{older: !p.Databases, only: p.DatabasesLeft}
+	all, err := dbreplica.List(dataDir)
+	for site, s := range all {
+		for _, rec := range s.Records {
+			h := HeldSite{Site: site, Folder: rec.Folder, Reason: dbreplica.ReasonOlderVersion}
+			if trust.covers(site) && !slices.ContainsFunc(list, func(o HeldSite) bool { return o.name() == h.name() }) {
+				list = append(list, h)
+			}
+		}
+	}
+	slices.SortFunc(list, func(a, b HeldSite) int { return strings.Compare(a.name(), b.name()) })
+	return list, err
 }
 
 // orUnknown is v, or "unknown" for none.
@@ -264,6 +334,12 @@ func cliPromote(dataDir string, deps CommandDeps, env ext.CommandEnv, out io.Wri
 	} else {
 		fmt.Fprintln(out, "it has no change pending.")
 	}
+	if len(plan.Lacks) > 0 {
+		fmt.Fprintf(out, "this node may lack some of what %s has, and the other nodes drop what the writer lacks:\n", w)
+		for _, r := range plan.Lacks {
+			fmt.Fprintf(out, "  %s\n", oneLine(r))
+		}
+	}
 	if plan.configUnknown {
 		fmt.Fprintf(out, "warning: this node does not know %s's configuration; compare the SITEBIN_* settings by hand.\n", w)
 	}
@@ -273,7 +349,16 @@ func cliPromote(dataDir string, deps CommandDeps, env ext.CommandEnv, out io.Wri
 	}
 	if plan.databasesErr != nil {
 		fmt.Fprintf(out, "warning: the container sites with a database cannot be listed: %s; check them by hand.\n", oneLine(plan.databasesErr.Error()))
-	} else if len(plan.Databases) > 0 {
+	}
+	if plan.notStartingErr != nil {
+		fmt.Fprintf(out, "warning: which databases do not start here cannot be told: %s\n", oneLine(plan.notStartingErr.Error()))
+	}
+	if len(plan.NotStarting) > 0 {
+		fmt.Fprintf(out, "these databases do not start here by themselves, because this node has no copy of them that it knows to be complete: %s; once it is the writer, `sitebin cluster replica forget <site>` lets one start with what is there\n",
+			strings.Join(plan.NotStarting, ", "))
+	}
+	printReplicas(out, plan)
+	if len(plan.Databases) > 0 {
 		fmt.Fprintf(out, "these container sites start from a hot copy of their database: %s; restore each from a backup if it matters\n",
 			strings.Join(plan.Databases, ", "))
 	}

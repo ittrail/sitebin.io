@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ittrail/sitebin.io/ee/cluster/dbreplica"
 	"github.com/ittrail/sitebin.io/ee/cluster/journal"
 	"github.com/ittrail/sitebin.io/ee/cluster/pki"
 	"github.com/ittrail/sitebin.io/ee/cluster/repl"
@@ -1496,4 +1497,28 @@ func TestRestoredMarkerBumpsTheEpoch(t *testing.T) {
 	if got := f.node.Replica().Resets(); got != gen+1 {
 		t.Fatalf("the follower reset %d times, want once", got-gen)
 	}
+}
+
+// A backup that is put back brings other databases, or none, and keeps the
+// node's own notes.
+func TestARestoreForgetsWhatWasStarted(t *testing.T) {
+	t.Parallel()
+	m := aLoneWriter(t, KindInit, true)
+	site := mysqlSite(t, m.dir)
+	if err := dbreplica.SetStarted(m.dir, site, "db"); err != nil {
+		t.Fatal(err)
+	}
+	ranThis(t, m.dir)
+	putFile(t, abs(m.dir, RestoredFile), "")
+	comesUp(t, m, Options{}, func(n *Node) {
+		if started, err := dbreplica.Started(m.dir, site, "db"); started || err != nil {
+			t.Errorf("started: %v, %v", started, err)
+		}
+		if !notedDown(t, m.dir, site) {
+			t.Error("the missing database is not noted down")
+		}
+		if ready, err := n.siteReady(site); ready || err != nil {
+			t.Errorf("ready: %v, %v", ready, err)
+		}
+	})
 }

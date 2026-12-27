@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ittrail/sitebin.io/ee/cluster/dbreplica"
 	"github.com/ittrail/sitebin.io/ee/dbexec"
 	"github.com/ittrail/sitebin.io/internal/ext"
 	"github.com/ittrail/sitebin.io/internal/store"
@@ -27,8 +28,9 @@ import (
 // is untouched and nothing of the project runs: a write to it would be lost.
 //
 // A dump that cannot be loaded is given up, and the project starts on the
-// copied files, as it did before there were dumps; its state says so. What
-// fails around it (Docker, the disk) is tried again.
+// copied files, as it did before there were dumps; its state says so. On a
+// cluster's writer that has nothing at all of the database, it does not start
+// (nothingBeside). What fails around it (Docker, the disk) is tried again.
 
 // Bounds of a rebuild. Vars so the tests can shorten them.
 var (
@@ -238,6 +240,7 @@ func (m *Manager) restoreDatabases(ctx context.Context, cs ext.ContainerSite, sp
 		return nil, nil
 	}
 	id := cs.ViewID
+	var held heldBack
 	if err := m.pullImages(ctx, spec); err != nil {
 		return nil, err
 	}
@@ -248,16 +251,43 @@ func (m *Manager) restoreDatabases(ctx context.Context, cs ext.ContainerSite, sp
 		began := m.now()
 		err := m.restoreDatabase(ctx, cs, spec, limits, p)
 		var failed importFailure
+		var newer overtaken
 		var note string
 		switch {
 		case err == nil:
 			slog.Info("containers: a database was rebuilt from its dump", "site", id, "service", p.Service, "kind", p.Kind,
 				"bytes", p.Bytes, "took", m.now().Sub(began).Round(time.Second))
 			continue
-		case errors.Is(err, errRanSince):
-			slog.Info("containers: a dump from a backup is older than what the project did since, so it is not loaded", "site", id, "service", p.Service)
-			note = fmt.Sprintf("the backup's consistent copy of the database of %s was not used: the database's files changed after they were restored, and it runs on them", p.Service)
+		case errors.As(err, &newer):
+			note = fmt.Sprintf("the backup's consistent copy of the database of %s, restored on %s, was not used: %s. The project goes on with that database, and the copy is kept on the server for up to 30 days",
+				p.Service, p.At.UTC().Format("2006-01-02 15:04 UTC"), newer)
+			kept, err := m.restores().SetAsideDatabase(id, p.Service, note)
+			if err != nil {
+				return nil, fmt.Errorf("the database of %s is not restored yet: %w", p.Service, err)
+			}
+			slog.Warn("containers: the dump that a restore brought back is not loaded, the database that is there is the newer one", "site", id, "service", p.Service, "kind", p.Kind,
+				"restored", p.At.UTC().Format(time.RFC3339), "reason", newer, "kept", kept)
+			notes = append(notes, note)
+			continue
 		case errors.As(err, &failed):
+			nothing, err := m.nothingBeside(cs, spec, p.Service)
+			if err != nil {
+				return nil, fmt.Errorf("the database of %s is not restored yet: %w", p.Service, err)
+			}
+			if nothing != "" {
+				// The hold comes first: cut after it, the next try is here again.
+				if err := m.noteNoCopy(id, nothing, p.Service); err != nil {
+					return nil, fmt.Errorf("the database of %s is not restored yet: %w", p.Service, err)
+				}
+				kept, err := m.restores().SetAsideDatabase(id, p.Service, fmt.Sprintf("the backup's consistent copy of the database of %s was not used: %s. The server had nothing else of that database then, and keeps the copy for up to 30 days", p.Service, failed))
+				if err != nil {
+					return nil, fmt.Errorf("the database of %s is not restored yet: %w", p.Service, err)
+				}
+				slog.Error("containers: a database's dump was not loaded, and this node has nothing else of the database; the project does not start until an operator decides",
+					"site", id, "service", p.Service, "folder", nothing, "kind", p.Kind, "reason", failed, "kept", kept)
+				held = heldBack(heldMessage(nothing, dbreplica.ReasonNoCopy))
+				continue
+			}
 			slog.Warn("containers: a database's dump was not loaded, the project runs on the copied files", "site", id, "service", p.Service, "kind", p.Kind, "reason", failed)
 			note = fmt.Sprintf("the database of %s runs on the files the backup copied while it was running, not on its consistent copy: %s", p.Service, failed)
 		default:
@@ -268,16 +298,61 @@ func (m *Manager) restoreDatabases(ctx context.Context, cs ext.ContainerSite, sp
 		}
 		notes = append(notes, note)
 	}
+	if held != "" {
+		return nil, held
+	}
 	return notes, nil
 }
 
-// errRanSince is a dump whose database moved on without it (changedSince).
-var errRanSince = errors.New("the project ran since")
+// heldBack is why a project does not start for now, though nothing went wrong.
+type heldBack string
+
+func (e heldBack) Error() string { return string(e) }
+
+// nothingBeside is the folder of a service's database when that has run and a
+// cluster's writer has nothing of it, or "": another node may have it, or did. A
+// single instance has no other, and a folder that is empty since the database was
+// started here is as its owner left it.
+func (m *Manager) nothingBeside(cs ext.ContainerSite, spec *Spec, service string) (folder string, err error) {
+	if epoch, _ := m.epoch(); epoch == 0 || cs.Observed.AppliedAt.IsZero() {
+		return "", nil
+	}
+	ran := foldersThatRan(cs)
+	for f, name := range databaseFolders(describe(spec, nil)) {
+		if name == service && ran[f] != "" {
+			folder = f
+		}
+	}
+	if folder == "" {
+		return "", nil
+	}
+	if started, err := dbreplica.SiteStarted(m.dataDir, cs.ViewID); err != nil || started {
+		return "", err
+	}
+	if started, err := dbreplica.Started(m.dataDir, cs.ViewID, folder); err != nil || started {
+		return "", err
+	}
+	if nothing, err := nothingIn(siteFiles(m.dataDir, cs.ViewID), folder); err != nil || !nothing {
+		return "", err
+	}
+	return folder, nil
+}
+
+// overtaken is a dump whose database moved on without it, and how that shows. It
+// may hold what that database has lost, so it is kept.
+type overtaken string
+
+func (e overtaken) Error() string { return string(e) }
+
+const (
+	ranSince     overtaken = "the project has already run on the database that is there"
+	changedAfter overtaken = "the database's files changed after they were restored" // changedSince
+)
 
 func (m *Manager) restoreDatabase(ctx context.Context, cs ext.ContainerSite, spec *Spec, limits map[string]ext.ContainerLimits, p ext.PendingDatabase) error {
 	id := cs.ViewID
 	if cs.Observed.AppliedAt.After(p.At) {
-		return errRanSince
+		return ranSince
 	}
 	i := slices.IndexFunc(spec.Services, func(s Service) bool { return s.Name == p.Service })
 	if i < 0 {
@@ -307,9 +382,9 @@ func (m *Manager) restoreDatabase(ctx context.Context, cs ext.ContainerSite, spe
 		return folderError(err)
 	}
 	fits := func() error {
-		changed, err := changedSince(files, d, cs.Observed.AppliedAt, p.At)
+		changed, err := changedSince(m.dataDir, id, d, cs.Observed.AppliedAt, p.At)
 		if err == nil && changed {
-			err = errRanSince
+			err = changedAfter
 		}
 		return err
 	}

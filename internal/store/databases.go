@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -433,6 +434,57 @@ func (s *Store) SwapDatabaseFolder(site *Site, service string, f DatabaseFolder)
 // needs another try still says it, and so does the name in the settings, for a
 // start on another node.
 func (s *Store) GiveUpDatabase(site *Site, service, note string) error {
+	return s.endPendingDatabase(site, service, func(dir string, d dbdump.Entry) error {
+		return dbdump.WriteNote(dir, d, note)
+	})
+}
+
+// unusedDumps is how long a dump that SetAsideDatabase took out of use is kept,
+// and unusedPerService how many of one database are: each restore can bring the
+// next, as large as the database, and they count for no account.
+const (
+	unusedDumps      = 30 * 24 * time.Hour
+	unusedPerService = 2
+)
+
+// SetAsideDatabase takes the dump of service out of use, as GiveUpDatabase
+// does, for a dump that may hold what the database that is there has lost: it
+// stays beside the note, for unusedDumps, and nothing loads it. It stays, too,
+// when the site's files are replaced: it may be the only copy of what the backup
+// held. Of the service's older ones only the newest stays beside it. It answers
+// the dump's path relative to the data root, "" when there was none.
+func (s *Store) SetAsideDatabase(site *Site, service, note string) (kept string, err error) {
+	err = s.endPendingDatabase(site, service, func(dir string, d dbdump.Entry) error {
+		// The dump first: a note beside a dump says that the dump may go.
+		from, unused, err := filepath.Join(dir, d.Name()), "", error(nil)
+		for at := time.Now(); err == nil; at = at.Add(time.Second) { // the name of another one stays that one's
+			unused = d.UnusedName(at)
+			_, err = os.Lstat(filepath.Join(dir, unused))
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		if err := os.Rename(from, filepath.Join(dir, unused)); err != nil {
+			return err
+		}
+		if err := errors.Join(dbdump.Sync(dir), dbdump.WriteNote(dir, d, note)); err != nil {
+			return errors.Join(err, os.Rename(filepath.Join(dir, unused), from))
+		}
+		kept = path.Join(dbdump.PendingDir, site.ViewID, unused)
+		entries, err := os.ReadDir(dir)
+		if err := s.removeDumps(site.ViewID, surplusDumps(entries, unused), err); err != nil {
+			// This one is set aside. The sweep finds what is too many.
+			slog.Error("store: remove the older dumps of a database", "site", site.ViewID, "service", service, "err", err)
+		}
+		return nil
+	})
+	return kept, err
+}
+
+// endPendingDatabase ends the wait of service's dump without a swap: end does
+// so for the dump in the folder dir, when there is one, and what is left of it
+// is removed.
+func (s *Store) endPendingDatabase(site *Site, service string, end func(dir string, d dbdump.Entry) error) error {
 	if err := checkDatabaseService(service); err != nil {
 		return err
 	}
@@ -462,7 +514,7 @@ func (s *Store) GiveUpDatabase(site *Site, service, note string) error {
 			if _, err := os.Lstat(filepath.Join(dir, d.Name())); errors.Is(err, fs.ErrNotExist) {
 				continue
 			}
-			if err := dbdump.WriteNote(dir, d, note); err != nil {
+			if err := end(dir, d); err != nil {
 				return err
 			}
 		}
@@ -470,9 +522,9 @@ func (s *Store) GiveUpDatabase(site *Site, service, note string) error {
 	})
 }
 
-// ForgetDatabaseNotes removes the notes GiveUpDatabase and a restore left,
-// each with the dump it is on, should that still be there, and the names of
-// the databases no dump waits for here: a start has said it all.
+// ForgetDatabaseNotes removes the notes GiveUpDatabase, SetAsideDatabase and a
+// restore left, each with the dump it is on, should that still be there, and
+// the names of the databases no dump waits for here: a start has said it all.
 func (s *Store) ForgetDatabaseNotes(site *Site) error {
 	o, err := s.begin()
 	if err != nil {
@@ -610,6 +662,25 @@ func (s *Store) removePendingDatabase(site *Site, service string) error {
 	return nil
 }
 
+// dropWaitingDatabases removes what waits for the site's databases, and what is
+// built from it: all but the dumps SetAsideDatabase kept. The caller holds the
+// site lock.
+func (s *Store) dropWaitingDatabases(site *Site) error {
+	dir := s.pendingDatabases(site)
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	errs := []error{err}
+	for _, e := range entries {
+		if _, unused := dbdump.ParseUnused(e.Name()); !unused {
+			errs = append(errs, removeUnlocked(filepath.Join(dir, e.Name())))
+		}
+	}
+	os.Remove(dir) // unless a dump is kept in it
+	return errors.Join(errs...)
+}
+
 // databaseSwaps are the names of the folders a swap set a database aside in,
 // in the site's folder.
 func databaseSwaps(folder *os.Root) ([]string, error) {
@@ -669,7 +740,7 @@ func (s *Store) expectDatabases(site *Site, dumps string) (names map[string]time
 			return nil, err
 		}
 	}
-	return names, removeUnlocked(s.pendingDatabases(site))
+	return names, s.dropWaitingDatabases(site)
 }
 
 // dateDumps gives the dumps and notes in dir the time they begin to wait, and
@@ -706,8 +777,23 @@ func dateDumps(dir string) (map[string]time.Time, error) {
 func (s *Store) takeDumps(site *Site, dumps string, names map[string]time.Time) error {
 	if dumps != "" {
 		pending := s.pendingDatabases(site)
-		if err := os.Rename(dumps, pending); err != nil {
-			return err
+		if _, err := os.Lstat(pending); errors.Is(err, fs.ErrNotExist) {
+			if err := os.Rename(dumps, pending); err != nil {
+				return err
+			}
+		} else { // a dump is kept there: into the same folder, one by one
+			entries, err := os.ReadDir(dumps)
+			if err != nil {
+				return err
+			}
+			for _, e := range entries {
+				if err := os.Rename(filepath.Join(dumps, e.Name()), filepath.Join(pending, e.Name())); err != nil {
+					return err
+				}
+			}
+			if err := dbdump.Sync(pending); err != nil {
+				return err
+			}
 		}
 		if err := errors.Join(dbdump.Sync(filepath.Dir(pending)), dbdump.Sync(s.root)); err != nil {
 			return err
@@ -723,8 +809,9 @@ const staleDumps = 24 * time.Hour
 // PruneDatabaseDumps removes the dumps nobody needs any more: those of a
 // backup that ended without removing them, and those that wait for a site
 // that is gone or runs no containers now; and of a container site those its
-// settings do not name, and the folders of rebuilds that ended without a swap,
-// each as large as its database. A locked site keeps its own.
+// settings do not name, the folders of rebuilds that ended without a swap, each
+// as large as its database, and the dumps that are out of use for longer than
+// unusedDumps. A locked site keeps its own.
 func (s *Store) PruneDatabaseDumps(now time.Time) error {
 	o, err := s.begin()
 	if err != nil {
@@ -749,43 +836,39 @@ func (s *Store) PruneDatabaseDumps(now time.Time) error {
 	return errors.Join(errs...)
 }
 
-// PruneLocalDumps is PruneDatabaseDumps on a cluster's follower, which runs no
-// sweep. One that was the writer before may have dumps that still wait. They
-// are its own, so nobody else removes them, and each is a whole database in
-// plain text. It keeps the ones that can be loaded should this node be the
-// writer again. No project runs here and nothing is restored, so it needs no
-// lock.
-func (s *Store) PruneLocalDumps(now time.Time) error {
+// PruneFollowerDumps is PruneDatabaseDumps on a cluster's follower, which runs
+// no sweep. One that was the writer before may have dumps that still wait, or
+// are kept. They are its own: replication brings no dump and removes none, and
+// each is a whole database in plain text. It keeps the ones that can be loaded
+// should this node be the writer again, and those out of use for their time.
+// What a swap left in the site's folder is the writer's to put right. No
+// project runs here and nothing is restored, so it needs no lock. On any other
+// node it does nothing.
+func (s *Store) PruneFollowerDumps(now time.Time) error {
+	if !s.Follower() {
+		return nil
+	}
 	waiting, errs := s.pruneLeftDumps(now)
 	for _, view := range waiting {
-		dir := filepath.Join(s.root, dbdump.PendingDir, view)
 		meta, err := readMeta(filepath.Join(s.root, "sites", view))
 		if err != nil && !errors.Is(err, fs.ErrNotExist) || err == nil && meta.Held() {
 			errs = append(errs, err) // unknown is not gone
 			continue
 		}
 		if err != nil {
-			if lost := CheckSites(s.root); lost != nil {
-				return errors.Join(append(errs, lost)...) // nor is a site whose disk is not there
+			if lost := CheckDeleted(s.root, view); lost != nil {
+				errs = append(errs, lost) // nor is a site whose disk is not there
+				continue
 			}
 		}
 		// None of a deleted site's is loaded any more, even while something
 		// of it is left on the writer.
-		names, all := []string(nil), err != nil || meta.Mode != ModeContainer || meta.Deleting()
-		if !all {
-			if names, err = s.unneeded(view, now.Add(staleDumps)); err != nil {
-				errs = append(errs, err)
-				continue
-			}
+		if err != nil || meta.Mode != ModeContainer || meta.Deleting() {
+			errs = append(errs, removeUnlocked(filepath.Join(s.root, dbdump.PendingDir, view)))
+			continue
 		}
-		for _, n := range names {
-			errs = append(errs, removeUnlocked(filepath.Join(dir, n)))
-		}
-		if all {
-			errs = append(errs, removeUnlocked(dir))
-		} else {
-			os.Remove(dir) // a dump may still wait in it
-		}
+		names, err := s.unneeded(view, now, 0)
+		errs = append(errs, s.removeDumps(view, names, err))
 	}
 	return errors.Join(errs...)
 }
@@ -806,6 +889,12 @@ func (s *Store) pruneLeftDumps(now time.Time) (waiting []string, errs []error) {
 	entries, err := os.ReadDir(filepath.Join(s.root, dbdump.PendingDir))
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		errs = append(errs, err)
+	}
+	if len(entries) > 0 {
+		_, err := os.Stat(s.sitesDir())
+		if err = cmp.Or(CheckSites(s.root), err); err != nil {
+			return nil, append(errs, err) // no site is gone because nobody can look
+		}
 	}
 	for _, e := range entries {
 		waiting = append(waiting, e.Name())
@@ -848,10 +937,12 @@ func (s *Store) dropPendingDatabases(site *Site) error {
 }
 
 // unneeded are the names in the site's folder of waiting dumps that nothing
-// needs: a dump or a note its settings do not name, or name with another time,
-// and a folder NewDatabaseFolder made that nothing is built in any more. An
-// import takes hours at most, and the next one makes its own.
-func (s *Store) unneeded(viewID string, now time.Time) ([]string, error) {
+// needs: a dump or a note its settings do not name, or name with another time;
+// a dump SetAsideDatabase kept whose time, which its name says, is over, or
+// that has too many beside it; and a folder NewDatabaseFolder made that nothing
+// is built in any more: after rebuilds, for an import takes hours at most, and
+// the next one makes its own.
+func (s *Store) unneeded(viewID string, now time.Time, rebuilds time.Duration) ([]string, error) {
 	entries, err := os.ReadDir(filepath.Join(s.root, dbdump.PendingDir, viewID))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
@@ -863,14 +954,20 @@ func (s *Store) unneeded(viewID string, now time.Time) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	var out []string
+	out := surplusDumps(entries, "")
 	for _, e := range entries {
+		if at, unused := dbdump.ParseUnused(e.Name()); unused {
+			if now.Sub(at) > unusedDumps && !slices.Contains(out, e.Name()) {
+				out = append(out, e.Name())
+			}
+			continue
+		}
 		fi, err := e.Info()
 		if err != nil {
 			continue
 		}
 		if e.IsDir() {
-			if strings.HasSuffix(e.Name(), ".new") && now.Sub(fi.ModTime()) > staleDumps {
+			if strings.HasSuffix(e.Name(), ".new") && now.Sub(fi.ModTime()) >= rebuilds {
 				out = append(out, e.Name())
 			}
 			continue
@@ -890,7 +987,7 @@ func (s *Store) unneeded(viewID string, now time.Time) ([]string, error) {
 
 // dropUnneeded removes what unneeded names.
 func (s *Store) dropUnneeded(site *Site, now time.Time) error {
-	if names, err := s.unneeded(site.ViewID, now); err != nil || len(names) == 0 {
+	if names, err := s.unneeded(site.ViewID, now, staleDumps); err != nil || len(names) == 0 {
 		return err
 	}
 	o, err := s.begin()
@@ -906,15 +1003,55 @@ func (s *Store) dropUnneeded(site *Site, now time.Time) error {
 	}
 	return o.change(func() error {
 		// Again: a start may have made its own since, or a restore.
-		names, err := s.unneeded(site.ViewID, now)
-		errs := []error{err}
-		dir := s.pendingDatabases(site)
-		for _, n := range names {
-			errs = append(errs, removeUnlocked(filepath.Join(dir, n)))
-		}
-		os.Remove(dir) // a dump may still wait in it
-		return errors.Join(errs...)
+		names, err := s.unneeded(site.ViewID, now, staleDumps)
+		return s.removeDumps(site.ViewID, names, err)
 	})
+}
+
+// surplusDumps names the dumps SetAsideDatabase kept beyond the newest
+// unusedPerService of their service. just is one that stays whatever its date
+// says, "" for none.
+func surplusDumps(entries []fs.DirEntry, just string) (names []string) {
+	byService := map[string][]string{}
+	when := map[string]time.Time{}
+	for _, e := range entries {
+		if at, unused := dbdump.ParseUnused(e.Name()); unused {
+			service, _, _ := strings.Cut(e.Name(), ".")
+			byService[service] = append(byService[service], e.Name())
+			when[e.Name()] = at
+		}
+	}
+	for _, all := range byService {
+		slices.SortFunc(all, func(a, b string) int {
+			if (a == just) != (b == just) {
+				if a == just {
+					return -1
+				}
+				return 1
+			}
+			return when[b].Compare(when[a])
+		})
+		names = append(names, all[min(len(all), unusedPerService):]...)
+	}
+	return names
+}
+
+// removeDumps removes names of the site's folder of dumps, and the folder once
+// it is empty; err is what is known to be wrong before.
+func (s *Store) removeDumps(viewID string, names []string, err error) error {
+	dir := filepath.Join(s.root, dbdump.PendingDir, viewID)
+	errs := []error{err}
+	for _, n := range names {
+		err := removeUnlocked(filepath.Join(dir, n))
+		errs = append(errs, err)
+		if at, unused := dbdump.ParseUnused(n); unused && err == nil {
+			service, _, _ := strings.Cut(n, ".")
+			slog.Info("store: removed a database's dump that was out of use: it was too old, or two newer ones are kept",
+				"site", viewID, "service", service, "set_aside", at.UTC().Format(time.RFC3339))
+		}
+	}
+	os.Remove(dir) // a dump may still wait in it
+	return errors.Join(errs...)
 }
 
 // reachFolder refuses rel when one of its folders is there and is anything

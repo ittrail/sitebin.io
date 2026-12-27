@@ -16,6 +16,7 @@ import (
 	"github.com/ittrail/sitebin.io/ee/cluster/journal"
 	"github.com/ittrail/sitebin.io/ee/cluster/pki"
 	"github.com/ittrail/sitebin.io/ee/cluster/repl"
+	"github.com/ittrail/sitebin.io/ee/containers"
 	"github.com/ittrail/sitebin.io/internal/ext"
 	"github.com/ittrail/sitebin.io/internal/store"
 )
@@ -374,6 +375,42 @@ func TestPromoteNamesHigherMembersAndDatabases(t *testing.T) {
 	}
 }
 
+// A node promoted in an emergency may lack a site, or hold an older copy of
+// one. Its own report knows, and the operator hears it before the old writer's
+// name is typed: the other nodes will drop what this one lacks.
+func TestPromoteNamesWhatThisNodeLacks(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	const site = "site/aaaaaaaaaaaaaaaaaaaaaaaaaa cannot be applied: the writer is not ready to have it copied"
+	const head = "this node may lack some of what node-w has, and the other nodes drop what the writer lacks:\n"
+	for _, c := range []struct {
+		name    string
+		reasons []string
+		want    string // "" for no word
+	}{
+		{"nothing", []string{"no contact with the writer for 2m0s; promotable cannot be known", "3 changes not applied", servingOff}, ""},
+		{"a site", []string{"no contact with the writer for 2m0s; promotable cannot be known", site, "the last reconciliation is not clean"},
+			head + "  " + site + "\n  the last reconciliation is not clean\n"},
+		{"more units than are named", []string{site, "2 more units cannot be applied"},
+			head + "  " + site + "\n  2 more units cannot be applied\n"},
+		{"first copies on their way", []string{"7 changes not applied", "site/bbbbbbbbbbbbbbbbbbbbbbbbbb is not here yet", "2 more not here yet"},
+			head + "  site/bbbbbbbbbbbbbbbbbbbbbbbbbb is not here yet\n  2 more not here yet\n"},
+		{"started again since the writer went", []string{"not reconciled since the start", "no answer from the writer yet"},
+			head + "  not reconciled since the start\n"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := promoteFixture(t, now, func(p *Peers) { p.SelfCurrency.Reasons = c.reasons })
+			out, err := cliRun{}.run(t, f.dir["node-t"], "promote", "--accept-loss", "--confirm", "node-x")
+			if err == nil {
+				t.Fatal("a wrong name promoted")
+			}
+			if c.want == "" && strings.Contains(out, "may lack") || !strings.Contains(out, c.want) {
+				t.Errorf("want %q in:\n%s", c.want, out)
+			}
+		})
+	}
+}
+
 func TestPromoteNeedsTheOldWritersName(t *testing.T) {
 	t.Parallel()
 	now := time.Now()
@@ -522,6 +559,60 @@ func TestPromoteWarnsOfAnUnknownConfiguration(t *testing.T) {
 	out, err := cliRun{}.run(t, f.dir["node-t"], "promote", "--accept-loss", "--confirm", "node-w")
 	if err != nil || strings.Contains(out, "does not know") {
 		t.Fatalf("promote = %v\n%s", err, out)
+	}
+}
+
+// The commands and the start say the same: what 1.2.0 may have overtaken does not
+// start by itself.
+func TestPromoteAfterAnOlderVersion(t *testing.T) {
+	t.Parallel()
+	for name, databases := range map[string]bool{"not gone over yet": false, "gone over": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := promoteFixture(t, time.Now(), func(p *Peers) { p.Databases = databases })
+			dir := f.dir["node-t"]
+			replica, copied, missing := mysqlSite(t, dir), mysqlSite(t, dir), mysqlSite(t, dir)
+			static := mysqlSite(t, dir, func(m *store.Meta) { m.Mode = store.ModeViewer })
+			withOldReplica(t, dir, replica, "newer")
+			withOldReplica(t, dir, static, "of a site that has nothing to start now")
+			putFile(t, inSite(dir, copied, "db", "mysql.ibd"), "x")
+			before := treeSnapshot(t, dir)
+			deps := CommandDeps{ComposeServices: containers.ComposeServices, DatabaseSites: func(string) ([]string, error) {
+				return []string{replica, copied, missing}, nil
+			}}
+			out, err := cliRun{deps: deps}.run(t, dir, "promote", "--accept-loss", "--confirm", "nobody")
+			if err == nil {
+				t.Fatalf("promoted for nobody:\n%s", out)
+			}
+			if !strings.Contains(out, "these databases do not start here") {
+				t.Fatalf("promote = %v, and says:\n%s", err, out)
+			}
+			if after := treeSnapshot(t, dir); after != before {
+				t.Errorf("a refused promotion changed the folder")
+			}
+			line := func(begins string) string {
+				for l := range strings.Lines(out) {
+					if strings.HasPrefix(l, begins) {
+						return l
+					}
+				}
+				return ""
+			}
+			not, hot := line("these databases do not start here"), line("these container sites start from a hot copy")
+			for site, starts := range map[string]bool{copied: true, missing: false} {
+				if strings.Contains(not, site+"/db") == starts || strings.Contains(hot, site) != starts {
+					t.Errorf("starts = %v, but promote says:\n%s%s", starts, not, hot)
+				}
+			}
+			// A replica that counts is no hot copy.
+			from := line("these databases start from this node's replica")
+			if strings.Contains(not, replica+"/db") == databases || strings.Contains(from, replica+"/db") != databases || strings.Contains(hot, replica) {
+				t.Errorf("the replica counts = %v, but promote says:\n%s%s%s", databases, not, from, hot)
+			}
+			if databases && strings.Contains(not+hot, static) {
+				t.Errorf("promote says of a site without containers:\n%s%s", not, hot)
+			}
+		})
 	}
 }
 

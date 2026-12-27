@@ -34,6 +34,10 @@ type Identity struct {
 	// id_token_hint that lets the provider sign the person out without
 	// asking. It carries the person's email and name -- never log it.
 	LogoutHint string
+	// AuthTime is when the person last signed in at the provider, from the
+	// token's auth_time. Zero when the token carries none. A value that is
+	// no number reads as long ago: it vouches for nothing.
+	AuthTime time.Time
 }
 
 // oidcProvider lazily initializes one provider's oauth2 config + verifier. The
@@ -71,6 +75,13 @@ type oidcProvider struct {
 	// the provider already holds. The values differ by provider: Google
 	// knows no `login` in that sense, Keycloak no useful `select_account`.
 	freshPrompt string
+	// confirmPrompt is the `prompt` for a signed-in person who has to prove
+	// who they are once more, and confirmMaxAge says whether the provider
+	// knows max_age. Google knows neither `login` nor max_age: its account
+	// chooser is the most it does. Microsoft knows `login` and documents no
+	// max_age.
+	confirmPrompt string
+	confirmMaxAge bool
 
 	// mu guards what follows. oauthCfg, verifier and endSession are written
 	// once, by the first discovery that succeeds, and only read after an
@@ -225,7 +236,7 @@ func microsoftProvider(ms *eeconfig.OAuthProvider, redirectBase string) *oidcPro
 		clientID:    ms.ClientID,
 		secret:      ms.ClientSecret,
 		redirectURL: redirectBase + "/account/auth/microsoft/callback",
-		freshPrompt: "select_account",
+		freshPrompt: "select_account", confirmPrompt: "login",
 	}
 	if microsoftMultiTenant[tenant] {
 		p.issuer = "https://login.microsoftonline.com/{tenantid}/v2.0"
@@ -252,7 +263,7 @@ func NewOIDC(cfg eeconfig.Config, redirectBase string) *OIDC {
 			name: account.Google, issuer: "https://accounts.google.com",
 			clientID: g.ClientID, secret: g.ClientSecret,
 			redirectURL: redirectBase + "/account/auth/google/callback",
-			freshPrompt: "select_account",
+			freshPrompt: "select_account", confirmPrompt: "select_account",
 		}
 	}
 	if ms := cfg.Microsoft; ms != nil {
@@ -264,6 +275,7 @@ func NewOIDC(cfg eeconfig.Config, redirectBase string) *OIDC {
 			clientID: g.ClientID, secret: g.ClientSecret,
 			redirectURL: redirectBase + "/account/auth/oidc/callback",
 			rpLogout:    true, freshPrompt: "login",
+			confirmPrompt: "login", confirmMaxAge: true,
 			tokenURL: gatewayTokenURL(cfg),
 		}
 	}
@@ -340,6 +352,24 @@ func (m *OIDC) AuthCodeURL(ctx context.Context, provider account.Provider, state
 	opts := []oauth2.AuthCodeOption{oidc.Nonce(nonce), oauth2.AccessTypeOnline}
 	if fresh && p.freshPrompt != "" {
 		opts = append(opts, oauth2.SetAuthURLParam("prompt", p.freshPrompt))
+	}
+	return p.oauthCfg.AuthCodeURL(state, opts...), nil
+}
+
+// ConfirmURL is the authorization URL for a signed-in person who has to sign
+// in again: it asks the provider not to answer from the session it holds, as
+// far as the provider knows how.
+func (m *OIDC) ConfirmURL(ctx context.Context, provider account.Provider, state, nonce string) (string, error) {
+	p, ok := m.providers[provider]
+	if !ok {
+		return "", ErrProviderNotConfigured
+	}
+	if err := p.init(ctx); err != nil {
+		return "", err
+	}
+	opts := []oauth2.AuthCodeOption{oidc.Nonce(nonce), oauth2.AccessTypeOnline, oauth2.SetAuthURLParam("prompt", p.confirmPrompt)}
+	if p.confirmMaxAge {
+		opts = append(opts, oauth2.SetAuthURLParam("max_age", "0"))
 	}
 	return p.oauthCfg.AuthCodeURL(state, opts...), nil
 }
@@ -460,8 +490,9 @@ func (m *OIDC) Exchange(ctx context.Context, provider account.Provider, code, no
 		return Identity{}, errors.New("nonce mismatch")
 	}
 	var claims struct {
-		Email         string `json:"email"`
-		EmailVerified bool   `json:"email_verified"`
+		Email         string          `json:"email"`
+		EmailVerified bool            `json:"email_verified"`
+		AuthTime      json.RawMessage `json:"auth_time"`
 	}
 	if err := idTok.Claims(&claims); err != nil {
 		return Identity{}, fmt.Errorf("parse claims: %w", err)
@@ -471,6 +502,13 @@ func (m *OIDC) Exchange(ctx context.Context, provider account.Provider, code, no
 		Subject:       idTok.Subject,
 		Email:         claims.Email,
 		EmailVerified: claims.EmailVerified,
+	}
+	if claims.AuthTime != nil {
+		var seconds float64
+		if json.Unmarshal(claims.AuthTime, &seconds) != nil {
+			seconds = 0
+		}
+		id.AuthTime = time.Unix(int64(seconds), 0)
 	}
 	if p.endSession != "" {
 		id.LogoutHint = rawID

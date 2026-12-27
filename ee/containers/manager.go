@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"maps"
 	"math"
+	"net/http"
 	"net/url"
 	"os"
 	"path"
@@ -61,6 +62,27 @@ type Config struct {
 	// away, and Sitebin adds up alone.
 	Quotas     Quotas
 	KeepQuotas bool
+	// Databases is how the projects' databases are started.
+	Databases DatabaseConfig
+	// Streams is the way from the databases to their replicas, which has to
+	// run out before one stops for a change of the writer.
+	Streams DatabaseStreams
+	// What follows is for the databases of a node that has just become the
+	// writer (takeover.go). Without Epoch none is taken over, and no project
+	// starts of whose databases a record says anything.
+	//
+	// Epoch is the cluster's epoch now and how it began, as its history says it
+	// ("promote", "switchover", ...); 0 while that is not known.
+	Epoch func() (epoch uint64, kind string)
+	// MarkReady is called once every database of a site is complete in its files:
+	// cluster.Node.MarkSiteReady.
+	MarkReady func(site string)
+	// Known says whether this node may go by what it has of a site's databases:
+	// cluster.Node.DatabasesKnown. After an error none of its projects starts.
+	Known func(site string) error
+	// SetAside names the sites whose files a set-aside of this node holds:
+	// cluster.SetAsideSites. Without it KeepDatabases moves nothing.
+	SetAside func() (map[string]bool, error)
 }
 
 // engine is the part of the Docker Engine the manager uses; *Client
@@ -85,6 +107,7 @@ type engine interface {
 	NetworkCreate(ctx context.Context, name string, internal bool, labels, options map[string]string) error
 	NetworkRemove(ctx context.Context, name string) error
 	NetworkConnect(ctx context.Context, network, container string, ifname string) error
+	NetworkConnectAs(ctx context.Context, network, container string, aliases ...string) error
 	ContainerStats(ctx context.Context, id string) (Stats, error)
 	NetworkDisconnect(ctx context.Context, network, container string) error
 }
@@ -153,6 +176,16 @@ func (l siteMutex) Unlock() {
 	case <-l:
 	default:
 		panic("containers: unlock of an unlocked site lock")
+	}
+}
+
+// tryLock takes the lock if it is free.
+func (l siteMutex) tryLock() bool {
+	select {
+	case l <- struct{}{}:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -282,6 +315,9 @@ type Manager struct {
 	renewals  map[string]renewal // the projects to create again, by site
 	renewing  bool               // one is being created again
 	nextRenew time.Time          // no other is before this
+	databases map[string]*siteDatabases
+	watching  bool // watchDatabases runs
+	takes     takeOverState
 }
 
 // New builds a manager. capFor answers an account's max_containers; an error
@@ -296,10 +332,7 @@ func New(cfg Config, sites ext.SiteService, capFor func(owner string) (int, erro
 }
 
 func newManager(cfg Config, eng engine, sites ext.SiteService, capFor func(string) (int, error)) *Manager {
-	uid, gid := os.Getuid(), os.Getgid()
-	if uid < 0 { // Windows, where Sitebin is only ever developed
-		uid, gid = 1000, 1000
-	}
+	uid, gid := containerIDs()
 	return &Manager{
 		cfg: cfg, eng: eng, sites: sites, capFor: capFor, uid: uid, gid: gid, now: time.Now,
 		dataDir:   cfg.DataDir,
@@ -316,7 +349,18 @@ func newManager(cfg Config, eng engine, sites ext.SiteService, capFor func(strin
 		renewals: map[string]renewal{},
 		quotas:   map[string]*siteQuota{},
 		kick:     make(chan string, 64),
+		takes:    newTakeOverState(),
 	}
+}
+
+// containerIDs are the user and the group every container runs as: Sitebin's
+// own. What a container writes into the data directory is then Sitebin's to
+// move and to remove; Linux refuses both for a folder of another user.
+func containerIDs() (uid, gid int) {
+	if uid = os.Getuid(); uid < 0 { // Windows, where Sitebin is only ever developed
+		return 1000, 1000
+	}
+	return uid, os.Getgid()
 }
 
 // KeepStorage sets who may use more storage than the site's own caps say:
@@ -400,9 +444,9 @@ func (m *Manager) Stop(viewID string) error {
 		return nil // the site is gone; nothing left to record
 	}
 	obs := cs.Observed
+	obs.Services = withoutCheckpoints(stateless(m.upToDate(viewID, obs), ""))
 	obs.Status, obs.Message = store.ContainerStopped, ""
-	obs.Services = stateless(obs.Services, "")
-	return m.sites.SetContainerState(viewID, obs)
+	return m.sites.SetContainerState(viewID, m.toRecord(viewID, obs))
 }
 
 // cancelApply ends the site's running apply, if there is one: its lock is
@@ -420,7 +464,12 @@ const suspendMessage = "the cluster's writer is changing"
 
 // suspendParallel is how many sites Suspend stops at once. Each removal of
 // a container may wait out its stop grace, and writes are held meanwhile.
-const suspendParallel = 4
+// suspendDatabases is how many more, of those with a database that can have
+// replicas: such a stop mostly waits for them.
+const (
+	suspendParallel  = 4
+	suspendDatabases = 12
+)
 
 // Suspend stops this node's projects for a switchover of the cluster's
 // writer: it is the handover's Pause, which runs before the store freezes,
@@ -430,10 +479,13 @@ const suspendParallel = 4
 // Then, for every site that has objects of this node's, a project that runs
 // or is starting, and one whose apply was running, it takes the site's lock
 // (which waits for that apply and anything else on the site) and, at most
-// suspendParallel sites at once:
+// suspendParallel and suspendDatabases sites at once:
+//   - a database with a connected replica is stopped so that the replica can
+//     prove that it has everything (stopDatabases);
 //   - a project that should run and runs or is starting is reported stopped
-//     with suspendMessage (what was applied is kept, so nothing starts again
-//     by itself) and is one SuspendedSites names;
+//     with suspendMessage and the checkpoints of its databases (what was
+//     applied is kept, so nothing starts again by itself) and is one
+//     SuspendedSites names;
 //   - every object of the site's that is this node's is torn down. A
 //     project in error, held for its plan or storage, or never started
 //     keeps its state and its reason; anything of it left on the Engine
@@ -446,9 +498,14 @@ const suspendParallel = 4
 //   - a listing (the sites, the Engine's objects) that fails: no running
 //     project was stopped;
 //   - a site whose lock is not free before ctx ends (an apply deaf to its
-//     cancellation, a teardown that hangs), or whose containers cannot be
-//     removed: that site is named and keeps the state it had, and the
-//     others were stopped.
+//     cancellation, a teardown that hangs): that site is named and keeps the
+//     state it had;
+//   - a project whose replicas did not get everything, whose checkpoints
+//     cannot be recorded, or whose containers cannot be removed: it is named,
+//     too. Some of it may be stopped, so SuspendedSites names it as well.
+//
+// The first project that fails ends the switchover. Those that are being
+// stopped by then are stopped; no other one is touched any more.
 //
 // Every wait honours ctx: a cancelled apply's own cleanup may go on after
 // Suspend returned, under the site's lock, but Suspend does not wait for it
@@ -471,34 +528,50 @@ func (m *Manager) Suspend(ctx context.Context) error {
 		return fmt.Errorf("the Docker Engine's projects could not be listed, so no running project was stopped: %w", err)
 	}
 	maps.Copy(ids, own)
+	databases := map[string]bool{}
 	for _, cs := range all {
 		if wanted(cs) && runs(cs.Observed) {
 			ids[cs.ViewID] = true
 		}
+		databases[cs.ViewID] = m.settingsOn() && UsesDatabase(cs.Compose)
 	}
 
 	var (
 		mu      sync.Mutex
 		stopped []string
 		failed  = map[string]error{}
+		left    int // not touched, because the switchover was off already
 		wg      sync.WaitGroup
-		sem     = make(chan struct{}, suspendParallel)
+		few     = make(chan struct{}, suspendParallel)
+		many    = make(chan struct{}, suspendDatabases)
 	)
 	for _, id := range slices.Sorted(maps.Keys(ids)) {
-		wg.Add(1)
-		sem <- struct{}{}
-		go func() {
-			defer func() { <-sem; wg.Done() }()
+		turns := few
+		if databases[id] {
+			turns = many
+		}
+		wg.Go(func() {
+			turns <- struct{}{} // whoever has it ends with ctx, too
+			defer func() { <-turns }()
+			mu.Lock()
+			over := len(failed) > 0
+			if over {
+				left++
+			}
+			mu.Unlock()
+			if over {
+				return
+			}
 			ran, err := m.suspendSite(ctx, id)
 			mu.Lock()
 			defer mu.Unlock()
-			switch {
-			case err != nil:
+			if err != nil {
 				failed[id] = err
-			case ran:
+			}
+			if ran {
 				stopped = append(stopped, id)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	m.mu.Lock()
@@ -512,17 +585,22 @@ func (m *Manager) Suspend(ctx context.Context) error {
 		for _, id := range names {
 			errs = append(errs, failed[id])
 		}
-		return fmt.Errorf("%d project(s) could not be stopped and may still run (%s), the others were stopped: %w",
-			len(names), strings.Join(names, ", "), errors.Join(errs...))
+		alone := ""
+		if left > 0 {
+			alone = fmt.Sprintf("%d were left alone after that, ", left)
+		}
+		return fmt.Errorf("%d project(s) could not be stopped and may still run (%s), %sthe others were stopped: %w",
+			len(names), strings.Join(names, ", "), alone, errors.Join(errs...))
 	}
 	slog.Info("containers: projects stopped for the change of the cluster's writer", "projects", len(stopped))
 	return nil
 }
 
 // SuspendedSites are the view ids of the projects Suspend stopped, sorted:
-// those that ran or were starting. They are what an aborted switchover
-// starts again (by moving their restart sequence), since each kept what it
-// had applied. The list grows with every Suspend until Unsuspend clears it.
+// those that ran or were starting, and those it may have stopped in part. They
+// are what an aborted switchover starts again (by moving their restart
+// sequence), since each kept what it had applied. The list grows with every
+// Suspend until Unsuspend clears it.
 func (m *Manager) SuspendedSites() []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -553,14 +631,18 @@ func (m *Manager) ownSites(ctx context.Context) (map[string]bool, error) {
 	return out, nil
 }
 
-// suspendSite stops one site for Suspend, under its lock, taken with ctx:
-// a project that should run and runs or is starting is reported stopped
-// first (ran), then everything of the site's that is this node's is torn
-// down. A lock not taken in time changes nothing. Containers that cannot be
-// removed put the state the project had back, because it may still run; a
-// network that cannot be removed is only logged, since no app runs on it
-// any more.
-func (m *Manager) suspendSite(ctx context.Context, id string) (ran bool, err error) {
+// suspendSite stops one site for Suspend, under its lock, taken with ctx: its
+// databases first (stopDatabases), and then a project that should run and runs
+// or is starting is reported stopped, with their checkpoints, before everything
+// of the site's that is this node's is torn down. A project in error stays in
+// error. A lock not taken in time changes nothing.
+//
+// stopped is that the project has to be started again if the writer stays, also
+// after an error: some of it may be stopped by then, or read-only. Containers
+// that cannot be removed put the state the project had back, because it may
+// still run; a network that cannot be removed is only logged, since no app runs
+// on it any more.
+func (m *Manager) suspendSite(ctx context.Context, id string) (stopped bool, err error) {
 	l := m.siteLock(id)
 	if err := l.lockCtx(ctx); err != nil {
 		slog.Error("containers: a project was still busy when the change of the cluster's writer stopped waiting", "site", id, "err", err)
@@ -571,24 +653,64 @@ func (m *Manager) suspendSite(ctx context.Context, id string) (ran bool, err err
 	if err != nil && !errors.Is(err, ext.ErrSiteGone) {
 		slog.Error("containers: read site", "site", id, "err", err)
 	}
-	ran = err == nil && wanted(cs) && runs(cs.Observed)
-	if ran {
-		obs := cs.Observed
-		obs.Status, obs.Message = store.ContainerStopped, suspendMessage
-		obs.Services = stateless(obs.Services, "")
-		m.report(id, obs)
+	if err == nil && wanted(cs) && (runs(cs.Observed) || cs.Observed.Status == store.ContainerError) {
+		cs.Observed.Services = m.upToDate(id, cs.Observed) // for the next writer
+		spec, _ := Parse(cs.Compose)                       // nil when it does not parse
+		points, err := m.stopDatabases(ctx, cs, spec)
+		if err != nil {
+			slog.Error("containers: stop the databases for the change of the cluster's writer", "site", id, "err", err)
+			return true, fmt.Errorf("%s: %w", id, err)
+		}
+		if stopped, err = m.reportSuspended(id, cs.Observed, points); err != nil {
+			return stopped, fmt.Errorf("%s: %w", id, err) // logged by record
+		}
 	}
 	if err := m.removeContainers(ctx, id); err != nil {
-		if ran {
+		if stopped {
 			m.report(id, cs.Observed)
 		}
 		slog.Error("containers: stop for the change of the cluster's writer", "site", id, "err", err)
-		return false, fmt.Errorf("%s: %w", id, err)
+		return stopped, fmt.Errorf("%s: %w", id, err)
 	}
 	if err := m.removeNetworks(ctx, id); err != nil {
 		slog.Warn("containers: a stopped project's network is left", "site", id, "err", err)
 	}
-	return ran, nil
+	return stopped, nil
+}
+
+// reportSuspended records a project that Suspend stops, with the checkpoints of
+// its databases (points), and reports whether there was anything to record. An
+// error says that a checkpoint is lost which a follower could need.
+//
+// A follower takes a project that is stopped without a checkpoint for one that
+// its owner stopped, and copies the database's files. So every database of a
+// project that ran has one. A project in error stays in error, and only a
+// database whose replicas have everything has one: of any other the files are
+// what a follower needs.
+func (m *Manager) reportSuspended(id string, obs ext.ContainerState, points map[string]string) (bool, error) {
+	ran := runs(obs)
+	if ran {
+		obs.Status, obs.Message = store.ContainerStopped, suspendMessage
+		obs.Services = stateless(obs.Services, "")
+	}
+	obs.Services = withoutCheckpoints(obs.Services)
+	given := false
+	for i, s := range obs.Services {
+		img, _ := Lookup(s.Image)
+		switch p := points[s.Name]; {
+		case p != "" && p != Unproven:
+			obs.Services[i].Checkpoint, given = p, true
+		case ran && img.Database != "":
+			obs.Services[i].Checkpoint, given = Unproven, true
+		}
+	}
+	if !ran && !given {
+		return false, nil
+	}
+	if err := m.record(id, obs); err != nil && given && m.settingsOn() {
+		return true, err
+	}
+	return true, nil
 }
 
 // Unsuspend ends Suspend, after an aborted switchover: applies may start
@@ -626,7 +748,11 @@ func (m *Manager) Logs(ctx context.Context, viewID, service string, tail int) (s
 // node is the writer, and it leaves every project alone while the node is
 // not the writer or Suspend holds it.
 func (m *Manager) Run(ctx context.Context) {
+	// The Engine may not be there for long, and no version of Sitebin may make an
+	// empty database meanwhile.
+	reserved := m.reservePlaces()
 	for !m.setup(ctx) {
+		reserved = reserved || m.reservePlaces()
 		select {
 		case <-ctx.Done():
 			return
@@ -638,6 +764,7 @@ func (m *Manager) Run(ctx context.Context) {
 		return
 	}
 	m.warnNames()
+	m.takeOvers(ctx)
 	m.fullScan(ctx)
 	go m.sampleLoop(ctx)
 	tick := time.NewTicker(tickEvery)
@@ -672,6 +799,7 @@ func (m *Manager) Run(ctx context.Context) {
 			if scanning.CompareAndSwap(false, true) {
 				go func() {
 					defer scanning.Store(false)
+					m.takeOvers(ctx)
 					m.fullScan(ctx)
 				}()
 			}
@@ -718,7 +846,7 @@ func (m *Manager) awaitWriter(ctx context.Context) bool {
 // An apply can pull an image for minutes; no other site waits for it.
 func (m *Manager) spawn(ctx context.Context, id string, kicked bool) {
 	m.mu.Lock()
-	if m.busy[id] {
+	if m.busy[id] || m.takes.at[id] {
 		m.mu.Unlock()
 		if kicked { // try again once the running pass is done
 			go func() { time.Sleep(time.Second); m.Kick(id) }()
@@ -993,8 +1121,7 @@ func (m *Manager) reconcileID(ctx context.Context, id string, kicked bool) {
 	}
 	cs, err := m.sites.ContainerSite(id)
 	if errors.Is(err, ext.ErrSiteGone) {
-		m.forget(id)
-		m.teardownLogged(ctx, id)
+		m.siteGone(ctx, id)
 		return
 	}
 	if err != nil {
@@ -1036,8 +1163,8 @@ func (m *Manager) reconcile(ctx context.Context, cs ext.ContainerSite, kicked bo
 		}
 		if obs.Status != store.ContainerStopped || obs.Message != msg || len(present) > 0 {
 			m.teardownLogged(ctx, id)
+			obs.Services = stateless(m.upToDate(id, obs), "")
 			obs.Status, obs.Message = store.ContainerStopped, msg
-			obs.Services = stateless(obs.Services, "")
 			m.report(id, obs)
 		}
 		return
@@ -1123,23 +1250,28 @@ func (m *Manager) forget(id string) {
 	m.mu.Unlock()
 }
 
-// ranUnknown is the RanHash of a project that ran with a file nobody knows. It
-// is no hash, so no file is ever taken for that one.
-const ranUnknown = "unknown"
+// report records a site's observed state. It has no checkpoints: one is true
+// of a database from its orderly stop to its next start (reportSuspended). Its
+// error is logged; only a change of the writer has to know it.
+func (m *Manager) report(id string, st ext.ContainerState) error {
+	st.Services = withoutCheckpoints(st.Services)
+	return m.record(id, st)
+}
 
-// report records a site's observed state.
-func (m *Manager) report(id string, st ext.ContainerState) {
+func (m *Manager) record(id string, st ext.ContainerState) error {
 	if st.RanHash == "" && !st.AppliedAt.IsZero() {
 		// A record that says a project ran, but not with which file, is an
 		// older one, and the core takes its applied hash for that file
 		// (store.ContainerMeta.RanWith). Nothing recorded now may be read so:
 		// the applied hash is also a refused file's. That it ran stays known:
 		// what a restore and a cluster do with its databases depends on it.
-		st.RanHash = ranUnknown
+		st.RanHash = store.RanUnknown
 	}
-	if err := m.sites.SetContainerState(id, st); err != nil && !errors.Is(err, ext.ErrSiteGone) {
+	if err := m.sites.SetContainerState(id, m.toRecord(id, st)); err != nil && !errors.Is(err, ext.ErrSiteGone) {
 		slog.Error("containers: record state", "site", id, "err", err)
+		return fmt.Errorf("its state could not be recorded: %w", err)
 	}
+	return nil
 }
 
 // stateless copies services with State set to s.
@@ -1147,6 +1279,15 @@ func stateless(in []ext.ContainerService, s string) []ext.ContainerService {
 	out := slices.Clone(in)
 	for i := range out {
 		out[i].State = s
+	}
+	return out
+}
+
+// withoutCheckpoints copies services without their checkpoints.
+func withoutCheckpoints(in []ext.ContainerService) []ext.ContainerService {
+	out := slices.Clone(in)
+	for i := range out {
+		out[i].Checkpoint = ""
 	}
 	return out
 }
@@ -1162,7 +1303,8 @@ func stateless(in []ext.ContainerService, s string) []ext.ContainerService {
 // rebuilt from their dumps (restoreDatabases), never before.
 //
 // Every apply asks beginApply first, whoever calls it: only the cluster's
-// writer starts a project, and none starts while suspended.
+// writer starts a project, and none starts while suspended. Then it asks
+// mayStart: none starts on a database that is not known to be complete here.
 func (m *Manager) apply(ctx context.Context, cs ext.ContainerSite, hash string) {
 	dumps, noted, derr := m.waitingDumps(cs.ViewID)
 	ctx, done, ok := m.beginApply(ctx, cs.ViewID, applyTimeout+time.Duration(len(dumps))*importTimeout)
@@ -1171,9 +1313,13 @@ func (m *Manager) apply(ctx context.Context, cs ext.ContainerSite, hash string) 
 	}
 	defer done()
 	id := cs.ViewID
+	cs.Observed.Services = m.upToDate(id, cs.Observed)
 	obs := cs.Observed
 	fail := func(msg string, permanent bool) {
-		st := ext.ContainerState{Status: store.ContainerError, Message: msg, AppliedHash: obs.AppliedHash, AppliedSeq: obs.AppliedSeq, AppliedAt: obs.AppliedAt, RanHash: obs.RanHash}
+		// The services stay as they were last recorded, with what ran in this
+		// attempt: they are the only word of what the project keeps in which
+		// folder, which a compose file that is broken or gone no longer says.
+		st := ext.ContainerState{Status: store.ContainerError, Message: msg, Services: stateless(obs.Services, ""), AppliedHash: obs.AppliedHash, AppliedSeq: obs.AppliedSeq, AppliedAt: obs.AppliedAt, RanHash: obs.RanHash}
 		if permanent {
 			st.AppliedHash, st.AppliedSeq = hash, cs.RestartSeq
 		} else {
@@ -1183,6 +1329,14 @@ func (m *Manager) apply(ctx context.Context, cs ext.ContainerSite, hash string) 
 		}
 		m.report(id, st)
 		slog.Info("containers: not started", "site", id, "owner", cs.Owner, "permanent", permanent, "reason", msg)
+	}
+	if ok, why, err := m.mayStart(cs); err != nil {
+		slog.Error("containers: look at what this node has of a project's databases", "site", id, "err", err)
+		fail("what this node has of the project's databases could not be read just now; retrying", false)
+		return
+	} else if !ok {
+		m.holdStart(cs, why)
+		return
 	}
 	m.mu.Lock()
 	serr := m.setupErr
@@ -1269,6 +1423,15 @@ func (m *Manager) apply(ctx context.Context, cs ext.ContainerSite, hash string) 
 		limits[sv.Name] = m.limits.For(cs.Limits, sv.Name)
 	}
 	services := describe(spec, limits)
+	keepReasons(services, cs)
+	if err := m.findGaps(ctx, cs, spec); err != nil {
+		if ctx.Err() != nil {
+			return // as below; nothing was touched yet
+		}
+		slog.Error("containers: look at the databases before a start", "site", id, "owner", cs.Owner, "err", err)
+		fail("could not start: "+err.Error(), false)
+		return
+	}
 	// Counting the account's other projects and recording whether this one is
 	// one of them is one step. So projects started at once each see the others,
 	// and none that was refused: the core records a start before it is looked at.
@@ -1298,6 +1461,11 @@ func (m *Manager) apply(ctx context.Context, cs ext.ContainerSite, hash string) 
 		m.setQuota(ctx, id, false)
 	}
 	given, err := m.restoreDatabases(ctx, cs, spec, limits, dumps)
+	var held heldBack
+	if errors.As(err, &held) {
+		m.holdStart(cs, string(held))
+		return
+	}
 	if errors.Is(err, store.ErrTooLarge) {
 		slog.Warn("containers: a rebuilt database does not fit", "site", id, "owner", cs.Owner, "err", err)
 		m.teardownLogged(ctx, id)
@@ -1305,7 +1473,9 @@ func (m *Manager) apply(ctx context.Context, cs ext.ContainerSite, hash string) 
 		return
 	}
 	due := notesFor(noted, obs.AppliedAt)
-	notes := append(slices.Clone(due), given...)
+	missing, said := m.missingChanges(id, spec)
+	notes := slices.Concat(due, given, missing)
+	var did attempt
 	if err == nil {
 		if len(dumps) > 0 && !hasRoom() {
 			return // a rebuilt database is larger than the copied one was
@@ -1319,7 +1489,7 @@ func (m *Manager) apply(ctx context.Context, cs ext.ContainerSite, hash string) 
 			starting.Message = ""
 			m.report(id, starting)
 		}
-		err = m.deploy(ctx, id, spec, limits, services, m.confined(cs))
+		err = m.deploy(ctx, id, spec, limits, services, m.confined(cs), &did)
 	}
 	if err != nil {
 		m.teardownLogged(context.Background(), id)
@@ -1327,6 +1497,7 @@ func (m *Manager) apply(ctx context.Context, cs ext.ContainerSite, hash string) 
 			return // stopped or superseded while starting; Stop records the state
 		}
 		slog.Error("containers: deploy", "site", id, "owner", cs.Owner, "err", err)
+		obs.Services = m.afterFailure(id, obs.Services, services, did)
 		fail("could not start: "+err.Error(), false)
 		return
 	}
@@ -1340,6 +1511,7 @@ func (m *Manager) apply(ctx context.Context, cs ext.ContainerSite, hash string) 
 		// A dump that was given up just now is in the log already.
 		slog.Warn("containers: a restored database runs on the copied files", "site", id, "owner", cs.Owner, "note", note)
 	}
+	said()
 	if len(noted)+len(given) > 0 {
 		// The state says them now. Should they stay, the next start finds
 		// them older than this one (notesFor).
@@ -1353,6 +1525,32 @@ func (m *Manager) apply(ctx context.Context, cs ext.ContainerSite, hash string) 
 	delete(m.renewals, id)
 	m.mu.Unlock()
 	slog.Info("containers: started", "site", id, "owner", cs.Owner, "services", len(spec.Services))
+}
+
+// attempt is what a start of a project did with its services' containers.
+type attempt struct {
+	// ran are the services whose container it was about to start: they may
+	// have written into their folders from then on.
+	ran []string
+	// refused is the one of them that the Engine said it did not start.
+	refused string
+}
+
+// withRan is before with the services of tried that ran: each takes the place
+// of the one with its name, and a new one comes after them.
+func withRan(before, tried []ext.ContainerService, ran []string) []ext.ContainerService {
+	out := slices.Clone(before)
+	for _, s := range tried {
+		if !slices.Contains(ran, s.Name) {
+			continue
+		}
+		if i := slices.IndexFunc(out, func(o ext.ContainerService) bool { return o.Name == s.Name }); i >= 0 {
+			out[i] = s
+		} else {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 func capMessage(limit, need, others int) string {
@@ -1417,8 +1615,9 @@ func describe(spec *Spec, limits map[string]ext.ContainerLimits) []ext.Container
 }
 
 // deploy replaces the project's containers with ones built from spec, each
-// with its service's limits, and writes into services where each is reached.
-func (m *Manager) deploy(ctx context.Context, id string, spec *Spec, limits map[string]ext.ContainerLimits, services []ext.ContainerService, confined bool) error {
+// with its service's limits, and writes into services where each is reached,
+// and into did what it did.
+func (m *Manager) deploy(ctx context.Context, id string, spec *Spec, limits map[string]ext.ContainerLimits, services []ext.ContainerService, confined bool, did *attempt) error {
 	if err := m.pullImages(ctx, spec); err != nil {
 		return err
 	}
@@ -1459,7 +1658,7 @@ func (m *Manager) deploy(ctx context.Context, id string, spec *Spec, limits map[
 	if err := m.eng.NetworkConnect(ctx, net, self, ""); err != nil {
 		return fmt.Errorf("attach Sitebin to the project network: %w", err)
 	}
-	for _, sv := range spec.Services {
+	for i, sv := range spec.Services {
 		body, err := m.createBody(ctx, id, sv, mount, limits[sv.Name], net)
 		if err != nil {
 			return err
@@ -1469,18 +1668,44 @@ func (m *Manager) deploy(ctx context.Context, id string, spec *Spec, limits map[
 				return err
 			}
 		}
-		cid, err := m.eng.ContainerCreate(ctx, containerName(id, sv.Name), body)
-		if err != nil {
-			return fmt.Errorf("service %s: %w", sv.Name, err)
-		}
-		if sv.Egress {
-			if err := m.eng.NetworkConnect(ctx, egressNet, cid, egressIf); err != nil {
-				return fmt.Errorf("service %s: %w", sv.Name, err)
+		err = m.startOnNode(ctx, id, spec, sv, mount, body, &services[i], func(body CreateBody, before func()) error {
+			asked := false
+			err := m.startService(ctx, id, sv, body, egressNet, func() {
+				asked = true
+				did.ran = append(did.ran, sv.Name)
+				before()
+			})
+			// Without an answer of the Engine's it may run all the same. The
+			// Engine refuses with 500 or 4xx; 502 to 504 are a proxy's before it,
+			// which got no answer either.
+			did.refused = ""
+			if said := new(engineError); asked && errors.As(err, &said) && (said.Status == http.StatusInternalServerError || said.Status/100 == 4) {
+				did.refused = sv.Name
 			}
+			return err
+		})
+		if err != nil {
+			return err
 		}
-		if err := m.eng.ContainerStart(ctx, cid); err != nil {
+	}
+	return nil
+}
+
+// startService creates one service's container from body and starts it, right
+// after it called before.
+func (m *Manager) startService(ctx context.Context, id string, sv Service, body CreateBody, egressNet string, before func()) error {
+	cid, err := m.eng.ContainerCreate(ctx, containerName(id, sv.Name), body)
+	if err != nil {
+		return fmt.Errorf("service %s: %w", sv.Name, err)
+	}
+	if sv.Egress {
+		if err := m.eng.NetworkConnect(ctx, egressNet, cid, egressIf); err != nil {
 			return fmt.Errorf("service %s: %w", sv.Name, err)
 		}
+	}
+	before()
+	if err := m.eng.ContainerStart(ctx, cid); err != nil {
+		return fmt.Errorf("service %s: %w", sv.Name, err)
 	}
 	return nil
 }
@@ -1605,15 +1830,8 @@ func (m *Manager) createBody(ctx context.Context, id string, sv Service, mount d
 		delete(tmpfs, v.Target) // a folder mounted over a scratch path wins
 	}
 
-	wd := sv.WorkingDir
-	if wd == "" {
-		wd = "/tmp"
-		if len(sv.Volumes) > 0 {
-			wd = sv.Volumes[0].Target
-		}
-	}
 	asked, failed := false, []error(nil)
-	for _, p := range mountPoints(sv.Volumes, tmpfs, wd) {
+	for _, p := range mountPoints(sv.Volumes, tmpfs, workingDir(sv)) {
 		err := m.sites.PrepareMountPoint(id, p.volume, p.sub)
 		if errors.Is(err, store.ErrReadOnly) && !asked {
 			// Root's folder, which the Engine made for an earlier start.
@@ -1649,34 +1867,21 @@ func (m *Manager) createBody(ctx context.Context, id string, sv Service, mount d
 	if len(cmd) == 0 {
 		cmd = img.Cmd
 	}
-	res := resources(lim)
 	labels := m.objectLabels(id)
 	labels[labelService] = sv.Name
 	labels[labelVolumes] = "checked"
+	hc := hostConfig(lim, m.cfg.Runtime, mounts, tmpfs)
+	hc.RestartPolicy = RestartPolicy{Name: "unless-stopped"}
+	hc.NetworkMode = net
 	return CreateBody{
 		Image:      img.Ref(),
 		Hostname:   sv.Name,
 		User:       fmt.Sprintf("%d:%d", m.uid, m.gid),
 		Env:        env,
 		Cmd:        cmd,
-		WorkingDir: wd,
+		WorkingDir: workingDir(sv),
 		Labels:     labels,
-		HostConfig: HostConfig{
-			Memory:         res.Memory,
-			MemorySwap:     res.MemorySwap,
-			NanoCpus:       res.NanoCpus,
-			PidsLimit:      res.PidsLimit,
-			CapDrop:        []string{"ALL"},
-			SecurityOpt:    []string{"no-new-privileges:true"},
-			ReadonlyRootfs: true,
-			Tmpfs:          tmpfs,
-			Mounts:         mounts,
-			RestartPolicy:  RestartPolicy{Name: "unless-stopped"},
-			LogConfig:      LogConfig{Type: "json-file", Config: map[string]string{"max-size": "10m", "max-file": "2"}},
-			NetworkMode:    net,
-			Runtime:        m.cfg.Runtime,
-			Init:           true,
-		},
+		HostConfig: hc,
 		NetworkingConfig: &NetworkingConfig{EndpointsConfig: map[string]EndpointConfig{
 			net: {Aliases: []string{sv.Name}},
 		}},
@@ -1775,6 +1980,39 @@ func (m *Manager) stopContainers(ctx context.Context, id string, list []Containe
 // killed is the exit code of a container that the Engine killed.
 const killed = 128 + 9
 
+// workingDir is where a service's command starts: its own choice, or the
+// first folder it mounts.
+func workingDir(sv Service) string {
+	switch {
+	case sv.WorkingDir != "":
+		return sv.WorkingDir
+	case len(sv.Volumes) > 0:
+		return sv.Volumes[0].Target
+	}
+	return "/tmp"
+}
+
+// hostConfig is what holds every container that runs a customer's settings:
+// no capabilities, no privilege escalation, a read-only root, its limits and
+// capped logs. The caller adds the network and whether it starts again.
+func hostConfig(lim ext.ContainerLimits, runtime string, mounts []Mount, tmpfs map[string]string) HostConfig {
+	res := resources(lim)
+	return HostConfig{
+		Memory:         res.Memory,
+		MemorySwap:     res.MemorySwap,
+		NanoCpus:       res.NanoCpus,
+		PidsLimit:      res.PidsLimit,
+		CapDrop:        []string{"ALL"},
+		SecurityOpt:    []string{"no-new-privileges:true"},
+		ReadonlyRootfs: true,
+		Tmpfs:          tmpfs,
+		Mounts:         mounts,
+		LogConfig:      LogConfig{Type: "json-file", Config: map[string]string{"max-size": "10m", "max-file": "2"}},
+		Runtime:        runtime,
+		Init:           true,
+	}
+}
+
 // removeContainers removes the site's containers: this node's, never another
 // node's. What is removed is decided here from the labels, not left to the
 // Engine's filter alone.
@@ -1785,7 +2023,7 @@ func (m *Manager) removeContainers(ctx context.Context, id string) error {
 	}
 	var errs []error
 	for _, c := range list {
-		if err := removeContainer(ctx, m.eng, c, func() bool { return m.siteGone(id) }); err != nil {
+		if err := removeContainer(ctx, m.eng, c, func() bool { return m.siteDeleted(id) }); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -1922,6 +2160,15 @@ func (m *Manager) refresh(ctx context.Context, cs ext.ContainerSite, present []C
 			changed = true
 		}
 	}
+	now := m.upToDate(id, obs)
+	for i, sv := range obs.Services {
+		changed = changed || now[i].Unbroken != sv.Unbroken || now[i].NoReplica != sv.NoReplica
+	}
+	obs.Services = now
+	if notes, known := m.databaseNotes(cs); known && !slices.Equal(notes, obs.Notes) {
+		obs.Notes = notes
+		changed = true
+	}
 	if changed {
 		m.report(id, obs)
 	}
@@ -2043,7 +2290,7 @@ func (m *Manager) fullScan(ctx context.Context) {
 
 	for _, cs := range all {
 		m.mu.Lock()
-		busy := m.busy[cs.ViewID]
+		busy := m.busy[cs.ViewID] || m.takes.at[cs.ViewID]
 		if !busy {
 			m.busy[cs.ViewID] = true
 		}
@@ -2075,6 +2322,8 @@ func (m *Manager) fullScan(ctx context.Context) {
 	if measure {
 		m.enforceStorage(ctx)
 	}
+	m.dropGone(ctx, all)
+	m.watchDatabases(ctx, all)
 }
 
 // removeOrphan removes what is left of a project that should not run. The site
@@ -2129,8 +2378,7 @@ func (m *Manager) scanSite(ctx context.Context, cs ext.ContainerSite, present []
 	defer l.Unlock()
 	now, err := m.sites.ContainerSite(cs.ViewID)
 	if errors.Is(err, ext.ErrSiteGone) {
-		m.forget(cs.ViewID)
-		m.teardownLogged(ctx, cs.ViewID)
+		m.siteGone(ctx, cs.ViewID)
 		return
 	}
 	if err != nil {
@@ -2174,9 +2422,9 @@ func (m *Manager) holdOff(ctx context.Context, cs ext.ContainerSite, msg string)
 		return
 	}
 	obs := now.Observed
+	obs.Services = stateless(m.upToDate(cs.ViewID, obs), "")
 	obs.Status, obs.Message = store.ContainerStopped, msg
 	obs.AppliedHash, obs.AppliedSeq = composeHash(cs), cs.RestartSeq
-	obs.Services = stateless(obs.Services, "")
 	m.report(cs.ViewID, obs)
 	slog.Info("containers: stopped", "site", cs.ViewID, "owner", cs.Owner, "reason", msg)
 }

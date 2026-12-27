@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -43,6 +44,9 @@ var followerWrites = map[string]func(s *Store, site *Site) error{
 	},
 	"PrepareVolume":     func(s *Store, site *Site) error { _, err := s.PrepareVolume(site, "data"); return err },
 	"PrepareMountPoint": func(s *Store, site *Site) error { return s.PrepareMountPoint(site, "data", "in") },
+	"ReplaceVolume":     func(s *Store, site *Site) error { return s.ReplaceVolume(site, "data", "x", "y") },
+	"ReserveVolume":     func(s *Store, site *Site) error { return s.ReserveVolume(site, "data") },
+	"TakeVolume":        func(s *Store, site *Site) error { return s.TakeVolume(site, "data", "x") },
 	"PurgeSpecials":     func(s *Store, site *Site) error { _, err := s.PurgeSpecials(site); return err },
 	"SweepSpecials":     func(s *Store, site *Site) error { _, err := s.SweepSpecials(site); return err },
 	"ReopenContent":     func(s *Store, site *Site) error { _, err := s.ReopenContent(site); return err },
@@ -56,6 +60,7 @@ var followerWrites = map[string]func(s *Store, site *Site) error{
 		return s.SwapDatabaseFolder(site, "db", DatabaseFolder{Folder: "data"})
 	},
 	"GiveUpDatabase":      func(s *Store, site *Site) error { return s.GiveUpDatabase(site, "db", "x") },
+	"SetAsideDatabase":    func(s *Store, site *Site) error { _, err := s.SetAsideDatabase(site, "db", "x"); return err },
 	"ForgetDatabaseNotes": func(s *Store, site *Site) error { return s.ForgetDatabaseNotes(site) },
 	"PruneDatabaseDumps":  func(s *Store, site *Site) error { return s.PruneDatabaseDumps(time.Now()) },
 	"AddDomainAs": func(s *Store, site *Site) error {
@@ -191,17 +196,19 @@ var followerSilent = map[string]func(s *Store, site *Site){
 	"RecordCSPViolation": func(s *Store, site *Site) { s.RecordCSPViolation(site, 1, []string{"x"}, 1) },
 	"SweepTmp":           func(s *Store, site *Site) { s.SweepTmp(time.Now().AddDate(1, 0, 0)) },
 	"ReconcileZones":     func(s *Store, site *Site) { s.ReconcileZones(context.Background(), time.Now().AddDate(1, 0, 0)) },
-	// It removes this node's own dumps, which are not here.
-	"PruneLocalDumps": func(s *Store, site *Site) { s.PruneLocalDumps(time.Now()) },
 }
+
+// followerOwn are the methods that change what is the follower's own, and only
+// that: no other node has it, so replication does not see to it.
+var followerOwn = []string{"PruneFollowerDumps"} // TestAFollowerRemovesItsOwnDumps
 
 // notWriting are the exported *Store methods that write nothing under the
 // data root: reads, and setters of in-memory configuration. A new exported
-// method is in one of these three lists or TestFollowerTableCoversEveryMethod
+// method is in one of these four lists or TestFollowerTableCoversEveryMethod
 // fails. The applier and the cluster tests reuse the list.
 var notWriting = []string{
 	"AbuseRules", "AccountBoundAddresses", "AccountUsage", "AllSites", "Arriving", "BasePathWarning", "ByAddress", "ByDomain",
-	"ByEditID", "ByteCap", "ByViewID", "CertificateAllowed", "CheckCopy", "CheckMove", "CheckUnlocked", "CountDomains", "DanglingIndexLinks", "Dependents",
+	"ByEditID", "ByteCap", "ByViewID", "CertificateAllowed", "CheckCopy", "CheckMove", "CheckUnlocked", "CheckVolumeCopy", "CountDomains", "DanglingIndexLinks", "Dependents",
 	"HasFolder", "Leftovers",
 	"EffMaxBytes", "EffMaxFiles", "Follower", "GitWriteRunning", "HostAddresses",
 	"HoldStill", "HostAddressesStrict", "HostKnown", "InOperatorZone", "InRunningTest", "ListDir", "ListFiles", "ListReports",
@@ -319,7 +326,7 @@ func TestFollowerTableCoversEveryMethod(t *testing.T) {
 	for n := range followerSilent {
 		classified[n] = true
 	}
-	for _, n := range notWriting {
+	for _, n := range slices.Concat(followerOwn, notWriting) {
 		classified[n] = true
 	}
 	typ := reflect.TypeOf(&Store{})
@@ -384,6 +391,106 @@ func TestFollowerReadsWork(t *testing.T) {
 	follower.RecordView(fsite)
 	if _, err := os.Stat(filepath.Join(root, "sites", fsite.ViewID, "stats.json")); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("RecordView on a follower wrote stats.json: %v", err)
+	}
+}
+
+// A follower's index comes from the writer. An address in it whose site is
+// not here, or is here in a state that does not name the address yet, is the
+// site the writer has: ErrNotHere, and never what a shorter path or the host
+// serves. A store that is no follower answers as ever: such a link is what a
+// crash left behind.
+func TestFollowerKnowsAnAddressItsSiteIsNotHereFor(t *testing.T) {
+	w, sites := pathStore(t, 5)
+	host, path, own, app, stale := sites[0], sites[1], sites[2], sites[3], sites[4]
+	mustAdd(t, w, host, "m.at")
+	mustAdd(t, w, path, "m.at/docs")
+	mustAdd(t, w, path, "paths.at/docs")
+	mustAdd(t, w, own, "own.at")
+	mustAdd(t, w, stale, "stale.at")
+	if err := w.Update(app, func(m *Meta) error { m.Mode = ModeContainer; m.Container = &ContainerMeta{}; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.SyncAddresses(app, []string{"web:80", "admin:90"}); err != nil {
+		t.Fatal(err)
+	}
+	label := app.Meta.Addresses[1].Label
+	for _, s := range []*Site{path, own, app} {
+		if err := os.RemoveAll(s.Dir()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Update(stale, func(m *Meta) error { m.CustomDomains = nil; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	f, err := NewFollower(w.Root(), "sitebin.example", 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resolve := func(s *Store, host, path string) (string, error) {
+		site, _, err := s.ResolveAddress(host, path)
+		if err != nil {
+			return "", err
+		}
+		return site.ViewID, nil
+	}
+	by := func(site *Site, err error) (string, error) {
+		if err != nil {
+			return "", err
+		}
+		return site.ViewID, nil
+	}
+	const (
+		here     = iota // the host's own site
+		notHere         // ErrNotHere, which is an ErrNotFound too
+		notFound        // ErrNotFound alone
+	)
+	for _, c := range []struct {
+		name             string
+		ask              func(s *Store) (string, error)
+		follower, writer int
+	}{
+		{"a path", func(s *Store) (string, error) { return resolve(s, "m.at", "/docs/a.html") }, notHere, here},
+		{"beside the path", func(s *Store) (string, error) { return resolve(s, "m.at", "/other") }, here, here},
+		{"a path on a host of its own", func(s *Store) (string, error) { return resolve(s, "paths.at", "/docs") }, notHere, notFound},
+		{"beside that path", func(s *Store) (string, error) { return resolve(s, "paths.at", "/") }, notFound, notFound},
+		{"a domain", func(s *Store) (string, error) { return resolve(s, "own.at", "/x") }, notHere, notFound},
+		{"a domain its site does not name", func(s *Store) (string, error) { return resolve(s, "stale.at", "/") }, notHere, notFound},
+		{"an unknown domain", func(s *Store) (string, error) { return resolve(s, "x.at", "/docs") }, notFound, notFound},
+		{"a domain, exactly", func(s *Store) (string, error) { return by(s.ByDomain("own.at")) }, notHere, notFound},
+		{"a path, exactly", func(s *Store) (string, error) { return by(s.ByDomain("m.at/docs")) }, notHere, notFound},
+		{"an unknown path, exactly", func(s *Store) (string, error) { return by(s.ByDomain("m.at/x")) }, notFound, notFound},
+		{"a generated address", func(s *Store) (string, error) { return by(s.ByAddress(label)) }, notHere, notFound},
+		{"an unknown generated address", func(s *Store) (string, error) { return by(s.ByAddress(host.ViewID)) }, notFound, notFound},
+	} {
+		for _, n := range []struct {
+			name string
+			s    *Store
+			want int
+		}{{"a follower", f, c.follower}, {"the writer", w, c.writer}} {
+			id, err := c.ask(n.s)
+			got := here
+			switch {
+			case errors.Is(err, ErrNotHere) && errors.Is(err, ErrNotFound):
+				got = notHere
+			case errors.Is(err, ErrNotFound) && !errors.Is(err, ErrNotHere):
+				got = notFound
+			}
+			if got != n.want || (got == here) != (id == host.ViewID && err == nil) {
+				t.Errorf("%s on %s = %q, %v; want answer %d", c.name, n.name, id, err, n.want)
+			}
+		}
+	}
+	for _, c := range []struct {
+		host             string
+		follower, writer bool
+	}{{"m.at", true, true}, {"own.at", true, false}, {"paths.at", true, false}, {"stale.at", true, false}, {"x.at", false, false}, {"", false, false}} {
+		if got := f.HostKnown(c.host); got != c.follower {
+			t.Errorf("a follower knows %q: %v, want %v", c.host, got, c.follower)
+		}
+		if got := w.HostKnown(c.host); got != c.writer {
+			t.Errorf("the writer knows %q: %v, want %v", c.host, got, c.writer)
+		}
 	}
 }
 

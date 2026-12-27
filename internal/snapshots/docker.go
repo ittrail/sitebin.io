@@ -22,8 +22,10 @@ type DockerAPI interface {
 	// check, else its state.
 	Health(ctx context.Context, name string) (string, error)
 	// RemoveManaged removes every container a Sitebin runtime made
-	// (label io.sitebin.managed=true) and answers how many.
-	RemoveManaged(ctx context.Context) (int, error)
+	// (label io.sitebin.managed=true, or io.sitebin.replica=true for a replica of a
+	// project's database) and answers how many. With node, a cluster node's id, it
+	// leaves those of other nodes (label io.sitebin.node) alone.
+	RemoveManaged(ctx context.Context, node string) (int, error)
 }
 
 // dockerClient speaks to the Docker Engine on its unix socket.
@@ -100,25 +102,34 @@ func (d *dockerClient) Health(ctx context.Context, name string) (string, error) 
 	return doc.State.Status, nil
 }
 
-func (d *dockerClient) RemoveManaged(ctx context.Context) (int, error) {
-	filters := url.QueryEscape(`{"label":["io.sitebin.managed=true"]}`)
-	res, err := d.do(ctx, "GET", "/containers/json?all=1&filters="+filters, 200)
-	if err != nil {
-		return 0, err
+func (d *dockerClient) RemoveManaged(ctx context.Context, node string) (int, error) {
+	type container struct {
+		ID     string `json:"Id"`
+		Labels map[string]string
 	}
-	var list []struct {
-		ID string `json:"Id"`
-	}
-	err = json.NewDecoder(res.Body).Decode(&list)
-	res.Body.Close()
-	if err != nil {
-		return 0, err
+	var list []container
+	for _, label := range []string{"io.sitebin.managed", "io.sitebin.replica"} { // no container has both
+		filters := url.QueryEscape(`{"label":["` + label + `=true"]}`)
+		res, err := d.do(ctx, "GET", "/containers/json?all=1&filters="+filters, 200)
+		if err != nil {
+			return 0, err
+		}
+		var some []container
+		err = json.NewDecoder(res.Body).Decode(&some)
+		res.Body.Close()
+		if err != nil {
+			return 0, err
+		}
+		list = append(list, some...)
 	}
 	// Every one is tried: one that cannot be removed must not leave the
 	// others behind.
 	n := 0
 	var first error
 	for _, c := range list {
+		if of := c.Labels["io.sitebin.node"]; node != "" && of != "" && of != node {
+			continue
+		}
 		r, err := d.do(ctx, "DELETE", "/containers/"+url.PathEscape(c.ID)+"?force=1", 204, 404)
 		if err != nil {
 			if first == nil {

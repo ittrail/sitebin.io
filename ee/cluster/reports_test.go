@@ -406,7 +406,7 @@ func TestStatusJSONHoldsNoFingerprintValue(t *testing.T) {
 		t.Fatalf("peers.json holds no fingerprint of F: %v\n%s", err, raw)
 	}
 	var out bytes.Buffer
-	if err := cliStatus(w.dir, &out, []string{"--json"}); err != nil {
+	if err := cliStatus(w.dir, nil, &out, []string{"--json"}); err != nil {
 		t.Fatal(err)
 	}
 	for _, fp := range []Fingerprint{own, w.node.Fingerprint()} {

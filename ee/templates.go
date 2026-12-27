@@ -111,6 +111,23 @@ const pageHead = pageHeadStart + acctCSS + `</head><body>
 
 const pageFoot = `</body></html>`
 
+// confirmTmpl asks a signed-in person for their password once more
+// (freshsignin.go).
+var confirmTmpl = twin("confirm", nil, `
+<main class="acct"><div class="authwrap"><div class="card">
+  <h1>Sign in again</h1>
+  <p class="muted">Enter the password of {{.Email}} to go on. It counts for ten minutes.</p>
+  <form method="post" action="/account/confirm">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <label class="f" for="password">Password</label>
+    <input type="password" id="password" name="password" required autocomplete="current-password" autofocus>
+    {{if .Error}}<div class="inline-status err" style="margin-top:10px">{{.Error}}</div>{{end}}
+    <div style="margin-top:16px"><button class="btn primary" type="submit">Sign in</button></div>
+  </form>
+  <div class="switch-link"><a href="{{.Back}}">Back</a></div>
+</div></div></main>
+`)
+
 var authTmpl = twin("auth", nil, `
 <main class="acct"><div class="authwrap"><div class="card">
   {{if eq .Mode "signup"}}

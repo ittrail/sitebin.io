@@ -163,6 +163,11 @@ func TestLeavingFailingResetsBackoff(t *testing.T) {
 			for range 7 {
 				runOnce(outcome{err: walkFailed, failing: persistentCause(walkFailed)})
 			}
+			// The last of them saw that no usable copy is here.
+			f.finish(next, p.ver, outcome{err: walkFailed, failing: persistentCause(walkFailed), looked: true, missing: true})
+			if pu, ok := pendingOf(f, u.Name); !ok || !pu.Missing {
+				t.Fatalf("pending: %+v (%v), want the site missing", pu, ok)
+			}
 			f.mu.Lock()
 			failures, failing := p.failures, p.failing
 			for _, l := range f.lanes {
@@ -204,7 +209,7 @@ func TestLeavingFailingResetsBackoff(t *testing.T) {
 			// judges it.
 			clk.Set(clk.Now().Add(4 * time.Second))
 			pu, ok := pendingOf(f, u.Name)
-			if !ok || !pu.Serving || pu.Failing != "" {
+			if !ok || !pu.Serving || pu.Failing != "" || pu.Missing {
 				t.Fatalf("pending: %+v (%v)", pu, ok)
 			}
 			if lag := clk.Now().Sub(pu.Received); lag >= 5*time.Second {

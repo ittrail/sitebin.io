@@ -26,9 +26,12 @@ type PendingUnit struct {
 	ContainerFiles bool // a container site whose meta phase is done and whose files are not
 	// Failing is why the unit keeps failing for a cause retrying cannot fix
 	// ("" when it does not): it costs promotability, not the serving lag
-	// (the secret excepted, m3), and for a site's own unit this node serves
-	// the site no more.
+	// (the secret excepted, m3), and a site's own unit makes this node leave
+	// the site's visitors to the writer.
 	Failing string
+	// Missing: a site the writer named and this node has no usable copy of, as
+	// its last tighten saw it: its first copy still runs, or has failed so far.
+	Missing bool
 }
 
 // Progress is where a follower stands. Every time in it is the follower's
@@ -40,7 +43,14 @@ type Progress struct {
 	WriterFormat  int
 	// Reconciled: a full reconciliation finished since the start, the last
 	// 410 and the last boot change.
-	Reconciled     bool
+	Reconciled bool
+	// KnownTo is set while Reconciled is false only because the writer
+	// started again in the same epoch: the last answer up to which this copy
+	// was known to be the writer's. What it holds is what it held while the
+	// writer was away. Zero before the first reconciliation of this process,
+	// when this node fell out of a running writer's journal, and once another
+	// epoch is known, whose writer may have another history.
+	KnownTo        time.Time
 	LastReconcile  time.Time
 	ReconcileClean bool // the last reconciliation left nothing to apply
 	Pending        []PendingUnit
@@ -80,6 +90,7 @@ type pend struct {
 	// failing is the cause the unit keeps failing for, retrying cannot fix
 	// it; "" when it does not (failingLocked).
 	failing string
+	missing bool // PendingUnit.Missing
 }
 
 // containerFiles: only a container site's files are left.
@@ -103,11 +114,14 @@ func (f *Follower) Progress() Progress {
 		WriterBoot: f.writerBoot, WriterFormat: f.writerFormat,
 		Reconciled: f.reconciled, LastReconcile: f.lastReconcile, ReconcileClean: f.reconcileClean,
 	}
+	if !f.reconciled {
+		p.KnownTo = f.knownTo
+	}
 	for name, e := range f.pending {
 		p.Pending = append(p.Pending, PendingUnit{
 			Unit: name, Seq: e.seq, Received: e.received,
 			Serving: e.u.Serving(), Stats: e.u.Kind == units.SiteStats, ContainerFiles: e.containerFiles(),
-			Failing: e.failing,
+			Failing: e.failing, Missing: e.missing,
 		})
 	}
 	sort.Slice(p.Pending, func(a, b int) bool { return p.Pending[a].Unit < p.Pending[b].Unit })

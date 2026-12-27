@@ -24,6 +24,7 @@ import (
 
 	"github.com/ittrail/sitebin.io/ee/account"
 	"github.com/ittrail/sitebin.io/ee/cluster"
+	"github.com/ittrail/sitebin.io/ee/cluster/dbreplica"
 	"github.com/ittrail/sitebin.io/ee/cluster/journal"
 	"github.com/ittrail/sitebin.io/internal/ext"
 	"github.com/ittrail/sitebin.io/internal/store"
@@ -278,7 +279,14 @@ func (c *clusterConsole) post(path string, fields url.Values) *httptest.Response
 	for k, x := range fields {
 		v[k] = x
 	}
-	return postAs(c.mux, "/account/admin/cluster/"+path, c.cookie, v)
+	r := form(v)
+	r.URL.Path = "/account/admin/cluster/" + path
+	r.AddCookie(c.cookie)
+	// The operator has just signed in again (freshsignin_test.go).
+	if id, ver, ok := c.p.sessions.Validate(r); ok {
+		r.AddCookie(c.p.sessions.FreshCookie(id, ver, time.Now()))
+	}
+	return serve(c.mux, r)
 }
 
 func (c *clusterConsole) get(t *testing.T) (clusterView, string) {
@@ -457,7 +465,7 @@ func TestAdminClusterJSON(t *testing.T) {
 	}
 	a := rowOf(t, v, "node-a")
 	if a.ID != aID || a.Role != "writer" || a.Epoch != 1 || a.Version != clusterTestVersion || a.Address != c.addr ||
-		!a.Serving || !a.InRotation || !a.ServingCurrent || a.Replicas != "—" || !a.LastContact.IsZero() {
+		!a.Serving || !a.InRotation || !a.ServingCurrent || a.Replicas != "primary" || !a.LastContact.IsZero() {
 		t.Errorf("node-a = %+v", a)
 	}
 	bv := rowOf(t, v, "node-b")
@@ -849,6 +857,25 @@ func TestAdminClusterViewWarns(t *testing.T) {
 		v, _ := c.get(t)
 		return len(v.Warnings) == 0
 	})
+
+	// A database that was to start from a copy, and could not.
+	site, at := strings.Repeat("a", 26), time.Date(2026, 12, 20, 9, 0, 0, 0, time.UTC)
+	u := dbreplica.Request{Folder: "db", Copy: "kept-20261220-0123abcd", At: at}
+	folder := filepath.Join(c.dir, filepath.FromSlash(dbreplica.Dir), site, "db")
+	if err := os.MkdirAll(folder, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	u.Failed = "open /somewhere: input/output error"
+	if err := dbreplica.EndUse(c.dir, site, u); err != nil {
+		t.Fatal(err)
+	}
+	failed := "The database " + site + "/db was to start from its copy kept-20261220-0123abcd, and could not. sitebin cluster status on this node says why."
+	if v, _ := c.get(t); !slices.Equal(v.Warnings, []string{failed}) {
+		t.Errorf("warnings with a copy that was not taken = %q", v.Warnings)
+	}
+	if err := os.RemoveAll(filepath.Dir(folder)); err != nil {
+		t.Fatal(err)
+	}
 
 	rec := filepath.Join(c.dir, filepath.FromSlash(cluster.HandoverFile))
 	if err := os.WriteFile(rec, []byte(`{"id":"left"}`), 0o600); err != nil {

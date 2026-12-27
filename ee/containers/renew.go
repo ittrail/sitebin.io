@@ -113,6 +113,9 @@ func (m *Manager) renewed() {
 // caller holds the site lock.
 func (m *Manager) renew(ctx context.Context, cs ext.ContainerSite) {
 	id := cs.ViewID
+	// Before the state it records says that the project does not run: with that
+	// goes what was found of its databases since.
+	cs.Observed.Services = m.upToDate(id, cs.Observed)
 	m.mu.Lock()
 	link, serr := m.renewals[id].link, m.setupErr
 	m.mu.Unlock()

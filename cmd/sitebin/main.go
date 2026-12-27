@@ -568,8 +568,8 @@ func serve() error {
 	}
 
 	// The background jobs: the writer and a single instance run the sweep,
-	// the analytics writer and FTP; a follower the salts prune, the prune of
-	// its own dumps and its hits queue.
+	// the analytics writer and FTP; a follower the salts prune, that of its own
+	// database dumps, and its hits queue.
 	run := loopsFor(cfg, st.Follower())
 	public := newPublicServer(cfg.PublicAddr, api.Public())
 	internal := newInternalServer(cfg.InternalAddr, api.Internal())
@@ -595,8 +595,8 @@ func serve() error {
 		// on every node, whatever replication is doing.
 		go analytics.RunPrune(asked, api.AnalyticsSalts(), analytics.PruneCheckEvery, time.Now)
 	}
-	if run.DumpsPrune {
-		go cleanup.RunLocalDumps(asked, st, cfg.CleanupInterval)
+	if run.Dumps {
+		go cleanup.RunFollower(asked, st, cfg.CleanupInterval)
 	}
 	// The analytics writer. It stops after the listeners (below), so a page
 	// view authz admits while they shut down is still written, and it drains

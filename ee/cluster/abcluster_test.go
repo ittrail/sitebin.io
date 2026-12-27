@@ -208,7 +208,7 @@ func oneOf(t *testing.T, id, version string) abVisitor {
 }
 
 // contentOf is the version an answer is of, or its status.
-func contentOf(rec *httptest.ResponseRecorder) string {
+func servedOf(rec *httptest.ResponseRecorder) string {
 	if v := versionOf(rec.Body.String()); rec.Code == http.StatusOK && v != "" {
 		return v
 	}
@@ -226,7 +226,7 @@ func versionAt(t *testing.T, n *testNode, ip, host string) string {
 		if name == "index.html" {
 			target = "/"
 		}
-		got = append(got, contentOf(visitFrom(t, n, ip, "GET", host, target, "", nil)))
+		got = append(got, servedOf(visitFrom(t, n, ip, "GET", host, target, "", nil)))
 	}
 	if len(slices.Compact(slices.Clone(got))) == 1 {
 		return got[0]
@@ -646,7 +646,7 @@ func (l *looker) look(t *testing.T, when string) {
 			t.Errorf("%s: the visitor %s gets %s, want the pages of one version", when, v.ip, got)
 		}
 		rec := visitFrom(t, l.n, v.ip, "GET", l.host, "/p1.html?utm_campaign="+strconv.Itoa(len(l.served)), "", navigation)
-		l.served = append(l.served, contentOf(rec))
+		l.served = append(l.served, servedOf(rec))
 	}
 }
 
@@ -757,8 +757,8 @@ func TestAFollowersVisitorsAreCountedForTheirVersion(t *testing.T) {
 	addr := viewHost(f, p.a.ViewID)
 	page := func(v abVisitor, target, want string) {
 		t.Helper()
-		if rec := visitFrom(t, f, v.ip, "GET", addr, target, "", navigation); contentOf(rec) != want {
-			t.Fatalf("%s opens %s and gets %s, want %s", v.ip, target, contentOf(rec), want)
+		if rec := visitFrom(t, f, v.ip, "GET", addr, target, "", navigation); servedOf(rec) != want {
+			t.Fatalf("%s opens %s and gets %s, want %s", v.ip, target, servedOf(rec), want)
 		}
 	}
 	event := func(v abVisitor) {

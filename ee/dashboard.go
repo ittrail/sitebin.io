@@ -76,6 +76,7 @@ func (p *provider) PublicRoutes() map[string]http.Handler {
 	p.transferRoutes(routes)
 	p.shareRoutes(routes)
 	p.clusterRoutes(routes)
+	p.confirmRoutes(routes)
 	p.workspaceRoutes(routes)
 	// Every account route learns which interface the account chose (the
 	// workspace frame) and whether the request wants JSON answers. And every

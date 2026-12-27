@@ -131,7 +131,7 @@ func TestDockersVolumeWithTheDataOutlivesTheContainer(t *testing.T) {
 			}
 		}, 0, false},
 		"a node that must not run it": {func(r *rig) {
-			if _, err := removeNode(ctx, r.eng, "n1", true, r.m.self); err != nil {
+			if _, err := removeLabelled(ctx, r.eng, labelManaged, "n1", true, r.m.self); err != nil {
 				t.Error(err)
 			}
 		}, 0, false},

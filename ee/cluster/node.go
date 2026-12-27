@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -52,8 +53,10 @@ type Options struct {
 	// (default 30 s). A route may extend it through ResponseController.
 	ReadTimeout time.Duration
 	// StaleAfter: a follower with no answer from the writer for longer
-	// leaves the rotation (default DefaultStaleAfter, 1 h). Boot sets it
-	// from SITEBIN_CLUSTER_STALE_AFTER when that is set.
+	// leaves the rotation, and so does one that compares its copy with a
+	// writer that started again for as long, counted from the last answer
+	// before (default DefaultStaleAfter, 1 h). Boot sets it from
+	// SITEBIN_CLUSTER_STALE_AFTER when that is set.
 	StaleAfter time.Duration
 	Now        func() time.Time
 	Logger     *slog.Logger // default slog.Default()
@@ -77,6 +80,32 @@ type Options struct {
 	// is copied. Its error stops Boot with nothing copied and nothing
 	// removed. Nil does nothing.
 	BeforeSetAside func(ctx context.Context) error
+
+	// AfterHandover runs on a follower's start when the last epoch this node
+	// wrote ended in a switchover, so its databases are complete, and before
+	// anything is copied. An error is logged and the node copies them again;
+	// the sites a dbreplica.SiteErrors in it names are not copied until they
+	// are settled. known is DatabasesKnown: a site it has an error for stays as it
+	// is. Nil does nothing.
+	AfterHandover func(ctx context.Context, known func(site string) error) error
+
+	// ContainersOff says that containers are off on this node
+	// (SITEBIN_CONTAINERS). Then nothing moves a database from its replica into
+	// its site's files once the node is the writer, and what the node says of
+	// the site names the setting.
+	ContainersOff bool
+
+	// DatabaseCheck is what a handover to this node asks until SetDatabaseCheck
+	// says what: the listener answers before anybody looks after the replicas
+	// here, and nobody may take that for databases that are in order. Boot's
+	// caller sets it to one that answers ErrDatabasesNotReady. Nil: no database
+	// here has a replica that anybody starts.
+	DatabaseCheck func(ctx context.Context) error
+
+	// ComposeServices reads a site's compose file, for a site that has run and
+	// whose meta.json does not say with what. Nil: nobody knows then which
+	// databases it has, and a writer holds the site back.
+	ComposeServices ComposeServices
 
 	// For this package's tests only: they adjust the replication options
 	// prepareReplication builds (a writer's stream cap and chunk hook, a
@@ -107,6 +136,9 @@ type Options struct {
 	// when set, runs first on a writer's notice and answers it itself when
 	// it reports true, as a node that does not know the notice, one that
 	// fails or one that never answers would.
+	// copySize, when set, measures a kept copy instead of dbreplica.CopySize
+	// (tests).
+	copySize     func(dataDir, site, folder, data string) (int64, error)
 	handoverMax  func() time.Duration
 	promote      func(real func() (State, error)) (State, error)
 	confirmRead  func()
@@ -132,6 +164,10 @@ type Options struct {
 	// testMailEvery, for this package's tests only (mail.go), when more
 	// than 0, replaces mailEvery as the period of the mail loop.
 	testMailEvery time.Duration
+	// testHeldEvery, for this package's tests only, when more than 0, replaces
+	// heldEvery as the period of the rounds that go over the sites a writer holds
+	// back and over the ones this node does not know (held.go, olderversion.go).
+	testHeldEvery time.Duration
 }
 
 // maxHeaderBytes is the cluster listener's header limit: a forward carries
@@ -159,14 +195,16 @@ func (r Role) String() string {
 
 // Node is one member of a cluster: its identity, its state and its listener.
 type Node struct {
-	dir   string
-	cfg   Config
-	o     Options
-	id    Identity
-	ca    *pki.CA
-	store *StateStore
-	mux   *http.ServeMux
-	cli   *Client
+	dir string
+	cfg Config
+	o   Options
+	id  Identity
+	ca  atomic.Pointer[nodeCA] // never nil after Open (setCA)
+	// telling: this writer tells the members of a removal (PollRequest.Fetch).
+	telling atomic.Bool
+	store   *StateStore
+	mux     *http.ServeMux
+	cli     *Client
 
 	peers peerBook
 	done  chan struct{} // closed once Start's listener and poll loop have ended
@@ -208,6 +246,9 @@ type Node struct {
 	replWriter *repl.Writer
 	replica    *repl.Follower
 	prepared   bool
+	// trust is what this process knows of the node's own database replicas
+	// (olderversion.go).
+	trust *replicaTrust
 	// replStarted: startReplication ran, so the core has (or is about to
 	// have) read .secret; a replaced one then ends the node.
 	replStarted atomic.Bool
@@ -234,6 +275,9 @@ type Node struct {
 	// local protocol or a follower's relay, set at the end of
 	// prepareServing; nil before (serving.go).
 	storage atomic.Pointer[storageSide]
+	// streams are the connections to projects' databases over the cluster
+	// link, on either side (dbstream.go).
+	streams databaseStreams
 	// edgeReady: serve() said this node's Caddy listens (EdgeReady). The
 	// health listener answers 503 on both paths until then (health.go).
 	edgeReady atomic.Bool
@@ -301,6 +345,13 @@ type Node struct {
 	// mail is the operator's mail (mail.go): the mailer, this process's
 	// start, and the episodes mailed.
 	mail mailState
+
+	// held is what the writer remembers of the sites it holds back from the
+	// followers (held.go).
+	held heldBook
+	// kept is what this process remembers of the database copies that are out of
+	// use here (keptcopies.go).
+	kept keptBook
 }
 
 // selfReport is the changing part of this node's report, and what it heard
@@ -312,6 +363,7 @@ type selfReport struct {
 	// writerFP is the fingerprint the writer writerFrom answered with.
 	writerFP   Fingerprint
 	writerFrom string
+	db         databaseBook
 	// pollBack is when this node last polled each member back at once.
 	pollBack map[string]time.Time
 }
@@ -518,9 +570,12 @@ func Open(dataDir string, cfg Config, o Options) (*Node, error) {
 		return nil, err
 	}
 	store.self = &selfRef{id: id.NodeID, fingerprint: pki.Fingerprint(id.Cert)}
-	n := &Node{dir: dataDir, cfg: cfg, o: o, id: id, ca: ca, store: store, mux: http.NewServeMux(),
+	n := &Node{dir: dataDir, cfg: cfg, o: o, id: id, store: store, mux: http.NewServeMux(),
 		done: make(chan struct{}), polled: make(chan struct{}), follower: follower, ended: make(chan error, 1),
-		peerToken: hex.EncodeToString(tok), fp: maps.Clone(o.fingerprint), run: ids.New()}
+		peerToken: hex.EncodeToString(tok), fp: maps.Clone(o.fingerprint), run: ids.New(), trust: readTrust(dataDir)}
+	if err := n.setCA(ca); err != nil {
+		return nil, err
+	}
 	n.uid, n.gid = processIDs()
 	n.mail.start = o.Now()
 	n.setCur(st)
@@ -528,14 +583,35 @@ func Open(dataDir string, cfg Config, o Options) (*Node, error) {
 	n.cli = n.newClient(clientOptions{})
 	n.mux.Handle("POST "+PollPath, http.HandlerFunc(n.handlePoll))
 	n.mux.Handle("POST "+LeavePath, http.HandlerFunc(n.handleLeave))
+	n.report.db.check = o.DatabaseCheck
+	n.readReplicaNeed()
 	return n, nil
 }
 
 // Self returns this node's identity.
 func (n *Node) Self() Identity { return n.id }
 
+// ReplicasOff reports whether this node was started without database replicas
+// (Config.ReplicasOff).
+func (n *Node) ReplicasOff() bool { return n.cfg.ReplicasOff }
+
 // State returns the cluster state as it is on disk now.
 func (n *Node) State() (State, error) { return n.store.Current() }
+
+// EpochNow is the cluster's epoch now and how it began (KindPromote, ...), from
+// the state on disk; 0 while that cannot be told.
+func (n *Node) EpochNow() (epoch uint64, kind string) {
+	st, err := n.store.Current()
+	if err != nil {
+		return 0, ""
+	}
+	for _, e := range slices.Backward(st.History) {
+		if e.Epoch == st.Epoch {
+			return e.Epoch, e.Kind
+		}
+	}
+	return 0, ""
+}
 
 // Role is the writer when the state names this node as writer.
 func (n *Node) Role() (Role, error) {
@@ -558,13 +634,20 @@ func (n *Node) Handle(pattern string, h http.Handler) { n.mux.Handle(pattern, h)
 // Client returns the mutual-TLS client for calling other members.
 func (n *Node) Client() *Client { return n.cli }
 
+// tlsConfig is the cluster listener's. A certificate is not needed to join, so none
+// is asked for here (the gate does); one that is presented must pass checkCaller.
 func (n *Node) tlsConfig() *tls.Config {
 	return &tls.Config{
-		MinVersion:   tls.VersionTLS13,
-		Certificates: []tls.Certificate{n.id.TLSCertificate(n.ca.Cert)},
-		ClientAuth:   tls.VerifyClientCertIfGiven,
-		ClientCAs:    n.ca.Pool(),
-		Time:         n.o.Now,
+		MinVersion:     tls.VersionTLS13,
+		GetCertificate: n.shownCertificate,
+		ClientAuth:     tls.RequestClientCert,
+		VerifyConnection: func(cs tls.ConnectionState) error {
+			if len(cs.PeerCertificates) == 0 {
+				return nil
+			}
+			return n.checkCaller(cs.PeerCertificates[0])
+		},
+		Time: n.o.Now,
 	}
 }
 
@@ -605,7 +688,7 @@ func (n *Node) serveWith(ctx context.Context, ln net.Listener, h http.Handler) e
 		case <-stopped:
 		}
 	}()
-	err := srv.ServeTLS(ln, "", "")
+	err := srv.ServeTLS(endNoting{ln}, "", "")
 	// "Serve returned" means stopped: wait for the shutdown to drain.
 	close(stopped)
 	<-drained
@@ -693,7 +776,7 @@ func (n *Node) gone() bool {
 
 // recordSelf lets the writer list this node's own version and address.
 func (n *Node) recordSelf() {
-	if err := n.recordReported(n.id.NodeID, n.o.Version, n.cfg.Address); err != nil {
+	if err := n.recordReported(n.id.NodeID, n.o.Version, n.cfg.Address, true); err != nil {
 		n.o.Logger.Error("cluster: cannot record this node's version and address", "error", err)
 	}
 }
@@ -713,6 +796,7 @@ func (n *Node) start(ctx context.Context, bind func() (net.Listener, error)) {
 	n.cancel = cancel
 	n.runCtx = ctx
 	n.mu.Unlock()
+	n.spawn(n.endDatabaseStreams)
 	n.recordSelf()
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -906,7 +990,7 @@ func (n *Node) pollLoop(ctx context.Context) {
 		if r, err := n.Role(); err == nil {
 			n.wasWriter.Store(r == RoleWriter)
 		}
-		err := n.PollOnce(ctx)
+		res, err := n.pollRound(ctx)
 		n.polledOnce.Do(func() { close(n.polled) })
 		switch {
 		case ctx.Err() != nil:
@@ -921,10 +1005,14 @@ func (n *Node) pollLoop(ctx context.Context) {
 		if ctx.Err() == nil {
 			n.checkRole()
 		}
+		wait := n.o.PollEvery
+		if res.adopted && n.cfg.Address == "" {
+			wait = 0 // nobody can ask this node what it holds now: it says so at once
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(n.o.PollEvery):
+		case <-time.After(wait):
 		}
 	}
 }

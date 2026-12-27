@@ -72,6 +72,7 @@ type joinRequest struct {
 	CSR      string `json:"csr"`
 	UID      *int   `json:"uid,omitempty"`
 	GID      *int   `json:"gid,omitempty"`
+	NewCA    bool   `json:"new_ca,omitempty"` // NodeEntry.NewCA
 }
 
 type joinResponse struct {
@@ -119,8 +120,10 @@ func (n *Node) handleJoin(w http.ResponseWriter, r *http.Request) {
 		n.refuse(w, r, http.StatusConflict, "NOT_WRITER", "only the writer admits new nodes")
 		return
 	}
+	// One CA for the whole request: a new one voids the tokens of the one before.
+	ca := n.ca.Load()
 	tok, err := ParseToken(bearer(r))
-	if err != nil || tok.CAFingerprint != pki.Fingerprint(n.ca.Cert) {
+	if err != nil || tok.CAFingerprint != pki.Fingerprint(ca.Cert) {
 		n.refuse(w, r, http.StatusUnauthorized, "TOKEN_INVALID", "the join token is unknown, used or expired")
 		return
 	}
@@ -150,7 +153,7 @@ func (n *Node) handleJoin(w http.ResponseWriter, r *http.Request) {
 		n.refuse(w, r, http.StatusBadRequest, "BAD_REQUEST", "the join request key must be ECDSA P-256")
 		return
 	}
-	if n.ca.Key == nil {
+	if ca.Key == nil {
 		n.refuse(w, r, http.StatusServiceUnavailable, "CA_KEY_MISSING", "this node holds no CA key")
 		return
 	}
@@ -190,6 +193,12 @@ func (n *Node) handleJoin(w http.ResponseWriter, r *http.Request) {
 		if cur.Writer != n.id.NodeID {
 			return refuse(http.StatusConflict, "NOT_WRITER", "only the writer admits new nodes")
 		}
+		// The members' certificates are not all of this CA any more, and an
+		// earlier version takes no others. The token is kept.
+		if !req.NewCA && cur.replacedCA() {
+			return refuse(http.StatusConflict, "VERSION_TOO_OLD", "this cluster got a new CA key when a node was removed, and this node's version of Sitebin cannot join it; "+
+				"install the version the writer runs ("+orUnknown(n.o.Version)+") on this node and join again with the same token")
+		}
 		if _, taken := cur.Find(req.Name); taken {
 			// The token is kept: the joiner can retry under another name.
 			return refuse(http.StatusConflict, "NAME_TAKEN", fmt.Sprintf(
@@ -207,13 +216,13 @@ func (n *Node) handleJoin(w http.ResponseWriter, r *http.Request) {
 		// unlisted certificate grants nothing, so only the durable writes can
 		// fail after the consume.
 		nodeID := ids.New()
-		cert, err := n.ca.IssueNode(block.Bytes, nodeID, nowAt)
+		cert, err := ca.IssueNode(block.Bytes, nodeID, nowAt)
 		if err != nil {
 			return err
 		}
 		entry := NodeEntry{
 			ID: nodeID, Name: req.Name, Address: req.Address, Serving: false,
-			Fingerprint: pki.Fingerprint(cert), JoinedAt: nowAt, Version: req.Version,
+			Fingerprint: pki.Fingerprint(cert), JoinedAt: nowAt, Version: req.Version, NewCA: req.NewCA,
 		}
 		if err := consumeTokenLocked(n.dir, tok.Secret, nowAt); err != nil {
 			return err
@@ -234,7 +243,7 @@ func (n *Node) handleJoin(w http.ResponseWriter, r *http.Request) {
 		}
 		out = joinResponse{
 			NodeID: nodeID, ClusterID: next.ClusterID, Certificate: string(pki.EncodeCert(cert)),
-			CACertificate: string(pki.EncodeCert(n.ca.Cert)), State: next,
+			CACertificate: string(pki.EncodeCert(ca.Cert)), State: next,
 		}
 		return nil
 	})

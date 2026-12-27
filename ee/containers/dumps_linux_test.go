@@ -16,8 +16,9 @@ import (
 // A project writes its data folder while a backup looks at it. A named pipe it
 // puts where a folder was must not hold the backup up.
 func TestAWalkOverADataFolderNeverWaits(t *testing.T) {
-	files := t.TempDir()
-	sub, pipe := filepath.Join(files, "data", "sub"), filepath.Join(files, "pipe")
+	dir := t.TempDir()
+	files := siteFiles(dir, siteA)
+	sub, pipe := filepath.Join(files, "data", "sub"), filepath.Join(dir, "pipe")
 	if err := os.MkdirAll(sub, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -40,7 +41,7 @@ func TestAWalkOverADataFolderNeverWaits(t *testing.T) {
 	d := database{kind: dbexec.MySQL, dir: "/var/lib/mysql", vol: Volume{Folder: "data", Target: "/var/lib/mysql"}}
 	for name, walk := range map[string]func(){
 		"the size":    func() { folderSize(files, "data") },
-		"the changes": func() { changedSince(files, d, time.Time{}, time.Now().Add(time.Hour)) },
+		"the changes": func() { changedSince(dir, siteA, d, time.Time{}, time.Now().Add(time.Hour)) },
 	} {
 		done := make(chan struct{})
 		go func() {

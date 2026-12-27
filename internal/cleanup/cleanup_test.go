@@ -946,8 +946,8 @@ func TestRunSkipsWhileNotWriter(t *testing.T) {
 }
 
 // A cluster's follower runs no sweep, and still removes the dumps on its own
-// disk that nothing needs.
-func TestRunLocalDumps(t *testing.T) {
+// disk that nothing needs, pass after pass.
+func TestRunFollowerTakesEveryTick(t *testing.T) {
 	st, err := store.New(t.TempDir(), "sitebin.example", 1<<20, 10)
 	if err != nil {
 		t.Fatal(err)
@@ -963,7 +963,7 @@ func TestRunLocalDumps(t *testing.T) {
 	t.Cleanup(func() { newTicker = oldTicker })
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	go func() { RunLocalDumps(ctx, st, time.Hour); close(done) }()
+	go func() { RunFollower(ctx, st, time.Hour); close(done) }()
 	defer func() { cancel(); <-done }()
 	for range 2 { // the second is taken once the first pass has ended
 		select {
@@ -1024,6 +1024,54 @@ func TestRunClearsWhatTheLastRunLeft(t *testing.T) {
 	<-passes
 	if !gone(young) {
 		t.Error("a pass left it")
+	}
+}
+
+// A node that was off for weeks has dumps whose time is long over: the first
+// pass is at the start, and the next ones follow.
+func TestRunFollowerRemovesOldDumps(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.NewFollower(dir, "sitebin.example", 1<<20, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "sites"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dump := filepath.Join(dir, "db-restore", "a-site-that-is-gone", "db.mysql.sql")
+	put := func() {
+		t.Helper()
+		if err := errors.Join(os.MkdirAll(filepath.Dir(dump), 0o700), os.WriteFile(dump, []byte("x"), 0o600)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gone := func(when string) {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+			if _, err := os.Lstat(dump); errors.Is(err, os.ErrNotExist) {
+				return
+			}
+		}
+		t.Fatalf("the dump is still there %s", when)
+	}
+	ticks := make(chan time.Time)
+	oldTicker := newTicker
+	newTicker = func(time.Duration) (<-chan time.Time, func()) { return ticks, func() {} }
+	t.Cleanup(func() { newTicker = oldTicker })
+
+	put()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { RunFollower(ctx, st, time.Hour); close(done) }()
+	gone("after the start")
+	put()
+	ticks <- time.Now()
+	gone("after a tick")
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("RunFollower did not stop")
 	}
 }
 

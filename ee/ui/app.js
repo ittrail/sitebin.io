@@ -876,6 +876,7 @@
     "too-large": "its dump grew too large",
     "no-room": "too little free disk space",
     "other-folder": "it keeps its data in another folder than its image does",
+    "not-here": "not even as its files: the node that made the snapshot did not have all of it",
   };
   const KINDS = { hourly: "Hourly", nightly: "Nightly", predeploy: "Before a deploy", archive: "Backup" };
   const stamp = (iso) => iso ? new Date(iso).toLocaleString("en-GB", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" }) : "—";
@@ -978,6 +979,9 @@
   const EPOCHS = { init: "Cluster created", switchover: "Switchover", promote: "Promotion", restore: "Restore", resume: "Resumed" };
   const HOT_COPY = "started from a hot copy of its database: restore it from a backup on its Backups tab if it matters";
   const SWITCH_FOR = 10 * 60000; // how long the view follows a switch it started
+  const SETTLE_FOR = 2 * 60000; // and how long it goes on while the nodes that started again come back
+  const switchBanner = (name, step) => '<div class="banner"><strong>Switching the writer to ' + esc(name) + "</strong>&nbsp;" + esc(step) +
+    "… New writes wait for the new writer; the nodes in rotation keep serving visitors. This page updates by itself.</div>";
   let clusterPoll = null;
   const secs = (x) => (x < 1 ? "under 1 s" : x < 90 ? Math.round(x) + " s" : Math.round(x / 60) + " min");
   // clusterPost posts a cluster action. A warning the operator may override
@@ -991,6 +995,14 @@
       if (!(await confirm("Go on anyway?", err.message, label, true))) return null;
       return await post(path, Object.assign({}, fields, { force: "1" }));
     }
+  }
+  // signInAgain answers the refusal of an action that needs a fresh sign-in,
+  // and reports whether err was one. The sign-in comes back to this page; the
+  // action is not repeated by itself.
+  async function signInAgain(err) {
+    if (!err.data || err.data.reason !== "fresh_sign_in_required") return false;
+    if (await dialog({ title: "Sign in again", body: err.message, actions: [{ label: "Cancel", value: null }, { label: "Sign in again", value: true, primary: true }] })) location.href = "/account/confirm";
+    return true;
   }
   async function renderCluster() {
     clearTimeout(clusterPoll);
@@ -1022,6 +1034,7 @@
     // The switch this page started ends with its outcome, once its target
     // is the writer, or after SWITCH_FOR.
     let sw = S.clusterSwitch;
+    if (sw || (h.id && !h.outcome)) S.clusterSettles = Date.now() + SETTLE_FOR;
     if (sw) {
       const t = byID[sw.target];
       if (h.id === sw.id && h.outcome) {
@@ -1035,11 +1048,11 @@
     }
     const running = !!(h.id && !h.outcome);
     const switching = running || !!sw;
+    const settling = !switching && (c.warnings || []).length > 0 && Date.now() < (S.clusterSettles || 0);
 
     let banner = "";
     if (switching) {
-      banner = '<div class="banner"><strong>Switching the writer to ' + esc(running ? nameOf(h.target) : sw.name) + "</strong>&nbsp;" + esc(running ? SWSTEP[h.step] || h.step : "Starting") +
-        "… New writes wait for the new writer; the nodes in rotation keep serving visitors. This page updates by itself.</div>";
+      banner = switchBanner(running ? nameOf(h.target) : sw.name, running ? SWSTEP[h.step] || h.step : "Starting");
     } else if (h.id && h.outcome && h.outcome !== "done") {
       banner = '<div class="banner err"><strong>The last switch to ' + esc(nameOf(h.target)) + (h.outcome === "aborted" ? " was aborted" : " has an unknown outcome") + "</strong>&nbsp;" + esc(h.message || "") + "</div>";
     }
@@ -1061,11 +1074,13 @@
       const notes = [];
       if (n.role !== "writer" && !n.promotable && n.reasons.length) notes.push("Not promotable: " + n.reasons.join("; ") + ".");
       if (n.warnings.length) notes.push("Warnings: " + n.warnings.join("; ") + ".");
+      const dbs = (n.databases || []).length ? '<tr class="why"><td colspan="12"><details><summary>Database replicas of ' + esc(n.name) + "</summary><ul>" +
+        n.databases.map((d) => "<li><b>" + esc(d.name) + "</b> " + esc(d.text) + "</li>").join("") + (n.databases_more ? "<li>and " + esc(n.databases_more) + " more</li>" : "") + "</ul></details></td></tr>" : "";
       return "<tr><td><b>" + esc(n.name) + "</b>" + (self ? ' <span class="faint">(this node)</span>' : "") + '<span class="sub">' + esc(n.address || "no cluster address") + "</span></td>" +
         "<td>" + (n.role === "writer" ? '<span class="st s-info">' + ic("edit") + "Writer</span>" : "Follower") + '</td><td class="num">' + esc(n.epoch) + '</td><td class="num">' + esc(n.version || "—") + "</td>" +
-        "<td>" + flag(n.serving, "On", "Off") + "</td><td>" + flag(n.in_rotation, "Yes", "No") + "</td><td>" + current + '</td><td class="num">' + contact + "</td><td>" + reach + "</td><td>" + conf + '</td><td class="num">' + esc(n.replicas) + "</td>" +
+        "<td>" + flag(n.serving, "On", "Off") + "</td><td>" + flag(n.in_rotation, "Yes", "No") + "</td><td>" + current + '</td><td class="num">' + contact + "</td><td>" + reach + "</td><td>" + conf + '</td><td class="num"><span class="st s-' + esc(n.replica_state) + '">' + esc(n.replicas) + "</span></td>" +
         '<td class="r">' + (writer ? '<button class="btn ghost icon rowmenu" type="button" data-cmenu="' + esc(n.id) + '" aria-label="Actions for ' + esc(n.name) + '"' + (switching ? " disabled" : "") + ">" + ic("dots") + "</button>" : "") + "</td></tr>" +
-        (notes.length ? '<tr class="why"><td colspan="12">' + esc(notes.join(" ")) + "</td></tr>" : "");
+        (notes.length ? '<tr class="why"><td colspan="12">' + esc(notes.join(" ")) + "</td></tr>" : "") + dbs;
     }).join("");
 
     const hist = (c.history || []).slice(-16).reverse();
@@ -1075,16 +1090,23 @@
     const asideHTML = asides.length ? '<div class="lines">' + asides.map((s) => '<div class="line">' + ic("folder") + '<div class="grow"><span class="a">' + esc(s.node) + " · " + esc(s.dir) + '</span><span class="s">' +
       esc(s.units + (s.units === 1 ? " unit" : " units") + " written in epoch " + s.epoch + " after change " + s.after_seq + " · " + stamp(s.at) + " · why: " + (s.why && s.why.length ? s.why.join(", ") : "not reported")) + "</span></div></div>").join("") + "</div>" :
       '<p class="d" style="margin:0">None.</p>';
-    const hot = (c.hot_copies || []).length ? '<section class="panel"><h3>After the promotion</h3><div class="lines">' + c.hot_copies.map((id) => '<div class="line">' + ic("alert") + '<div class="grow"><a class="a" href="#/register" data-hotcopy="' + esc(id) + '">' + esc(id) + '</a><span class="s warn">' + esc(HOT_COPY) + ".</span></div></div>").join("") + "</div></section>" : "";
+    const fromReplica = c.from_replica ? '<p class="d">' + esc(c.from_replica + (c.from_replica === 1 ? " database" : " databases") + " started from a replica.") + "</p>" : "";
+    const hot = fromReplica || (c.hot_copies || []).length ? '<section class="panel"><h3>After the promotion</h3>' + fromReplica + '<div class="lines">' + (c.hot_copies || []).map((id) => '<div class="line">' + ic("alert") + '<div class="grow"><a class="a" href="#/register" data-hotcopy="' + esc(id) + '">' + esc(id) + '</a><span class="s warn">' + esc(HOT_COPY) + ".</span></div></div>").join("") + "</div></section>" : "";
+    const dbLine = (icon, title, sub, warn) => '<div class="line">' + ic(icon) + '<div class="grow"><span class="a">' + esc(title) + '</span><span class="s' + (warn ? " warn" : "") + '">' + esc(sub) + "</span></div></div>";
+    const held = (c.held || []).length ? '<section class="panel"><h3>Held back</h3><p class="d">The writer does not hand these sites to the other nodes, because it does not know their databases to be complete. <code>sitebin cluster status</code> on the writer says what ends each.</p><div class="lines">' +
+      c.held.map((h) => dbLine("alert", h.site + (h.folder ? "/" + h.folder : "") + " on " + h.node, h.text + (h.since ? " · since " + stamp(h.since) : ""), true)).join("") + "</div></section>" : "";
+    const kept = (c.kept || []).length ? '<section class="panel"><h3>Kept database copies</h3><p class="d">Copies that are out of use, those that wait for a decision first. On the node that has one, <code>sitebin cluster replica use &lt;site&gt; &lt;copy&gt;</code> takes it as the database and <code>sitebin cluster replica forget &lt;site&gt; &lt;copy&gt;</code> deletes it.</p><div class="lines">' +
+      c.kept.map((k) => dbLine("folder", k.site + "/" + k.folder + " · " + k.name + " on " + k.node, [k.waits ? "waits for a decision" : "", "out of use since " + k.day, k.size, k.text].filter(Boolean).join(" · "), k.waits)).join("") + "</div></section>" : "";
     const help = '<section class="panel"><h3>When the writer is gone</h3><p class="d">A switch needs the writer, and this page runs it on the writer\'s console. With the writer gone, promote a follower by running <code>sitebin cluster promote --accept-loss</code> on it. First make sure the old writer is down or cut off from the distributor: Sitebin cannot fence it, so it could otherwise go on taking changes that the cluster then loses.</p>' +
       '<p class="d" style="margin:0">A writer that waits after a restart, because it cannot tell whether another node was promoted meanwhile, is resumed with <code>sitebin cluster resume</code> once you are sure none was.</p></section>';
 
     view.innerHTML = head("Cluster", lede, (writer ? '<button class="btn" type="button" data-token' + (switching ? " disabled" : "") + ">" + ic("key") + "Join token</button>" : "") + '<button class="btn" type="button" data-refresh>' + ic("refresh") + "Refresh</button>") + "<div data-cluster-view></div>" + banner +
       '<section><h3 class="bh">Nodes <span class="faint" style="font-weight:400;font-size:12.5px">' + c.nodes.length + " · epoch " + esc(c.epoch) + '</span></h3><div class="tblwrap"><table class="tbl"><thead><tr><th>Name</th><th>Role</th><th>Epoch</th><th>Version</th><th>Serving</th><th>In rotation</th><th>Current / behind</th><th>Last contact</th><th>Reachability</th><th>Configuration</th><th>Replicas</th><th></th></tr></thead><tbody>' + rows + "</tbody></table></div></section>" +
-      hot + '<div class="wgrid" style="margin-top:16px"><div class="wcol">' +
+      hot + held + kept + '<div class="wgrid" style="margin-top:16px"><div class="wcol">' +
       '<section class="panel"><h3>Set aside</h3><p class="d">What a node wrote as the writer that the cluster did not keep, copied below cluster/diverged on that node and kept for 30 days.</p>' + asideHTML + "</section>" + help +
       '</div><div class="wcol"><section class="panel"><h3>Epochs</h3>' + histHTML + "</section></div></div>";
     if (switching) again(2000);
+    else if (settling) again(5000);
 
     const clusterServe = async (n, on) => {
       try {
@@ -1101,20 +1123,24 @@
         if (!a) return;
         S.clusterSwitch = { id: a.id, target: n.id, name: n.name, at: Date.now() };
         toast("The switch to " + n.name + " has started.");
+        // The next answer may wait until the switch is over.
+        const at = view.querySelector("[data-cluster-view]");
+        if (at) at.insertAdjacentHTML("afterend", switchBanner(n.name, "Starting"));
         renderCluster();
-      } catch (err) { fail(err); }
+      } catch (err) { if (!(await signInAgain(err))) fail(err); }
     };
     const clusterRemove = async (n) => {
-      const v = await dialog({ title: "Remove " + n.name + " from the cluster?", body: "Its certificate is refused from now on, and it leaves the cluster once it learns of it. To join again, it starts from an empty data folder with a new join token. Its folder keeps a copy of this cluster's data and of the instance secret, which signs every sign-in. So the cluster gets a new secret: every node starts again, and everybody signs in again, you too. Form webhooks are signed with other secrets from then on: their owners make new ones. Type its name, " + n.name + ", to go on.",
+      const v = await dialog({ title: "Remove " + n.name + " from the cluster?", body: "Its certificate is refused from now on, and it leaves the cluster once it learns of it. To join again, it starts from an empty data folder with a new join token. Its folder keeps a copy of this cluster's data and of the instance secret, which signs every sign-in. So the cluster gets a new CA key, which ends the join tokens made before, and a new secret: every node starts again, and everybody signs in again, you too. Form webhooks are signed with other secrets from then on: their owners make new ones. Type its name, " + n.name + ", to go on.",
         html: '<div class="field"><input type="text" name="confirm" autocomplete="off" placeholder="' + esc(n.name) + '" aria-label="Type the node\'s name"></div>', actions: [{ label: "Cancel", value: null }, { label: "Remove", value: true, danger: true }] });
       if (!v) return;
+      toast("Removing " + n.name + ". This waits until the other nodes have confirmed it, for up to 20 seconds.");
       try {
         const a = await clusterPost("/account/admin/cluster/remove", { node: n.name, confirm: v.fields.confirm }, "Remove it");
         if (!a) return;
-        toast(n.name + " is removed from the cluster.");
-        if (a.secret_kept) await dialog({ title: n.name + " is removed", body: a.secret_kept, actions: [{ label: "OK", value: true, primary: true }] });
+        toast(n.name + " is removed from the cluster." + (a.left_open ? "" : " Sitebin starts again now: sign in again in a moment."));
+        if (a.left_open) await dialog({ title: n.name + " is removed", body: a.left_open, actions: [{ label: "OK", value: true, primary: true }] });
         renderCluster();
-      } catch (err) { fail(err); }
+      } catch (err) { if (!(await signInAgain(err))) fail(err); }
     };
     view.onclick = async (e) => {
       if (e.target.closest("[data-refresh]")) { renderCluster(); return; }
@@ -1124,7 +1150,7 @@
         try {
           const a = await post("/account/admin/cluster/token", {});
           await dialog({ title: "Join token", body: "Start the new node with an empty data folder and these two settings before " + stamp(a.expires) + ". The token lets one node join, once, and is not shown again.", secret: a.join });
-        } catch (err) { fail(err); }
+        } catch (err) { if (!(await signInAgain(err))) fail(err); }
         return;
       }
       const mb = e.target.closest("[data-cmenu]");

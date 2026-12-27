@@ -99,6 +99,7 @@ func (a *API) enterContainerMode(site *store.Site) error {
 		if m.Container == nil {
 			m.Container = &store.ContainerMeta{}
 		}
+		m.Container.AppliedAt = nil // leaving did not always clear it
 		m.Container.Enabled = true
 		m.Container.RestartSeq++
 		m.Container.Status = store.ContainerStarting
@@ -196,7 +197,11 @@ func (a *API) leaveContainerMode(site *store.Site) (_ *stoppedProject, err error
 		}
 		if m.Container != nil {
 			m.Container.Status = store.ContainerStopped
-			m.Container.Services = nil
+			// Nobody keeps with what the project ran, so nobody may ask what
+			// became of it: in container mode again, it begins anew. Whatever a
+			// database of it had is in the site's files, or the site could not
+			// have left (refuseHeld).
+			m.Container.Services, m.Container.AppliedAt = nil, nil
 		}
 		return nil
 	}); err != nil {
@@ -421,6 +426,9 @@ func (a *API) containerPayload(site *store.Site) map[string]any {
 		})
 	}
 	out["services"] = services
+	if len(c.Notes) > 0 {
+		out["notes"] = c.Notes
+	}
 	if c.ObservedAt != nil {
 		out["observed_at"] = c.ObservedAt
 	}
@@ -436,6 +444,7 @@ func (s siteService) containerSiteOf(site *store.Site) ext.ContainerSite {
 		Container: site.Meta.Mode == store.ModeContainer,
 		Expired:   site.Meta.Expired(time.Now()),
 		Locked:    site.Meta.IsLocked(),
+		Deleted:   site.Meta.Deleting(),
 		MaxBytes:  s.a.st.EffMaxBytes(site),
 		Name:      site.Meta.Name,
 	}
@@ -515,6 +524,35 @@ func (s siteService) PrepareMountPoint(viewID, folder, sub string) error {
 	return s.a.st.PrepareMountPoint(site, folder, sub)
 }
 
+func (s siteService) ReplaceVolume(viewID, name, from, keep string) error {
+	return s.onVolume(viewID, func(site *store.Site) error { return s.a.st.ReplaceVolume(site, name, from, keep) })
+}
+
+func (s siteService) CheckVolumeCopy(viewID, name, from string) error {
+	return s.onVolume(viewID, func(site *store.Site) error { return s.a.st.CheckVolumeCopy(site, name, from) })
+}
+
+func (s siteService) ReserveVolume(viewID, name string) error {
+	return s.onVolume(viewID, func(site *store.Site) error { return s.a.st.ReserveVolume(site, name) })
+}
+
+func (s siteService) TakeVolume(viewID, name, to string) error {
+	return s.onVolume(viewID, func(site *store.Site) error { return s.a.st.TakeVolume(site, name, to) })
+}
+
+// onVolume runs fn, an operation on one of the site's folders as a whole, and
+// answers its refusals as the seam's.
+func (s siteService) onVolume(viewID string, fn func(site *store.Site) error) error {
+	site, err := s.a.st.ByViewID(viewID)
+	if err == nil {
+		err = fn(site)
+	}
+	if errors.Is(err, store.ErrNotContainerSite) {
+		return fmt.Errorf("%w: %s", ext.ErrNotContainerSite, viewID)
+	}
+	return mapSiteErr(err, viewID)
+}
+
 var _ ext.DatabaseRestores = siteService{}
 
 func (s siteService) PendingDatabases(viewID string) ([]ext.PendingDatabase, error) {
@@ -552,6 +590,15 @@ func (s siteService) GiveUpDatabase(viewID, service, note string) error {
 		return mapSiteGone(err, viewID)
 	}
 	return mapSiteGone(s.a.st.GiveUpDatabase(site, service, note), viewID)
+}
+
+func (s siteService) SetAsideDatabase(viewID, service, note string) (string, error) {
+	site, err := s.a.st.ByViewID(viewID)
+	if err != nil {
+		return "", mapSiteGone(err, viewID)
+	}
+	kept, err := s.a.st.SetAsideDatabase(site, service, note)
+	return kept, mapSiteGone(err, viewID)
 }
 
 func (s siteService) ForgetDatabaseNotes(viewID string) error {
@@ -606,8 +653,12 @@ func (s siteService) SetContainerState(viewID string, st ext.ContainerState) err
 			c.Services = append(c.Services, store.ContainerService{
 				Name: sv.Name, Image: sv.Image, Egress: sv.Egress, Volumes: sv.Volumes,
 				Ports: slices.Clone(sv.Ports), State: sv.State, Host: sv.Host, Limits: storeLimits(sv.Limits),
+				Unbroken:   sv.Unbroken,
+				NoReplica:  sv.NoReplica,
+				Checkpoint: sv.Checkpoint,
 			})
 		}
+		c.Notes = slices.Clone(st.Notes)
 		c.ObservedAt = &now
 		return nil
 	})
@@ -623,7 +674,7 @@ func (s siteService) SyncContainerEndpoints(viewID string, endpoints []string) e
 }
 
 func observedOf(c *store.ContainerMeta) ext.ContainerState {
-	st := ext.ContainerState{Status: c.Status, Message: c.Message, AppliedHash: c.AppliedHash, AppliedSeq: c.AppliedSeq, RanHash: c.RanWith()}
+	st := ext.ContainerState{Status: c.Status, Message: c.Message, AppliedHash: c.AppliedHash, AppliedSeq: c.AppliedSeq, RanHash: c.RanWith(), Notes: slices.Clone(c.Notes)}
 	if c.AppliedAt != nil {
 		st.AppliedAt = *c.AppliedAt
 	}
@@ -631,6 +682,9 @@ func observedOf(c *store.ContainerMeta) ext.ContainerState {
 		st.Services = append(st.Services, ext.ContainerService{
 			Name: sv.Name, Image: sv.Image, Egress: sv.Egress, Volumes: sv.Volumes,
 			Ports: slices.Clone(sv.Ports), State: sv.State, Host: sv.Host, Limits: extLimits(sv.Limits),
+			Unbroken:   sv.Unbroken,
+			NoReplica:  sv.NoReplica,
+			Checkpoint: sv.Checkpoint,
 		})
 	}
 	return st

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ittrail/sitebin.io/ee/cluster/dbreplica"
 	"github.com/ittrail/sitebin.io/ee/cluster/repl"
 	"github.com/ittrail/sitebin.io/internal/store"
 )
@@ -33,9 +34,10 @@ const (
 	// it holds now is unknown, so a follower is not promotable. More
 	// than twice the longest long poll (25 s).
 	PromotableContact = 60 * time.Second
-	// maxFailingNamed bounds the units that keep failing a Currency names
-	// one by one; the rest are counted.
-	maxFailingNamed = 5
+	// maxUnitsNamed bounds the units a Currency names one by one, of each kind:
+	// those that keep failing, the sites not here yet, and those whose
+	// container data is late. The rest are counted.
+	maxUnitsNamed = 5
 )
 
 // Currency is what a node can be trusted with now.
@@ -67,6 +69,22 @@ type Currency struct {
 	// ConfigDiffers names the configuration groups in which a follower
 	// differs from its writer; never a digest.
 	ConfigDiffers []string `json:"config_differs,omitempty"`
+
+	// Databases are a follower's database replicas, the worst first, at most
+	// dbreplica.MaxStatuses; DatabaseCounts counts every one by its state.
+	// DatabasesUnknown: the node has not looked at them all yet.
+	Databases        []dbreplica.Status      `json:"databases,omitempty"`
+	DatabaseCounts   map[dbreplica.State]int `json:"database_counts,omitempty"`
+	DatabasesUnknown bool                    `json:"databases_unknown,omitempty"`
+	// Held are the databases for which the writer holds a site back, at most
+	// maxReportedHeld. KeptCopies are the database copies out of use on the
+	// node, those that wait for a decision first, at most maxReportedKept of
+	// KeptCount.
+	Held       []HeldSite `json:"held,omitempty"`
+	KeptCopies []KeptCopy `json:"kept_copies,omitempty"`
+	KeptCount  int        `json:"kept_count,omitempty"`
+	// KeptUnknown: the node cannot list them all, so KeptCount may be short.
+	KeptUnknown bool `json:"kept_unknown,omitempty"`
 }
 
 // clone copies c and its lists.
@@ -74,6 +92,7 @@ func (c Currency) clone() Currency {
 	c.Reasons = slices.Clone(c.Reasons)
 	c.Warnings = slices.Clone(c.Warnings)
 	c.ConfigDiffers = slices.Clone(c.ConfigDiffers)
+	c.cloneDatabases()
 	return c
 }
 
@@ -84,6 +103,7 @@ func (c Currency) clone() Currency {
 // though their gate still serves, so that a check for a node left in
 // rotation never counts them.
 func (n *Node) Currency() Currency {
+	n.readReplicaNeed()
 	c := n.decide(n.o.Now(), n.cur.Load())
 	if c.InRotation && !n.servesVisitors(true) {
 		c.InRotation = false
@@ -98,6 +118,7 @@ func (n *Node) Currency() Currency {
 			c.Reasons = append(c.Reasons, why)
 		}
 	}
+	n.ownLists(&c)
 	return c
 }
 
@@ -105,7 +126,17 @@ func (n *Node) Currency() Currency {
 // every request a site serves: memory only (the state in cur and the
 // follower's progress, never a file), from a decision at most decideEvery
 // old.
-func (n *Node) InRotation() bool { return n.hot().InRotation }
+//
+// The writer of a switchover goes on answering by its own serving switch
+// until it ends, also once the state it holds names the target: the decision
+// would then judge it as a follower, which it never ran as, and the core would
+// refuse every request before the writer gate could hold it or pass it on.
+func (n *Node) InRotation() bool {
+	if st := n.cur.Load(); st != nil && n.sw.handing.Load() && st.Writer != n.id.NodeID && n.handingTo(st.Writer) {
+		return n.ownServing()
+	}
+	return n.hot().InRotation
+}
 
 // ServingCurrent reports whether this node serves what the writer serves,
 // as InRotation decides it.
@@ -158,9 +189,28 @@ func (n *Node) hot() Currency {
 	return c
 }
 
+// A follower's reasons that say its copy may lack something the writer has
+// (lackReason): a unit that keeps failing, by name with its cause, or counted;
+// a site whose first copy is not in yet, by name, or counted; and a comparison
+// with the writer that never ended or found more than it could settle.
+const (
+	cannotBeApplied   = " cannot be applied"
+	notHereYet        = " not here yet"
+	neverReconciled   = "not reconciled since the start"
+	reconcileNotClean = "the last reconciliation is not clean"
+)
+
+// lackReason reports whether reason, from a follower's report, is one of
+// those.
+func lackReason(reason string) bool {
+	return reason == neverReconciled || reason == reconcileNotClean || strings.HasSuffix(reason, notHereYet) ||
+		strings.Contains(reason, cannotBeApplied+": ") || strings.HasSuffix(reason, " more units"+cannotBeApplied)
+}
+
 // A follower's reasons for changes it has still to apply: each count is
 // of units pending, the late one serving's. They clear once the writes
-// that keep making them calm down (pendingReason).
+// that keep making them calm down (pendingReason), as a site that is not here
+// yet does.
 const (
 	changesNotApplied     = "changes not applied"
 	changesNotAppliedLate = changesNotApplied + " for more than 5 s"
@@ -181,7 +231,7 @@ const (
 // pendingReason reports whether reason, from a follower's report, is one
 // of changes it has still to apply.
 func pendingReason(reason string) bool {
-	if reason == recordsNotReceived {
+	if reason == recordsNotReceived || strings.HasSuffix(reason, notHereYet) {
 		return true
 	}
 	count, rest, ok := strings.Cut(reason, " ")
@@ -203,7 +253,8 @@ func pendingReason(reason string) bool {
 // rules. A follower the state named the writer that stores a newer state
 // naming another, before it ended (another node's promotion, a resume),
 // took over no longer (lostWriter): its drain lifts unless something else
-// holds it. It runs under the node lock when this node's own write stored
+// holds it. The streams to databases that st does not let go on end, too
+// (dbstream.go). It runs under the node lock when this node's own write stored
 // st, so it reads no file and takes no lock of the state's.
 func (n *Node) setCur(st State) {
 	for {
@@ -225,6 +276,7 @@ func (n *Node) setCur(st State) {
 			case loses:
 				n.lostWriter()
 			}
+			n.sweepDatabaseStreams()
 			return
 		}
 	}
@@ -271,7 +323,7 @@ func (n *Node) decide(now time.Time, st *State) Currency {
 	// Serving-current.
 	var serving []string
 	if !p.Reconciled {
-		serving = append(serving, "not reconciled since the start")
+		serving = append(serving, neverReconciled)
 	}
 	if p.Contact.IsZero() {
 		serving = append(serving, "no answer from the writer yet")
@@ -296,6 +348,12 @@ func (n *Node) decide(now time.Time, st *State) Currency {
 		serving = append(serving, fmt.Sprintf("serving format %d is older than the writer's %d; update this node", store.ServingFormat, p.WriterFormat))
 	}
 	c.ServingCurrent = len(serving) == 0
+	// The writer started again, and this node compares everything with it: it
+	// holds what it served while the writer was away, and goes on serving it
+	// under the same limit. The writer it hears again may not serve yet, so
+	// leaving the rotation here could leave the visitors no node at all. What
+	// the comparison finds is pending from then on, and late after ServingLag.
+	comparing := !p.Reconciled && len(serving) == 1 && !p.KnownTo.IsZero() && now.Sub(p.KnownTo) <= n.o.StaleAfter
 
 	// How long the writer has not answered. Contact moves only on an
 	// accepted journal answer; before the first, "no answer from the
@@ -314,16 +372,21 @@ func (n *Node) decide(now time.Time, st *State) Currency {
 	if silent > PromotableContact {
 		promote = append(promote, noContact+"; promotable cannot be known")
 	}
-	statsLate, containerLate, other := false, false, 0
-	var failing []string
+	statsLate, other := false, 0
+	var failing, missing, containerLate []string
 	for _, u := range p.Pending {
+		if u.Missing && u.Failing == "" {
+			missing = append(missing, u.Unit+" is"+notHereYet)
+		}
 		switch {
 		case u.Failing != "":
-			failing = append(failing, u.Unit+" cannot be applied: "+u.Failing)
+			failing = append(failing, u.Unit+cannotBeApplied+": "+u.Failing)
 		case u.Stats:
 			statsLate = statsLate || now.Sub(u.Received) >= StatsLag
 		case u.ContainerFiles:
-			containerLate = containerLate || now.Sub(u.Received) >= ContainerDataLag
+			if now.Sub(u.Received) >= ContainerDataLag {
+				containerLate = append(containerLate, u.Unit)
+			}
 		default:
 			other++
 		}
@@ -331,18 +394,14 @@ func (n *Node) decide(now time.Time, st *State) Currency {
 	if statsLate {
 		promote = append(promote, "statistics more than 5 minutes behind")
 	}
-	if containerLate {
-		promote = append(promote, "container data more than 15 minutes behind")
+	if len(containerLate) > 0 {
+		promote = append(promote, "container data more than 15 minutes behind: "+strings.Join(named(containerLate, ""), ", "))
 	}
 	if other > 0 {
 		promote = append(promote, fmt.Sprintf("%d %s", other, changesNotApplied))
 	}
-	// Each unit that keeps failing, by name (at most maxFailingNamed).
-	sort.Strings(failing)
-	if len(failing) > maxFailingNamed {
-		failing = append(failing[:maxFailingNamed], fmt.Sprintf("%d more units cannot be applied", len(failing)-maxFailingNamed))
-	}
-	promote = append(promote, failing...)
+	promote = append(promote, named(missing, notHereYet)...)
+	promote = append(promote, named(failing, " units"+cannotBeApplied)...)
 	// With nothing pending, a position short of the head is records this
 	// node has not received yet: a further page of the journal, or a head
 	// read after the records it answered.
@@ -351,7 +410,7 @@ func (n *Node) decide(now time.Time, st *State) Currency {
 	}
 	// A unit either side could not read keeps it unclean.
 	if !p.ReconcileClean {
-		promote = append(promote, "the last reconciliation is not clean")
+		promote = append(promote, reconcileNotClean)
 	}
 	var writerVersion string
 	if st != nil {
@@ -373,10 +432,12 @@ func (n *Node) decide(now time.Time, st *State) Currency {
 		c.ConfigDiffers = d
 		promote = append(promote, "configuration differs from the writer's: "+strings.Join(d, ", "))
 	}
+	// The databases count for a promotion only, never for what visitors get.
+	promote = append(promote, n.databaseCurrency(&c, now)...)
 	c.Promotable = c.ServingCurrent && len(promote) == 0
 
 	// In rotation: a follower out of contact keeps serving its copy for
-	// StaleAfter.
+	// StaleAfter, and so does one that compares with a writer that is back.
 	var rotation []string
 	if !self.Serving {
 		rotation = append(rotation, servingOff)
@@ -384,10 +445,20 @@ func (n *Node) decide(now time.Time, st *State) Currency {
 	if silent > n.o.StaleAfter {
 		rotation = append(rotation, noContact)
 	}
-	c.InRotation = c.ServingCurrent && len(rotation) == 0
+	c.InRotation = (c.ServingCurrent || comparing) && len(rotation) == 0
 
 	c.Reasons = append(append(serving, promote...), rotation...)
 	return c
+}
+
+// named is names in order, at most maxUnitsNamed of them, and how many more
+// there are, followed by what.
+func named(names []string, what string) []string {
+	sort.Strings(names)
+	if n := len(names) - maxUnitsNamed; n > 0 {
+		names = append(names[:maxUnitsNamed], strconv.Itoa(n)+" more"+what)
+	}
+	return names
 }
 
 // compareVersions compares two release versions x.y.z, each with an optional

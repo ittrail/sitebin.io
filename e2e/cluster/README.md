@@ -5,15 +5,16 @@ and walks them through every scenario of cluster mode: joining, replication,
 serving and the rotation, forwarding, certificates, a planned switchover,
 crashes during each of its steps and during an apply, the staleness limit, an
 emergency promotion and the old writer's return, the version rule, an
-instance restore and planned restarts under load. This folder holds its configuration.
+instance restore, planned restarts under load and the database replicas of a
+container site. This folder holds its configuration.
 
 ```powershell
 powershell -File e2e\cluster.ps1 -Build      # builds both images first
-powershell -File e2e\cluster.ps1             # reuses sitebin:cluster-ee and sitebin:cluster-ee-old
+powershell -File e2e\cluster.ps1             # reuses the images of an earlier -Build
 ```
 
-A run takes about 30 minutes, about 40 with `-Build`, which adds two image
-builds (each runs `go vet` and the full `go test -tags ee` suite, 5 to 7
+A run takes about 3 hours (an estimate), about 15 minutes more with `-Build`,
+which adds two image builds (each runs `go vet` and the full `go test -tags ee` suite, 5 to 7
 minutes). It needs Docker Desktop on this host, `git` on the PATH, and
 internet access for the image pulls and the container site's `npm install`.
 
@@ -29,17 +30,18 @@ node does to containers, networks or volumes reaches another project.
 
 | Parameter | Default | What it does |
 |---|---|---|
-| `-Build` | off | builds `-Image` as version 1.2.0 and `-OldImage` as 1.1.0 (`--build-arg EDITION=enterprise --build-arg VERSION=...`); the Dockerfile is the repository's |
+| `-Build` | off | builds `-Image` as version 1.3.0 and `-OldImage` as 1.1.0 from the working tree (`--build-arg EDITION=enterprise --build-arg VERSION=...`) |
 | `-Image` | `sitebin:cluster-ee` | the image of every node |
 | `-OldImage` | `sitebin:cluster-ee-old` | the older version for the version rule (step 15) |
+| `-ReleasedImage` | `ghcr.io/ittrail/sitebin.io:1.3.0-ee`, pinned by digest | a published release without database replicas (steps 15, 23 to 25, 30 and 31); the cluster's engine pulls it |
 | `-BaseDomain` | `sitebin.test` | the nodes' `SITEBIN_BASE_DOMAIN`; every name the script builds from it follows |
 | `-HttpPort`, `-HttpsPort` | `48080`, `48443` | HAProxy's published ports, on 127.0.0.1 |
 | `-MailPort` | `48025` | Mailpit's web API, on 127.0.0.1 |
 | `-DindPort` | `23750` | the API of the cluster's own engine, on 127.0.0.1 (plain TCP, local only) |
 | `-PublicNet`, `-ClusterNet` | `10.231.0`, `10.231.1` | the first three octets of the two /24 networks inside the cluster's engine |
-| `-Until N` | `18` | stops after step N |
+| `-Until N` | `33` | stops after step N |
 | `-Keep` | off | leaves everything running (prints how to reach it) |
-| `-From N` | `1` | continues a kept run at step N; `-From 18` only cleans up |
+| `-From N` | `1` | continues a kept run at step N; `-From 33` only cleans up |
 | `-Long` | off | keeps the partition of step 13 for 5 min 30 s, so the follower's "cannot reach the writer for 5 minutes" mail is checked too |
 
 ## What runs
@@ -91,8 +93,8 @@ Pebble's issuing root plus the cluster's local CA root.
    two join tokens, f and t join; `serve on f`; `status` lists three nodes at
    epoch 1 with f in rotation and t off; `status --json` names no
    configuration difference and prints no fingerprint value; a fourth node
-   with another `SITEBIN_SMTP_PASS` shows `config_differs: [mail]` and is
-   removed.
+   with another `SITEBIN_SMTP_PASS` shows `config_differs: [mail]` and
+   leaves; the instance secret and the CA stay as they are.
 2. **Syncing.** Sign-ups, a create, a replace of the site's files, a rename,
    a site deletion, a domain with a path, a redirect, a git push and an
    account deleted through its dashboard form each reach every node within
@@ -185,7 +187,57 @@ Pebble's issuing root plus the cluster's local CA root.
     checks of the HTTP/2 download, of the 24 MiB one and of the writer's:
     HAProxy marks it down and cuts its connections within 2 s. (All of the
     8 MiB over HTTP/1.1 are on their way to the client by then.)
-18. **Cleanup** of everything the run made (unless `-Keep`).
+18. **A paused replica**: t is not promotable and `switch` is refused with the
+    site's name; unpaused it is promotable again.
+19. **A restarted follower and a killed database** replicate again without a
+    new copy.
+20. **A compose file that does not parse**: the switchover works, the other
+    site's project runs on the new writer.
+21. **The database out of the compose file** at an emergency promotion: the
+    project does not start on an empty database.
+22. **One node with files, two with replicas**: the writer is killed and the
+    promoted follower killed in the middle of the take-over; the files on the
+    third node stay complete.
+23. **A released node on a follower** for a while copies the database as files
+    (one on 1.2 takes nothing over); after the upgrade and a promotion before
+    the new copy is done, the project does not start on an older or empty
+    database.
+24. **A released node in the middle of a take-over** says that `db` is not a
+    folder; back on the new version the take-over goes on.
+25. **A released node cannot take over** (refused for its version); the
+    replica it did not know is kept for 30 days on the upgraded node, and
+    `replica use` starts the database from it.
+26. **A follower with containers off** copies the database as files and is no
+    target while the writer runs containers; with containers on again it is.
+27. **Deleting the site** removes replica containers, networks and folders.
+28. **Changes received and not applied** at a promotion are applied; what the
+    old writer took alone is in the database it sets aside, read on a copy.
+29. **A writer whose sites are missing** (an empty `sites/`): it answers with an
+    error, then does not start, and refuses a backup; the followers keep every
+    site, replica and copy; with the folder back all goes on.
+30. **Back to the released version and up again**, in the documented order,
+    with every confirmed row on both. This is before step 31, because no node
+    can go back once the cluster has a new CA.
+31. **Removing a node** changes the instance secret and the CA. While a node
+    runs the released version, the CA stays; once it is updated, the CA changes
+    by itself, and neither a token from before nor a released node can join.
+    With a node away, the command names it and keeps the secret; back, that node
+    takes the new list and the new CA. Otherwise every node has confirmed the
+    removal when the command ends: one start of the project, no new copy; and
+    the same with the writer killed right after it.
+32. **Leave, remove, restore and init**: replicas go, a folder on its own does
+    not start the project on an empty database, its instance restore and a new
+    cluster still hold it until `replica forget`, and no replica container is
+    left.
+33. **Cleanup** of everything the run made (unless `-Keep`).
+
+From step 8 on, a client inserts numbered rows into the container site's
+database, and the steps that move the writer check that every row the site
+confirmed is there (after an emergency: every row confirmed before the cut).
+
+No step proves: a PostgreSQL database; a replica given up at its memory limit,
+a full disk or a diverged one; the operator's mails about replicas; a
+`replica forget`; a machine other than the one engine all nodes share.
 
 At the end the script prints the measured numbers: each switchover's pause
 with the writes refused and cut during it, HAProxy's states of w and t
@@ -229,8 +281,12 @@ with the password `cluster-e2e-password` (test-only); the Cluster tab is
 under the admin view. Its certificates come from Pebble and the cluster's
 local CA (`.work/cluster/bundle.pem`), so the browser warns until you trust
 that bundle. Step 13 leaves a set-aside on w, a hot copy of the container
-site, and the warnings of the nodes. `-From 14` goes on, `-From 18` cleans
+site, and the warnings of the nodes. `-From 14` goes on, `-From 33` cleans
 up.
+
+To repeat a failed step, keep the cluster (`-Keep`) and run
+`-From N -Until N -Keep`. Steps 18 to 32 first bring the cluster to their own
+starting point (w writes, f and t replicate).
 
 ## Pinned images
 

@@ -108,7 +108,7 @@ func removedKeeps(name string) string {
 // SecretNotReplaced says why the secret was not replaced after name was
 // removed, and what to do unless its folder is erased.
 func SecretNotReplaced(name string, unreached []string, err error) string {
-	why := fmt.Sprintf("%s could not be reached, and a restart of the writer would wait for it", strings.Join(unreached, ", "))
+	why := fmt.Sprintf("%s could not be reached or has not confirmed the removal, and a restart of the writer would wait for it", strings.Join(unreached, ", "))
 	if err != nil {
 		why = err.Error()
 	}

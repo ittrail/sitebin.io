@@ -91,4 +91,10 @@ In a cluster only the writer keeps limits, and any node may become the writer: g
 every node such a disk, the agent and the setting. `sitebin cluster status` names a
 node whose setting differs (`containers`).
 
+A node's replica of a project's database lies outside the site's files: no storage
+limit covers it, on the file system or in Sitebin's sums. A new writer puts it among
+the files without a limit in the way, so that nothing of the database is lost, and
+the project's start then sets the limit again. If the files are over the plan by
+then, the project does not start and its edit page says so.
+
 `repquota -P /opt/sitebin` shows what is set.

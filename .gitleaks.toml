@@ -42,6 +42,18 @@ regexes = [
   '''gdpr-e2e-secret-0123456789abcdef0123456789''',
 ]
 
+# An invented database password in the shape of a replica's, in the tests of its SQL.
+[[allowlists]]
+description = "invented replica password in tests"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = [
+  '''(^|/)ee/cluster/dbreplica/flags_test\.go$''',
+  '''(^|/)ee/containers/replicasql_test\.go$''',
+]
+regexTarget = "match"
+regexes = ['''Sb1-x9_fbS9of45Wp2_4FShsAS2INkQ5''']
+
 # A lock token's shape check: the hex alphabet it may consist of.
 [[allowlists]]
 description = "hex alphabet in a token-shape check"

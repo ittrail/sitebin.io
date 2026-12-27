@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -192,6 +193,7 @@ type fetchSet struct {
 	deletes  []string          // the local paths the manifest lacks
 	tmp      map[string]string // entry path -> scratch copy
 	statDiff bool              // a file changed while it was read, or was not there any more
+	partial  bool              // a file that is on the writer is missing from the entries: it grew past its manifest size
 	// same: every entry is here exactly as the manifest has it, nothing was
 	// fetched and nothing is to go. Such a diff commits nothing.
 	same bool
@@ -225,8 +227,10 @@ func (c *capWriter) Write(p []byte) (int, error) {
 // fetchAll diffs remote (the manifest's entries) against local (this node's
 // walk of the unit) and fetches every file that differs. A file is the same
 // only when it is a regular file of the same size and mtime here. Any error
-// discards what was fetched.
-func (f *Follower) fetchAll(ctx context.Context, root *os.Root, u units.Unit, remote, local []store.Entry) (*fetchSet, error) {
+// discards what was fetched. grown says what becomes of a file that is larger
+// by now than the manifest says: taken as the writer sends it, or left for
+// the next round.
+func (f *Follower) fetchAll(ctx context.Context, root *os.Root, u units.Unit, remote, local []store.Entry, grown bool) (*fetchSet, error) {
 	fs := &fetchSet{root: root, tmp: map[string]string{}, same: true}
 	lby := make(map[string]store.Entry, len(local))
 	for _, e := range local {
@@ -259,7 +263,7 @@ func (f *Follower) fetchAll(ctx context.Context, root *os.Root, u units.Unit, re
 			}
 		}
 		tmp := fs.dir + "/f-" + strconv.Itoa(len(fs.tmp))
-		res, err := f.fetchFile(ctx, root, u, e, haveFile, tmp)
+		res, err := f.fetchFile(ctx, root, u, e, haveFile, tmp, grown)
 		if err != nil {
 			fs.discard()
 			return nil, fmt.Errorf("fetch %s: %w", e.Path, err)
@@ -269,6 +273,7 @@ func (f *Follower) fetchAll(ctx context.Context, root *os.Root, u units.Unit, re
 			// local copy as it is (it is not deleted), and the unit stays
 			// dirty.
 			fs.statDiff = true
+			fs.partial = fs.partial || !res.gone
 			continue
 		}
 		fs.entries = append(fs.entries, res.entry)
@@ -301,14 +306,16 @@ type fetchResult struct {
 	entry   store.Entry // as the writer sent it
 	changed bool        // the stat differs from the manifest's, or it changed while read
 	skipped bool        // not there any more, or larger than the manifest says
+	gone    bool        // skipped because it is not there any more
 }
 
 // fetchFile fetches e into tmp: as a delta when the local file is regular
 // and both sizes are at least delta.Large, else whole (also when the delta
-// fails). The copy is bounded by the manifest's size, verified against the
+// fails). The copy is bounded by the manifest's size (with grown, by the size
+// the writer announces when it is larger), verified against the
 // writer's SHA-256 trailer, and synced before it is handed back, so the
 // commit under a site's meta mutex has little left to flush.
-func (f *Follower) fetchFile(ctx context.Context, root *os.Root, u units.Unit, e store.Entry, haveLocal bool, tmp string) (fetchResult, error) {
+func (f *Follower) fetchFile(ctx context.Context, root *os.Root, u units.Unit, e store.Entry, haveLocal bool, tmp string, grown bool) (fetchResult, error) {
 	out, err := root.OpenFile(tmp, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		return fetchResult{}, err
@@ -316,7 +323,7 @@ func (f *Follower) fetchFile(ctx context.Context, root *os.Root, u units.Unit, e
 	defer out.Close()
 	res, err := func() (fetchResult, error) {
 		if haveLocal && e.Size >= delta.Large {
-			res, ok, err := f.fetchDelta(ctx, root, u, e, out)
+			res, ok, err := f.fetchDelta(ctx, root, u, e, out, grown)
 			if ok || err != nil {
 				return res, err
 			}
@@ -327,7 +334,7 @@ func (f *Follower) fetchFile(ctx context.Context, root *os.Root, u units.Unit, e
 				return fetchResult{}, err
 			}
 		}
-		return f.fetchWhole(ctx, u, e, out)
+		return f.fetchWhole(ctx, u, e, out, grown)
 	}()
 	if err == nil && !res.skipped {
 		err = out.Sync()
@@ -419,15 +426,24 @@ func (f *Follower) stream(ctx context.Context, method, path string, q url.Values
 	}
 }
 
+// sizeCap is how much of a file is taken: what the manifest says, or with
+// grown what the writer announces when that is more.
+func sizeCap(e store.Entry, hdr stat, grown bool) int64 {
+	if grown {
+		return max(e.Size, hdr.size)
+	}
+	return e.Size
+}
+
 // fetchWhole GETs the file.
-func (f *Follower) fetchWhole(ctx context.Context, u units.Unit, e store.Entry, out io.Writer) (fetchResult, error) {
+func (f *Follower) fetchWhole(ctx context.Context, u units.Unit, e store.Entry, out io.Writer, grown bool) (fetchResult, error) {
 	resp, stop, err := f.stream(ctx, http.MethodGet, FilePath, url.Values{"unit": {u.Name}, "path": {e.Path}}, nil, u.Name)
 	if err != nil {
 		return fetchResult{}, err
 	}
 	defer stop()
 	if resp.StatusCode == http.StatusNotFound {
-		return fetchResult{skipped: true}, nil
+		return fetchResult{skipped: true, gone: true}, nil
 	}
 	if resp.StatusCode != http.StatusOK {
 		return fetchResult{}, wire.DecodePeerError(resp)
@@ -437,7 +453,7 @@ func (f *Follower) fetchWhole(ctx context.Context, u units.Unit, e store.Entry, 
 		return fetchResult{}, err
 	}
 	h := sha256.New()
-	cw := &capWriter{w: out, max: e.Size}
+	cw := &capWriter{w: out, max: sizeCap(e, hdr, grown)}
 	if _, err := io.Copy(io.MultiWriter(cw, h), resp.Body); err != nil {
 		if errors.Is(err, errCap) {
 			return fetchResult{skipped: true}, nil
@@ -454,7 +470,7 @@ func (f *Follower) fetchWhole(ctx context.Context, u units.Unit, e store.Entry, 
 // a writer that refuses it) or when the delta failed (a Patch error, a
 // result the trailer does not prove): the caller then fetches the file
 // whole. Only an end of ctx is an error here.
-func (f *Follower) fetchDelta(ctx context.Context, root *os.Root, u units.Unit, e store.Entry, out io.Writer) (fetchResult, bool, error) {
+func (f *Follower) fetchDelta(ctx context.Context, root *os.Root, u units.Unit, e store.Entry, out io.Writer, grown bool) (fetchResult, bool, error) {
 	basis, fi, err := fsx.OpenRegular(root, e.Path)
 	if err != nil {
 		return fetchResult{}, false, nil
@@ -489,7 +505,7 @@ func (f *Follower) fetchDelta(ctx context.Context, root *os.Root, u units.Unit, 
 	switch resp.StatusCode {
 	case http.StatusOK:
 	case http.StatusNotFound:
-		return fetchResult{skipped: true}, true, nil
+		return fetchResult{skipped: true, gone: true}, true, nil
 	case http.StatusBadRequest:
 		return fetchResult{}, false, nil
 	default:
@@ -499,7 +515,7 @@ func (f *Follower) fetchDelta(ctx context.Context, root *os.Root, u units.Unit, 
 	if err != nil {
 		return fetchResult{}, false, err
 	}
-	cw := &capWriter{w: out, max: e.Size}
+	cw := &capWriter{w: out, max: sizeCap(e, hdr, grown)}
 	sum, n, err := delta.Patch(basis, size, resp.Body, cw)
 	if errors.Is(err, errCap) {
 		return fetchResult{skipped: true}, true, nil
@@ -594,7 +610,7 @@ func (f *Follower) applyUnit(ctx context.Context, u units.Unit) outcome {
 		}
 		remote = append(remote, e)
 	}
-	fs, err := f.fetchAll(ctx, root, u, remote, local.Entries)
+	fs, err := f.fetchAll(ctx, root, u, remote, local.Entries, false)
 	if err != nil {
 		return outcome{err: err}
 	}
@@ -742,7 +758,7 @@ func (f *Follower) checkClusterUnit(root *os.Root, u units.Unit, remote []store.
 		if err != nil {
 			return foreign("the CA certificate does not parse")
 		}
-		if f.o.CAFingerprint == "" || pki.Fingerprint(cert) != f.o.CAFingerprint {
+		if f.o.CAFingerprint == "" || pki.Fingerprint(cert) != f.o.CAFingerprint && (f.o.NewCA == nil || !f.o.NewCA(cert)) {
 			return foreign("the CA certificate is another cluster's")
 		}
 		kb, err := fs.content("cluster/ca/ca.key")
@@ -764,13 +780,16 @@ func (f *Follower) checkClusterUnit(root *os.Root, u units.Unit, remote []store.
 // --- sites ---------------------------------------------------------------------------
 
 // siteDiff is the manifest of a site unit and the fetched difference to this
-// node, with meta.json and the trust marker left out of both sides.
-func (f *Follower) siteDiff(ctx context.Context, root *os.Root, u units.Unit, ma ManifestAnswer) (*fetchSet, error) {
+// node, with meta.json and the trust marker left out of both sides. The
+// folders leftOut are dropped from the writer's side only: what this node
+// still has of them is in the deletions.
+func (f *Follower) siteDiff(ctx context.Context, root *os.Root, u units.Unit, ma ManifestAnswer, leftOut []string, grown bool) (*fetchSet, error) {
 	local, err := store.WalkUnit(root, u.Name, u.Roots(), units.SkipAt(f.now()))
 	if err != nil {
 		return nil, err
 	}
-	return f.fetchAll(ctx, root, u, withoutControl(u.Key, ma.Entries), withoutControl(u.Key, local.Entries))
+	remote := withoutFolders(u.Key, withoutControl(u.Key, ma.Entries), leftOut)
+	return f.fetchAll(ctx, root, u, remote, withoutControl(u.Key, local.Entries), grown)
 }
 
 // applySite applies a site unit:
@@ -787,6 +806,11 @@ func (f *Follower) siteDiff(ctx context.Context, root *os.Root, u units.Unit, ma
 //
 // A container site (L', M and N all known and container mode) commits only
 // its files here; its meta goes by the fast lane's meta phase.
+//
+// The folders left out of the copy (folders.go) are asked for before 3. and
+// again under the mutex, right before the commit. A site that is gone on the
+// writer, or is no container site there, has nothing to leave out, whatever
+// the answer would be.
 func (f *Follower) applySite(ctx context.Context, u units.Unit) outcome {
 	if f.holding() {
 		return outcome{err: errHold}
@@ -797,21 +821,31 @@ func (f *Follower) applySite(ctx context.Context, u units.Unit) outcome {
 	g0 := ss.gen
 	ss.mu.Unlock()
 
+	cp := &siteCopy{began: f.now()}
+	epoch := f.o.Epoch()
 	ma, err := f.manifest(ctx, u)
 	if err != nil {
-		return outcome{err: err}
+		return f.heldBack(ctx, ss, id, err)
 	}
 	mk, m := classify(ma.Site, id)
 	if mk == metaUnknown {
 		f.unknownMeta(u)
 		return outcome{err: errUnknownMeta} // persistent: nothing changes here
 	}
+	if mk == metaKnown {
+		if cp.LeftOut, err = f.leftOut(id, m.Mode); err != nil {
+			return outcome{err: err}
+		}
+	}
+	// A running database's newest log grows all the time: without it hardly
+	// a copy would be complete, and whoever waits for one would wait for ever.
+	grown := mk == metaKnown && m.Mode == store.ModeContainer && f.folders.Load().applied != nil
 	root, err := os.OpenRoot(f.dir)
 	if err != nil {
 		return outcome{err: err}
 	}
 	defer root.Close()
-	fs, err := f.siteDiff(ctx, root, u, ma)
+	fs, err := f.siteDiff(ctx, root, u, ma, cp.LeftOut, grown)
 	if err != nil {
 		return outcome{err: err}
 	}
@@ -833,19 +867,36 @@ func (f *Follower) applySite(ctx context.Context, u units.Unit) outcome {
 	}
 	lp := f.readLocal(root, id)
 	g1 := ss.gen
+	if mk == metaKnown && nk == metaKnown {
+		now, err := f.leftOut(id, n.Mode)
+		if err == nil && !slices.Equal(now, cp.LeftOut) {
+			err = errLeftOutMoved
+		}
+		if err == nil && f.o.Epoch() != epoch &&
+			(m.Mode == store.ModeContainer || n.Mode == store.ModeContainer || f.folders.Load().applied != nil) {
+			err = errWriterMoved
+		}
+		if err != nil {
+			return outcome{err: err}
+		}
+	}
+	cp.Folders, cp.Changing = rootFolders(id, fs.entries), fs.statDiff
+	if fs.partial || mk != metaKnown || nk != metaKnown {
+		cp = nil // no complete copy of a site that is there
+	}
 
 	if mk == metaKnown && nk == metaKnown && lp.kind == metaKnown &&
 		m.Mode == store.ModeContainer && n.Mode == store.ModeContainer && lp.meta.Mode == store.ModeContainer {
 		// The files phase: the meta is the fast lane's. A file that keeps
 		// changing is applied as received (a hot copy) and keeps it dirty.
 		if fs.same {
-			return outcome{filesOnly: true} // nothing differs: no plan, no sync
+			return outcome{filesOnly: true, copied: cp} // nothing differs: no plan, no sync
 		}
 		p := store.Plan{Unit: u.Name, Site: id, Entries: fs.entries, Delete: fs.deletes}
 		if err := f.commit(root, u, p, fs); err != nil {
 			return outcome{err: err}
 		}
-		return outcome{filesOnly: true, dirty: fs.statDiff}
+		return outcome{filesOnly: true, dirty: fs.statDiff, copied: cp}
 	}
 
 	p := store.Plan{Unit: u.Name, Site: id, Entries: fs.entries, Delete: fs.deletes}
@@ -897,7 +948,54 @@ func (f *Follower) applySite(ctx context.Context, u units.Unit) outcome {
 	if err != nil {
 		return outcome{err: err}
 	}
-	return outcome{dirty: !exact || fs.statDiff}
+	return outcome{dirty: !exact || fs.statDiff, copied: cp}
+}
+
+// The writer holds a site back until it is ready to be copied
+// (Writer.SetSiteReady), and this node cannot answer for the site meanwhile:
+// errNotReadyNotHere, it has no usable copy; errNotReadyLeftMode, the site is a
+// file site on the writer now, and nobody can tell how old this node's copy is.
+var (
+	errNotReadyNotHere  = errors.New("repl: the site is not ready to be copied, and this node has no usable copy of it")
+	errNotReadyLeftMode = errors.New("repl: the site is not ready to be copied, and it is no longer in container mode")
+)
+
+// heldBack is what a site's apply comes to when the writer gave no manifest of
+// it for the reason err: err, or one of those two when the writer holds the
+// site back. A node that has the container site settles its state without the
+// files, and waits for them as long as it takes. Any other has nothing to
+// settle: it would be late for as long as the writer holds the site back, which
+// may be until an operator acts, and serve no other site either.
+//
+// After the site left container mode this node's copy stays as it is. One that
+// is still in container mode may hold the last copy of the site's database: a
+// file site's would be deleted here, or served. One that is a file site already
+// may lack what changed on the writer since.
+func (f *Follower) heldBack(ctx context.Context, ss *siteState, id string, err error) outcome {
+	var pe *wire.PeerError
+	if !errors.As(err, &pe) || pe.Code != CodeSiteNotReady {
+		return outcome{err: err}
+	}
+	root, rerr := os.OpenRoot(f.dir)
+	if rerr != nil {
+		return outcome{err: err}
+	}
+	defer root.Close()
+	ss.mu.Lock()
+	here := f.readLocal(root, id).kind == metaKnown
+	ss.mu.Unlock()
+	if !here {
+		return outcome{err: fmt.Errorf("%w: %w", errNotReadyNotHere, err)}
+	}
+	a, serr := f.site(ctx, id)
+	if serr != nil {
+		return outcome{err: err}
+	}
+	kind, n := classify(&a, id)
+	if kind == metaKnown && n.Mode != store.ModeContainer {
+		return outcome{err: fmt.Errorf("%w: %w", errNotReadyLeftMode, err)}
+	}
+	return outcome{err: err, waits: kind == metaKnown}
 }
 
 // fastSite is a site read of the fast lane, bounded by fastSiteRead: the
@@ -940,7 +1038,7 @@ func (f *Follower) tightenPhase(ctx context.Context, u units.Unit) outcome {
 	}
 	defer root.Close()
 
-	busy := false
+	busy, looked, missing := false, false, false
 	container, err := func() (bool, error) {
 		// The fast lane never waits on one site. A site whose mutex is
 		// held (a commit of it runs) is tried again shortly.
@@ -951,11 +1049,13 @@ func (f *Follower) tightenPhase(ctx context.Context, u units.Unit) outcome {
 		defer ss.mu.Unlock()
 		defer func() { ss.gen++ }()
 		na, err := f.fastSite(ctx, id)
+		l := f.readLocal(root, id)
+		looked, missing = true, l.kind != metaKnown // the writer named it, also when it does not answer now
 		if err != nil {
 			return false, err
 		}
 		nk, n := classify(&na, id)
-		l := f.readLocal(root, id)
+		missing = missing && nk != metaAbsent
 		p := store.Plan{Unit: u.Name, Site: id}
 		switch nk {
 		case metaUnknown:
@@ -985,9 +1085,9 @@ func (f *Follower) tightenPhase(ctx context.Context, u units.Unit) outcome {
 		return nk == metaKnown && n.Mode == store.ModeContainer && l.kind == metaKnown && l.meta.Mode == store.ModeContainer, nil
 	}()
 	if err != nil || busy || !container {
-		return outcome{err: err, busy: busy}
+		return outcome{err: err, busy: busy, looked: looked, missing: missing}
 	}
-	return f.metaPhase(ctx, root, u)
+	return f.metaPhase(ctx, root, u) // only of a site that is here
 }
 
 // metaPhase writes a container site's meta at once, before any of its files

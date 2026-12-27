@@ -26,15 +26,19 @@ import (
 //     Everything else is the writer's — the base domain, the
 //     unlock, forms, reports — and goes there through
 //     ext.ClusterRouter. A node without a router refuses all of it.
-//     authz names the forward listener for a path view and a
-//     container site only once forwarding is live (a router, and
-//     EnableForwarding called because Caddy runs the cluster Caddyfile);
-//     until then it refuses both.
-//   - A follower serves no site whose replication keeps failing
-//     (ClusterNode.Serves): authz, and the local routes that answer for
-//     a site (the tracker, the beacon, the opt-out), answer
-//     unavailable() for that site alone, and the node stays in rotation for
-//     the others.
+//     authz names the forward listener, for a path view, a
+//     container site and a site this node does not answer (below), only once
+//     forwarding is live (a router, and EnableForwarding called because Caddy
+//     runs the cluster Caddyfile); until then it refuses them.
+//   - A follower answers for no site whose replication keeps failing
+//     (ClusterNode.Serves), nor for one the writer has and it does not
+//     (store.ErrNotHere, never "not found"). The writer answers at each of the
+//     site's addresses: authz names the forward listener, and the local routes
+//     that answer for a site (the tracker, the opt-out, going on past the
+//     warning page) forward. The beacon, which is never forwarded, gets
+//     unavailable(), as everything of the site does while the writer cannot
+//     be reached. tls-check knows the site's domains, and the node stays in
+//     rotation for the others.
 //   - A writer whose node offers the writer gate (ext.ClusterWriter)
 //     asks it before it handles what the route table does not call local,
 //     and before authz decides a path view or names a container's app: the
@@ -58,10 +62,12 @@ const gateRetryAfter = 30
 // storage route requires (storageGate). A follower that is also an
 // ext.ClusterHits gets the hits queue (clusterhits.go), which RunHits runs;
 // a follower without one drops its views and hits. A node that booted as the
-// writer and is also an ext.ClusterWriter gets the writer gate; a process
-// keeps its booted role, so a follower never has one.
+// writer and is also an ext.ClusterWriter gets the writer gate, and one that is
+// also an ext.ClusterHolds says which sites must stay in container mode
+// (refuseHeld); a process keeps its booted role, so a follower never has either.
 func (a *API) SetCluster(n ext.ClusterNode) {
 	a.cluster, a.router, a.writerGate, a.peerToken, a.hits, a.storageToken = n, nil, nil, "", nil, ""
+	a.holds = nil
 	if r, ok := n.(ext.ClusterRouter); ok {
 		a.router, a.peerToken = r, r.PeerToken()
 	}
@@ -73,6 +79,7 @@ func (a *API) SetCluster(n ext.ClusterNode) {
 	}
 	if !n.Follower() {
 		a.writerGate, _ = n.(ext.ClusterWriter)
+		a.holds, _ = n.(ext.ClusterHolds)
 		return
 	}
 	if l, ok := n.(ext.ClusterHits); ok {
@@ -85,6 +92,19 @@ func (a *API) SetCluster(n ext.ClusterNode) {
 // follower reports whether this process serves as a cluster follower.
 func (a *API) follower() bool { return a.cluster != nil && a.cluster.Follower() }
 
+// refuseHeld refuses to take a site out of container mode while the writer
+// holds it back from the other nodes: its database is not complete in its files
+// here, so they would be served without it, and the other nodes would drop
+// their copy of it. nil on a single instance.
+func (a *API) refuseHeld(site *store.Site) error {
+	if a.holds == nil || !a.holds.SiteHeld(site.ViewID) {
+		return nil
+	}
+	return &apiError{http.StatusConflict, "this site has to stay in container mode for now: its database is not complete in its files on this server, " +
+		"and another server may have the only complete copy. If its " + store.ComposeFile + " is missing or broken, repair that first. " +
+		"Otherwise try again in a few minutes; if it stays like this, ask the operator of this instance: `sitebin cluster status` names the site and the reason"}
+}
+
 // followerServes reports whether this node may serve the site viewID: true
 // on a single instance and on the writer, which never ask; on a follower,
 // false while the site's unit keeps failing to apply.
@@ -92,27 +112,31 @@ func (a *API) followerServes(viewID string) bool {
 	return !a.follower() || a.cluster.Serves(viewID)
 }
 
-// refuseUnserved answers unavailable(), and reports true, when r is for a
-// site this follower does not serve: the local routes
+// refuseUnserved answers r, and reports true, when r is for a site this
+// follower does not serve, or that is not here at all: the local routes
 // that answer for a site decide nothing from a copy that may be looser than
-// the writer's. The site is the one at r's address before any address rule,
-// as authz finds it, since the rule is that copy's too. A site whose copy
-// cannot be read (any lookup error but ErrNotFound) is refused the same way:
-// it is attached, so never "not found" (authz answers it 503 too), and
-// nothing may be decided or cached from that copy. A single instance and the
-// writer never look.
-func (a *API) refuseUnserved(w http.ResponseWriter, r *http.Request) bool {
+// the writer's. The writer answers: with onward, r is forwarded; without, it
+// gets unavailable(). The site is the one at r's address before any
+// address rule, as authz finds it, since the rule is that copy's too. A site
+// whose copy cannot be read (any lookup error but ErrNotFound) is refused with
+// unavailable(): it is attached, so never "not found" (authz answers it 503
+// too), and nothing may be decided or cached from that copy. A single instance
+// and the writer never look.
+func (a *API) refuseUnserved(w http.ResponseWriter, r *http.Request, onward bool) bool {
 	if !a.follower() {
 		return false
 	}
 	site, _, _, err := a.siteByAddress(r)
-	switch {
-	case errors.Is(err, store.ErrNotFound):
+	switch notHere := errors.Is(err, store.ErrNotHere); {
+	case errors.Is(err, store.ErrNotFound) && !notHere:
 		return false // nothing is attached there: the route says so itself
 	case err == nil && a.cluster.Serves(site.ViewID):
 		return false
+	case onward && (err == nil || notHere):
+		a.forward(w, r, originalURI(r, a.cfg.BaseDomain))
+	default:
+		a.unavailable(w)
 	}
-	a.unavailable(w)
 	return true
 }
 

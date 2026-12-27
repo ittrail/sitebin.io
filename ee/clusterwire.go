@@ -8,10 +8,14 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
+	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/ittrail/sitebin.io/ee/cluster"
+	"github.com/ittrail/sitebin.io/ee/cluster/dbreplica"
 	"github.com/ittrail/sitebin.io/ee/cluster/repl"
 	"github.com/ittrail/sitebin.io/ee/containers"
 	"github.com/ittrail/sitebin.io/ee/eeconfig"
@@ -30,6 +34,7 @@ var (
 	_ ext.ClusterRouter   = (*cluster.Node)(nil)
 	_ ext.ClusterHits     = (*cluster.Node)(nil)
 	_ ext.ClusterStorage  = (*cluster.Node)(nil)
+	_ ext.ClusterHolds    = (*cluster.Node)(nil)
 )
 
 // containerMarkEvery is how often the writer marks every container site's
@@ -41,7 +46,8 @@ const containerMarkEvery = 15 * time.Minute
 func (p *provider) Command(name string) (ext.Command, bool) {
 	switch name {
 	case "cluster":
-		return cluster.Command(Version, cluster.CommandDeps{DatabaseSites: databaseSites}), true
+		return cluster.Command(Version, cluster.CommandDeps{DatabaseSites: databaseSites, ComposeServices: containers.ComposeServices,
+			RemoveReplicas: removeReplicas}), true
 	case "reclaim":
 		return containers.ReclaimCommand(), true
 	}
@@ -56,6 +62,23 @@ func databaseSites(dataDir string) ([]string, error) {
 		return nil, err
 	}
 	return containers.DatabaseSites(list), nil
+}
+
+// removeReplicas removes the containers of the node's database replicas from the
+// Engine the server uses (cluster.CommandDeps). With containers off it knows none:
+// cluster.ErrContainersOff.
+func removeReplicas(ctx context.Context, node string) error {
+	cfg, err := eeconfig.Load(os.Getenv, os.ReadFile)
+	if err != nil {
+		return fmt.Errorf("the enterprise config cannot be read: %w", err)
+	}
+	if cfg.Containers == nil {
+		return cluster.ErrContainersOff
+	}
+	ctx, cancel := context.WithTimeout(ctx, removeMax)
+	defer cancel()
+	_, err = containers.RemoveNodeReplicas(ctx, cfg.Containers.DockerHost, node, cfg.Containers.Self)
+	return err
 }
 
 // containerSites lists the container sites in the data folder. It reads the
@@ -82,6 +105,7 @@ func containerSites(dataDir string) ([]ext.ContainerSite, error) {
 			Enabled:   s.Meta.Container != nil && s.Meta.Container.Enabled,
 			Expired:   s.Meta.Expired(now),
 			Locked:    s.Meta.IsLocked(),
+			Observed:  observedOf(s.Meta.Container),
 		}
 		if c := s.Meta.Container; c != nil {
 			cs.Restoring = c.Restoring
@@ -99,27 +123,58 @@ func containerSites(dataDir string) ([]ext.ContainerSite, error) {
 	return list, nil
 }
 
+// observedOf is of a project's recorded state what says which databases ran, and
+// how they stopped. The runtime gets the whole of it, from the core.
+func observedOf(c *store.ContainerMeta) (st ext.ContainerState) {
+	if c == nil {
+		return st
+	}
+	if st.Status = c.Status; c.AppliedAt != nil {
+		st.AppliedAt = *c.AppliedAt
+	}
+	for _, s := range c.Services {
+		st.Services = append(st.Services, ext.ContainerService{Name: s.Name, Image: s.Image, Volumes: s.Volumes, State: s.State,
+			Unbroken: s.Unbroken, NoReplica: s.NoReplica, Checkpoint: s.Checkpoint})
+	}
+	return st
+}
+
 // DumpDatabases dumps the databases this node's projects run, for a backup
 // (ext.DatabaseDumper). It runs in the backup's own process: the settings
 // come from its environment, which is the server's. With containers off
-// there is nothing to dump.
+// there is nothing to dump; a cluster's node then only names the databases that it
+// does not have in the sites' files, and the backup neither.
 func (p *provider) DumpDatabases(ctx context.Context, dataDir, into string, slow bool, log io.Writer) error {
 	cfg, err := eeconfig.Load(os.Getenv, os.ReadFile)
 	if err != nil {
 		return fmt.Errorf("the enterprise config cannot be read: %w", err)
 	}
-	if cfg.Containers == nil {
-		return nil
-	}
 	id, err := cluster.LoadIdentity(dataDir)
-	if err != nil && !errors.Is(err, cluster.ErrNoCluster) {
+	switch {
+	case errors.Is(err, cluster.ErrNoCluster):
+		if cfg.Containers == nil {
+			return nil
+		}
+	case err != nil:
 		return fmt.Errorf("this node's identity cannot be read: %w", err)
+	}
+	dockerHost := ""
+	if cfg.Containers != nil {
+		dockerHost = cfg.Containers.DockerHost
 	}
 	sites, err := containerSites(dataDir)
 	if err != nil {
 		return err
 	}
-	return containers.DumpDatabases(ctx, containers.DumpConfig{DockerHost: cfg.Containers.DockerHost, DataDir: dataDir, Node: id.NodeID, Slow: slow}, sites, into, log)
+	// A site that runs no containers any more may have had a database that is not
+	// in its files here either.
+	recs, _ := dbreplica.List(dataDir)
+	for _, id := range slices.Sorted(maps.Keys(recs)) {
+		if _, err := os.Stat(filepath.Join(dataDir, "sites", id)); err == nil && !slices.ContainsFunc(sites, func(cs ext.ContainerSite) bool { return cs.ViewID == id }) {
+			sites = append(sites, ext.ContainerSite{ViewID: id})
+		}
+	}
+	return containers.DumpDatabases(ctx, containers.DumpConfig{DockerHost: dockerHost, DataDir: dataDir, Node: id.NodeID, Slow: slow}, sites, into, log)
 }
 
 // containersBeforeInit reads what a container step of Boot needs, which
@@ -195,15 +250,27 @@ func setAsideContainers(ctx context.Context, dataDir string) error {
 }
 
 // bootOptions are the cluster options Boot starts with: the provider's,
-// with the version, and Boot's container steps where they leave them nil.
+// with the version, whether containers are off, who reads a compose file, and
+// where they leave them nil Boot's container steps, what becomes of the databases
+// of a node that handed over, and what a handover is told before Init. A configuration that cannot be loaded is refused by Init.
 func (p *provider) bootOptions(dataDir string) cluster.Options {
 	o := p.clusterOptions
-	o.Version = Version
+	o.Version, o.ComposeServices = Version, containers.ComposeServices
+	if cfg, err := eeconfig.Load(os.Getenv, os.ReadFile); err == nil {
+		o.ContainersOff = cfg.Containers == nil
+	}
+	if !o.ContainersOff && o.DatabaseCheck == nil {
+		// Until followDatabases sets the replicas' own.
+		o.DatabaseCheck = func(context.Context) error { return cluster.ErrDatabasesNotReady }
+	}
 	if o.OnPending == nil {
 		o.OnPending = func(ctx context.Context) error { return pendingContainers(ctx, dataDir) }
 	}
 	if o.BeforeSetAside == nil {
 		o.BeforeSetAside = func(ctx context.Context) error { return setAsideContainers(ctx, dataDir) }
+	}
+	if off, err := cluster.DatabaseReplicasOff(os.Getenv); err == nil && !off && !o.ContainersOff && o.AfterHandover == nil {
+		o.AfterHandover = func(ctx context.Context, known func(string) error) error { return keepDatabases(ctx, dataDir, known) }
 	}
 	return o
 }
@@ -265,10 +332,19 @@ func (p *provider) Ended() <-chan error {
 	return p.cluster.Ended()
 }
 
-// Drain waits up to d for the cluster node to be done after the run ended.
+// Drain waits up to d for the cluster node, and what runs beside it, to be done
+// after the run ended.
 func (p *provider) Drain(d time.Duration) {
-	if p.cluster != nil {
-		p.cluster.Drain(d)
+	if p.cluster == nil {
+		return
+	}
+	end := time.Now().Add(d)
+	p.cluster.Drain(d)
+	if p.replicasDone != nil {
+		select {
+		case <-p.replicasDone:
+		case <-time.After(time.Until(end)):
+		}
 	}
 }
 
@@ -302,8 +378,8 @@ func (p *provider) markUnit(unit string) func() {
 	return func() { p.UnitChanged(unit, true) }
 }
 
-// wireClusterWriter gives the writer's replication routes the stores' locks,
-// makes a demotion stop every writer, and marks the container sites' units
+// wireClusterWriter gives the writer's replication routes the stores' locks
+// and its followers the way to the projects' databases, makes a demotion stop every writer, and marks the container sites' units
 // on a timer, which skips its rounds while a switchover holds the writer
 // (Writer false). The ee stores' observers are set where each is built,
 // before its first write.
@@ -313,6 +389,7 @@ func (p *provider) wireClusterWriter(h ext.Host) error {
 		return errors.New("cluster: the host offers no store locks (ext.ClusterHost); a cluster writer cannot replicate without them")
 	}
 	p.cluster.AttachLocks(repl.NewLocks(ch.ReadUnit, p.accounts.WithLock, p.owner.WithLock))
+	p.cluster.SetDatabaseSource(databaseSource(p.databaseReady))
 	p.cluster.SetOnDemote(func() { p.demote(ch) })
 	hooks := p.handoverHooks(ch, pauseMax)
 	p.handover = &hooks

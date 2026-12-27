@@ -72,6 +72,11 @@ type DatabaseRestores interface {
 	// note takes the dump's place, for the start that says so, however many
 	// tries it needs.
 	GiveUpDatabase(viewID, service, note string) error
+	// SetAsideDatabase does the same for a dump that may hold what the
+	// database that is there has lost: it is kept out of use for up to 30
+	// days, as one of the service's newest two. kept is its path relative to
+	// the data directory.
+	SetAsideDatabase(viewID, service, note string) (kept string, err error)
 	// ForgetDatabaseNotes removes the site's notes: its state says them now.
 	ForgetDatabaseNotes(viewID string) error
 }

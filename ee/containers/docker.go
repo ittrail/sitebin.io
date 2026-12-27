@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -197,28 +198,59 @@ func (c *Client) ContainerStart(ctx context.Context, id string) error {
 	return c.do(ctx, "POST", "/containers/"+id+"/start", nil, nil, nil)
 }
 
-// ContainerWait waits until a started container has ended and answers its exit
-// code.
+// stopMargin is how much longer than its grace a stop may take. A container
+// that outlives the grace is killed: the Engine waits 10 seconds for its end,
+// kills it directly and waits 2, then 2 more. A signal that cannot be sent
+// takes 2 seconds in place of the grace. That is 16 at most, and the rest is
+// for a busy host.
+const stopMargin = 20 * time.Second
+
+// ContainerStop stops a container, which is killed when it still runs after
+// grace. It returns once the container has ended; one that had ended before,
+// or is gone, is not an error. After an error the container may still run, or
+// end a little later.
+func (c *Client) ContainerStop(ctx context.Context, id string, grace time.Duration) error {
+	if id == "" {
+		// The Engine's answer would be a 404, as for one that is gone.
+		return errors.New("docker: stop: no container named")
+	}
+	// The Engine takes whole seconds, and a negative number as "never kill".
+	grace = max((grace + time.Second - 1).Truncate(time.Second), 0)
+	ctx, cancel := context.WithTimeout(ctx, grace+stopMargin)
+	defer cancel()
+	err := c.do(ctx, "POST", "/containers/"+id+"/stop", url.Values{"t": {strconv.Itoa(int(grace / time.Second))}}, nil, nil)
+	if errors.Is(err, errNotFound) {
+		return nil
+	}
+	return err
+}
+
+// ContainerWait waits until a container does not run and returns its exit
+// code, or -1 and an error, also for one that is gone. Only ctx limits the
+// wait. A container that was never started does not run either: its exit code
+// is 0. One with a restart policy may run again by then: the code is that of
+// the end before. An answer that broke off is an error too and says nothing
+// about the container.
 func (c *Client) ContainerWait(ctx context.Context, id string) (int, error) {
+	// The Engine sends its 200 at once and this at the end. An Error without
+	// a message is none.
 	var out struct {
-		StatusCode int `json:"StatusCode"`
-		Error      *struct {
+		StatusCode *int `json:"StatusCode"`
+		Error      struct {
 			Message string `json:"Message"`
 		} `json:"Error"`
 	}
-	if err := c.do(ctx, "POST", "/containers/"+id+"/wait", nil, nil, &out); err != nil {
-		return 0, err
+	err := c.do(ctx, "POST", "/containers/"+id+"/wait", url.Values{"condition": {"not-running"}}, nil, &out)
+	switch {
+	case err != nil:
+	case out.Error.Message != "":
+		err = errors.New(out.Error.Message)
+	case out.StatusCode == nil:
+		err = errors.New("the answer has no exit code")
+	default:
+		return *out.StatusCode, nil
 	}
-	if out.Error != nil && out.Error.Message != "" {
-		return 0, errors.New("docker: " + out.Error.Message)
-	}
-	return out.StatusCode, nil
-}
-
-// ContainerStop stops a container and waits for it, up to grace; then the
-// Engine kills it. One that is stopped already is no error.
-func (c *Client) ContainerStop(ctx context.Context, id string, grace time.Duration) error {
-	return c.do(ctx, "POST", "/containers/"+id+"/stop", url.Values{"t": {strconv.Itoa(int(grace.Seconds()))}}, nil, nil)
+	return -1, fmt.Errorf("docker: wait for container %s: %w", id, err)
 }
 
 // ContainerRemove stops (with a grace period) and removes a container, and
@@ -274,10 +306,11 @@ func (c *Client) Info(ctx context.Context) (EngineInfo, error) {
 
 // ContainerState is what a container does, and how it ended.
 type ContainerState struct {
-	Status    string `json:"Status"` // created, running, exited, dead, ...
-	Running   bool   `json:"Running"`
-	ExitCode  int    `json:"ExitCode"`
-	OOMKilled bool   `json:"OOMKilled"`
+	Status    string    `json:"Status"` // created, running, exited, dead, ...
+	Running   bool      `json:"Running"`
+	ExitCode  int       `json:"ExitCode"`
+	OOMKilled bool      `json:"OOMKilled"`
+	StartedAt time.Time `json:"StartedAt"` // the last start; zero for one that never ran
 }
 
 // Inspect is the part of a container inspection the runtime reads.
@@ -286,10 +319,16 @@ type Inspect struct {
 	Name  string         `json:"Name"`
 	Image string         `json:"Image"` // the image's id
 	State ContainerState `json:"State"`
-	// Config.Env has the image's own environment too.
+	// RestartCount is how often its restart policy started it again since it
+	// was created.
+	RestartCount int `json:"RestartCount"`
+	// Config is what it was created with. Env has the image's own environment
+	// too.
 	Config struct {
-		Image string   `json:"Image"`
-		Env   []string `json:"Env"`
+		Image      string   `json:"Image"`
+		Env        []string `json:"Env"`
+		Entrypoint []string `json:"Entrypoint"`
+		Cmd        []string `json:"Cmd"`
 	} `json:"Config"`
 	Mounts []struct {
 		Type        string `json:"Type"`
@@ -301,6 +340,7 @@ type Inspect struct {
 	// only here, Mounts names the whole volume.
 	HostConfig struct {
 		Mounts []Mount `json:"Mounts"`
+		Memory int64   `json:"Memory"` // the limit it has now, in bytes
 	} `json:"HostConfig"`
 	NetworkSettings struct {
 		// Networks are the container's attachments by network name; the MAC
@@ -311,7 +351,9 @@ type Inspect struct {
 
 // Endpoint is one network attachment of a container.
 type Endpoint struct {
-	MacAddress string `json:"MacAddress"`
+	MacAddress string   `json:"MacAddress"`
+	IPAddress  string   `json:"IPAddress"` // "" while the container does not run
+	Aliases    []string `json:"Aliases"`   // the names it was attached under
 }
 
 // Stats is the part of a container's stats the usage sampler reads.
@@ -420,9 +462,8 @@ func (c *Client) NetworkRemove(ctx context.Context, name string) error {
 	return err
 }
 
-// NetworkConnect attaches a container, with aliases. One already attached is
-// not an error: this runs on every scan to re-attach Sitebin after a
-// redeploy.
+// NetworkConnect attaches a container. One already attached is not an error:
+// this runs on every scan to re-attach Sitebin after a redeploy.
 //
 // ifname, when set, names the container's interface on the network (Engine
 // 28+; an older Engine numbers it as ever): the container's stats are keyed
@@ -432,13 +473,56 @@ func (c *Client) NetworkConnect(ctx context.Context, network, container string, 
 	if ifname != "" {
 		ep["DriverOpts"] = map[string]string{"com.docker.network.endpoint.ifname": ifname}
 	}
-	body := map[string]any{"Container": container, "EndpointConfig": ep}
-	err := c.do(ctx, "POST", "/networks/"+network+"/connect", nil, body, nil)
-	var ee *engineError
-	if errors.As(err, &ee) && (ee.Status == 403 || ee.Status == 409) && strings.Contains(ee.Msg, "already") {
+	err := c.networkConnect(ctx, network, container, ep)
+	if alreadyAttached(err) {
 		return nil
 	}
 	return err
+}
+
+// NetworkConnectAs attaches a running container to the network of that name
+// (not id) under names of its own: the network's other containers find it by
+// them. Without an error it has an address there and every one of the names.
+//
+// The Engine sets names only when it attaches. A container that is attached
+// without one of them is therefore detached and attached again, which ends its
+// connections over this network and can change its address there: call this
+// before it serves anything on the network. After an error it may be detached.
+func (c *Client) NetworkConnectAs(ctx context.Context, network, container string, aliases ...string) error {
+	as := EndpointConfig{Aliases: aliases}
+	refused := c.networkConnect(ctx, network, container, as)
+	if !alreadyAttached(refused) {
+		return refused
+	}
+	// The same refusal comes when an endpoint of the container's name is left
+	// over from before, or is another container's.
+	in, err := c.ContainerInspect(ctx, container)
+	if err != nil {
+		return err
+	}
+	at := in.NetworkSettings.Networks[network]
+	if at.IPAddress == "" {
+		return fmt.Errorf("docker: container %s has no address on network %s: %w", container, network, refused)
+	}
+	if !slices.ContainsFunc(aliases, func(a string) bool { return !slices.Contains(at.Aliases, a) }) {
+		return nil
+	}
+	if err := c.NetworkDisconnect(ctx, network, container); err != nil {
+		return err
+	}
+	return c.networkConnect(ctx, network, container, as)
+}
+
+func (c *Client) networkConnect(ctx context.Context, network, container string, endpoint any) error {
+	body := map[string]any{"Container": container, "EndpointConfig": endpoint}
+	return c.do(ctx, "POST", "/networks/"+network+"/connect", nil, body, nil)
+}
+
+// alreadyAttached reports whether err is the Engine's refusal to attach a
+// container a second time.
+func alreadyAttached(err error) bool {
+	var ee *engineError
+	return errors.As(err, &ee) && (ee.Status == 403 || ee.Status == 409) && strings.Contains(ee.Msg, "already")
 }
 
 // NetworkDisconnect detaches a container; one not attached is not an error.

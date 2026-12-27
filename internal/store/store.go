@@ -499,8 +499,9 @@ func (s *Store) ByEditID(editID string) (*Site, error) {
 // as attached — and loads the site. A request's path is resolved by
 // ResolveAddress, which walks its prefixes. The index link only finds a
 // candidate: the address is served only while the site's meta.json lists it
-// in CustomDomains (ErrNotFound otherwise). Code inside the store that asks
-// "is this address reserved" uses siteAtLink, for which a link alone counts.
+// in CustomDomains (ErrNotFound otherwise, on a follower ErrNotHere). Code
+// inside the store that asks "is this address reserved" uses siteAtLink, for
+// which a link alone counts.
 func (s *Store) ByDomain(domain string) (*Site, error) {
 	addr, err := normalizeAddress(domain)
 	if err != nil {
@@ -517,14 +518,15 @@ func (s *Store) siteAtLink(addr string) (*Site, error) {
 	return s.load(s.addrLink(addr))
 }
 
-// servedAt is siteAtLink plus the meta check: the site must list addr.
+// servedAt is siteAtLink plus the meta check: the site must list addr. For an
+// address the writer has a site for, a follower's is ErrNotHere.
 func (s *Store) servedAt(addr string) (*Site, error) {
 	site, err := s.siteAtLink(addr)
-	if err != nil {
-		return nil, err
+	if err == nil && !slices.Contains(site.Meta.CustomDomains, addr) {
+		err = ErrNotFound
 	}
-	if !slices.Contains(site.Meta.CustomDomains, addr) {
-		return nil, ErrNotFound
+	if err != nil {
+		return nil, s.notHere(s.addrLink(addr), err)
 	}
 	return site, nil
 }

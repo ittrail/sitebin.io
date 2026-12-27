@@ -191,8 +191,10 @@ func TestFollowerCurrencyRules(t *testing.T) {
 				u.Serving, u.ContainerFiles = true, true
 			case "stats":
 				u.Stats = true
-			case "failing":
-				u.Serving, u.Failing = true, "WALK_FAILED"
+			case "failing", "failing missing":
+				u.Serving, u.Failing, u.Missing = true, "WALK_FAILED", kind != "failing"
+			case "missing":
+				u.Serving, u.Missing = true, true
 			}
 			return u
 		}
@@ -222,6 +224,24 @@ func TestFollowerCurrencyRules(t *testing.T) {
 		}, sc: true, pr: true, ir: true},
 		{name: "not reconciled", mut: func(p *repl.Progress, _ time.Time) { p.Reconciled = false },
 			reasons: []string{"not reconciled since the start"}},
+		// The writer started again, and the comparison with it still runs:
+		// the node goes on serving what it served while the writer was away.
+		{name: "compared again after the writer's restart", mut: func(p *repl.Progress, now time.Time) {
+			p.Reconciled, p.KnownTo = false, now.Add(-20*time.Second)
+		}, ir: true, reasons: []string{"not reconciled since the start"}},
+		{name: "compared again, known to an hour ago", mut: func(p *repl.Progress, now time.Time) {
+			p.Reconciled, p.KnownTo = false, now.Add(-time.Hour)
+		}, ir: true, reasons: []string{"not reconciled since the start"}},
+		{name: "compared again, known to more than an hour ago", mut: func(p *repl.Progress, now time.Time) {
+			p.Reconciled, p.KnownTo = false, now.Add(-time.Hour-time.Second)
+		}, reasons: []string{"not reconciled since the start"}},
+		{name: "compared again, a difference late", mut: func(p *repl.Progress, now time.Time) {
+			p.Reconciled, p.KnownTo = false, now.Add(-20*time.Second)
+			pending(pend(site, 6*time.Second, "serving"))(p, now)
+		}, reasons: []string{"not reconciled since the start", "1 changes not applied for more than 5 s", "1 changes not applied"}},
+		{name: "compared again, switched off", off: true, mut: func(p *repl.Progress, now time.Time) {
+			p.Reconciled, p.KnownTo = false, now.Add(-20*time.Second)
+		}, reasons: []string{"not reconciled since the start", "serving switch is off"}},
 		{name: "no answer yet", mut: func(p *repl.Progress, _ time.Time) { p.Contact = time.Time{} },
 			reasons: []string{"no answer from the writer yet"}},
 		{name: "a serving unit late", mut: pending(pend(index, 6*time.Second, "serving")),
@@ -250,7 +270,13 @@ func TestFollowerCurrencyRules(t *testing.T) {
 		{name: "a failing site stays in rotation", mut: pending(pend(site, 6*time.Second, "failing")),
 			sc: true, ir: true, reasons: []string{site + " cannot be applied: WALK_FAILED"}},
 		{name: "container data late", mut: pending(pend(site, 15*time.Minute, "container")),
-			sc: true, ir: true, reasons: []string{"container data more than 15 minutes behind"}},
+			sc: true, ir: true, reasons: []string{"container data more than 15 minutes behind: " + site}},
+		{name: "a first copy on its way", mut: pending(pend(site, 4*time.Second, "missing"), pend(site2, time.Second, "serving")),
+			sc: true, ir: true, reasons: []string{"2 changes not applied", site + " is not here yet"}},
+		{name: "a first copy that is late", mut: pending(pend(site, 6*time.Second, "missing")),
+			reasons: []string{"1 changes not applied for more than 5 s", "1 changes not applied", site + " is not here yet"}},
+		{name: "a first copy that keeps failing is named once", mut: pending(pend(site, 6*time.Second, "failing missing")),
+			sc: true, ir: true, reasons: []string{site + " cannot be applied: WALK_FAILED"}},
 		{name: "young statistics", mut: pending(pend(stats, 4*time.Minute, "stats")),
 			sc: true, pr: true, ir: true},
 		{name: "statistics late", mut: pending(pend(stats, 5*time.Minute, "stats")),
@@ -312,7 +338,7 @@ func TestFollowerCurrencyRules(t *testing.T) {
 				"1 changes not applied for more than 5 s",
 				newer,
 				"statistics more than 5 minutes behind",
-				"container data more than 15 minutes behind",
+				"container data more than 15 minutes behind: " + site2,
 				"2 changes not applied",
 				"the last reconciliation is not clean",
 				"version 1.2.3 is older than the writer's 1.10.0",
@@ -393,6 +419,55 @@ func TestFailingUnitsCostPromotabilityOnly(t *testing.T) {
 	if !c.InRotation || c.Promotable || len(c.Reasons) != 6 || c.Reasons[5] != "2 more units cannot be applied" ||
 		!strings.HasPrefix(c.Reasons[0], many[0]+" cannot be applied: ") {
 		t.Fatalf("seven failing units: in rotation %v promotable %v reasons %q", c.InRotation, c.Promotable, c.Reasons)
+	}
+}
+
+// The sites a node lacks, and those whose container data is late, are named as
+// the units that keep failing are: five, and how many more. An emergency
+// promotion lists what is missing (lackReason), a refused switch asks to try
+// again (pendingReason).
+func TestSitesAreNamedUpToABound(t *testing.T) {
+	clk := newFakeClock()
+	w := openWriter(t, "w", Options{Version: "1.2.3"})
+	n := openFollower(t, w, "f", true, Options{Version: "1.2.3", Now: clk.Now})
+	n.EdgeReady()
+	fp := &fakeProgress{p: currentProgress(clk.Now())}
+	n.progress = fp.get
+	var many []string
+	for i := range 7 {
+		many = append(many, fmt.Sprintf("site/%c%s", 'g'-i, strings.Repeat("a", 25)))
+	}
+	reasons := func(u repl.PendingUnit) []string {
+		fp.set(func(p *repl.Progress) {
+			p.Pending = nil
+			for _, name := range many {
+				u.Unit, u.Seq, u.Serving = name, 11, true
+				p.Pending = append(p.Pending, u)
+			}
+		})
+		return n.Currency().Reasons
+	}
+	slices.Sort(many)
+	want := []string{"7 changes not applied"}
+	for _, name := range many[:5] {
+		want = append(want, name+" is not here yet")
+	}
+	want = append(want, "2 more not here yet")
+	got := reasons(repl.PendingUnit{Received: clk.Now(), Missing: true})
+	if !slices.Equal(got, want) {
+		t.Errorf("seven sites that are not here:\n got %q\nwant %q", got, want)
+	}
+	for i, r := range got {
+		if lackReason(r) != (i > 0) || !pendingReason(r) {
+			t.Errorf("%q: lacks %v, pending %v", r, lackReason(r), pendingReason(r))
+		}
+	}
+	got = reasons(repl.PendingUnit{Received: clk.Now().Add(-time.Hour), ContainerFiles: true})
+	if want := []string{"container data more than 15 minutes behind: " + strings.Join(many[:5], ", ") + ", 2 more"}; !slices.Equal(got, want) {
+		t.Errorf("seven late containers:\n got %q\nwant %q", got, want)
+	}
+	if lackReason(got[0]) || pendingReason(got[0]) {
+		t.Errorf("%q: lacks %v, pending %v", got[0], lackReason(got[0]), pendingReason(got[0]))
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/ittrail/sitebin.io/ee/cluster/dbreplica"
 	"github.com/ittrail/sitebin.io/ee/cluster/journal"
 	"github.com/ittrail/sitebin.io/ee/cluster/pki"
 	"github.com/ittrail/sitebin.io/ee/cluster/repl"
@@ -50,6 +51,14 @@ func (n *Node) prepareReplication() error {
 			j.Close()
 			return err
 		}
+		// Before the first request, and whatever this node runs: what holds a
+		// site back lies on its disk. So does a missing database, once it is
+		// noted down, and nothing has changed the sites yet.
+		if err := n.noteMissing(*cur); err != nil {
+			j.Close()
+			return err
+		}
+		w.SetSiteReady(n.siteReady)
 		w.Register(n.Handle)
 		n.journal, n.replWriter, n.prepared = j, w, true
 		return nil
@@ -63,12 +72,16 @@ func (n *Node) prepareReplication() error {
 		EpochStart:    func(epoch uint64) (journal.Position, bool) { return n.cur.Load().EpochStart(epoch) },
 		Caller:        writerCaller{n},
 		ClusterID:     n.id.ClusterID,
-		CAFingerprint: pki.Fingerprint(n.ca.Cert),
+		CAFingerprint: pki.Fingerprint(n.ca.Load().Cert),
+		NewCA:         n.takesCA,
 		// The same monotonic clock as currency's: Contact is compared with it.
 		Now:           n.o.Now,
 		Logger:        n.o.Logger,
 		SecretChanged: n.secretChanged,
 		LoadedSecret:  n.loadedSecret,
+		// From the first request on. What a record says does not change with
+		// SetDatabaseFolders, which sets who hears of a copy.
+		ExcludeFolders: n.excludeKnown(n.excludedHere),
 	}
 	if n.o.tuneFollower != nil {
 		n.o.tuneFollower(&fo)
@@ -105,6 +118,47 @@ func (n *Node) ReplWriter() *repl.Writer { return n.replWriter }
 
 // Replica is a follower's replicator; nil on the writer.
 func (n *Node) Replica() *repl.Follower { return n.replica }
+
+// excludedHere are the folders of a site this node has as database replicas, by
+// its records.
+func (n *Node) excludedHere(site string) ([]string, error) { return dbreplica.Excluded(n.dir, site) }
+
+// SetDatabaseFolders says which root folders of a site's files a follower
+// leaves out of its copy, because it holds their data as a database replica
+// (exclude), and who is told once all of a site's files were applied
+// (applied; repl.FollowerOptions says more of both). Until it is called the
+// records decide what is left out (dbreplica.Excluded), and nobody is told. It
+// is called on every start of a follower, also of one that keeps no replicas,
+// and then with an applied too: without one, a file that grew during the copy
+// waits for the next round, and a busy database's never arrives. A site whose
+// databases are not known (DatabasesKnown) is not copied either way, and exclude
+// is not asked for it. Nothing on the writer.
+func (n *Node) SetDatabaseFolders(exclude func(site string) ([]string, error), applied func(site string, c repl.SiteCopy)) {
+	if n.replica == nil {
+		return
+	}
+	if exclude != nil || n.trust.trouble() != nil {
+		exclude = n.excludeKnown(exclude)
+	}
+	n.replica.SetFolders(exclude, applied)
+}
+
+// RecheckSite applies the site again on a follower, once what is left out of
+// it changed. Nothing on the writer.
+func (n *Node) RecheckSite(site string) {
+	if n.replica != nil {
+		n.replica.Recheck(site)
+	}
+}
+
+// SetSiteReady replaces the answer whether a site is ready to be copied to the
+// followers (repl.Writer.SetSiteReady), which prepareReplication sets to
+// siteReady; nil: every site is. Nothing on a follower.
+func (n *Node) SetSiteReady(ready func(site string) (bool, error)) {
+	if n.replWriter != nil {
+		n.replWriter.SetSiteReady(ready)
+	}
+}
 
 // AttachLocks hands the writer's routes the stores' locks; until then only
 // the bootstrap units are answered. Nothing on a follower.

@@ -219,3 +219,53 @@ func waitOrFail(t *testing.T, d time.Duration, what string, fn func()) {
 		t.Fatalf("%s did not return within %v", what, d)
 	}
 }
+
+// Two entries change places, whatever they are, or nothing changes.
+func TestSwapUnlocked(t *testing.T) {
+	dir, root := tree(t, map[string]string{"a/d/f": "folder", "b/f": "file", "b/d/g": "other"})
+	holds := func(what string, want map[string]string) {
+		t.Helper()
+		for p, data := range want {
+			if b, err := os.ReadFile(filepath.Join(dir, p)); err != nil || string(b) != data {
+				t.Errorf("%s: %s is %q, %v, want %q", what, p, b, err, data)
+			}
+		}
+	}
+	before := map[string]string{"a/d/f": "folder", "b/f": "file", "b/d/g": "other"}
+	err := SwapUnlocked(root, "a/d", "b/f")
+	if errors.Is(err, errors.ErrUnsupported) {
+		holds("unsupported", before)
+		t.Skip("not on this file system")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	holds("a folder and a file", map[string]string{"a/d": "file", "b/f/f": "folder"})
+	if err := SwapUnlocked(root, "a/d", "b/f"); err != nil {
+		t.Fatal(err)
+	}
+	holds("and back", before)
+	if err := SwapUnlocked(root, "b/d", "a/d"); err != nil {
+		t.Fatal(err)
+	}
+	holds("two folders", map[string]string{"a/d/g": "other", "b/d/f": "folder"})
+	if err := SwapUnlocked(root, "a/d", "b/d"); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range [][2]string{{"a/d", "missing"}, {"missing", "a/d"}, {"a/d", "missing/x"}} {
+		if err := SwapUnlocked(root, c[0], c[1]); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("SwapUnlocked(%s, %s) = %v, want fs.ErrNotExist", c[0], c[1], err)
+		}
+	}
+	out := t.TempDir()
+	if err := errors.Join(os.WriteFile(filepath.Join(out, "f"), []byte("outside"), 0o644), os.Symlink(out, filepath.Join(dir, "out"))); err != nil {
+		t.Fatal(err)
+	}
+	if err := SwapUnlocked(root, "b/f", "out/f"); err == nil {
+		t.Error("it swapped with a file outside of the root")
+	}
+	holds("refused", before)
+	if b, err := os.ReadFile(filepath.Join(out, "f")); err != nil || string(b) != "outside" {
+		t.Errorf("the file outside is %q, %v", b, err)
+	}
+}

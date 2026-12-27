@@ -137,7 +137,9 @@ addresses.
   database, behind addresses of its own.
 - [Cluster mode](https://sitebin.io/docs/cluster/) *(Enterprise)*: several nodes behind a load
   balancer serve the same sites while one of them takes the writes; hand the writer's role
-  to another node, or promote a follower when the writer is gone.
+  to another node, or promote a follower when the writer is gone. Followers run a
+  [replica of each MySQL database](docs/cluster-databases.md), so a planned switchover loses no
+  committed transaction; an emergency promotion can lose the last ones. PostgreSQL has none.
 - The [workspace](https://sitebin.io/docs/enterprise/#workspace) and the operator's
   [instance register](https://sitebin.io/docs/enterprise/#register) *(Enterprise)*.
 
@@ -222,7 +224,7 @@ docker run -d --name sitebin \
   -e SITEBIN_DNS_TOKEN=<your-dns-api-token> \
   -e SITEBIN_ACME_EMAIL=you@example.com \
   --restart unless-stopped \
-  ghcr.io/ittrail/sitebin.io:1.3.0
+  ghcr.io/ittrail/sitebin.io:1.4.0
 ```
 
 Open `https://sitebin.example.com` and drop files. Everything durable (sites, indexes,
@@ -242,7 +244,7 @@ The [quickstart](https://sitebin.io/docs/quickstart/) covers path mode, the vari
 first steps; [Configuration](https://sitebin.io/docs/configuration/) lists every setting.
 
 **Which tag.** `latest` (and `latest-ee`) is the head of `main`, rebuilt every week so that
-it picks up the base image's security fixes. A version tag pins a release: `1.3.0` never
+it picks up the base image's security fixes. A version tag pins a release: `1.4.0` never
 changes; `1.0` moves to the newest 1.0.x. Each has an `-ee` twin. Pin one in production and
 read the [changelog](CHANGELOG.md) before you move on. The images are built for `linux/amd64` and
 `linux/arm64`; [Development](docs/development.md) shows how to build them yourself.
@@ -250,7 +252,7 @@ read the [changelog](CHANGELOG.md) before you move on. The images are built for 
 ## Editions and licences
 
 - **Community**: everything outside `ee/`, under the [MIT licence](LICENSE). Its images
-  (`1.3.0`, `latest`) contain no `ee/` code at all. No accounts, no feature gates, no
+  (`1.4.0`, `latest`) contain no `ee/` code at all. No accounts, no feature gates, no
   licence key.
 - **Enterprise**: the `ee/` directory, under the [Elastic License 2.0](ee/LICENSE). It is
   source-available: you may read, self-host, modify and use it, commercially too, but not
@@ -282,7 +284,7 @@ read the [changelog](CHANGELOG.md) before you move on. The images are built for 
 
 ## Status
 
-Version 1.3.0; the first versioned release was 1.0.0. In production at app.sitebin.io since
+Version 1.4.0; the first versioned release was 1.0.0. In production at app.sitebin.io since
 September 2026. Versions follow Semantic Versioning, and [`CHANGELOG.md`](CHANGELOG.md) says
 what each one changed.
 

@@ -289,7 +289,7 @@ func (u Unit) Lane() Lane {
 // nodeLocal are the entries never replicated.
 var nodeLocal = []string{
 	"cluster/cluster.json", "cluster/node", "cluster/lock", "cluster/left", "cluster/inbox",
-	"cluster/diverged", "cluster/restored",
+	"cluster/diverged", "cluster/restored", "cluster/not-here",
 	caddyDir + "/" + caddyFile, caddyDir + "/" + caddyLocks, "caddy-home", "gitstate", "tmp",
 	// Database dumps: for the backup of this node's disk, and for the
 	// project's next start on this node.

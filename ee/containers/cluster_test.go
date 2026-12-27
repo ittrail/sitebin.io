@@ -37,12 +37,14 @@ const waitFor = 30 * time.Second
 // whether it is the writer.
 func newClusterRig(t *testing.T, node string, w *atomic.Bool) *rig {
 	t.Helper()
-	return newRigCfg(t, func(c *Config) {
+	r := newRigCfg(t, func(c *Config) {
 		c.Node = node
 		if w != nil {
 			c.Writer = w.Load
 		}
 	})
+	r.m.dataDir = t.TempDir() // a node has one, where it looks for what it knows of databases
+	return r
 }
 
 // objLabels are the labels of one of Sitebin's objects; service and node
@@ -711,6 +713,14 @@ func TestSuspendReportsWhatItCouldNotStop(t *testing.T) {
 	beforeB := r.sites.get(siteB).Observed
 	r.eng.mu.Lock()
 	r.eng.removeErr["sb-"+siteB+"-app"] = errors.New("device or resource busy")
+	r.eng.removeHook = func(_ context.Context, name string) error {
+		if strings.Contains(name, siteB) { // A is under way before B fails
+			for until := time.Now().Add(waitFor); r.sites.get(siteA).Observed.Message != suspendMessage && time.Now().Before(until); {
+				time.Sleep(time.Millisecond)
+			}
+		}
+		return nil
+	}
 	r.eng.mu.Unlock()
 
 	err := r.m.Suspend(context.Background())
@@ -810,7 +820,9 @@ func TestUnsuspendAppliesAfterARestartSeqBump(t *testing.T) {
 func TestAChangeOfTheWriterKeepsARunningName(t *testing.T) {
 	var on atomic.Bool
 	rigFor := func(node string) *rig {
-		return newRigCfg(t, func(c *Config) { c.Node, c.Hosts = node, reservedMailer(&on) })
+		r := newRigCfg(t, func(c *Config) { c.Node, c.Hosts = node, reservedMailer(&on) })
+		r.m.dataDir = t.TempDir()
+		return r
 	}
 	a := rigFor("node-a")
 	a.sites.add(siteA, "acct", mailerFile)
@@ -1087,7 +1099,7 @@ func TestRemoveNodeContainers(t *testing.T) {
 		f.put("sb-"+siteZ+"-app", objLabels(siteZ, "app", "node-b"), "running")
 		f.putNet("sb-"+siteZ, objLabels(siteZ, "", "node-b"), "self")
 		// Not Sitebin's, though one carries the node label: the fake lists
-		// them whatever the filter, so removeNode is what leaves them.
+		// them whatever the filter, so removeLabelled is what leaves them.
 		f.put("postgres", map[string]string{labelNode: "node-a"}, "running")
 		f.put("redis", nil, "running")
 		f.putNet("backend", map[string]string{labelNode: "node-a"})
@@ -1099,7 +1111,7 @@ func TestRemoveNodeContainers(t *testing.T) {
 	}
 
 	f := setup()
-	n, err := removeNode(context.Background(), f, "node-a", false, "self")
+	n, err := removeLabelled(context.Background(), f, labelManaged, "node-a", false, "self")
 	if err != nil || n != 2 {
 		t.Fatalf("own only: %d, %v", n, err)
 	}
@@ -1111,7 +1123,7 @@ func TestRemoveNodeContainers(t *testing.T) {
 	}
 
 	f = setup()
-	n, err = removeNode(context.Background(), f, "node-a", true, "self")
+	n, err = removeLabelled(context.Background(), f, labelManaged, "node-a", true, "self")
 	if err != nil || n != 3 {
 		t.Fatalf("own and unlabelled: %d, %v", n, err)
 	}
@@ -1125,14 +1137,14 @@ func TestRemoveNodeContainers(t *testing.T) {
 	// A listing that fails removes nothing.
 	f = setup()
 	f.listErr = errors.New("engine down")
-	if n, err := removeNode(context.Background(), f, "node-a", true, "self"); err == nil || n != 0 || len(f.siteObjects(siteA)) != 3 {
+	if n, err := removeLabelled(context.Background(), f, labelManaged, "node-a", true, "self"); err == nil || n != 0 || len(f.siteObjects(siteA)) != 3 {
 		t.Errorf("a failed listing: %d, %v, A %v", n, err, f.siteObjects(siteA))
 	}
 
 	// A container that cannot be removed is reported, and the rest go.
 	f = setup()
 	f.removeErr["sb-"+siteA+"-db"] = errors.New("device or resource busy")
-	n, err = removeNode(context.Background(), f, "node-a", false, "self")
+	n, err = removeLabelled(context.Background(), f, labelManaged, "node-a", false, "self")
 	if err == nil || !strings.Contains(err.Error(), "device or resource busy") || n != 1 || f.has("sb-"+siteA+"-app") || !f.has("sb-"+siteA+"-db") {
 		t.Errorf("a removal that fails: %d, %v, A %v", n, err, f.siteObjects(siteA))
 	}
@@ -1409,5 +1421,50 @@ func TestUsesDatabaseFollowsTheCatalogue(t *testing.T) {
 	}
 	if databases < 2 {
 		t.Errorf("the catalogue has %d database images; mysql-8.4 and alpine-postgres-18 keep database files", databases)
+	}
+}
+
+// A node that leaves its cluster takes its replicas off the Engine, and nothing
+// else: no project, no other node's replica, and none that names no node.
+func TestRemoveNodeReplicas(t *testing.T) {
+	replica := func(site, node string) map[string]string {
+		l := map[string]string{labelReplica: "true", labelSite: site, labelService: "db", labelFolder: "db"}
+		if node != "" {
+			l[labelNode] = node
+		}
+		return l
+	}
+	setup := func() *fakeEngine {
+		f := newFakeEngine()
+		f.put("own", replica(siteA, "node-a"), "running")
+		f.putNet("own", replica(siteA, "node-a"), "self")
+		f.put("own-too", replica(siteY, "node-a"), "exited")
+		f.putNet("own-too", replica(siteY, "node-a"))
+		f.put("other", replica(siteA, "node-b"), "running")
+		f.putNet("other", replica(siteA, "node-b"), "self")
+		f.put("nobody", replica(siteA, ""), "running")
+		f.put("project", objLabels(siteA, "app", "node-a"), "running")
+		f.putNet("project", objLabels(siteA, "", "node-a"), "self")
+		return f
+	}
+	f := setup()
+	if n, err := removeLabelled(t.Context(), f, labelReplica, "node-a", false, "self"); err != nil || n != 2 {
+		t.Fatalf("%d, %v", n, err)
+	}
+	for _, name := range []string{"own", "own-too"} {
+		if f.has(name) || f.hasNet(name) {
+			t.Errorf("%s is left", name)
+		}
+	}
+	if !f.has("other") || !f.hasNet("other") || !f.has("nobody") || !f.has("project") || !f.hasNet("project") {
+		t.Error("more than the node's replicas went")
+	}
+	f = setup()
+	f.listErr = errors.New("engine down")
+	if n, err := removeLabelled(t.Context(), f, labelReplica, "node-a", false, "self"); err == nil || n != 0 || !f.has("own") {
+		t.Errorf("a failed listing: %d, %v", n, err)
+	}
+	if _, err := RemoveNodeReplicas(t.Context(), "unix:///x", "", "self"); err == nil {
+		t.Error("no node id removed something")
 	}
 }

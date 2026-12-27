@@ -4,7 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -501,6 +503,452 @@ func TestSwapDatabaseFolderPastLockedFolders(t *testing.T) {
 	}
 }
 
+// A dump that the database overtook goes out of use, and stays for a while: it
+// may hold what that database lost.
+func TestSetAsideDatabaseKeepsTheDump(t *testing.T) {
+	setup := func(t *testing.T) (*Store, *Site, string) {
+		st, site := dbSite(t)
+		pending := filepath.Join(st.root, "db-restore", site.ViewID)
+		put(t, pending, map[string]string{"db.mysql.sql": "the dump", "pg.postgres.sql": "another", "db.new/ibdata1": "half"})
+		record(t, st)
+		return st, site, pending
+	}
+	t.Run("in use no more", func(t *testing.T) {
+		st, site, pending := setup(t)
+		kept, err := st.SetAsideDatabase(site, "db", "it is older")
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir, name := path.Split(kept)
+		if at, ok := dbdump.ParseUnused(name); !ok || time.Since(at).Abs() > time.Minute || dir != "db-restore/"+site.ViewID+"/" {
+			t.Errorf("kept in %q", kept)
+		}
+		all := "db.mysql.note=it is older " + name + "=the dump pg.postgres.sql=another"
+		if got := treeOf(t, pending); got != all {
+			t.Errorf("beside the site: %q", got)
+		}
+		got, err := st.PendingDatabases(site)
+		if err != nil || len(got) != 2 {
+			t.Fatalf("pending = %+v, %v", got, err)
+		}
+		for _, p := range got {
+			if want := map[string]string{"db": "it is older"}[p.Service]; p.Note != want || (p.Path == "") != (want != "") {
+				t.Errorf("pending = %+v", p)
+			}
+		}
+		// Nothing that ends the wait of the others takes it along.
+		if err := errors.Join(st.ForgetDatabaseNotes(site), st.GiveUpDatabase(site, "pg", "y"), st.ForgetDatabaseNotes(site), st.GiveUpDatabase(site, "db", "x")); err != nil {
+			t.Fatal(err)
+		}
+		if got := treeOf(t, pending); got != name+"=the dump" {
+			t.Errorf("after the notes were said: %q", got)
+		}
+		// Nothing is left to set aside.
+		if kept, err := st.SetAsideDatabase(site, "db", "z"); kept != "" || err != nil {
+			t.Errorf("a second time: %q, %v", kept, err)
+		}
+		if got := treeOf(t, pending); got != name+"=the dump" {
+			t.Errorf("after a second time: %q", got)
+		}
+	})
+	t.Run("the note cannot be written", func(t *testing.T) {
+		st, site, pending := setup(t)
+		put(t, pending, map[string]string{"db.mysql.note.partial/x": "in the way"})
+		before := treeOf(t, pending)
+		if kept, err := st.SetAsideDatabase(site, "db", "it is older"); err == nil || kept != "" {
+			t.Errorf("SetAsideDatabase = %q, %v", kept, err)
+		}
+		if got := treeOf(t, pending); got != before { // the next try says it
+			t.Errorf("beside the site: %q, before %q", got, before)
+		}
+	})
+	t.Run("for 30 days", func(t *testing.T) {
+		st, site, pending := setup(t)
+		if err := st.GiveUpDatabase(site, "pg", "y"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.SetAsideDatabase(site, "db", "it is older"); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.ForgetDatabaseNotes(site); err != nil {
+			t.Fatal(err)
+		}
+		// Its own time is the restore's, or older; that of the name counts.
+		kept := treeOf(t, pending)
+		name, _, _ := strings.Cut(kept, "=")
+		old := time.Now().Add(-1000 * time.Hour)
+		if err := os.Chtimes(filepath.Join(pending, name), old, old); err != nil {
+			t.Fatal(err)
+		}
+		locked := func(on bool) {
+			if err := st.Update(site, func(m *Meta) error {
+				if m.Locked = nil; on {
+					m.Locked = &SiteLock{At: time.Now()}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		const day = 24 * time.Hour
+		for _, c := range []struct {
+			after  time.Duration
+			locked bool
+			want   string
+		}{{0, false, kept}, {29 * day, false, kept}, {31 * day, true, kept}, {31 * day, false, ""}} {
+			locked(c.locked)
+			if err := st.PruneDatabaseDumps(time.Now().Add(c.after)); err != nil {
+				t.Fatal(err)
+			}
+			if got := treeOf(t, pending); got != c.want {
+				t.Errorf("after %v, locked %v: %q, want %q", c.after, c.locked, got, c.want)
+			}
+		}
+		if _, err := os.Lstat(pending); !os.IsNotExist(err) {
+			t.Errorf("the empty folder stays: %v", err)
+		}
+	})
+	// It may be the only copy of what the backup held, whatever becomes of the
+	// site's files. What waited beside it belongs to the files that are gone.
+	t.Run("also when the files are replaced", func(t *testing.T) {
+		replace := func(dumps map[string]string) func(*Store, *Site) error {
+			return func(st *Store, site *Site) error {
+				rep, err := st.BeginReplace(site)
+				if err != nil {
+					return err
+				}
+				errs := []error{rep.SaveFile("a.txt", strings.NewReader("x"))}
+				for name, body := range dumps {
+					errs = append(errs, rep.SaveDump(name, strings.NewReader(body)))
+				}
+				return errors.Join(append(errs, rep.Commit())...)
+			}
+		}
+		for name, c := range map[string]struct {
+			replace func(*Store, *Site) error
+			want    string
+		}{
+			"by an upload":       {replace(nil), ""},
+			"by another restore": {replace(map[string]string{"db.mysql.sql": "newer", "pg.postgres.sql": "newer, too"}), "db.mysql.sql=newer pg.postgres.sql=newer, too"},
+			"by nothing":         {func(st *Store, site *Site) error { return st.ClearFiles(site) }, ""},
+			"by a restore that ends halfway": {func(st *Store, site *Site) error {
+				defer func(f func(string, string) error) { commitRename = f }(commitRename)
+				commitRename = func(from, to string) error {
+					if filepath.Dir(to) == site.ContentDir() {
+						return errors.New("disk")
+					}
+					return os.Rename(from, to)
+				}
+				if err := replace(map[string]string{"db.mysql.sql": "newer"})(st, site); err == nil {
+					return errors.New("the restore did not fail")
+				}
+				return nil
+			}, ""},
+		} {
+			st, site, pending := setup(t)
+			kept, err := st.SetAsideDatabase(site, "db", "it is older")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := c.replace(st, site); err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			if got, want := treeOf(t, pending), strings.TrimSpace(path.Base(kept)+"=the dump "+c.want); sorted(got) != sorted(want) {
+				t.Errorf("replaced %s: %q, want %q", name, got, want)
+			}
+		}
+	})
+}
+
+// Each restore that a project overtakes sets another dump aside, and nothing
+// counts them for the account. So only the newest two of a database stay.
+func TestOnlyTheNewestTwoUnusedDumpsStay(t *testing.T) {
+	const day = 24 * time.Hour
+	now := time.Now()
+	unused := func(service, kind string, age time.Duration) string {
+		return dbdump.Entry{Service: service, Kind: kind}.UnusedName(now.Add(-age))
+	}
+	setup := func(t *testing.T, files map[string]string) (st *Store, site *Site, pending string) {
+		st, site = dbSite(t)
+		pending = filepath.Join(st.root, "db-restore", site.ViewID)
+		if err := os.Remove(filepath.Join(pending, "db.mysql.sql")); err != nil {
+			t.Fatal(err)
+		}
+		put(t, pending, files)
+		record(t, st)
+		return st, site, pending
+	}
+	logged := func(t *testing.T) *strings.Builder {
+		var b strings.Builder
+		old := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&b, nil)))
+		t.Cleanup(func() { slog.SetDefault(old) })
+		return &b
+	}
+	// bodies are the dumps set aside, by what is in them.
+	bodies := func(t *testing.T, pending string) string {
+		t.Helper()
+		var out []string
+		for _, f := range strings.Fields(treeOf(t, pending)) {
+			name, body, _ := strings.Cut(f, "=")
+			if _, ok := dbdump.ParseUnused(name); ok {
+				out = append(out, body)
+			}
+		}
+		slices.Sort(out)
+		return strings.Join(out, " ")
+	}
+	setAside := func(t *testing.T, st *Store, site *Site, pending, service, body string) string {
+		t.Helper()
+		put(t, pending, map[string]string{service + ".mysql.sql": body})
+		kept, err := st.SetAsideDatabase(site, service, "it is older")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if b, err := os.ReadFile(filepath.Join(st.root, filepath.FromSlash(kept))); err != nil || string(b) != body {
+			t.Errorf("the dump just set aside: %q, %v", b, err)
+		}
+		return kept
+	}
+
+	t.Run("restores in a row", func(t *testing.T) {
+		st, site, pending := setup(t, nil)
+		log := logged(t)
+		first := ""
+		for i, want := range []string{"r1", "r1 r2", "r2 r3", "r3 r4"} {
+			kept := setAside(t, st, site, pending, "db", fmt.Sprintf("r%d", i+1))
+			if got := bodies(t, pending); got != want {
+				t.Errorf("after restore %d: %q, want %q", i+1, got, want)
+			}
+			if i == 0 {
+				first = path.Base(kept)
+			}
+		}
+		lines := strings.Split(strings.TrimSpace(log.String()), "\n")
+		at, _ := dbdump.ParseUnused(first)
+		if len(lines) != 2 || !strings.Contains(lines[0], "site="+site.ViewID+" service=db set_aside="+at.UTC().Format(time.RFC3339)) {
+			t.Errorf("logged:\n%s", log)
+		}
+	})
+	t.Run("each database has its own two", func(t *testing.T) {
+		st, site, pending := setup(t, map[string]string{
+			unused("db", "mysql", 3*day): "db3", unused("db", "mysql", 2*day): "db2",
+			unused("db2", "mysql", 9*day): "two9", unused("db2", "mysql", 8*day): "two8",
+			"pg.postgres.sql": "waits",
+		})
+		setAside(t, st, site, pending, "db", "db1")
+		if got := bodies(t, pending); got != "db1 db2 two8 two9" {
+			t.Errorf("set aside: %q", got)
+		}
+		if got := treeOf(t, pending); !strings.Contains(got, "pg.postgres.sql=waits") {
+			t.Errorf("a dump that waits is gone: %q", got)
+		}
+	})
+	// Another kind of database under the same name is still that service's.
+	t.Run("whatever kind it is", func(t *testing.T) {
+		st, site, pending := setup(t, map[string]string{unused("db", "postgres", 3*day): "pg3", unused("db", "mysql", 2*day): "db2"})
+		setAside(t, st, site, pending, "db", "db1")
+		if got := bodies(t, pending); got != "db1 db2" {
+			t.Errorf("set aside: %q", got)
+		}
+	})
+	// A clock that was ahead once must not cost the dump of this restore.
+	t.Run("never the one just set aside", func(t *testing.T) {
+		st, site, pending := setup(t, map[string]string{unused("db", "mysql", -300*day): "ahead300", unused("db", "mysql", -200*day): "ahead200"})
+		setAside(t, st, site, pending, "db", "now")
+		if got := bodies(t, pending); got != "ahead300 now" {
+			t.Errorf("set aside: %q", got)
+		}
+	})
+	crashed := map[string]string{
+		unused("db", "mysql", 3*day): "db3", unused("db", "mysql", 2*day): "db2", unused("db", "mysql", day): "db1",
+		unused("web", "mysql", 20*day): "web20", "pg.postgres.sql": "waits",
+	}
+	const settled = "db1 db2 web20"
+	t.Run("an end between the rename and the removal", func(t *testing.T) {
+		st, site, pending := setup(t, crashed)
+		log := logged(t)
+		if err := st.PruneDatabaseDumps(now); err != nil {
+			t.Fatal(err)
+		}
+		if got := bodies(t, pending); got != settled {
+			t.Errorf("after the sweep: %q", got)
+		}
+		if got := strings.Count(log.String(), "service=db "); got != 1 {
+			t.Errorf("%d lines:\n%s", got, log)
+		}
+		if got := treeOf(t, pending); !strings.Contains(got, "pg.postgres.sql=waits") {
+			t.Errorf("a dump that waits is gone: %q", got)
+		}
+		st, site, pending = setup(t, crashed)
+		setAside(t, st, site, pending, "db", "db0")
+		if got := bodies(t, pending); got != "db0 db1 web20" {
+			t.Errorf("after the next restore: %q", got)
+		}
+	})
+	t.Run("on a follower that has them", func(t *testing.T) {
+		st, _, pending := setup(t, crashed)
+		f, err := NewFollower(st.root, "sitebin.example", 1<<30, 1000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.PruneFollowerDumps(now); err != nil {
+			t.Fatal(err)
+		}
+		if got := bodies(t, pending); got != settled {
+			t.Errorf("after the sweep: %q", got)
+		}
+		if got := treeOf(t, pending); !strings.Contains(got, "pg.postgres.sql=waits") {
+			t.Errorf("a dump that waits is gone: %q", got)
+		}
+	})
+	t.Run("but not of a locked site", func(t *testing.T) {
+		st, site, pending := setup(t, crashed)
+		if err := st.Update(site, func(m *Meta) error { m.Locked = &SiteLock{At: now}; return nil }); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.PruneDatabaseDumps(now); err != nil {
+			t.Fatal(err)
+		}
+		if got := bodies(t, pending); got != "db1 db2 db3 web20" {
+			t.Errorf("after the sweep: %q", got)
+		}
+	})
+}
+
+func sorted(tree string) string {
+	s := strings.Fields(tree)
+	slices.Sort(s)
+	return strings.Join(s, " ")
+}
+
+// Replication brings a follower no dumps and removes none. The ones it has are
+// from its time as the writer, and nothing loads them there.
+func TestAFollowerRemovesItsOwnDumps(t *testing.T) {
+	const day = 24 * time.Hour
+	now := time.Now()
+	unused := func(age time.Duration) string {
+		return dbdump.Entry{Service: "db", Kind: "mysql"}.UnusedName(now.Add(-age))
+	}
+	setup := func(t *testing.T) (st *Store, site *Site, pending string) {
+		st, site = dbSite(t)
+		pending = filepath.Join(st.root, "db-restore", site.ViewID)
+		aged := func(files map[string]string, ages map[string]time.Duration) {
+			t.Helper()
+			put(t, pending, files)
+			for name, age := range ages {
+				at := now.Add(-age)
+				if err := os.Chtimes(filepath.Join(pending, name), at, at); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		// What the site's settings name is the only consistent copy, and this node
+		// can load it once it is the writer again.
+		aged(map[string]string{"db.mysql.sql": "waits"}, map[string]time.Duration{"db.mysql.sql": 90 * day})
+		record(t, st)
+		aged(map[string]string{
+			unused(29 * day): "in time", unused(31 * day): "too old",
+			"pg.postgres.sql": "of an earlier restore", "pg.new/base": "a rebuild that ended",
+		}, map[string]time.Duration{unused(29 * day): 90 * day, "pg.new": 2 * day})
+		return st, site, pending
+	}
+	follow := func(t *testing.T, st *Store) *Store {
+		f, err := NewFollower(st.root, "sitebin.example", 1<<30, 1000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	sweep := func(t *testing.T, f *Store, want error) {
+		t.Helper()
+		if err := f.PruneFollowerDumps(now); (err == nil) != (want == nil) {
+			t.Errorf("the sweep: %v", err)
+		}
+	}
+	const all = 5
+	t.Run("after their time", func(t *testing.T) {
+		st, site, pending := setup(t)
+		put(t, st.root, map[string]string{"db-dumps/" + site.ViewID + "/db.mysql.sql": "a backup's", "tmp/db-1/a": "a restore that was cut"})
+		files := treeOf(t, site.Dir())
+		old := now.Add(-2 * day)
+		if err := errors.Join(os.Chtimes(filepath.Join(st.root, "db-dumps"), old, old), os.Chtimes(filepath.Join(st.root, "tmp", "db-1"), old, old)); err != nil {
+			t.Fatal(err)
+		}
+		sweep(t, follow(t, st), nil)
+		if got, want := treeOf(t, pending), unused(29*day)+"=in time db.mysql.sql=waits"; sorted(got) != sorted(want) {
+			t.Errorf("%q is left, want %q", got, want)
+		}
+		if got := treeOf(t, filepath.Join(st.root, "db-dumps")) + treeOf(t, filepath.Join(st.root, "tmp")); got != "" {
+			t.Errorf("a backup's and a restore's: %q", got)
+		}
+		if got := treeOf(t, site.Dir()); got != files {
+			t.Errorf("the site's folder has %q", got)
+		}
+	})
+	change := func(t *testing.T, st *Store, site *Site, fn func(*Meta)) {
+		t.Helper()
+		if err := st.Update(site, func(m *Meta) error { fn(m); return nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, c := range map[string]struct {
+		before func(t *testing.T, st *Store, site *Site)
+		left   int
+		err    error
+	}{
+		"of a site that is gone": {func(t *testing.T, st *Store, site *Site) {
+			if err := errors.Join(os.Remove(filepath.Join(st.editIndexDir(), site.EditID)), os.RemoveAll(site.Dir())); err != nil {
+				t.Fatal(err)
+			}
+		}, 0, nil},
+		"of a site that runs no containers now": {func(t *testing.T, st *Store, site *Site) {
+			change(t, st, site, func(m *Meta) { m.Mode = ModeViewer })
+			put(t, site.Dir(), map[string]string{".replace-db-db/old/ibdata1": "the writer's business"})
+		}, 0, nil},
+		"but not of a locked one": {func(t *testing.T, st *Store, site *Site) {
+			change(t, st, site, func(m *Meta) { m.Locked = &SiteLock{At: now} })
+		}, all, nil},
+		"nor of one that cannot be read": {func(t *testing.T, st *Store, site *Site) {
+			put(t, site.Dir(), map[string]string{"meta.json": "{"})
+		}, all, errors.New("not known")},
+		"nor of one whose folder is missing beside others": {func(t *testing.T, st *Store, site *Site) {
+			if _, _, err := st.Create(); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.RemoveAll(site.Dir()); err != nil {
+				t.Fatal(err)
+			}
+		}, all, errors.New("not known")},
+		"nor without the folder of all sites": {func(t *testing.T, st *Store, site *Site) {
+			if err := os.RemoveAll(st.sitesDir()); err != nil {
+				t.Fatal(err)
+			}
+		}, all, errors.New("not known")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			st, site, pending := setup(t)
+			c.before(t, st, site)
+			swap := treeOf(t, filepath.Join(site.Dir(), ".replace-db-db"))
+			sweep(t, follow(t, st), c.err)
+			entries, _ := os.ReadDir(pending)
+			if len(entries) != c.left {
+				t.Errorf("%d entries are left, want %d", len(entries), c.left)
+			}
+			if got := treeOf(t, filepath.Join(site.Dir(), ".replace-db-db")); got != swap {
+				t.Errorf("the site's folder: %q, want %q", got, swap)
+			}
+		})
+	}
+	t.Run("and the writer's are the cleanup's", func(t *testing.T) {
+		st, _, pending := setup(t)
+		sweep(t, st, nil)
+		if entries, err := os.ReadDir(pending); err != nil || len(entries) != all {
+			t.Errorf("%d entries, %v", len(entries), err)
+		}
+	})
+}
+
 // A dump that is given up leaves a note in its place, until the site's state
 // says it.
 func TestGiveUpDatabaseLeavesANote(t *testing.T) {
@@ -607,6 +1055,9 @@ func TestAnUncertainSwapRemovesNothing(t *testing.T) {
 			if err := st.GiveUpDatabase(site, "db", "why"); err == nil {
 				t.Error("GiveUpDatabase went on")
 			}
+			if kept, err := st.SetAsideDatabase(site, "db", "why"); err == nil || kept != "" {
+				t.Errorf("SetAsideDatabase went on: %q", kept)
+			}
 			if got := treeOf(t, site.Dir()); got != before {
 				t.Errorf("the site holds %q, before %q", got, before)
 			}
@@ -640,6 +1091,7 @@ func TestALockedSitesDatabasesStay(t *testing.T) {
 		"NewDatabaseFolder":   func() error { _, err := st.NewDatabaseFolder(site, "db", mysqlFolder); return err },
 		"SwapDatabaseFolder":  func() error { return st.SwapDatabaseFolder(site, "db", mysqlFolder) },
 		"GiveUpDatabase":      func() error { return st.GiveUpDatabase(site, "db", "x") },
+		"SetAsideDatabase":    func() error { _, err := st.SetAsideDatabase(site, "db", "x"); return err },
 		"ForgetDatabaseNotes": func() error { return st.ForgetDatabaseNotes(site) },
 	} {
 		if err := change(); !errors.Is(err, ErrLocked) {
@@ -705,10 +1157,21 @@ func TestAReplaceThatFailsLeavesNoDump(t *testing.T) {
 // A restore's dump is on the disk before it waits: the swap of the files that
 // goes with it is not undone by a power loss either.
 func TestARestoredDumpIsOnTheDiskBeforeItWaits(t *testing.T) {
+	t.Run("alone", func(t *testing.T) { restoredDumpIsOnTheDisk(t, "", "db-restore (waiting), . (waiting)") })
+	t.Run("beside one that was set aside", func(t *testing.T) {
+		kept := dbdump.Entry{Service: "db", Kind: "mysql"}.UnusedName(time.Now())
+		restoredDumpIsOnTheDisk(t, kept, "the site's (waiting), db-restore (waiting), . (waiting)")
+	})
+}
+
+func restoredDumpIsOnTheDisk(t *testing.T, kept, want string) {
 	st, site := dbSite(t)
 	pending := filepath.Join(st.root, "db-restore", site.ViewID)
 	if err := os.RemoveAll(filepath.Dir(pending)); err != nil {
 		t.Fatal(err)
+	}
+	if kept != "" {
+		put(t, pending, map[string]string{kept: "set aside"})
 	}
 	var got []string
 	defer func(f func(string) error) { dbdump.Sync = f }(dbdump.Sync)
@@ -719,8 +1182,10 @@ func TestARestoredDumpIsOnTheDiskBeforeItWaits(t *testing.T) {
 			if rel = "its folder"; strings.HasSuffix(p, ".sql") {
 				rel = "dump"
 			}
+		} else if p == pending {
+			rel = "the site's"
 		}
-		if _, err := os.Stat(pending); err == nil {
+		if _, err := os.Stat(filepath.Join(pending, "db.mysql.sql")); err == nil {
 			rel += " (waiting)"
 		}
 		got = append(got, rel)
@@ -738,7 +1203,7 @@ func TestARestoredDumpIsOnTheDiskBeforeItWaits(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Once with its bytes, outside the site's lock, and once with its time.
-	if s := strings.Join(got, ", "); s != "dump, dump, its folder, db-restore (waiting), . (waiting)" {
+	if s := strings.Join(got, ", "); s != "dump, dump, its folder, "+want {
 		t.Errorf("synced: %s", s)
 	}
 }

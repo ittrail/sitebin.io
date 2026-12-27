@@ -2,6 +2,7 @@ package store
 
 import (
 	"errors"
+	"fmt"
 	"os"
 )
 
@@ -10,6 +11,23 @@ import (
 // and a follower's tree is changed only by the replication applier, which
 // does not go through the store.
 var ErrFollower = errors.New("store: this node is a cluster follower; only the writer changes data")
+
+// ErrNotHere is ErrNotFound for an address that is attached all the same: the
+// follower's index names it, as the writer's does, and its site is not here,
+// or is here in a state that does not name the address yet. The writer
+// answers for it. Only a store in follower mode returns it: anywhere else such
+// a link is what a crash left behind.
+var ErrNotHere = fmt.Errorf("the site of this address is not on this node: %w", ErrNotFound)
+
+// notHere is err, or ErrNotHere for an ErrNotFound at an index link that is
+// there, in follower mode. Asked after a lookup failed, so a site that is
+// here costs nothing.
+func (s *Store) notHere(link string, err error) error {
+	if s.follower.Load() && errors.Is(err, ErrNotFound) && linkExists(link) {
+		return ErrNotHere
+	}
+	return err
+}
 
 // NewFollower opens a store over dataDir for a cluster follower: New without
 // creating a single folder, with follower mode on before it returns.

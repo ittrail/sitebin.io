@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -224,6 +225,55 @@ func TestEnterAndLeaveContainerMode(t *testing.T) {
 		if _, err := os.Lstat(filepath.Join(site.FilesDir(), "out")); !os.IsNotExist(err) {
 			t.Error("a container's link survived leaving container mode")
 		}
+	}
+}
+
+// That a project has run says nothing once its site was out of container mode:
+// nobody keeps with what it ran, and its folders are the site's files.
+func TestAProjectBeginsAnewAfterAnotherMode(t *testing.T) {
+	rt := &fakeRuntime{}
+	withContainers(t, rt)
+	e := newEnv(t, nil)
+	c := e.createSite(t, map[string]string{"mode": "container"}, nil)
+	edit := editIDFrom(t, c.EditURL)
+	ran := func() *time.Time {
+		t.Helper()
+		site, err := e.st.ByViewID(c.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return site.Meta.Container.AppliedAt
+	}
+	mode := func(mode string) {
+		t.Helper()
+		if w := e.putJSON(t, edit, c.EditPassword, map[string]any{"mode": mode}); w.Code != 200 {
+			t.Fatalf("%s: %d %s", mode, w.Code, w.Body)
+		}
+	}
+	if err := e.api.SiteService().SetContainerState(c.ID, ext.ContainerState{Status: store.ContainerRunning, AppliedAt: time.Now(),
+		Services: []ext.ContainerService{{Name: "db", Image: "mysql-8.4"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if ran() == nil {
+		t.Fatal("the project has not run")
+	}
+	mode("webserver")
+	if at := ran(); at != nil {
+		t.Errorf("out of container mode, the project still counts as started at %s", at)
+	}
+
+	// An older version left it there.
+	site, err := e.st.ByViewID(c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().UTC()
+	if err := e.st.Update(site, func(m *store.Meta) error { m.Container.AppliedAt = &at; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	mode("container")
+	if at := ran(); at != nil {
+		t.Errorf("back in container mode, the project counts as started at %s", at)
 	}
 }
 
@@ -985,6 +1035,186 @@ func TestTheFileAProjectRanWithIsRecorded(t *testing.T) {
 	}
 	if err := json.Unmarshal(raw, &m); err != nil || m.Container.RanHash != "f1" {
 		t.Errorf("meta.json ran_hash = %q, %v", m.Container.RanHash, err)
+	}
+}
+
+// Whether a database's history has a gap, and why it has no replica, are part
+// of the site's record, which is all a cluster's next writer has of them. No
+// API answers them.
+func TestWhatIsKnownOfADatabaseIsRecorded(t *testing.T) {
+	withContainers(t, &fakeRuntime{})
+	e := newEnv(t, nil)
+	c := e.createSite(t, map[string]string{"mode": "container"}, map[string]string{store.ComposeFile: "services: {}\n"})
+	ss := e.api.SiteService()
+	record := func(unbroken bool, reason string) []ext.ContainerService {
+		t.Helper()
+		st := ext.ContainerState{Status: store.ContainerRunning, Services: []ext.ContainerService{
+			{Name: "app", Image: "alpine-node-22"}, {Name: "db", Image: "mysql-8.4", Unbroken: unbroken, NoReplica: reason}}}
+		if err := ss.SetContainerState(c.ID, st); err != nil {
+			t.Fatal(err)
+		}
+		cs, err := ss.ContainerSite(c.ID)
+		if err != nil || len(cs.Observed.Services) != 2 {
+			t.Fatalf("%+v, %v", cs.Observed, err)
+		}
+		return cs.Observed.Services
+	}
+	if s := record(true, "not-innodb"); s[0].Unbroken || !s[1].Unbroken || s[0].NoReplica != "" || s[1].NoReplica != "not-innodb" {
+		t.Errorf("read back: %+v", s)
+	}
+	w := e.call(t, "GET", "/api/sites/"+editIDFrom(t, c.EditURL), c.EditPassword, nil)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "mysql-8.4") || strings.Contains(w.Body.String(), "unbroken") || strings.Contains(w.Body.String(), "not-innodb") {
+		t.Errorf("the API answers %d %s", w.Code, w.Body)
+	}
+	if s := record(false, ""); s[1].Unbroken || s[1].NoReplica != "" {
+		t.Errorf("it stays once it is not said again: %+v", s)
+	}
+}
+
+// proven is a state with a database that came to an orderly stop, and a word
+// for the owner.
+var proven = ext.ContainerState{Status: store.ContainerStopped, Notes: []string{"events-off"},
+	Services: []ext.ContainerService{{Name: "app", Image: "alpine-node-22"}, {Name: "db", Image: "mysql-8.4", Checkpoint: "sha256:c0ffee"}}}
+
+// A database's checkpoint and the notes are part of the site's record, which
+// is all a cluster's next writer has of them.
+func TestCheckpointSurvivesTheRoundTrip(t *testing.T) {
+	withContainers(t, &fakeRuntime{})
+	e := newEnv(t, nil)
+	c := e.createSite(t, map[string]string{"mode": "container"}, map[string]string{store.ComposeFile: "services: {}\n"})
+	ss := e.api.SiteService()
+	if err := ss.SetContainerState(c.ID, proven); err != nil {
+		t.Fatal(err)
+	}
+	m := containerMeta(t, e, c.ID).Container
+	if len(m.Services) != 2 || m.Services[0].Checkpoint != "" || m.Services[1].Checkpoint != "sha256:c0ffee" || !slices.Equal(m.Notes, proven.Notes) {
+		t.Errorf("recorded: %+v", m)
+	}
+	cs, err := ss.ContainerSite(c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := cs.Observed.Services; len(s) != 2 || s[0].Checkpoint != "" || s[1].Checkpoint != "sha256:c0ffee" || !slices.Equal(cs.Observed.Notes, proven.Notes) {
+		t.Errorf("read back: %+v", cs.Observed)
+	}
+
+	// Recorded without them they are gone.
+	st := cs.Observed
+	st.Notes, st.Services[1].Checkpoint = nil, ""
+	if err := ss.SetContainerState(c.ID, st); err != nil {
+		t.Fatal(err)
+	}
+	if m := containerMeta(t, e, c.ID).Container; m.Notes != nil || m.Services[1].Checkpoint != "" {
+		t.Errorf("recorded without: %+v", m)
+	}
+}
+
+// The checkpoint is between a cluster's nodes. The notes are for the owner,
+// on the edit page: MCP clients cache the shape of a site.
+func TestCheckpointIsNotInTheAPIAnswer(t *testing.T) {
+	withContainers(t, &fakeRuntime{})
+	e := newEnv(t, nil)
+	c := e.createSite(t, map[string]string{"mode": "container"}, map[string]string{store.ComposeFile: "services: {}\n"})
+	edit := editIDFrom(t, c.EditURL)
+	answer := func() (string, map[string]any) {
+		t.Helper()
+		w := e.call(t, "GET", "/api/sites/"+edit, c.EditPassword, nil)
+		var p struct {
+			Container map[string]any `json:"container"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &p); err != nil || w.Code != 200 {
+			t.Fatalf("%d %s, %v", w.Code, w.Body, err)
+		}
+		return w.Body.String(), p.Container
+	}
+	if _, p := answer(); p["notes"] != nil {
+		t.Errorf("notes of a project without any: %v", p["notes"])
+	}
+	if err := e.api.SiteService().SetContainerState(c.ID, proven); err != nil {
+		t.Fatal(err)
+	}
+	body, p := answer()
+	if notes, _ := p["notes"].([]any); len(notes) != 1 || notes[0] != "events-off" {
+		t.Errorf("notes = %v", p["notes"])
+	}
+	if services, _ := p["services"].([]any); len(services) != 2 {
+		t.Errorf("services = %v", p["services"])
+	}
+	res := mcpCall(t, mcpClient(t, e, nil), "get_site", map[string]any{"edit_id": edit, "edit_password": c.EditPassword})
+	if res.IsError || !strings.Contains(mcpText(res), c.ID) {
+		t.Fatalf("get_site: %s", mcpText(res))
+	}
+	for what, text := range map[string]string{"the API": body, "MCP": mcpText(res)} {
+		if strings.Contains(text, "checkpoint") || strings.Contains(text, "c0ffee") {
+			t.Errorf("%s answers the checkpoint: %s", what, text)
+		}
+	}
+	if strings.Contains(mcpText(res), "events-off") {
+		t.Errorf("MCP answers the notes: %s", mcpText(res))
+	}
+}
+
+// The runtime's way to a site's folders as a whole, and how it hears that a
+// site is gone, locked, or no container site any more.
+func TestVolumesThroughTheSeam(t *testing.T) {
+	withContainers(t, &fakeRuntime{})
+	e := newEnv(t, nil)
+	c := e.createSite(t, map[string]string{"mode": "container"}, nil)
+	ss := e.api.SiteService()
+	copies := "cluster/node/replicas/" + c.ID + "/db"
+	holds := func(rel string) bool {
+		_, err := os.Lstat(filepath.Join(e.st.Root(), filepath.FromSlash(rel)))
+		return err == nil
+	}
+	in := func(rel string) bool { return holds(rel + "/mysql.ibd") }
+	from := filepath.Join(e.st.Root(), filepath.FromSlash(copies), "d-0a1b2c3d")
+	if err := errors.Join(os.MkdirAll(from, 0o755), os.WriteFile(filepath.Join(from, "mysql.ibd"), []byte("x"), 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	files := "sites/" + c.ID + "/files/db"
+	if err := ss.ReserveVolume(c.ID, "db"); err != nil || !holds(files) || in(files) {
+		t.Errorf("ReserveVolume = %v", err)
+	}
+	if err := ss.CheckVolumeCopy(c.ID, "db", copies+"/d-0a1b2c3d"); err != nil || in(files) || !in(copies+"/d-0a1b2c3d") {
+		t.Errorf("CheckVolumeCopy = %v", err)
+	}
+	if err := ss.ReplaceVolume(c.ID, "db", copies+"/d-0a1b2c3d", copies+"/kept-1"); err != nil || !in(files) || holds(copies+"/d-0a1b2c3d") || holds(copies+"/kept-1") {
+		t.Errorf("ReplaceVolume = %v", err)
+	}
+	if err := ss.ReplaceVolume(c.ID, "db", copies+"/d-0a1b2c3d", copies+"/kept-1"); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("ReplaceVolume once more = %v, want fs.ErrNotExist", err)
+	}
+	if err := ss.CheckVolumeCopy(c.ID, "db", copies+"/d-0a1b2c3d"); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("CheckVolumeCopy once more = %v, want fs.ErrNotExist", err)
+	}
+	if err := ss.TakeVolume(c.ID, "db", copies+"/d-1"); err != nil || holds(files) || !in(copies+"/d-1") {
+		t.Errorf("TakeVolume = %v", err)
+	}
+
+	each := func(id string, want error) {
+		t.Helper()
+		dir := "cluster/node/replicas/" + id + "/db"
+		for what, err := range map[string]error{
+			"CheckVolumeCopy": ss.CheckVolumeCopy(id, "db", dir+"/d-1"),
+			"ReplaceVolume":   ss.ReplaceVolume(id, "db", dir+"/d-1", dir+"/kept-1"),
+			"ReserveVolume":   ss.ReserveVolume(id, "db"),
+			"TakeVolume":      ss.TakeVolume(id, "db", dir+"/d-2"),
+		} {
+			if !errors.Is(err, want) {
+				t.Errorf("%s = %v, want %v", what, err, want)
+			}
+		}
+	}
+	each("aaaaaaaaaaaaaaaaaaaaaaaaaa", ext.ErrSiteGone)
+	each(e.createSite(t, nil, nil).ID, ext.ErrNotContainerSite)
+	if err := ss.SetLock(c.ID, &ext.SiteLock{Reason: "abuse", By: "operator"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ss.ReplaceVolume(c.ID, "db", copies+"/d-1", copies+"/kept-1"); err != nil || !in(files) {
+		t.Errorf("ReplaceVolume of a locked site = %v", err)
+	}
+	if err := ss.TakeVolume(c.ID, "db", copies+"/d-1"); !errors.Is(err, ext.ErrSiteLocked) || !in(files) {
+		t.Errorf("TakeVolume of a locked site = %v", err)
 	}
 }
 

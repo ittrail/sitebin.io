@@ -31,6 +31,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"unicode/utf8"
 )
 
@@ -547,10 +548,34 @@ func RemoveAll(root *os.Root, name string) error {
 
 // RenameUnlocked is root.Rename for a folder too that its owner may not write
 // to, which cannot change its parent folder: it may for the move alone. from
-// and to are slash paths.
+// and to are slash paths. What goes into a folder with a project of its own
+// joins that (Into).
 func RenameUnlocked(root *os.Root, from, to string) error {
-	rename := func() error { return root.Rename(filepath.FromSlash(from), filepath.FromSlash(to)) }
-	err := rename()
+	return moveUnlocked(root, from, to, func() error {
+		return Into(root, from, root, to, func() error { return root.Rename(filepath.FromSlash(from), filepath.FromSlash(to)) })
+	})
+}
+
+// SwapUnlocked makes the entries at from and to, whatever they are, change
+// places. That is one step, also for a crash, so neither name is free at any
+// moment. from may be a folder its owner may not write to, as for
+// RenameUnlocked, and each of the two joins the project of the folder it goes
+// into.
+//
+// A system or a file system that cannot do it is errors.ErrUnsupported. After
+// that, and every other error of the move itself, both are where they were.
+func SwapUnlocked(root *os.Root, from, to string) error {
+	return moveUnlocked(root, from, to, func() error {
+		// swap sees to what goes to to (renameIn).
+		return Into(root, to, root, from, func() error { return swap(root, from, to) })
+	})
+}
+
+// moveUnlocked runs move, which brings the entry at from to to, once more with
+// that entry opened to its owner when it is a folder and the first try is
+// refused.
+func moveUnlocked(root *os.Root, from, to string, move func() error) error {
+	err := move()
 	if !errors.Is(err, fs.ErrPermission) {
 		return err
 	}
@@ -562,13 +587,51 @@ func RenameUnlocked(root *os.Root, from, to string) error {
 	if u == nil {
 		return err
 	}
-	if err = rename(); err == nil {
+	if err = move(); err == nil {
 		u.path = to
 	}
 	if lerr := u.lock(root); lerr != nil {
 		err = errors.Join(err, lerr)
 	}
 	return err
+}
+
+// CheckRename says before RenameUnlocked, or SwapUnlocked, moves the entry at
+// from to to whether it can. It answers nil, or an *fs.PathError with
+// fs.ErrPermission and the path of the folder whose permissions keep it: one of
+// the two the entry is in, or the entry itself, because a folder that changes
+// its parent folder is written to. Or it answers an *os.LinkError with
+// syscall.EXDEV: the two places are on different file systems, or the folder
+// at from is one of its own. It changes nothing.
+func CheckRename(root *os.Root, from, to string) error {
+	info, err := root.Lstat(filepath.FromSlash(from))
+	if err != nil {
+		return err
+	}
+	if info.IsDir() && path.Dir(from) != path.Dir(to) && !accessTo(root, from, info).writable {
+		return &fs.PathError{Op: "rename", Path: from, Err: fs.ErrPermission}
+	}
+	// Folders only: a file on an overlay names the layer it is in.
+	var in []fs.FileInfo
+	if info.IsDir() {
+		in = append(in, info)
+	}
+	for _, p := range []string{from, to} {
+		if _, err := CheckChange(root, p); err != nil {
+			return err
+		}
+		_, dir, err := folderOf(root, p)
+		if err != nil {
+			return err
+		}
+		in = append(in, dir)
+	}
+	for _, dir := range in[1:] {
+		if !sameFileSystem(in[0], dir) {
+			return &os.LinkError{Op: "rename", Old: from, New: to, Err: syscall.EXDEV}
+		}
+	}
+	return nil
 }
 
 // folderOf is the folder a change of the entry at p is made in ("." for

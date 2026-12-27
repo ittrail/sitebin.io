@@ -4,9 +4,11 @@ package cluster
 
 import (
 	"log/slog"
+	"net"
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -43,9 +45,37 @@ func (s *userTimeoutSetter) control(network string, c syscall.RawConn) error {
 	if !strings.HasPrefix(network, "tcp") {
 		return nil
 	}
+	return s.apply(c, tcpUserTimeout)
+}
+
+// setUserTimeout sets TCP_USER_TIMEOUT to d on a connection that is open,
+// under dialControl's rule for a kernel that refuses it.
+func setUserTimeout(c *net.TCPConn, d time.Duration) {
+	if raw, err := c.SyscallConn(); err == nil {
+		_ = userTimeout.apply(raw, d) // fails only on a closed connection
+	}
+}
+
+// unsentBytes is how many bytes the kernel holds for the other side of c that
+// the other side has not taken yet.
+func unsentBytes(c *net.TCPConn) int {
+	raw, err := c.SyscallConn()
+	if err != nil {
+		return 0
+	}
+	k := 0
+	_ = raw.Control(func(fd uintptr) {
+		if v, err := unix.IoctlGetInt(int(fd), unix.SIOCOUTQ); err == nil {
+			k = v
+		}
+	})
+	return k
+}
+
+func (s *userTimeoutSetter) apply(c syscall.RawConn, d time.Duration) error {
 	var serr error
 	if err := c.Control(func(fd uintptr) {
-		serr = s.set(int(fd), int(tcpUserTimeout.Milliseconds()))
+		serr = s.set(int(fd), int(d.Milliseconds()))
 	}); err != nil {
 		return err
 	}

@@ -8,8 +8,11 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/ittrail/sitebin.io/ee/cluster/repl"
 )
 
 // Boot makes `sitebin run` a cluster node when it is one. It reads nothing
@@ -25,7 +28,9 @@ import (
 //     (returning.go): it may follow instead, or wait until a peer answers
 //     or the operator resumes it (a signal meanwhile returns nil, nil). A
 //     follower sets aside what it wrote as a writer the cluster did not
-//     keep (setaside.go). It then prepares its replication and its serving
+//     keep (setaside.go). In either role it goes over its records of
+//     database replicas when an older version ran here (olderversion.go).
+//     It then prepares its replication and its serving
 //     (the forward route): every route is registered before Start.
 //  4. It starts its listener and poll loop, and the health listener when
 //     SITEBIN_CLUSTER_HEALTH_LISTEN names an address. A set
@@ -38,7 +43,8 @@ import (
 //     meanwhile returns nil, nil once the node is done.
 //  6. The writer drains the CLI's change notes and a follower runs its
 //     replicator, in the background, every node its operator mail loop
-//     (mail.go), and the node is returned. A role change, a removal or a
+//     (mail.go) and the rounds that end the database copies that are out of
+//     use (keptcopies.go), and the node is returned. A role change, a removal or a
 //     leave is reported on Ended from then on.
 func Boot(ctx context.Context, dataDir string, getenv func(string) string, o Options) (*Node, error) {
 	if has, err := fileExists(abs(dataDir, LeftFile)); err != nil {
@@ -106,7 +112,7 @@ func Boot(ctx context.Context, dataDir string, getenv func(string) string, o Opt
 		id, _ := ReadID(dataDir)
 		log.Info("SITEBIN_CLUSTER_JOIN is ignored: this node is already a member of cluster " + id)
 	}
-	n, err := Open(dataDir, cfg, o)
+	n, err := openMember(dataDir, cfg, o, log)
 	if err != nil {
 		if errors.Is(err, ErrNotMember) {
 			return nil, fmt.Errorf("%w: this node's certificate is not listed in the cluster state", err)
@@ -122,13 +128,13 @@ func Boot(ctx context.Context, dataDir string, getenv func(string) string, o Opt
 	}
 	if !n.follower {
 		// The writer per the state asks the cluster first (returning.go).
-		fp := n.fp
+		fp, trust := n.fp, n.trust
 		reopen := func() (*Node, error) {
-			m, err := Open(dataDir, cfg, o)
+			m, err := openMember(dataDir, cfg, o, log)
 			if err != nil {
 				return nil, err
 			}
-			m.fp = fp
+			m.fp, m.trust = fp, trust
 			return m, nil
 		}
 		if n, err = n.writerStart(ctx, reopen); err != nil || n == nil {
@@ -136,12 +142,11 @@ func Boot(ctx context.Context, dataDir string, getenv func(string) string, o Opt
 		}
 	}
 	watchSecret := false
-	if n.follower {
-		n.dropNewSecret()
-	} else {
+	if !n.follower {
 		watchSecret = n.renewSecret()
-	}
-	if n.follower {
+		n.settleDatabases()
+	} else {
+		n.dropNewSecret()
 		st, err := n.store.Current()
 		if err != nil {
 			return nil, err
@@ -155,6 +160,9 @@ func Boot(ctx context.Context, dataDir string, getenv func(string) string, o Opt
 		n.closeReplication()
 		return nil, fmt.Errorf("cluster replication: %w", err)
 	}
+	// Only after prepareReplication has looked for the databases this node lacks.
+	n.noteRan()
+	settled := n.settled()
 	if err := n.prepareServing(); err != nil {
 		n.closeReplication()
 		return nil, fmt.Errorf("cluster serving: %w", err)
@@ -181,12 +189,23 @@ func Boot(ctx context.Context, dataDir string, getenv func(string) string, o Opt
 	// The operator's mail, on every role; it mails nothing until the
 	// provider's Init hands it the mailer (SetMailer).
 	n.spawn(n.mailLoop)
-	if !n.follower {
+	// The end of the database copies that are out of use (keptcopies.go), also on
+	// every role.
+	n.spawn(n.runKept)
+	if n.follower {
+		if !settled {
+			n.spawn(n.runSettle)
+		}
+	} else {
 		// The CLI's switch requests (switchwatch.go), on the writer only.
 		n.spawn(n.runSwitchWatch)
 		if watchSecret {
 			n.spawn(n.watchNewSecret)
 		}
+		// Every member hears of a removal at once (removal.go).
+		n.spawn(n.watchRemovals)
+		// The sites it holds back from the followers (held.go).
+		n.spawn(n.runHeld)
 		// Only now: a start that failed before this is still the fresh
 		// promotion's, and does not ask the cluster again.
 		n.consumePromotion()
@@ -194,13 +213,62 @@ func Boot(ctx context.Context, dataDir string, getenv func(string) string, o Opt
 	return n, nil
 }
 
-// leftAdvice says what an operator removes to use a left folder again. It
-// never advises emptying a folder that holds sites or accounts.
+// leftAdvice says what an operator removes to use a left folder again, and which
+// databases are not in it. It never advises emptying a folder that holds sites or
+// accounts.
 func leftAdvice(dataDir string) string {
+	first := ""
+	if left, err := clusterFilesLeft(dataDir); left || err != nil {
+		first = "Run `sitebin cluster leave` on it first, which removes what is left of the cluster here. "
+	}
 	for _, d := range []string{"sites", "accounts"} {
 		if ents, err := os.ReadDir(abs(dataDir, d)); err == nil && len(ents) > 0 {
-			return "It holds sites or accounts: leave them in place and remove only the file cluster/left to run it on its own again (its data stays; a node can only join a cluster while it holds no sites or accounts)."
+			lacks, stays := lacksDatabases(leftWithout(dataDir)), "its data stays"
+			if lacks != "" {
+				lacks, stays = " "+lacks, stays+", except for the databases below"
+			}
+			return first + "It holds sites or accounts: leave them in place and remove only the file cluster/left to run it on its own again (" +
+				stays + "; a node can only join a cluster while it holds no sites or accounts)." + lacks
 		}
 	}
-	return "To use it again, remove the file cluster/left; the node can then re-join the cluster with a new join token."
+	return first + "To use it again, remove the file cluster/left; the node can then re-join the cluster with a new join token."
+}
+
+// leftWithout are the databases that a left folder does not have: what the leave
+// noted, and what the records say while they are there.
+func leftWithout(dataDir string) []string {
+	m, _ := ReadLeft(dataDir)
+	places, unsure, _ := notInFiles(dataDir)
+	names := m.NotHere
+	for _, p := range append(places, unsure...) {
+		names = append(names, p.site+"/"+p.folder)
+	}
+	return slices.Compact(slices.Sorted(slices.Values(names)))
+}
+
+// lacksDatabases says that a folder does not have the databases names, what that
+// means for their sites, and how a node takes them along; "" when there are none.
+func lacksDatabases(names []string) string {
+	if len(names) == 0 {
+		return ""
+	}
+	return "These databases are not in it, or not completely: " + oneLine(strings.Join(names, ", ")) +
+		". So that no project starts with an empty database, an empty file keeps the place of each folder that is missing: " +
+		"restore the site from a backup, or delete that file to start without the data. " +
+		"A node takes its databases along when it leaves after SITEBIN_CLUSTER_DATABASE_REPLICAS=off was set on it and `sitebin cluster status` shows the state none for each of them."
+}
+
+// openMember is Open for the start of a node. A follower takes a new CA (ca.go) as
+// two files, ca.crt first, and an earlier version left a ca.key without its
+// certificate. A stop between the two leaves a pair that does not match, and what
+// would finish the rest only runs on an open node: so it is finished here.
+func openMember(dataDir string, cfg Config, o Options, log *slog.Logger) (*Node, error) {
+	n, err := Open(dataDir, cfg, o)
+	if !errors.Is(err, errCAPair) {
+		return n, err
+	}
+	if _, rerr := repl.ResumeStaged(dataDir, log); rerr != nil {
+		return nil, errors.Join(err, rerr)
+	}
+	return Open(dataDir, cfg, o)
 }

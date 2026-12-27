@@ -34,7 +34,8 @@ const (
 	KindResume     = "resume"
 )
 
-// maxHistory bounds the history: a new entry drops the oldest beyond it.
+// maxHistory bounds the history: a new entry drops the oldest beyond it
+// (appendHistory).
 const maxHistory = 16
 
 // ErrAlreadyWriter: a promotion asked of the node that is the writer already.
@@ -91,13 +92,18 @@ func (s State) validateHistory() error {
 }
 
 // appendHistory returns h with e appended, the oldest entries beyond
-// maxHistory dropped. h itself is never changed.
+// maxHistory dropped. The one by which the writer took over stays, however often
+// it has resumed since: what it lacks, and what it has started, goes by it
+// (tookOver). h itself is never changed.
 func appendHistory(h []EpochEntry, e EpochEntry) []EpochEntry {
 	out := make([]EpochEntry, 0, len(h)+1)
 	out = append(out, h...)
 	out = append(out, e)
-	if len(out) > maxHistory {
-		out = out[len(out)-maxHistory:]
+	if drop := len(out) - maxHistory; drop > 0 {
+		took, ok := tookOver(State{History: out}, e.Writer)
+		if out = out[drop:]; ok && took.Epoch < out[0].Epoch {
+			out[0] = took
+		}
 	}
 	return out
 }

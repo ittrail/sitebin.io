@@ -441,6 +441,35 @@ func setAside(dataDir string, st State, nodeID string, now time.Time, log *slog.
 	return out, nil
 }
 
+// SetAsideSites are the sites whose files a set-aside of this node holds: it
+// shares their bytes with them. An error means that this cannot be told.
+func SetAsideSites(dataDir string) (map[string]bool, error) {
+	ents, err := os.ReadDir(abs(dataDir, DivergedDir))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("cluster: the set-asides cannot be listed: %w", err)
+	}
+	sites := map[string]bool{}
+	for _, e := range ents {
+		if !e.IsDir() || !validAsideName(e.Name()) {
+			continue
+		}
+		sa, err := readAside(dataDir, e.Name())
+		if err != nil {
+			return nil, fmt.Errorf("cluster: the set-aside %s cannot be read: %w", e.Name(), err)
+		}
+		for _, unit := range sa.Units {
+			// Only a site's own unit has its files.
+			if id, ok := strings.CutPrefix(unit, "site/"); ok && !strings.Contains(id, "/") {
+				sites[id] = true
+			}
+		}
+	}
+	return sites, nil
+}
+
 // recordedEpochs are the epochs this node already set aside, with their
 // folders: a record it can read names the epoch and this node.
 func recordedEpochs(dataDir, nodeID string, log *slog.Logger) (map[uint64]string, error) {
@@ -863,6 +892,12 @@ func (c *asideCopy) file(p, dst string, fi fs.FileInfo) error {
 	case fi.Size() <= smallCopyMax, base == "meta.json", base == "stats.json", base == store.TrustedMarker:
 	default:
 		if err := linkFile(c.r, p, dst); err == nil {
+			// Or it would count in the storage limit of the site's files, too, once
+			// they have another one in its place. A project's start has the limit
+			// count all that is there then.
+			if err := fsx.Out(c.r, dst); err != nil {
+				c.log.Warn("cluster: a file that was set aside still counts in its site's limit", "path", dst, "err", err)
+			}
 			return nil
 		}
 	}

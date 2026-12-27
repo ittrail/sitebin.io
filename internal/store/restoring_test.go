@@ -353,13 +353,13 @@ func TestAFollowerRemovesDumpsNobodyNeeds(t *testing.T) {
 		slices.Sort(out)
 		return strings.Join(out, " ")
 	}
-	if err := st.PruneLocalDumps(time.Now()); err == nil || !strings.Contains(err.Error(), unreadable) {
-		t.Errorf("PruneLocalDumps = %v, want the site whose settings cannot be read", err)
+	if err := st.PruneFollowerDumps(time.Now()); err == nil || !strings.Contains(err.Error(), unreadable) {
+		t.Errorf("PruneFollowerDumps = %v, want the site whose settings cannot be read", err)
 	}
 	if got := left(); got != "db-dumps held site unreadable" {
 		t.Errorf("left: %s", got)
 	}
-	st.PruneLocalDumps(time.Now().Add(25 * time.Hour))
+	st.PruneFollowerDumps(time.Now().Add(25 * time.Hour))
 	if got := left(); got != "held site unreadable" {
 		t.Errorf("a day later: %s", got)
 	}

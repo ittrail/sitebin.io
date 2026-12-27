@@ -3,6 +3,7 @@
 package ee
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -22,7 +23,8 @@ import (
 // The operator's Cluster view in the workspace: every member as this node
 // sees it, the epochs, the switchover that runs, the set-asides, and the
 // writer's actions the CLI has too: a member's serving switch, a switch of
-// the writer, a join token and the removal of a member. It exists on a
+// the writer, a join token and the removal of a member. The last three want
+// a sign-in confirmed lately (freshsignin.go). It exists on a
 // cluster node only. On a single instance none of its routes is
 // registered, and the workspace shows no Cluster view.
 //
@@ -51,6 +53,12 @@ type clusterView struct {
 	// when the current epoch began with a promotion: they started from
 	// files copied while their database ran.
 	HotCopies []string `json:"hot_copies,omitempty"`
+	// FromReplica counts the databases that started from a replica instead.
+	FromReplica int `json:"from_replica,omitempty"`
+	// Held are the databases for which the writer holds a site back, Kept
+	// the database copies out of use, those that wait for a decision first.
+	Held []clusterHeld `json:"held,omitempty"`
+	Kept []clusterKept `json:"kept,omitempty"`
 }
 
 // clusterNodeView is one member's row. This node's own row comes from its
@@ -81,8 +89,12 @@ type clusterNodeView struct {
 	ConfigKnown   bool     `json:"config_known"`
 	Reasons       []string `json:"reasons"`
 	Warnings      []string `json:"warnings"`
-	// Replicas are not counted yet: always "—".
-	Replicas string `json:"replicas"`
+	// Replicas is "primary" on the writer's row, else what clusterReplicas
+	// says, with the colour of the worst state and the entries.
+	Replicas      string            `json:"replicas"`
+	ReplicaState  string            `json:"replica_state"`
+	Databases     []clusterDatabase `json:"databases,omitempty"`
+	DatabasesMore int               `json:"databases_more,omitempty"`
 }
 
 // clusterSetAside is one set-aside: what a member wrote as the writer of
@@ -193,7 +205,6 @@ func (p *provider) clusterRows(st cluster.State, self cluster.Currency, reports 
 		v := clusterNodeView{
 			ID: e.ID, Name: e.Name, Role: "follower", Version: e.Version, Address: e.Address, Serving: e.Serving,
 			UnreachableFrom: []string{}, ConfigDiffers: []string{}, Reasons: []string{}, Warnings: []string{},
-			Replicas: "—",
 		}
 		if e.ID == st.Writer {
 			v.Role = "writer"
@@ -228,6 +239,14 @@ func (p *provider) clusterRows(st cluster.State, self cluster.Currency, reports 
 			v.Warnings = append(v.Warnings, c.Warnings...)
 		} else {
 			v.Reasons = append(v.Reasons, "it has not reported to this node yet")
+		}
+		if e.ID == st.Writer {
+			v.Replicas, v.ReplicaState = "primary", "off"
+		} else {
+			v.Replicas, v.ReplicaState, v.Databases, v.DatabasesMore = clusterReplicas(c)
+			if stale != "" {
+				v.ReplicaState = "off"
+			}
 		}
 		if stale != "" {
 			v.Promotable = false
@@ -317,12 +336,37 @@ func (p *provider) clusterView() (clusterView, error) {
 		return a.At.Before(b.At)
 	})
 
+	names := make([]string, len(st.Nodes))
+	currencies := make([]*cluster.Currency, len(st.Nodes))
+	for i, e := range st.Nodes {
+		names[i], currencies[i] = e.Name, reports[e.ID].Currency
+	}
+	held, kept, warnings := clusterDatabaseLists(names, currencies)
+	v.Held, v.Kept = held, kept
+	v.Warnings = append(v.Warnings, warnings...)
+	uses, err := n.DatabaseUses()
+	if err != nil {
+		v.Warnings = append(v.Warnings, "Which databases of this node were to start from a kept copy cannot all be told. sitebin cluster status on this node says why.")
+	}
+	for _, u := range uses {
+		if u.Failed != "" { // the reason may name a path
+			v.Warnings = append(v.Warnings, fmt.Sprintf("The database %s/%s was to start from its copy %s, and could not. sitebin cluster status on this node says why.", u.Site, u.Folder, u.Copy))
+		}
+	}
+
 	if clusterEpochKind(st, st.Epoch) == cluster.KindPromote {
 		sites, err := p.host.Sites().ContainerSites()
 		if err != nil {
 			v.Warnings = append(v.Warnings, "The container sites cannot be listed to find those that started from a hot copy of their database: "+err.Error())
 		} else {
 			v.HotCopies = containers.DatabaseSites(sites)
+			// Only the writer knows what it started from.
+			if st.Writer == me.NodeID {
+				v.HotCopies, v.FromReplica, err = n.StartedFrom(st.Epoch, v.HotCopies)
+				if err != nil {
+					v.Warnings = append(v.Warnings, "Which databases started from a replica cannot be told, so every one is listed as a hot copy: "+err.Error())
+				}
+			}
 		}
 	}
 	return v, nil
@@ -478,6 +522,9 @@ func (p *provider) handleAdminClusterSwitch(w http.ResponseWriter, r *http.Reque
 	if !ok {
 		return
 	}
+	if !p.requireFresh(w, r, acc) {
+		return
+	}
 	n := p.cluster
 	st, err := n.State()
 	if err != nil {
@@ -514,6 +561,9 @@ func (p *provider) handleAdminClusterToken(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return
 	}
+	if !p.requireFresh(w, r, acc) {
+		return
+	}
 	st, err := p.cluster.State()
 	if err != nil {
 		writeJSONStatus(w, http.StatusInternalServerError, map[string]string{"error": "The cluster state cannot be read: " + err.Error()})
@@ -542,6 +592,9 @@ func (p *provider) handleAdminClusterToken(w http.ResponseWriter, r *http.Reques
 func (p *provider) handleAdminClusterRemove(w http.ResponseWriter, r *http.Request) {
 	acc, ok := p.clusterAdmin(w, r, true)
 	if !ok {
+		return
+	}
+	if !p.requireFresh(w, r, acc) {
 		return
 	}
 	st, t, ok := p.clusterMember(w, r)
@@ -575,8 +628,10 @@ func (p *provider) handleAdminClusterRemove(w http.ResponseWriter, r *http.Reque
 	}
 	slog.Warn("operator removed a cluster member", "admin", acc.ID, "node", gone.Name, "id", gone.ID)
 	ans := map[string]any{"ok": true, "removed": gone.Name}
-	if unreached, err := cluster.AskNewSecret(p.host.DataDir()); err != nil || len(unreached) > 0 {
-		ans["secret_kept"] = cluster.SecretNotReplaced(gone.Name, unreached, err)
+	// Also when the browser is closed meanwhile.
+	if rest := cluster.FinishRemoval(context.WithoutCancel(r.Context()), p.host.DataDir(), gone.Name, false).Text(); rest != "" {
+		slog.Warn("the removal of a cluster member is not complete: " + rest)
+		ans["left_open"] = rest
 	}
 	writeJSONStatus(w, http.StatusOK, ans)
 }

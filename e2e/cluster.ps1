@@ -6,10 +6,11 @@
 #       [-Image sitebin:cluster-ee] [-OldImage sitebin:cluster-ee-old]
 #       [-BaseDomain sitebin.test] [-HttpPort 48080] [-HttpsPort 48443]
 #       [-MailPort 48025] [-DindPort 23750] [-PublicNet 10.231.0]
-#       [-ClusterNet 10.231.1] [-Until 18] [-From 1]
+#       [-ClusterNet 10.231.1] [-Until 29] [-From 1]
+#       [-ReleasedImage ghcr.io/ittrail/sitebin.io:1.3.0-ee@sha256:...]
 #
 # e2e/cluster/README.md says what each step proves, which ports it takes and
-# which images it pins. A run takes about 30 minutes, about 40 with -Build
+# which images it pins. A run takes about 2 hours, about 2 h 20 with -Build
 # (two image builds). -Until N stops after step N (with -Keep the cluster
 # stays up), and -From N continues a kept run at step N.
 #
@@ -20,6 +21,7 @@
 param(
     [string]$Image = "sitebin:cluster-ee",
     [string]$OldImage = "sitebin:cluster-ee-old",
+    [string]$ReleasedImage = "ghcr.io/ittrail/sitebin.io:1.3.0-ee@sha256:8421b51781590f7d87011f7f99bce2ddf8c114e98226803090ce3ae211f981e7",
     [switch]$Build,
     [switch]$Keep,
     [switch]$Long,
@@ -30,7 +32,7 @@ param(
     [int]$DindPort = 23750,
     [string]$PublicNet = "10.231.0",
     [string]$ClusterNet = "10.231.1",
-    [int]$Until = 18,
+    [int]$Until = 33,
     [int]$From = 1
 )
 
@@ -73,9 +75,10 @@ $Nodes = [ordered]@{
     f = @{ c = "sbc-f"; http = 28080; https = 28443; health = 27444; pub = "$PublicNet.22"; clu = "$ClusterNet.22" }
     t = @{ c = "sbc-t"; http = 38080; https = 38443; health = 37444; pub = "$PublicNet.23"; clu = "$ClusterNet.23" }
     x = @{ c = "sbc-x"; http = 0; https = 0; health = 0; pub = "$PublicNet.24"; clu = "$ClusterNet.24" }
+    y = @{ c = "sbc-y"; http = 0; https = 0; health = 0; pub = "$PublicNet.25"; clu = "$ClusterNet.25" }
 }
 $Three = @("w", "f", "t")
-$Volumes = @("sbc-host", "sbc-sock-w", "sbc-sock-f", "sbc-sock-t", "sbc-sock-x", "sbc-backups")
+$Volumes = @("sbc-host", "sbc-sock-w", "sbc-sock-f", "sbc-sock-t", "sbc-sock-x", "sbc-sock-y", "sbc-backups")
 
 # ---------------------------------------------------------------- helpers ----
 
@@ -85,7 +88,7 @@ $script:measured = [ordered]@{}
 # lastReq: the last request since the previous Assert, with curl's exit code
 # when curl failed; an Assert without a detail of its own names it.
 $script:lastReq = ""
-$script:stepTimes = [ordered]@{}
+$script:stepRows = [ordered]@{}
 function Assert([string]$n, [bool]$c, [string]$d = "") {
     if (-not $d -and $script:lastReq) { $d = "(last request: $($script:lastReq))" }
     if ($c) { $script:pass++; Write-Host "  ok   $n" -ForegroundColor Green; [void]$script:results.Add("ok   $n") }
@@ -116,6 +119,23 @@ function Dx([string]$c, [string]$sh) { return (Out { docker exec $c sh -c $sh })
 function ClusterCli([string]$n, [string[]]$a) {
     $o = Out { docker exec $Nodes[$n].c sitebin cluster @a }
     return @{ code = $LASTEXITCODE; out = $o }
+}
+# ClusterCliOnce runs a cluster command of a node that does not run, in a
+# container of its own with the node's settings and volumes, as `docker compose
+# run --rm` does.
+function ClusterCliOnce([string]$n, [string[]]$a) {
+    $c = $Nodes[$n].c
+    Out { docker stop $c } | Out-Null
+    $i = (Out { docker inspect $c }) | ConvertFrom-Json
+    $envFile = Join-Path $work "once.env"
+    [IO.File]::WriteAllLines($envFile, [string[]]$i[0].Config.Env)
+    $x = @("run", "--rm", "--volumes-from", $c, "--network", "sbc-cluster", "--env-file", $envFile)
+    foreach ($g in @($i[0].HostConfig.GroupAdd)) { if ($g) { $x += @("--group-add", $g) } }
+    $x += @($i[0].Config.Image, "cluster") + $a
+    $o = Out { docker @x }
+    $code = $LASTEXITCODE
+    Remove-Item $envFile -ErrorAction SilentlyContinue
+    return @{ code = $code; out = $o }
 }
 function Role([string]$n) {
     $r = ClusterCli $n @("role")
@@ -218,9 +238,10 @@ function Serial([string]$n, [string]$name) {
 }
 
 # Tree: a sorted list of every file's sha256 below a folder of a node's data,
-# or "absent".
+# or "absent". Of all sites together, a container site's database is left out:
+# the writer writes to it, and the others hold a replica of it elsewhere.
 function Tree([string]$n, [string]$rel) {
-    return (Dx $Nodes[$n].c "if [ -d /data/$rel ]; then cd /data/$rel && find . -type f -exec sha256sum {} + | LC_ALL=C sort -k2; else echo absent; fi")
+    return (Dx $Nodes[$n].c "if [ -d /data/$rel ]; then cd /data/$rel && find . -path './*/files/db' -prune -o -type f -exec sha256sum {} + | LC_ALL=C sort -k2; else echo absent; fi")
 }
 function WaitEqual([string[]]$rels, [int]$seconds = 30, [string[]]$on = $Three) {
     $script:lastDiff = ""
@@ -245,6 +266,13 @@ function Jar([string]$who) { return (Join-Path $work "$who.jar") }
 function SignUp([string]$email, [string]$who) {
     $j = Jar $who; Remove-Item $j -ErrorAction SilentlyContinue
     return (Req "POST" "https://$base/account/signup" @("-c", $j, "--data-urlencode", "email=$email", "--data-urlencode", "password=$Password"))
+}
+# SignIn renews a jar: a new instance secret (a node was removed) ends every
+# session.
+function SignIn([string]$email, [string]$who, [string]$via = "lb") {
+    $j = Jar $who; Remove-Item $j -ErrorAction SilentlyContinue
+    Req "POST" "https://$base/account/login" @("-c", $j, "--data-urlencode", "email=$email", "--data-urlencode", "password=$Password") $via | Out-Null
+    return ((Csrf $who $via) -ne "")
 }
 function Csrf([string]$who, [string]$via = "lb") {
     $r = Req "GET" "https://$base/account/api/state" @("-b", (Jar $who)) $via
@@ -314,6 +342,16 @@ function SecretSum([string]$n) {
     return ""
 }
 
+# The same of its copy of the cluster's CA.
+function CaSum([string]$n) {
+    if ((Dx $Nodes[$n].c "sha256sum /data/cluster/ca/ca.crt") -match "^([0-9a-f]{12})") { return $Matches[1] }
+    return ""
+}
+# Whether the state node n has on disk lists a node of that name.
+function Lists([string]$n, [string]$name) {
+    try { return @((Dx $Nodes[$n].c "cat /data/cluster/cluster.json" | ConvertFrom-Json).nodes | Where-Object { $_.name -eq $name }).Count -gt 0 } catch { return $true }
+}
+
 function StartNode([string]$n, [string]$img = $Image, [string[]]$extraEnv = @()) {
     $a = NodeArgs $n $img $extraEnv
     $o = Out { docker @a }
@@ -333,6 +371,9 @@ function Logs([string]$n, [string]$since = "") {
 }
 function Stamp { return (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ") }
 function LogHas([string]$n, [string]$text, [string]$since) { return ((Logs $n $since).Contains($text)) }
+# Whether node n, started at $since, cannot read what the writer serves: it
+# says so with its first poll.
+function OldFormat([string]$n, [string]$since) { return (WaitUntil 30 { LogHas $n "serving format is newer" $since }) }
 
 # SwitchTo asks the writer to hand over to $to, again while it is refused as
 # "still starting" or with changes not applied yet (both say to try again).
@@ -382,13 +423,19 @@ function Settled([string]$writer, [int64]$epoch) {
     return $true
 }
 # The container project of a site: name -> the node id it is labelled with.
+# Those of a node that is away (Aside) are not among them.
 function Projects([string]$siteId) {
     $out = @{}
-    $names = @((Out { docker ps -a --filter "name=sb-$siteId-" --format "{{.Names}}" }) -split "`n" | Where-Object { $_ })
+    $names = @((Out { docker ps -a --filter "name=^sb-$siteId-" --format "{{.Names}}" }) -split "`n" | Where-Object { $_ })
     foreach ($c in $names) {
         $j = Out { docker inspect --format "{{json .Config.Labels}}" $c }
         $state = Out { docker inspect --format "{{.State.Status}}" $c }
-        try { $l = $j | ConvertFrom-Json; $out[$c] = "$($l.'io.sitebin.node') $state" } catch { $out[$c] = "? $state" }
+        try {
+            $l = $j | ConvertFrom-Json
+            # A follower's database replica is named after the site, too.
+            if ($l.'io.sitebin.replica' -eq "true") { continue }
+            $out[$c] = "$($l.'io.sitebin.node') $state"
+        } catch { $out[$c] = "? $state" }
     }
     return $out
 }
@@ -400,6 +447,236 @@ function ProjectOn([string]$siteId, [string]$nodeId) {
 }
 function Hold([string]$n, [string]$step) { Dx $Nodes[$n].c "printf '%s' $step > /data/cluster/node/test-hold" | Out-Null }
 function Release([string]$n) { Dx $Nodes[$n].c ": > /data/cluster/node/test-hold" | Out-Null }
+
+# ---- database replicas ----
+# ReplicaContainers: the replica containers of a site, of one node if named.
+function ReplicaContainers([string]$siteId, [string]$nodeId = "") {
+    $a = @("ps", "-a", "--filter", "label=io.sitebin.replica=true", "--filter", "label=io.sitebin.site=$siteId")
+    if ($nodeId) { $a += @("--filter", "label=io.sitebin.node=$nodeId") }
+    $a += @("--format", "{{.Names}}")
+    return @((Out { docker @a }) -split "`n" | Where-Object { $_ })
+}
+function ReplicaNetworks([string]$siteId) {
+    return @((Out { docker network ls --filter label=io.sitebin.replica=true --filter "label=io.sitebin.site=$siteId" --format "{{.Name}}" }) -split "`n" | Where-Object { $_ })
+}
+# DbState: the state of the site's replica on node n, as the writer's status
+# reports it; "" when nothing is reported.
+function DbState([string]$siteId, [string]$n) {
+    $w = WriterNode
+    if (-not $w) { return "" }
+    $sx = Status $w
+    if (-not $sx) { return "" }
+    $row = @($sx.nodes | Where-Object { $_.name -eq $n })
+    if ($row.Count -ne 1) { return "" }
+    $d = @($row[0].contact.currency.databases | Where-Object { $_.site -eq $siteId })
+    if ($d.Count -eq 0) { return "" }
+    return "$($d[0].state)"
+}
+function WaitReplicating([string]$siteId, [string[]]$on, [int]$seconds = 600) {
+    return (WaitUntil $seconds {
+        foreach ($n in $on) { if ((DbState $siteId $n) -ne "replicating") { return $false } }
+        return $true
+    } 3000)
+}
+# Clones: how many replicas of the site node n has made since a time, by its
+# log.
+function Clones([string]$n, [string]$siteId, [string]$since) {
+    return @((Logs $n $since) -split "`n" | Where-Object { $_.Contains("a database has a replica") -and $_.Contains("site=$siteId") }).Count
+}
+# DbComplete: whether node n has the files a MySQL data folder cannot be
+# without, and the table of the rows.
+function DbComplete([string]$n, [string]$siteId) {
+    $d = "/data/sites/$siteId/files/db"
+    return ((Dx $Nodes[$n].c "[ -s $d/ibdata1 ] && [ -s $d/mysql.ibd ] && [ -s $d/appdb/e2e_rows.ibd ] && echo yes || echo no") -eq "yes")
+}
+
+# ---- the container site and its rows ----
+function ContainerState($site, [string]$via = "lb") {
+    $x = Api $site "GET" "" "" @() $via
+    try { $c = ($x.body | ConvertFrom-Json).container; return @{ status = "$($c.status)"; message = "$($c.message)" } } catch { return @{ status = ""; message = "" } }
+}
+function WaitStatus($site, [string[]]$want, [int]$seconds = 900, [string]$via = "lb") {
+    # The answer that ended the wait counts: a second one may meet a node that
+    # has just started again.
+    $script:cs = @{ status = ""; message = "" }
+    WaitUntil $seconds { $script:cs = ContainerState $site $via; $want -contains $script:cs.status } 5000 | Out-Null
+    return $script:cs
+}
+# NewContainerSite creates a container site from a compose file and the
+# fixture's app files; $null when it was not created.
+function NewContainerSite([string]$compose, [bool]$app = $true) {
+    $p = Join-Path $work ("c" + (Get-Random) + ".yaml")
+    [IO.File]::WriteAllText($p, $compose)
+    $x = @("-b", (Jar "admin"), "-F", "mode=container", "-F", "files=@$p;filename=sitebin-container-compose.yaml")
+    if ($app) {
+        $x += @("-F", "files=@$fx\app\package.json;filename=app/package.json", "-F", "files=@$fx\app\server.js;filename=app/server.js")
+    }
+    $r = Req "POST" "https://$base/api/sites" $x "lb" 120
+    if ($r.code -ne 201) { return $null }
+    $sx = $r.body | ConvertFrom-Json
+    return @{ ok = $true; id = $sx.id; edit = ($sx.edit_url -split "/e/")[1]; pw = $sx.edit_password }
+}
+function FixtureCompose { return [IO.File]::ReadAllText("$fx\sitebin-container-compose.yaml") }
+# ComposeWithoutDb drops the database service, the last of the fixture, and
+# the app's dependency on it.
+function ComposeWithoutDb([string]$compose) {
+    return (($compose -replace '(?m)^ +depends_on: \[db\]\r?\n', '') -replace '(?s)\r?\n  db:\r?\n.*$', "`n")
+}
+$OtherCompose = @'
+services:
+  web:
+    image: alpine-node-22
+    command: node -e "require('http').createServer((q,s)=>s.end('other app')).listen(3000)"
+    http: [3000]
+'@
+function PutCompose($site, [string]$compose) { return (Upload $site "sitebin-container-compose.yaml" $compose) }
+
+# The rows the site confirmed, in $S.rows (comma separated) for a -From run.
+function Confirmed { return @("$($S.rows)".Split(",") | Where-Object { $_ }) }
+function Confirm([string[]]$ns) { $S.rows = ((@(Confirmed) + @($ns) | Where-Object { $_ }) -join ",") }
+function NextBlock {
+    $S.block = [int]$S.block + 1
+    return ([int]$S.block * 100000)
+}
+# AddRows inserts rows through the site and records each one it confirmed; it
+# answers how many.
+function AddRows($site, [int]$count, [string]$via = "lb") {
+    $start = NextBlock
+    $got = @()
+    foreach ($i in 1..$count) {
+        $n = $start + $i
+        $r = Req "GET" "$(View $site)/rows/add?n=$n" @() $via 30
+        if ($r.code -eq 200 -and $r.body.Trim() -eq "row $n") { $got += "$n" }
+    }
+    Confirm $got
+    return $got.Count
+}
+# SiteRows: every row the database holds, or $null when the site does not
+# answer.
+function SiteRows($site, [string]$via = "lb") {
+    $r = Req "GET" "$(View $site)/rows" @() $via 30
+    if ($r.code -ne 200 -or -not $r.body.StartsWith("rows=")) { return $null }
+    return , @($r.body.Trim().Substring(5).Split(",") | Where-Object { $_ })
+}
+# MissingRows: the rows of $want that the database does not hold, waiting for
+# the site to answer; all of $want when it never does.
+function MissingRows($site, [string[]]$want, [int]$seconds = 300) {
+    $script:have = $null
+    WaitUntil $seconds { $script:have = SiteRows $site; $null -ne $script:have } 3000 | Out-Null
+    if ($null -eq $script:have) { return , @($want) }
+    $set = @{}; foreach ($h in $script:have) { $set[$h] = $true }
+    return , @($want | Where-Object { -not $set.ContainsKey($_) })
+}
+function AssertRows([string]$name, $site, [string[]]$want = @(Confirmed)) {
+    $miss = MissingRows $site $want
+    Assert $name ($want.Count -gt 0 -and $miss.Count -eq 0) "confirmed $($want.Count), missing $($miss.Count): $(($miss | Select-Object -First 8) -join ',')"
+}
+# StartRows runs the client in the helper; StopRows ends it, records what the
+# site confirmed and answers how many.
+function StartRows($site, [string]$name) {
+    Remove-Item (Join-Path $work "$name.rows"), (Join-Path $work "$name.stop"), (Join-Path $work "$name.rows.end") -ErrorAction SilentlyContinue
+    $start = NextBlock
+    Out { docker exec -d sbc-helper sh /work/rowloop.sh "$($site.id).$base" $start 0.2 "/work/$name.rows" "/work/$name.stop" } | Out-Null
+}
+function StopRows([string]$name) {
+    New-Item -ItemType File (Join-Path $work "$name.stop") -Force | Out-Null
+    WaitUntil 90 { Test-Path (Join-Path $work "$name.rows.end") } | Out-Null
+    $got = @(Get-Content (Join-Path $work "$name.rows") -ErrorAction SilentlyContinue | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    Confirm $got
+    return $got.Count
+}
+
+# ---- changes of the writer ----
+function HaOut([string]$n, [bool]$out) {
+    $verb = "enable"; if ($out) { $verb = "disable" }
+    HaCmd "$verb server sitebin_https/$n" | Out-Null
+    HaCmd "$verb server sitebin_http/$n" | Out-Null
+}
+# Aside renames the project containers of node $n, which is away. The nodes
+# share one engine here, and a container's name is taken once on it: on a
+# machine of its own, what runs there is in nobody's way. The node knows its
+# containers by their labels, and removes them once it is back (Rejoin asks
+# for that). $serves: it still answers whoever reaches it, so it is told where
+# the old names are.
+function OwnProjects([string]$n) {
+    $ids = @((Out { docker ps -aq --filter label=io.sitebin.managed=true --filter "label=io.sitebin.node=$($S.ids[$n])" }) -split "`n" | Where-Object { $_ })
+    return @($ids | Where-Object { (Out { docker inspect --format "{{json .Config.Labels}}" $_ }) -notmatch '"io.sitebin.replica":"true"' })
+}
+function Aside([string]$n, [bool]$serves) {
+    foreach ($c in (OwnProjects $n)) {
+        $name = "$(Out { docker inspect --format '{{.Name}}' $c })".Trim().TrimStart("/")
+        if ($serves) {
+            $at = Out { docker inspect --format '{{range $k, $v := .NetworkSettings.Networks}}{{$v.IPAddress}} {{$k}};{{end}}' $c }
+            foreach ($a in @("$at".Trim().Split(";") | Where-Object { $_ })) {
+                $ip, $net = $a.Split(" ")
+                if ($ip) { Out { docker exec --user 0 $Nodes[$n].c sh -c "echo $ip $name.$net >> /etc/hosts" } | Out-Null }
+            }
+        }
+        Out { docker rename $c "away-$name" } | Out-Null
+    }
+}
+# Emergency takes the writer $from away (killed, or cut off from the cluster
+# network), waits out the contact and promotes $to. It answers the command's
+# output and whether $to writes.
+function Emergency([string]$from, [string]$to, [bool]$kill = $false) {
+    $e = [int64](Status $from).epoch
+    if ($kill) { Out { docker kill -s KILL $Nodes[$from].c } | Out-Null }
+    else { Out { docker network disconnect sbc-cluster $Nodes[$from].c } | Out-Null }
+    Aside $from (-not $kill)
+    HaOut $from $true
+    Start-Sleep -Seconds 61
+    $r = ClusterCli $to @("promote", "--accept-loss", "--confirm", $from)
+    $ok = WaitUntil 180 { (Role $to) -eq "writer" -and [int64](Status $to).epoch -eq ($e + 1) } 2000
+    return @{ ok = $ok; out = $r.out }
+}
+# Rejoin brings an old writer back after Emergency: it follows, and nothing of
+# the projects it ran is left.
+function Rejoin([string]$n, [bool]$kill = $false) {
+    if ($kill) { Out { docker start $Nodes[$n].c } | Out-Null }
+    else { Out { docker network connect --ip $Nodes[$n].clu --alias "cluster-$n" sbc-cluster $Nodes[$n].c } | Out-Null }
+    HaOut $n $false
+    return (WaitUntil 300 { (Role $n) -eq "follower" -and @(OwnProjects $n).Count -eq 0 } 3000)
+}
+# SwitchHome makes w the writer again when it is not. A switch that w refuses
+# because its replica is not up to date after all is asked for again: what the
+# status says of w is some seconds old.
+function SwitchHome {
+    $until = (Get-Date).AddSeconds(1200)
+    while ((Get-Date) -lt $until) {
+        $cur = WriterNode
+        if ($cur -eq "w") { break }
+        if ($cur) {
+            WaitUntil 900 { (Settled $cur ([int64](Status $cur).epoch)) -and (Promotable $cur "w") } 3000 | Out-Null
+            SwitchTo $cur "w" | Out-Null
+        }
+        if (WaitUntil 45 { (WriterNode) -eq "w" } 3000) { break }
+    }
+    return (WaitUntil 300 { (Role "w") -eq "writer" -and (Role "f") -eq "follower" -and (Role "t") -eq "follower" } 2000)
+}
+# Calm is where a step with replicas starts: w writes, the container site
+# runs on it, f and t follow and replicate its database.
+function Calm([string]$what) {
+    $ok = SwitchHome
+    $running = WaitUntil 600 { ProjectOn $S.K.id $S.ids.w } 5000
+    $repl = WaitReplicating $S.K.id @("f", "t") 900
+    Assert "${what}: starts with w the writer, the site running and f and t replicating" ($ok -and $running -and $repl) "writer $(WriterNode), f=$(DbState $S.K.id 'f') t=$(DbState $S.K.id 't')"
+    return ($ok -and $running -and $repl)
+}
+# FreshApp replaces the container site after a step that may have cost its
+# database, so that the next steps start from a known state.
+function FreshApp {
+    if ($S.K) { Api $S.K "DELETE" "" | Out-Null }
+    SwitchHome | Out-Null
+    $S.rows = ""
+    $k = NewContainerSite (FixtureCompose)
+    if (-not $k) { Assert "a new container site replaces the last one" $false; return $false }
+    $S.K = $k
+    $st = WaitStatus $k @("running", "error")
+    $answers = WaitUntil 300 { $null -ne (SiteRows $k) } 5000
+    Assert "a new container site replaces the last one" ($st.status -eq "running" -and $answers) "$($st.status): $($st.message)"
+    AddRows $k 3 | Out-Null
+    return $answers
+}
 
 # ---- scripts the helper, HAProxy and the agent run (LF line ends) ----
 function WriteSh([string]$name, [string]$text) {
@@ -453,6 +730,36 @@ while [ ! -f "$4" ]; do
   sleep "$2"
 done
 echo end > "$3.end"
+'@
+    WriteSh "ownloop.sh" @'
+#!/bin/sh
+# ownloop.sh URL NODE OUT STOP: asks NODE itself, past HAProxy, for its /serve
+# and for URL until STOP exists; one line each time: the two statuses.
+: > "$3"
+rm -f "$3.end"
+while [ ! -f "$4" ]; do
+  h=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://$2:7444/serve")
+  p=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 --cacert /work/bundle.pem --connect-to "::$2:443" "$1")
+  echo "$h $p" >> "$3"
+  sleep 0.01
+done
+echo end > "$3.end"
+'@
+    WriteSh "rowloop.sh" @'
+#!/bin/sh
+# rowloop.sh HOST START INTERVAL OUT STOP: inserts the rows START+1, START+2,
+# ... through the site behind HAProxy until STOP exists; OUT gets the number
+# of each row the site confirmed.
+n=$2
+: > "$4"
+rm -f "$4.end"
+while [ ! -f "$5" ]; do
+  n=$((n+1))
+  body=$(curl -s --max-time 30 --cacert /work/bundle.pem --connect-to ::sbc-haproxy:443 "https://$1/rows/add?n=$n")
+  [ "$body" = "row $n" ] && echo "$n" >> "$4"
+  sleep "$3"
+done
+echo end > "$4.end"
 '@
     WriteSh "dl.sh" @'
 #!/bin/sh
@@ -586,6 +893,15 @@ ha set server "sitebin_https/$other" state ready > /dev/null
 echo "$held $(now) $t" | awk '{printf "%d %.1f\n", $1, $2 - $3}'
 docker restart "sbc-$node" > /dev/null
 '@
+    WriteSh "backup-now-t.sh" @'
+#!/bin/sh
+# backup-now-t.sh: the same for t's data, into its own folder.
+set -e
+sleep 1
+f=/backups/t/hourly-$(date -u +%Y%m%dT%H%M%S).tar.gz
+SITEBIN_DATA_DIR=/host/t sitebin backup "$f.part"
+mv "$f.part" "$f"
+'@
     WriteSh "backup-now.sh" @'
 #!/bin/sh
 # backup-now.sh: a `sitebin backup` of w's data into the backups folder,
@@ -685,23 +1001,18 @@ function Step1 {
     } 2000
     $raw = (ClusterCli "w" @("status", "--json")).out
     Assert "a node with another mail password shows config_differs [mail]" $seen $raw
-    # Its removal gives the other three a new instance secret: they start
-    # again with it, and x keeps the old one.
+    # It leaves. Step 31 removes nodes: that replaces the CA, and an earlier
+    # version, which later steps run on f and t, takes no part any more then.
     $old = SecretSum "w"
     Assert "every node holds the same instance secret" ($old -ne "" -and (SecretSum "f") -eq $old -and (SecretSum "t") -eq $old -and (SecretSum "x") -eq $old)
-    $r = ClusterCli "w" @("remove", "x")
-    Assert "the fourth node is removed" ($r.code -eq 0 -and $r.out.StartsWith("removed x")) $r.out
-    Assert "the removal announces a new instance secret" ($r.out.Contains("gets a new instance secret")) $r.out
-    $fresh = WaitUntil 180 { $n = SecretSum "w"; $n -ne "" -and $n -ne $old -and (SecretSum "f") -eq $n -and (SecretSum "t") -eq $n } 2000
-    Assert "w, f and t hold a new secret" $fresh "w $(SecretSum 'w') f $(SecretSum 'f') t $(SecretSum 't') old $old"
-    Assert "x still holds the old one" ((SecretSum "x") -in @($old, "")) (SecretSum "x")
-    $back = WaitUntil 180 { (Health "w") -eq 200 -and (Health "f") -eq 200 -and (HaState "f") -eq "UP" -and (Role "t") -eq "follower" } 2000
-    Assert "w and f serve again, t follows" $back "w $(Health 'w') f $(Health 'f') $(HaState 'f') t $(Role 't')"
-    Start-Sleep 5
-    Assert "nobody starts a second time" ((SecretSum "w") -eq (SecretSum "f") -and (Health "w") -eq 200 -and (Health "f") -eq 200)
+    $ca = CaSum "w"
+    Assert "and the same CA" ($ca -ne "" -and (CaSum "f") -eq $ca -and (CaSum "t") -eq $ca -and (CaSum "x") -eq $ca)
+    $r = ClusterCli "x" @("leave")
+    Assert "the fourth node leaves" ($r.code -eq 0) $r.out
     Out { docker rm -f $Nodes.x.c } | Out-Null
     $sx = Status "w"
     Assert "status lists three nodes again" ($sx -and @($sx.nodes).Count -eq 3) (ClusterCli "w" @("status")).out
+    Assert "the secret and the CA stay" ((SecretSum "w") -eq $old -and (CaSum "w") -eq $ca)
     return $true
 }
 
@@ -1091,6 +1402,16 @@ function Step8 {
     Assert "no node's status carries an image warning" ($warn.Count -eq 0) ($warn -join ",")
     SameHeaders "a container page" "$(View $K)/"
 
+    # Every follower gets a replica of the database, and drops its copy of
+    # the files.
+    Assert "f and t report the database replicating" (WaitReplicating $K.id @("f", "t") 900) "f=$(DbState $K.id 'f') t=$(DbState $K.id 't')"
+    foreach ($n in "f", "t") {
+        Assert "files/db is gone from ${n}'s copy" (WaitUntil 120 { -not (HasFile $n "sites/$($K.id)/files/db") } 3000)
+        Assert "$n has a replica container and network of its own, and no project" (@(ReplicaContainers $K.id $S.ids[$n]).Count -eq 1 -and @(ReplicaNetworks $K.id).Count -ge 1) ((ReplicaContainers $K.id) -join ",")
+    }
+    $S.rows = ""; $S.block = 0
+    Assert "the site confirms rows in its database" ((AddRows $K 5) -eq 5)
+
     $r = Api $K "POST" "/domains" '{"domain":"app.customer.test"}'
     Assert "a custom domain is added to the container site" ($r.code -eq 200) "got $(Got $r): $($r.body)"
     WaitUntil 30 { (Dx "sbc-f" "cat /data/sites/$($K.id)/meta.json 2>/dev/null").Contains("app.customer.test") } | Out-Null
@@ -1216,6 +1537,8 @@ function Step9 {
     # An issuance in flight: a handshake for a new domain at f, just before.
     Out { docker exec -d sbc-helper curl -s -o /dev/null --max-time 120 --cacert /work/bundle.pem --connect-to ::sbc-f:443 https://late.customer.test/ } | Out-Null
     Start-Sleep -Milliseconds 300
+    Assert "both followers replicate before the switchover" (WaitReplicating $S.K.id @("f", "t") 600)
+    StartRows $S.K "n9"
     $since = Stamp
     $out = SwitchTo "w" "t"
     Say "switch: $($out -replace "`n", ' / ')"
@@ -1282,6 +1605,11 @@ function Step9 {
     Assert "role on t answers writer" ((Role "t") -eq "writer")
     $cok = WaitUntil 300 { ProjectOn $S.K.id $S.ids.t } 5000
     Assert "the container runs on t with t's label, and none on w" $cok ((Projects $S.K.id).GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ", "
+    $went = StopRows "n9"
+    Measure-Note "rows confirmed around the switchover" "$went"
+    AssertRows "after the switchover to t every confirmed row is there" $S.K
+    Assert "the old writer goes on as a replica" (WaitReplicating $S.K.id @("w") 600) (DbState $S.K.id "w")
+    Assert "the old writer needs no new copy of the database" ((Clones "w" $S.K.id $since) -eq 0)
     $rot = @(Get-Content (Join-Path $work "rot-f.log") | Where-Object { $_ })
     $notUp = @($rot | Where-Object { $_ -ne "UP" })
     Assert "f stays in HAProxy's rotation throughout (sampled every second)" ($rot.Count -gt 5 -and $notUp.Count -eq 0) "samples $($rot.Count), not up $($notUp.Count): $($notUp -join ',')"
@@ -1296,6 +1624,7 @@ function Step9 {
     Out { docker exec -d sbc-helper sh /work/writeloop.sh $base $J.edit $J.pw b 0.2 /work/w9b.log /work/w9b.stop } | Out-Null
     Out { docker exec -d sbc-helper sh /work/readloop.sh "$(View $R)/" 0.1 /work/r9b.log /work/r9b.stop } | Out-Null
     WaitUntil 30 { (Gaps (Join-Path $work "w9b.log")).acked.Count -ge 5 } 500 | Out-Null
+    StartRows $S.K "n9b"
     $sinceBack = Stamp
     $out = SwitchTo "t" "w"
     Say "switch back: $($out -replace "`n", ' / ')"
@@ -1334,6 +1663,9 @@ function Step9 {
     $failed = @($reads | Where-Object { -not $_.StartsWith("200 ") })
     Assert "no read fails during the switch back" ($reads.Count -gt 20 -and $failed.Count -eq 0) "reads $($reads.Count), failed $($failed.Count); HAProxy: $(HaAbnormal $sinceBack)"
     Assert "the container runs on w again, and none on t" (WaitUntil 300 { ProjectOn $S.K.id $S.ids.w } 5000)
+    StopRows "n9b" | Out-Null
+    AssertRows "after the switch back every confirmed row is there" $S.K
+    Assert "t goes on as a replica without a new copy" ((WaitReplicating $S.K.id @("t") 600) -and (Clones "t" $S.K.id $sinceBack) -eq 0) "$(DbState $S.K.id 't'), copies $(Clones 't' $S.K.id $sinceBack)"
     $half = NoHalfCerts
     Assert "still no certificate key without its certificate" ($half.Count -eq 0) ($half -join "; ")
     return $true
@@ -1358,7 +1690,7 @@ function Step10 {
         # previous row's restart has settled and w is promotable again.
         if ((WriterNode) -ne "w") {
             $cur = WriterNode
-            WaitUntil 240 { (Settled $cur ([int64](Status $cur).epoch)) -and (Promotable $cur "w") } 3000 | Out-Null
+            WaitUntil 900 { (Settled $cur ([int64](Status $cur).epoch)) -and (Promotable $cur "w") } 3000 | Out-Null
             SwitchTo $cur "w" | Out-Null
             WaitUntil 180 { (Role "w") -eq "writer" -and (Role "t") -eq "follower" -and (Role "f") -eq "follower" } 2000 | Out-Null
         }
@@ -1366,11 +1698,14 @@ function Step10 {
         # A row starts from a calm cluster: every node at w's epoch, f in the
         # rotation and t promotable again after the previous row's restart,
         # so that the switch is not refused for want of them.
-        WaitUntil 240 { (Settled "w" $e) -and (Health "f") -eq 200 -and (Promotable "w" "t") } 3000 | Out-Null
+        WaitUntil 900 { (Settled "w" $e) -and (Health "f") -eq 200 -and (Promotable "w" "t") } 3000 | Out-Null
+        WaitUntil 600 { ProjectOn $S.K.id $S.ids.w } 5000 | Out-Null
         $log = "k$i.log"; $stop = "k$i.stop"
         Remove-Item (Join-Path $work $log), (Join-Path $work $stop), (Join-Path $work "$log.end") -ErrorAction SilentlyContinue
         Out { docker exec -d sbc-helper sh /work/writeloop.sh $base $J.edit $J.pw "k$i" 0.2 "/work/$log" "/work/$stop" } | Out-Null
         WaitUntil 60 { (Gaps (Join-Path $work $log)).acked.Count -ge 2 } 500 | Out-Null
+        StartRows $S.K "n10-$i"
+        Start-Sleep -Seconds 3
         $since = Stamp
         Hold $row.holds $row.step
         # The switch runs in the background, because the kill ends it; one
@@ -1419,6 +1754,9 @@ function Step10 {
         $p = Projects $S.K.id
         $runningOn = @($p.Values | Where-Object { $_ -like "* running" } | ForEach-Object { $_.Split(" ")[0] } | Select-Object -Unique)
         Assert "$($row.name): no project runs on two nodes" ($runningOn.Count -le 1) ($runningOn -join ",")
+        $rowsRun = StopRows "n10-$i"
+        WaitUntil 600 { ProjectOn $S.K.id $S.ids[$writer] } 5000 | Out-Null
+        AssertRows "$($row.name): every confirmed row is there ($rowsRun inserted in this row)" $S.K
         $okw = WaitUntil 60 { (Upload $J "after-$i.txt" "after" "lb").code -eq 200 } 2000
         Assert "$($row.name): a write through HAProxy succeeds" $okw
         foreach ($n in $Three) { Release $n }
@@ -1494,11 +1832,18 @@ function Step12 {
 function Step13 {
     $A = $S.A; $C = $S.C; $K = $S.K
     $eW = [int64](Status "w").epoch
+    Assert "t replicates before the partition" (WaitReplicating $K.id @("t") 600) (DbState $K.id "t")
+    AddRows $K 5 | Out-Null
+    $before = @(Confirmed)
+    Start-Sleep -Seconds 5
     Out { docker network disconnect sbc-cluster $Nodes.w.c } | Out-Null
     $t0 = Get-Date
     $r1 = Upload $A "lost-a.txt" "written on w alone" "w"
     $r2 = Upload $C "lost-c.txt" "written on w alone" "w"
     Assert "cut off from the cluster, w still takes writes on its own port" ($r1.code -eq 200 -and $r2.code -eq 200) "got $(Got $r1) $(Got $r2)"
+    $aloneFrom = [int](NextBlock)
+    $alone = Req "GET" "$(View $K)/rows/add?n=$($aloneFrom + 1)" @() "w" 30
+    Assert "cut off, w's database still takes a row" ($alone.code -eq 200) "got $(Got $alone): $($alone.body)"
     # The operator's confirmation that w is gone: the distributor stops
     # sending to it.
     HaCmd "disable server sitebin_https/w" | Out-Null
@@ -1511,8 +1856,10 @@ function Step13 {
         $m = WaitUntil 60 { (Mails "[sitebin cluster] f cannot reach the writer w for 5 minutes").Count -ge 1 } 5000
         Assert "f mails that it cannot reach the writer for 5 minutes" $m
     }
+    $sinceP = Stamp
     $r = ClusterCli "t" @("promote", "--accept-loss", "--confirm", "w")
     Assert "promote --accept-loss on t is taken" ($r.code -eq 0 -or (Role "t") -eq "writer") $r.out
+    Assert "promote names the database as one that starts from t's replica" ($r.out -match "start from this node's replica: [^\r\n]*$($K.id)/db") $r.out
     $ok = WaitUntil 120 { (Role "t") -eq "writer" -and [int64](Status "t").epoch -eq ($eW + 1) } 2000
     Assert "t is the writer of the next epoch" $ok "t=$(Role 't') epoch $((Status 't').epoch)"
     # HAProxy takes a node back after two good checks a second apart (rise
@@ -1533,7 +1880,12 @@ function Step13 {
     $o = $null; try { $o = $cj.body | ConvertFrom-Json } catch {}
     $asides = @(); if ($o) { $asides = @($o.set_aside) }
     Assert "the console lists the set-aside" ($asides.Count -ge 1) $cj.body
-    Assert "the console's hot copies name the container site" ($o -and (($o.hot_copies | ConvertTo-Json -Depth 5) -match $K.id)) "$($o.hot_copies | ConvertTo-Json -Depth 5)"
+    Assert "the console's hot copies do not name the container site" ($o -and -not (($o.hot_copies | ConvertTo-Json -Depth 5) -match $K.id)) "$($o.hot_copies | ConvertTo-Json -Depth 5)"
+    Assert "the database started from t's replica" (LogHas "t" "a database was taken over from its replica" $sinceP)
+    AssertRows "every row confirmed before the partition is there" $K $before
+    $held = SiteRows $K
+    Assert "the row w took alone is not there" ($null -ne $held -and $held -notcontains "$($aloneFrom + 1)")
+    Assert "the returned writer makes its replica anew" ((WaitReplicating $K.id @("w") 900) -and (Clones "w" $K.id $sinceP) -ge 1) "$(DbState $K.id 'w'), copies $(Clones 'w' $K.id $sinceP)"
     $m = WaitUntil 120 { (Mails "[sitebin cluster] w set aside changes after it returned").Count -eq 1 } 5000
     Assert "one mail says w set aside changes after it returned" $m "found $((Mails '[sitebin cluster] w set aside changes after it returned').Count)"
     HaCmd "enable server sitebin_https/w" | Out-Null
@@ -1599,9 +1951,25 @@ function Step15 {
         Assert "the older node keeps syncing" ($r.code -eq 200 -and (WaitEqual @("sites/$($A.id)") 60)) $script:lastDiff
     }
     Out { docker rm -f $Nodes.t.c } | Out-Null
-    Assert "t is re-created from the current image" (StartNode "t" $Image)
+    # A released node has no replicas: it copies the database as files. One on
+    # 1.2 reads an older serving format and takes nothing over from this writer.
+    # Neither is a target.
+    $since = Stamp
+    Assert "t is re-created from the released node's image" (StartNode "t" $ReleasedImage)
     Assert "t follows again" (WaitUntil 120 { (Role "t") -eq "follower" } 2000)
-    Assert "t has what changed while it was older" (WaitEqual @("sites/$($A.id)") 120) $script:lastDiff
+    $r = Upload $A "beside-the-released-node.txt" "new"
+    if (OldFormat "t" $since) {
+        Assert "the released node takes nothing over" ($r.code -eq 200 -and -not (HasFile "t" "sites/$($A.id)/files/beside-the-released-node.txt")) "got $(Got $r)"
+    } else {
+        Assert "the released node goes on syncing" ($r.code -eq 200 -and (WaitEqual @("sites/$($A.id)") 60)) $script:lastDiff
+        Assert "and copies the database as files" (WaitUntil 600 { DbComplete "t" $S.K.id } 5000)
+    }
+    $r = ClusterCli "w" @("switch", "t")
+    Assert "a switch to it is refused" ($r.code -ne 0 -and (Role "w") -eq "writer") $r.out
+    Out { docker rm -f $Nodes.t.c } | Out-Null
+    Assert "t is re-created from the current image" (StartNode "t" $Image)
+    Assert "t follows again, and replicates the database anew" ((WaitUntil 120 { (Role "t") -eq "follower" } 2000) -and (WaitReplicating $S.K.id @("t") 900)) (DbState $S.K.id "t")
+    Assert "and has what it missed" (WaitEqual @("sites/$($A.id)") 120) $script:lastDiff
     return $true
 }
 
@@ -1610,17 +1978,22 @@ function Step16 {
     $agentArgs = @("run", "-d", "--name", "sbc-agent-w", "--network", "none", "--user", "0", "-v", "sbc-host:/host", "-v", "sbc-sock-w:/run/sitebin-agent",
         "-v", "sbc-backups:/backups", "-v", "${workD}:/cfg:ro", "-v", "/var/run/docker.sock:/var/run/docker.sock", "--entrypoint", "/usr/bin/sitebin", $Image,
         "agent", "-data", "/host/w", "-source", "dir", "-dir", "/backups", "-backup-now", "sh /cfg/backup-now.sh", "-container", $Nodes.w.c, "-state", "/host/agent-state-w")
+    Out { docker rm -f sbc-agent-w sbc-agent-f } | Out-Null
     Out { docker @agentArgs } | Out-Null
     Assert "an agent runs beside w" (WaitUntil 30 { (Out { docker logs sbc-agent-w }).Contains("sitebin agent up") })
     $before = Dx "sbc-w" "cat /data/sites/$($A.id)/files/index.html"
     $b = Out { docker exec sbc-agent-w sh /cfg/backup-now.sh }
     Assert "backup-now writes a snapshot of w" ($LASTEXITCODE -eq 0) $b
+    # The archive just written: a kept cluster has older ones, which hold
+    # other sites.
+    $made = "$(Out { docker exec sbc-agent-w sh -c 'ls /backups | grep ^hourly | sort | tail -n 1' })".Trim() -replace '\.tar\.gz$', ''
     # backup-now runs `sitebin backup` as root. Its change note must still be
     # one w's server, which runs as the container's user, can list and drain.
     $drained = WaitUntil 15 { $x = Dx "sbc-w" "ls -A /data/cluster/inbox 2>&1; echo rc=`$?"; ($x -match 'rc=0') -and -not ($x -match '\.json') }
     Assert "a backup run as root leaves its change note to w's user, whose server drains it" $drained (Dx "sbc-w" "ls -lan /data/cluster/inbox 2>&1")
-    $r = Upload $A "index.html" "<h1>changed after the snapshot</h1>"
-    $r2 = Upload $A "after-snapshot.txt" "gone after the restore"
+    $r = Upload $A "index.html" "<h1>changed after the snapshot $(Get-Random)</h1>"
+    $late = "after-snapshot-$(Get-Random).txt"
+    $r2 = Upload $A $late "gone after the restore"
     Assert "a site changes after the snapshot" ($r.code -eq 200 -and $r2.code -eq 200 -and (WaitEqual @("sites/$($A.id)") 60)) $script:lastDiff
     $eW = [int64](Status "w").epoch
     # The agent indexes a new archive within a minute; the console lists it
@@ -1628,12 +2001,19 @@ function Step16 {
     $script:snap = ""
     WaitUntil 150 {
         $x = Req "GET" "https://$base/account/api/admin/backups" @("-b", (Jar "admin"))
-        if ($x.body -match '"(hourly-\d{8}T\d{6})"') { $script:snap = $Matches[1]; return $true }
+        if ($made -and $x.body.Contains("""$made""")) { $script:snap = $made; return $true }
         return $false
     } 5000 | Out-Null
     $snap = $script:snap
     Assert "the operator sees the snapshot" ($snap -ne "") ((Req "GET" "https://$base/account/api/admin/backups" @("-b", (Jar "admin"))).body)
+    # f stands still for the restore, its replica container runs on: whatever
+    # removes it meanwhile is w's restore. t stays, because a restored writer
+    # starts only once another node answers it.
+    Assert "f and t replicate before the restore" (WaitReplicating $S.K.id @("f", "t") 600)
+    $others = @(ReplicaContainers $S.K.id $S.ids.f)
+    $otherIds = @($others | ForEach-Object { Out { docker inspect -f "{{.Id}}" $_ } })
     $csrf = Csrf "admin"
+    Out { docker stop $Nodes.f.c } | Out-Null
     $r = Req "POST" "https://$base/account/admin/backups/restore" @("-b", (Jar "admin"), "-H", "X-Sitebin-UI: json", "--data-urlencode", "csrf=$csrf", "--data-urlencode", "snapshot=$snap", "--data-urlencode", "confirm=restore")
     Assert "the instance restore is accepted" ($r.code -eq 202) "got $(Got $r): $($r.body)"
     $state = ""
@@ -1643,13 +2023,22 @@ function Step16 {
         return ($script:rs -in "done", "failed", "rolled-back")
     } 5000 | Out-Null
     Assert "the instance restore is done" ($script:rs -eq "done") "state $($script:rs)"
+    $stillIds = @($others | ForEach-Object { Out { docker inspect -f "{{.Id}}" $_ } })
+    Assert "the restore of w leaves the replica of another node on the same engine" ($others.Count -eq 1 -and ($stillIds -join ",") -eq ($otherIds -join ",")) "before $($otherIds -join ',') after $($stillIds -join ',')"
+    Out { docker start $Nodes.f.c } | Out-Null
     $ok = WaitUntil 180 { (Role "w") -eq "writer" -and [int64](Status "w").epoch -eq ($eW + 1) } 2000
     Assert "w comes back as the writer of the next epoch" $ok "w=$(Role 'w') epoch $((Status 'w').epoch)"
     $hist = Dx "sbc-w" "cat /data/cluster/cluster.json"
     $kind = ""; try { $kind = @(($hist | ConvertFrom-Json).history)[-1].kind } catch {}
     Assert "the new epoch's history entry is a restore" ($kind -eq "restore") "kind '$kind'"
     Assert "f and t reset to w's restored tree" (WaitEqual @("sites/$($A.id)", "sites", "accounts") 300) $script:lastDiff
-    Assert "the change made after the snapshot is gone everywhere" ((Dx "sbc-f" "cat /data/sites/$($A.id)/files/index.html") -eq $before -and -not (HasFile "t" "sites/$($A.id)/files/after-snapshot.txt"))
+    Assert "the change made after the snapshot is gone everywhere" ((Dx "sbc-f" "cat /data/sites/$($A.id)/files/index.html") -eq $before -and -not (HasFile "t" "sites/$($A.id)/files/$late"))
+    # A restore of the container site alone, with replicas on f and t.
+    $r = Api $S.K "POST" "/backups/$snap/restore"
+    Assert "a restore of the container site is accepted" ($r.code -in 200, 202) "got $(Got $r): $($r.body)"
+    $st = WaitStatus $S.K @("running", "error")
+    Assert "the restored site runs and answers" ($st.status -eq "running" -and (WaitUntil 300 { $null -ne (SiteRows $S.K) } 5000)) "$($st.status): $($st.message)"
+    Assert "f and t replicate the restored database" (WaitReplicating $S.K.id @("f", "t") 900) "f=$(DbState $S.K.id 'f') t=$(DbState $S.K.id 't')"
     # An agent pointed at f's folder refuses: f is no writer.
     $agentF = @("run", "-d", "--name", "sbc-agent-f", "--network", "none", "--user", "0", "-v", "sbc-host:/host", "-v", "sbc-sock-f:/run/sitebin-agent",
         "-v", "sbc-backups:/backups", "-v", "${workD}:/cfg:ro", "--entrypoint", "/usr/bin/sitebin", $Image,
@@ -1659,6 +2048,14 @@ function Step16 {
     $c = Out { docker run --rm --user 0 -v sbc-sock-f:/run/sitebin-agent $Curl -s -o /dev/null -w "%{http_code}" -X POST --unix-socket /run/sitebin-agent/agent.sock http://agent/v1/backup-now }
     Assert "backup-now against an agent on f's folder answers 409" ($c -eq "409") "got $c"
     Out { docker rm -f sbc-agent-w sbc-agent-f } | Out-Null
+    # The restored database is the one of the snapshot: what is confirmed
+    # from here on starts with what it holds.
+    $st = WaitStatus $S.K @("running", "error")
+    WaitUntil 300 { $script:restored = SiteRows $S.K; $null -ne $script:restored } 5000 | Out-Null
+    Assert "the container site answers after the restore" ($null -ne $script:restored) "$($st.status): $($st.message)"
+    $S.rows = (@($script:restored) -join ",")
+    AddRows $S.K 3 | Out-Null
+    Assert "f and t replicate again after the restore" (WaitReplicating $S.K.id @("f", "t") 900) "f=$(DbState $S.K.id 'f') t=$(DbState $S.K.id 't')"
     return $true
 }
 
@@ -1731,7 +2128,7 @@ function Step17 {
     Assert "t is out of the rotation" (WaitUntil 30 { (Health "t") -eq 503 -and (HaState "t") -eq "DOWN" }) "serve $(Health 't'), HAProxy $(HaState 't')"
     $both = { (Health "w") -eq 200 -and (Health "f") -eq 200 -and (HaState "w") -eq "UP" -and (HaState "f") -eq "UP" }
     Assert "w and f are both in rotation" (WaitUntil 180 $both) "w $(HaState 'w'), f $(HaState 'f')"
-    foreach ($f in "p17-h2.out", "p17-h1.out", "p17-tail.out", "p17-w.out", "dr17.log", "dr17.stop", "r17.log", "r17.stop", "w17.log", "w17.stop", "dr17w.log", "dr17w.stop",
+    foreach ($f in "p17-h2.out", "p17-h1.out", "p17-tail.out", "p17-w.out", "dr17.log", "dr17.stop", "r17.log", "r17.stop", "w17.log", "w17.stop", "dr17w.log", "dr17w.stop", "own17.log", "own17.stop", "own17.log.end",
         "p17-h2.out.log", "p17-h1.out.log", "p17-tail.out.log", "p17-w.out.log") {
         Remove-Item (Join-Path $work $f) -ErrorAction SilentlyContinue
     }
@@ -1820,9 +2217,756 @@ function Step17 {
     $miss = MissingOn "w" $J @($g.acked | ForEach-Object { "p-$_.txt" })
     Assert "the writer's planned restart loses no acknowledged write" ($g.acked.Count -gt 5 -and $miss.Count -eq 0) "acked $($g.acked.Count), missing $($miss -join ',')"
     Measure-Note "longest gap between acknowledged writes over the writer's planned restart" ("{0:F1} s; refused {1}, cut {2}" -f $g.longest, (Refusals $g), $g.cut)
+
+    # Each time the writer starts, f compares everything with it, and answers
+    # meanwhile: w's Caddy may not listen yet, and there may be no third node.
+    # On a cluster as small as this the comparison takes hundredths of a
+    # second, so f itself is asked without a pause, and w starts five times.
+    Out { docker exec -d sbc-helper sh /work/ownloop.sh "$(View $R)/" sbc-f /work/own17.log /work/own17.stop } | Out-Null
+    $backs = 0
+    foreach ($i in 1..5) {
+        Out { docker restart $Nodes.w.c } | Out-Null
+        if (WaitUntil 120 { (Health "w" "/writer") -eq 200 -and (Health "w") -eq 200 } 250) { $backs++ }
+        Start-Sleep -Seconds 4
+    }
+    New-Item -ItemType File (Join-Path $work "own17.stop") -Force | Out-Null
+    WaitUntil 30 { Test-Path (Join-Path $work "own17.log.end") } | Out-Null
+    $own = @(Get-Content (Join-Path $work "own17.log") | Where-Object { $_ })
+    $bad = @($own | Where-Object { $_ -ne "200 200" })
+    Assert "the writer starts again five times" ($backs -eq 5) "$backs"
+    Assert "f stays in rotation and answers every request while the writer starts again" ($own.Count -gt 200 -and $bad.Count -eq 0) "asked $($own.Count) times, not 200: $($bad.Count): $($bad[0..4] -join '; ')"
     if ($tServed) { ClusterCli "w" @("serve", "on", "t") | Out-Null }
     Api $B "DELETE" "" | Out-Null
     Api $T "DELETE" "" | Out-Null
+    return $true
+}
+
+function Step18 {
+    if (-not (Calm "a paused replica")) { return $false }
+    $K = $S.K
+    $rep = @(ReplicaContainers $K.id $S.ids.t)
+    Assert "t has one replica container" ($rep.Count -eq 1) ($rep -join ",")
+    Out { docker pause $rep[0] } | Out-Null
+    StartRows $K "n18"
+    $not = WaitUntil 300 { -not (Promotable "w" "t") } 5000
+    Assert "with its replica paused, t is not promotable" $not (ClusterCli "w" @("status")).out
+    $r = ClusterCli "w" @("switch", "t")
+    Assert "a switch to t is refused, naming the site" ($r.code -ne 0 -and $r.out.Contains($K.id) -and (Role "w") -eq "writer") $r.out
+    Out { docker unpause $rep[0] } | Out-Null
+    Assert "unpaused, t is promotable again" (WaitUntil 600 { Promotable "w" "t" } 5000) (ClusterCli "w" @("status")).out
+    StopRows "n18" | Out-Null
+    AssertRows "every confirmed row is there" $K
+    return $true
+}
+
+function Step19 {
+    if (-not (Calm "a restarted follower and a killed database")) { return $false }
+    $K = $S.K
+    AddRows $K 3 | Out-Null
+    $since = Stamp
+    $db = @((Projects $K.id).Keys | Where-Object { $_ -match '-db($|\.)' })
+    Assert "the database's container on the writer is found" ($db.Count -eq 1) (((Projects $K.id).Keys) -join ",")
+    Out { docker restart $Nodes.f.c } | Out-Null
+    Out { docker kill -s KILL $db[0] } | Out-Null
+    # docker kill counts as a stop the operator made; if nothing brings the
+    # container back, start it as a host's supervisor would.
+    if (-not (WaitUntil 90 { Running $db[0] } 3000)) {
+        Say "the killed database did not come back by itself"
+        Out { docker start $db[0] } | Out-Null
+    }
+    Assert "both followers replicate again" (WaitReplicating $K.id @("f", "t") 900) "f=$(DbState $K.id 'f') t=$(DbState $K.id 't')"
+    Assert "no follower made a new copy for it" ((Clones "f" $K.id $since) -eq 0 -and (Clones "t" $K.id $since) -eq 0) "f $(Clones 'f' $K.id $since), t $(Clones 't' $K.id $since)"
+    AddRows $K 3 | Out-Null
+    AssertRows "every confirmed row is there" $K
+    return $true
+}
+
+function Step20 {
+    if (-not (Calm "a compose file that does not parse")) { return $false }
+    $K = $S.K
+    $M = NewContainerSite $OtherCompose $false
+    Assert "a second container site is created" ($null -ne $M)
+    if (-not $M) { return $false }
+    Assert "it runs on w" (WaitUntil 600 { ProjectOn $M.id $S.ids.w } 5000)
+    AddRows $K 3 | Out-Null
+    $r = PutCompose $K "services: ["
+    Assert "the broken compose file is saved" ($r.code -eq 200) "got $(Got $r): $($r.body)"
+    Start-Sleep -Seconds 20
+    Measure-Note "the site with the broken compose file" (ContainerState $K).status
+    WaitUntil 600 { Promotable "w" "t" } 5000 | Out-Null
+    $out = SwitchTo "w" "t"
+    Assert "the switchover to t works" (WaitUntil 300 { (Role "t") -eq "writer" } 2000) $out
+    Assert "the other site's project runs on the new writer" (WaitUntil 600 { ProjectOn $M.id $S.ids.t } 5000) (((Projects $M.id).Values) -join ",")
+    $r = PutCompose $K (FixtureCompose)
+    Assert "the compose file is saved again" ($r.code -eq 200) "got $(Got $r)"
+    $st = WaitStatus $K @("running")
+    Assert "the site runs on t" ($st.status -eq "running") "$($st.status): $($st.message)"
+    AssertRows "every confirmed row is there" $K
+    Api $M "DELETE" "" | Out-Null
+    Assert "w is the writer again" (SwitchHome)
+    return $true
+}
+
+function Step21 {
+    if (-not (Calm "a database taken out of the compose file")) { return $false }
+    $K = $S.K
+    AddRows $K 3 | Out-Null
+    # A database that takes a while to be copied back as files.
+    $r = Req "GET" "$(View $K)/bulk?mb=300" @() "lb" 600
+    Assert "the database is given 300 MB" ($r.code -eq 200) "got $(Got $r): $($r.body)"
+    Assert "both followers have it" (WaitReplicating $K.id @("f", "t") 900)
+    $r = PutCompose $K (ComposeWithoutDb (FixtureCompose))
+    Assert "the service db is taken out of the compose file" ($r.code -eq 200) "got $(Got $r)"
+    WaitUntil 60 { (Dx $Nodes.f.c "grep -c mysql-8.4 /data/sites/$($K.id)/meta.json") -eq "0" } 200 | Out-Null
+    Out { docker network disconnect sbc-cluster $Nodes.w.c } | Out-Null
+    $back = DbComplete "f" $K.id
+    Assert "the files were not back on f when w was cut off" (-not $back) "set-up: they arrived first"
+    HaOut "w" $true
+    Start-Sleep -Seconds 61
+    # Only now: w was still at work on the compose file when it was cut off.
+    Aside "w" $true
+    $r = ClusterCli "f" @("promote", "--accept-loss", "--confirm", "w")
+    Assert "f is promoted" (WaitUntil 180 { (Role "f") -eq "writer" } 2000) $r.out
+    # The load balancer takes a moment to see the new writer.
+    $script:put = $null
+    $saved = WaitUntil 120 { $script:put = PutCompose $K (FixtureCompose); $script:put.code -eq 200 } 1000
+    Assert "the service db is in the compose file again" $saved "got $(Got $script:put)"
+    Start-Sleep -Seconds 120
+    $st = ContainerState $K
+    $miss = @(); if ($st.status -eq "running") { $miss = MissingRows $K (Confirmed) }
+    Measure-Note "database back in the compose file before its files were" "$($st.status): $($st.message)"
+    Assert "the project does not start on an empty database" ($st.status -ne "running" -or $miss.Count -eq 0) "status $($st.status), missing $($miss.Count) rows"
+    Assert "w is back as a follower" (Rejoin "w")
+    return (FreshApp)
+}
+
+function Step22 {
+    if (-not (Calm "a node with the files beside two with replicas")) { return $false }
+    $K = $S.K
+    $r = ClusterCli "t" @("replica", "off", $K.id)
+    Assert "replicas of the site are off on t" ($r.code -eq 0) $r.out
+    Assert "t copies the database as files, without a replica" ((WaitUntil 600 { (DbState $K.id "t") -eq "none" -and (DbComplete "t" $K.id) } 5000) -and @(ReplicaContainers $K.id $S.ids.t).Count -eq 0) "$(DbState $K.id 't')"
+    AddRows $K 5 | Out-Null
+    Start-Sleep -Seconds 30
+    $rep = @(ReplicaContainers $K.id $S.ids.f)
+    Assert "f has its replica" ($rep.Count -eq 1) ($rep -join ",")
+    Out { docker pause $rep[0] } | Out-Null
+    $since = Stamp
+    Out { docker kill -s KILL $Nodes.w.c } | Out-Null
+    Aside "w" $false
+    HaOut "w" $true
+    Start-Sleep -Seconds 61
+    $r = ClusterCli "f" @("promote", "--accept-loss", "--confirm", "w")
+    Assert "f is promoted" (WaitUntil 180 { (Role "f") -eq "writer" } 2000) $r.out
+    $mid = WaitUntil 180 { (LogHas "f" "is being taken over from its replica" $since) -or (LogHas "f" "is stopped while its database is taken over" $since) } 1000
+    Assert "f is in the middle of the take-over (its replica paused)" $mid
+    $bad = 0
+    foreach ($i in 1..3) { if (-not (DbComplete "t" $K.id)) { $bad++ }; Start-Sleep -Seconds 5 }
+    Out { docker kill -s KILL $Nodes.f.c } | Out-Null
+    foreach ($i in 1..6) { if (-not (DbComplete "t" $K.id)) { $bad++ }; Start-Sleep -Seconds 5 }
+    Out { docker start $Nodes.f.c } | Out-Null
+    Out { docker unpause $rep[0] } | Out-Null
+    foreach ($i in 1..24) { if (-not (DbComplete "t" $K.id)) { $bad++ }; Start-Sleep -Seconds 5 }
+    Assert "t's files/db is complete all the time" ($bad -eq 0) "$bad samples without it"
+    $st = WaitStatus $K @("running", "error")
+    Assert "the take-over goes on and the project runs on f" ($st.status -eq "running") "$($st.status): $($st.message)"
+    AssertRows "every confirmed row is there" $K
+    Assert "t's files/db is complete at the end" (DbComplete "t" $K.id)
+    Assert "w is back as a follower" (Rejoin "w" $true)
+    ClusterCli "t" @("replica", "on", $K.id) | Out-Null
+    Assert "w is the writer again" (SwitchHome)
+    return $true
+}
+
+function Step23 {
+    if (-not (Calm "a release without replicas runs on a follower for a while")) { return $false }
+    $K = $S.K
+    $r = Req "GET" "$(View $K)/bulk?mb=200" @() "lb" 600
+    Assert "the database is given 200 MB, so that a new copy takes a while" ($r.code -eq 200) "got $(Got $r)"
+    AddRows $K 3 | Out-Null
+    Out { docker rm -f $Nodes.f.c } | Out-Null
+    $since = Stamp
+    Assert "f runs the released node" (StartNode "f" $ReleasedImage)
+    Assert "it follows" (WaitUntil 180 { (Role "f") -eq "follower" } 2000)
+    if (OldFormat "f" $since) {
+        AddRows $K 5 | Out-Null
+        Start-Sleep -Seconds 20
+        Assert "it takes nothing over: no files/db appears" (-not (HasFile "f" "sites/$($K.id)/files/db"))
+    } else {
+        Assert "it copies files/db" (WaitUntil 900 { DbComplete "f" $K.id } 5000)
+        AddRows $K 5 | Out-Null
+        Assert "what it copies is up to date" (WaitEqual @("sites/$($K.id)/files/db/appdb") 600 @("w", "f")) $script:lastDiff
+    }
+    $had = @(Confirmed)
+    Out { docker rm -f $Nodes.f.c } | Out-Null
+    $since = Stamp
+    Assert "f runs the current image again" (StartNode "f" $Image)
+    Assert "it follows" (WaitUntil 180 { (Role "f") -eq "follower" } 500)
+    Out { docker kill -s KILL $Nodes.w.c } | Out-Null
+    Assert "w is killed before the new copy is done" ((Clones "f" $K.id $since) -eq 0) "set-up: the copy was quicker"
+    Aside "w" $false
+    HaOut "w" $true
+    Start-Sleep -Seconds 61
+    $r = ClusterCli "f" @("promote", "--accept-loss", "--confirm", "w")
+    Assert "f is promoted" (WaitUntil 180 { (Role "f") -eq "writer" } 2000) $r.out
+    $st = WaitStatus $K @("running", "error") 600
+    $miss = @(); if ($st.status -eq "running") { $miss = MissingRows $K $had }
+    Measure-Note "promotion before the new copy was done" "$($st.status): $($st.message)"
+    Assert "the project does not start on an older or empty database" ($st.status -ne "running" -or $miss.Count -eq 0) "status $($st.status), missing $($miss.Count) of $($had.Count) rows"
+    Assert "w is back as a follower" (Rejoin "w" $true)
+    return (FreshApp)
+}
+
+function Step24 {
+    if (-not (Calm "a release without replicas in the middle of a take-over")) { return $false }
+    $K = $S.K
+    $M = NewContainerSite $OtherCompose $false
+    Assert "a second container site runs" ($null -ne $M -and (WaitUntil 600 { ProjectOn $M.id $S.ids.w } 5000))
+    if (-not $M) { return $false }
+    AddRows $K 5 | Out-Null
+    Assert "f replicates" (WaitReplicating $K.id @("f") 600)
+    Start-Sleep -Seconds 5
+    $rep = @(ReplicaContainers $K.id $S.ids.f)
+    Assert "f has its replica" ($rep.Count -eq 1) ($rep -join ",")
+    Out { docker pause $rep[0] } | Out-Null
+    $since = Stamp
+    $p = Emergency "w" "f" $true
+    Assert "f is promoted" $p.ok $p.out
+    $mid = WaitUntil 180 { (LogHas "f" "is being taken over from its replica" $since) -or (LogHas "f" "is stopped while its database is taken over" $since) } 1000
+    Assert "f is in the middle of the take-over" $mid
+    Out { docker rm -f $Nodes.f.c } | Out-Null
+    Assert "f starts with the released node" (StartNode "f" $ReleasedImage)
+    if (-not (WaitUntil 180 { (Role "f") -eq "writer" } 2000)) { ClusterCli "f" @("resume", "--yes") | Out-Null }
+    Assert "it writes" (WaitUntil 180 { (Role "f") -eq "writer" } 2000) "role $(Role 'f')"
+    $script:msg = ""
+    $said = WaitUntil 600 { $script:msg = (ContainerState $K "f").message; $script:msg.Contains('"db" is not a folder') } 5000
+    Assert "the released node says that db is not a folder" $said $script:msg
+    Assert "the other site's project runs there" (WaitUntil 600 { ProjectOn $M.id $S.ids.f } 5000) (((Projects $M.id).Values) -join ",")
+    Out { docker rm -f $Nodes.f.c } | Out-Null
+    Assert "f is back on the current image" (StartNode "f" $Image)
+    Out { docker unpause $rep[0] } | Out-Null
+    Assert "it writes" (WaitUntil 180 { (Role "f") -eq "writer" } 2000) "role $(Role 'f')"
+    $st = WaitStatus $K @("running")
+    Assert "the take-over goes on and the project runs" ($st.status -eq "running") "$($st.status): $($st.message)"
+    AssertRows "every confirmed row is there" $K
+    Assert "w is back as a follower" (Rejoin "w" $true)
+    Api $M "DELETE" "" | Out-Null
+    Assert "w is the writer again" (SwitchHome)
+    return $true
+}
+
+# Use-Copy starts the database from a kept copy on the writer n and asserts
+# that the rows of $there come back and those of $gone, written since, do not.
+function Use-Copy([string]$n, $site, [string]$name, [string[]]$there, [string[]]$gone) {
+    $o = Dx $Nodes[$n].c "echo yes | sitebin cluster replica use $($site.id) $name"
+    Say "replica use: $($o -replace "`n", ' / ')"
+    $script:rows = $null
+    $ok = WaitUntil 600 {
+        $script:rows = SiteRows $site
+        if ($null -eq $script:rows) { return $false }
+        return (@($gone | Where-Object { $script:rows -contains $_ }).Count -eq 0 -and @($there | Where-Object { $script:rows -notcontains $_ }).Count -eq 0)
+    } 5000
+    Assert "replica use starts the database from the kept copy" $ok "want $($there.Count) rows, without $($gone.Count): $o"
+}
+
+# LastAside: the newest folder of changes that node n has set aside, complete.
+function LastAside([string]$n) { return (Dx $Nodes[$n].c "ls -d /data/cluster/diverged/*/set-aside.json 2>/dev/null | sort -V | tail -1 | xargs -r dirname") }
+# AsideRows: the rows in the database of the site in such a folder. A server
+# runs on a copy of it, as docs/cluster-databases.md says.
+function AsideRows([string]$n, [string]$aside, [string]$siteId) {
+    $c = $Nodes[$n].c
+    $dir = "$aside/units/sites/$siteId/files/db"
+    Out { docker exec -u 0 $c sh -c "rm -rf /data/look && cp -a $dir /data/look" } | Out-Null
+    $u = Dx $c "stat -c %u:%g /data/look"
+    $img = Out { docker images -q mysql }
+    Out { docker rm -f sbc-look } | Out-Null
+    Out { docker run -d --name sbc-look --network none --user $u --tmpfs "/var/run/mysqld:mode=1777" --mount "type=volume,src=sbc-host,dst=/var/lib/mysql,volume-subpath=$n/look" $img.Split("`n")[0].Trim() mysqld --skip-replica-start --event-scheduler=OFF } | Out-Null
+    $script:aside = @()
+    WaitUntil 120 {
+        $o = Out { docker exec sbc-look mysql -uroot -prootpassword -N -e "SELECT n FROM appdb.e2e_rows" }
+        $script:aside = @($o -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^\d+$' })
+        return ($script:aside.Count -gt 0)
+    } 2000 | Out-Null
+    Out { docker rm -f sbc-look } | Out-Null
+    Out { docker exec -u 0 $c rm -rf /data/look } | Out-Null
+    return $script:aside
+}
+
+# KeptOf: the copies of the site's database that are out of use on node n. One
+# that only the database's record names yet has no day (record_only): it is put
+# out of use once its successor replicates.
+function KeptOf([string]$n, [string]$siteId) {
+    $sx = Status $n
+    if (-not $sx) { return @() }
+    return @($sx.copies | Where-Object { $_.site -eq $siteId -and -not $_.record_only })
+}
+
+function Step25 {
+    if (-not (Calm "a released node cannot take over")) { return $false }
+    $K = $S.K
+    AddRows $K 5 | Out-Null
+    Assert "f replicates" (WaitReplicating $K.id @("f") 600)
+    Start-Sleep -Seconds 5
+    $before = @(Confirmed)
+    # On a kept cluster f may have copies of an earlier run of this step.
+    $script:known = @(KeptOf "f" $K.id | ForEach-Object { $_.name })
+    Out { docker rm -f $Nodes.f.c } | Out-Null
+    Assert "f starts with the released node's image" (StartNode "f" $ReleasedImage)
+    Assert "it follows" (WaitUntil 180 { (Role "f") -eq "follower" } 2000)
+    # As docs/cluster-databases.md asks before a downgrade. With its container
+    # there the replica is asked once f is back, and one of which the writer has
+    # everything is deleted after an hour instead of being kept for 30 days.
+    $old = @((Out { docker ps -aq --filter label=io.sitebin.replica=true --filter "label=io.sitebin.node=$($S.ids.f)" --filter "label=io.sitebin.site=$($K.id)" }) -split "`n" | Where-Object { $_ })
+    Measure-Note "the released node leaves the containers of f's replica" "$($old.Count)"
+    foreach ($c in $old) { Out { docker rm -f $c } | Out-Null }
+    Out { docker network disconnect sbc-cluster $Nodes.w.c } | Out-Null
+    HaOut "w" $true
+    Start-Sleep -Seconds 61
+    $r = ClusterCli "f" @("promote", "--accept-loss", "--confirm", "w")
+    Assert "its promotion is refused for its version" ($r.code -ne 0 -and $r.out.Contains("older than the writer's")) $r.out
+    Out { docker network connect --ip $Nodes.w.clu --alias cluster-w sbc-cluster $Nodes.w.c } | Out-Null
+    HaOut "w" $false
+    Out { docker rm -f $Nodes.f.c } | Out-Null
+    Assert "f is back on the current image" (StartNode "f" $Image)
+    Assert "it follows" (WaitUntil 180 { (Role "f") -eq "follower" } 2000)
+    $script:kept = @()
+    WaitUntil 900 { $script:kept = @(KeptOf "f" $K.id | Where-Object { $script:known -notcontains $_.name }); $script:kept.Count -ge 1 } 5000 | Out-Null
+    $kept = @($script:kept)
+    $day = ""; $name = ""
+    if ($kept.Count -ge 1) { $day = "$($kept[0].deleted_on)"; $name = "$($kept[0].folder)/$($kept[0].name)" }
+    $days = 0.0; if ($day) { $days = ([DateTime]::Parse($day).ToUniversalTime() - (Get-Date).ToUniversalTime()).TotalDays }
+    Assert "the former replica is in status, to be deleted 30 days from now" ($days -gt 29 -and $days -lt 31) "copies $($kept.Count), deleted_on '$day'"
+    Out { docker restart $Nodes.f.c } | Out-Null
+    WaitUntil 180 { (Role "f") -eq "follower" } 2000 | Out-Null
+    $again = @(KeptOf "f" $K.id | Where-Object { "$($_.folder)/$($_.name)" -eq $name })
+    Assert "that day is the same after a restart" ($again.Count -eq 1 -and "$($again[0].deleted_on)" -eq $day) "before '$day'"
+    Assert "f replicates anew" (WaitReplicating $K.id @("f") 900) (DbState $K.id "f")
+    AddRows $K 3 | Out-Null
+    $later = @(Confirmed | Where-Object { $before -notcontains $_ })
+    WaitUntil 600 { Promotable "w" "f" } 5000 | Out-Null
+    $out = SwitchTo "w" "f"
+    Assert "f becomes the writer" (WaitUntil 300 { (Role "f") -eq "writer" } 2000) $out
+    Assert "the project runs on f" (WaitUntil 600 { ProjectOn $K.id $S.ids.f } 5000)
+    Use-Copy "f" $K $name $before $later
+    $S.rows = ($before -join ",")
+    Assert "w is the writer again" (SwitchHome)
+    return $true
+}
+
+function Step26 {
+    if (-not (Calm "a follower with containers off")) { return $false }
+    $K = $S.K
+    AddRows $K 3 | Out-Null
+    $r = Req "GET" "$(View $K)/bulk?mb=300" @() "lb" 600
+    Assert "the database is given 300 MB, so that its files take a while" ($r.code -eq 200) "got $(Got $r)"
+    Out { docker rm -f $Nodes.t.c } | Out-Null
+    Assert "t starts with containers off" (StartNode "t" $Image @("SITEBIN_CONTAINERS=off"))
+    Assert "it follows" (WaitUntil 180 { (Role "t") -eq "follower" } 500)
+    $out = SwitchTo "w" "t" 60
+    Assert "a switch is first refused with the site's name" ($out.Contains($K.id) -and (Role "w") -eq "writer") $out
+    $files = WaitUntil 900 { (DbComplete "t" $K.id) -and -not (ClusterCli "w" @("status")).out.Contains("not complete yet") } 5000
+    Assert "t gets the database's files, and nothing is missing any more" $files (ClusterCli "w" @("status")).out
+    $out = SwitchTo "w" "t" 30
+    Assert "it is no target all the same: as the writer it would run no project" ($out.Contains("configuration differs from the writer's: containers") -and (Role "w") -eq "writer") $out
+    Out { docker rm -f $Nodes.t.c } | Out-Null
+    Assert "t starts with containers on again" (StartNode "t" $Image)
+    Assert "it replicates again" (WaitReplicating $K.id @("t") 900) (DbState $K.id "t")
+    WaitUntil 600 { Promotable "w" "t" } 5000 | Out-Null
+    $out = SwitchTo "w" "t"
+    Assert "then the switch is taken" (WaitUntil 300 { (Role "t") -eq "writer" } 2000) $out
+    $st = WaitStatus $K @("running")
+    Assert "the project runs on t" ($st.status -eq "running") "$($st.status): $($st.message)"
+    AssertRows "every confirmed row is there" $K
+    Req "GET" "$(View $K)/bulk/drop" @() "lb" 120 | Out-Null
+    Assert "w is the writer again" (SwitchHome)
+    return $true
+}
+
+function Step27 {
+    if (-not (Calm "deleting the container site")) { return $false }
+    $K = $S.K
+    Assert "f and t have replica containers" (@(ReplicaContainers $K.id $S.ids.f).Count -eq 1 -and @(ReplicaContainers $K.id $S.ids.t).Count -eq 1)
+    $r = Api $K "DELETE" ""
+    Assert "the site is deleted" ($r.code -in 200, 204) "got $(Got $r): $($r.body)"
+    Assert "its replica containers are gone on both followers" (WaitUntil 300 { @(ReplicaContainers $K.id).Count -eq 0 } 3000) ((ReplicaContainers $K.id) -join ",")
+    Assert "their networks are gone" (WaitUntil 120 { @(ReplicaNetworks $K.id).Count -eq 0 } 3000) ((ReplicaNetworks $K.id) -join ",")
+    foreach ($n in "f", "t") {
+        Assert "the folders of the site and of its replicas are gone on $n" (WaitUntil 300 { -not (HasFile $n "cluster/node/replicas/$($K.id)") -and -not (HasFile $n "sites/$($K.id)/files") } 3000)
+    }
+    $S.K = $null
+    return (FreshApp)
+}
+
+function Step28 {
+    if (-not (Calm "changes received and not applied at a promotion")) { return $false }
+    $K = $S.K
+    AddRows $K 3 | Out-Null
+    $rep = @(ReplicaContainers $K.id $S.ids.f)
+    Assert "f has its replica" ($rep.Count -eq 1) ($rep -join ",")
+    # f's Sitebin starts a stopped thread again at its next look, so this may
+    # take more than one try.
+    foreach ($try in 1..6) {
+        Out { docker exec $rep[0] mysql -uroot -prootpassword -e "STOP REPLICA SQL_THREAD" } | Out-Null
+        AddRows $K 5 | Out-Null
+        Start-Sleep -Seconds 1
+        $rs = Out { docker exec $rep[0] mysql -uroot -prootpassword -e "SHOW REPLICA STATUS\G" }
+        if ($rs -match "Replica_SQL_Running: No") { break }
+    }
+    Assert "f has received the last rows and not applied them" ($rs -match "Replica_SQL_Running: No") "set-up: $($rs -replace "`n", ' / ')"
+    $p = Emergency "w" "f"
+    Assert "f is promoted" $p.ok $p.out
+    $st = WaitStatus $K @("running", "error")
+    Assert "the project runs on f" ($st.status -eq "running") "$($st.status): $($st.message)"
+    AssertRows "what f had received is applied: every confirmed row is there" $K
+    $shared = @(Confirmed)
+    $n = (NextBlock) + 1
+    $r = Req "GET" "$(View $K)/rows/add?n=$n" @() "w" 30
+    Assert "cut off, w takes a row alone" ($r.code -eq 200) "got $(Got $r)"
+    $was = LastAside "w"
+    Assert "w is back as a follower" (Rejoin "w")
+    WaitUntil 120 { (LastAside "w") -ne $was } 2000 | Out-Null
+    $held = @(AsideRows "w" (LastAside "w") $K.id)
+    $miss = @((@($shared) + @("$n")) | Where-Object { $held -notcontains $_ })
+    Assert "w has set its database aside, with that row and every one before it" ($held.Count -gt 0 -and $miss.Count -eq 0) "held $($held.Count), missing $($miss -join ',')"
+    AddRows $K 3 | Out-Null
+    Assert "w is the writer again" (SwitchHome)
+    AssertRows "every confirmed row is there" $K
+    return $true
+}
+
+# ReplicaRows: the rows that the replica of the site's database on a node has.
+function ReplicaRows([string]$n, [string]$siteId) {
+    $rep = @(ReplicaContainers $siteId $S.ids[$n])
+    if ($rep.Count -ne 1) { return @() }
+    $o = Out { docker exec $rep[0] mysql -uroot -prootpassword -N -e "SELECT n FROM appdb.e2e_rows" }
+    return @($o -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^\d+$' })
+}
+
+# Holdings: what a follower holds of everything: its sites, its replica
+# containers, the folders of its replicas and its kept copies.
+function Holdings([string]$n) {
+    $sites = Dx $Nodes[$n].c "ls /data/sites | sort"
+    $folders = Dx $Nodes[$n].c "cd /data/cluster/node/replicas 2>/dev/null && find . -mindepth 2 -maxdepth 3 -type d | sort"
+    $ids = Out { docker ps -aq --no-trunc --filter label=io.sitebin.replica=true --filter "label=io.sitebin.node=$($S.ids[$n])" }
+    $copies = @((Status $n).copies | ForEach-Object { "$($_.site)/$($_.folder)/$($_.name)" } | Sort-Object)
+    return "sites[$sites] folders[$folders] containers[$(($ids -split "`n" | Sort-Object) -join ' ')] copies[$($copies -join ' ')]"
+}
+
+function Step29 {
+    if (-not (Calm "a writer whose sites are missing")) { return $false }
+    $K = $S.K
+    # A kept copy on t: while w is cut off, f, the writer, takes a row that
+    # only t receives. Then f is away, and w is promoted without that row. On a
+    # kept cluster t may have copies of an earlier run of this step.
+    $script:known = @(KeptOf "t" $K.id | ForEach-Object { $_.name })
+    AddRows $K 3 | Out-Null
+    WaitUntil 600 { Promotable "w" "f" } 5000 | Out-Null
+    SwitchTo "w" "f" | Out-Null
+    Assert "f is the writer" (WaitUntil 300 { (Role "f") -eq "writer" -and (Role "w") -eq "follower" } 2000)
+    Assert "the project runs on f and w replicates" ((WaitUntil 600 { ProjectOn $K.id $S.ids.f } 5000) -and (WaitReplicating $K.id @("w") 900))
+    $n = (NextBlock) + 1
+    Out { docker network disconnect sbc-cluster $Nodes.w.c } | Out-Null
+    $r = Req "GET" "$(View $K)/rows/add?n=$n" @() "f" 30
+    $has = WaitUntil 60 { (ReplicaRows "t" $K.id) -contains "$n" } 2000
+    Out { docker network disconnect sbc-cluster $Nodes.f.c } | Out-Null
+    Out { docker network connect --ip $Nodes.w.clu --alias "cluster-w" sbc-cluster $Nodes.w.c } | Out-Null
+    $of = @(ReplicaRows "w" $K.id)
+    Assert "t has a row that w lacks" ($has -and $of.Count -gt 0 -and $of -notcontains "$n") "set-up: got $(Got $r), on t $has, w has $($of.Count) rows"
+    $p = Emergency "f" "w"
+    Assert "w is promoted" $p.ok $p.out
+    Assert "f is back as a follower" (Rejoin "f")
+    if (-not (Calm "a writer whose sites are missing, with a kept copy")) { return $false }
+    Assert "t keeps its copy, which has what w lacks" (WaitUntil 600 { @(KeptOf "t" $K.id | Where-Object { $script:known -notcontains $_.name }).Count -ge 1 } 5000) (ClusterCli "t" @("status")).out
+    AddRows $K 3 | Out-Null
+    $since = Stamp
+    Start-Sleep -Seconds 20
+    $f0 = Holdings "f"; $t0h = Holdings "t"
+    $dumps = "cd /data && find . -path '*db-restores*' -type f | sed 's#^./sites.away/#./sites/#' | sort"
+    $d0 = Dx $Nodes.w.c $dumps
+    $swap = 'cd $D && mv sites sites.away && mkdir sites && chown $(stat -c %u:%g sites.away) sites && chmod $(stat -c %a sites.away) sites'
+    # Under the running writer first: it answers its followers with an error.
+    Dx $Nodes.w.c ($swap.Replace('$D', '/data')) | Out-Null
+    Start-Sleep -Seconds 90
+    Assert "with sites/ empty under the running writer, f and t keep everything" ((Holdings "f") -eq $f0 -and (Holdings "t") -eq $t0h) "f $(Holdings 'f') was $f0"
+    # A start: it is refused.
+    $from = Stamp
+    Out { docker restart $Nodes.w.c } | Out-Null
+    $said = WaitUntil 120 { (LogHas "w" "the sites are missing, but nobody deleted them" $from) -and (LogHas "w" "does not start as the writer" $from) } 3000
+    Assert "the writer does not start, and says why" $said (Logs "w" $from)
+    Start-Sleep -Seconds 180
+    Assert "w serves nothing" ((Health "w") -ne 200) "serve $(Health 'w')"
+    Assert "f and t keep every site, replica and copy" ((Holdings "f") -eq $f0 -and (Holdings "t") -eq $t0h) "f $(Holdings 'f') was $f0; t $(Holdings 't') was $t0h"
+    Out { docker stop $Nodes.w.c } | Out-Null
+    $b = Out { docker run --rm -v sbc-host:/host -e SITEBIN_DATA_DIR=/host/w --entrypoint sitebin $Image backup /tmp/x.tar.gz }
+    Assert "a backup is refused meanwhile" ($LASTEXITCODE -ne 0 -and $b.Contains("sites are missing")) $b
+    $o = Out { docker run --rm --user 0 -v sbc-host:/host --entrypoint sh $Image -c "cd /host/w && rmdir sites && mv sites.away sites && echo back" }
+    Assert "the folder is put back" ($o -eq "back") $o
+    Out { docker start $Nodes.w.c } | Out-Null
+    Assert "w writes again" (WaitUntil 180 { (Role "w") -eq "writer" -and (Role "f") -eq "follower" -and (Role "t") -eq "follower" } 2000)
+    Assert "the project runs" (WaitUntil 600 { ProjectOn $K.id $S.ids.w } 5000)
+    AssertRows "every confirmed row is there" $K
+    Assert "f and t replicate" (WaitReplicating $K.id @("f", "t") 900)
+    Assert "without a new copy" ((Clones "f" $K.id $since) -eq 0 -and (Clones "t" $K.id $since) -eq 0)
+    Assert "no database is noted as missing and no dump is gone" (@((Status "w").held).Where({ $_ }).Count -eq 0 -and (Dx $Nodes.w.c $dumps) -eq $d0) (ClusterCli "w" @("status")).out
+    return $true
+}
+
+# JoinNode starts x or y with an empty folder and a join token, on w's current
+# one when none is given. It takes no containers.
+function JoinNode([string]$n, [string]$img = $Image, [string]$tok = "") {
+    Out { docker rm -f $Nodes[$n].c } | Out-Null
+    Out { docker run --rm --user 0 -v sbc-host:/host --entrypoint sh $Image -c "rm -rf /host/$n && mkdir -p /host/$n && chown sitebin:sitebin /host/$n" } | Out-Null
+    if (-not $tok) { $tok = Token }
+    StartNode $n $img @("SITEBIN_CLUSTER_JOIN=cluster-w:7443", "SITEBIN_CLUSTER_JOIN_TOKEN=$tok", "SITEBIN_CONTAINERS=off") | Out-Null
+}
+function Token {
+    if ((ClusterCli "w" @("token")).out -match "(sbj_[A-Za-z0-9_\-]+)") { return $Matches[1] }
+    return ""
+}
+function Follows([string]$n) { return (WaitUntil 180 { (Role $n) -eq "follower" } 2000) }
+function DbStartedAt($site) {
+    $db = @((Projects $site.id).Keys | Where-Object { $_ -match '-db($|\.)' })
+    if ($db.Count -ne 1) { return "" }
+    return (Out { docker inspect -f "{{.State.StartedAt}}" $db[0] })
+}
+function EventState($site) { return "$((Req 'GET' "$(View $site)/event" @() 'lb' 30).body)".Trim() }
+
+# Recreate puts node n on an image, on its own data.
+function Recreate([string]$n, [string]$img) {
+    Out { docker rm -f $Nodes[$n].c } | Out-Null
+    return (StartNode $n $img)
+}
+
+function Step30 {
+    if (-not (Calm "back to the released version and up again")) { return $false }
+    $K = $S.K
+    AddRows $K 5 | Out-Null
+    # Down, as the documentation says: the writer first.
+    Assert "no site is held back" (@((Status "w").held).Where({ $_ }).Count -eq 0)
+    Assert "w runs the released node's image" (Recreate "w" $ReleasedImage)
+    if (-not (WaitUntil 180 { (Role "w") -eq "writer" } 2000)) { ClusterCli "w" @("resume", "--yes") | Out-Null }
+    Assert "it writes" (WaitUntil 180 { (Role "w") -eq "writer" } 2000) "role $(Role 'w')"
+    AssertRows "the released writer has every row" $K
+    foreach ($n in "f", "t") {
+        Assert "$n runs the released node's image" (Recreate $n $ReleasedImage)
+        $own = @((Out { docker ps -aq --filter label=io.sitebin.replica=true --filter "label=io.sitebin.node=$($S.ids[$n])" }) -split "`n" | Where-Object { $_ })
+        if ($own.Count) { Out { docker rm -f $own } | Out-Null }
+        Out { docker network prune -f --filter label=io.sitebin.replica=true --filter "label=io.sitebin.node=$($S.ids[$n])" } | Out-Null
+        Assert "$n copies the database as files" (WaitUntil 900 { DbComplete $n $K.id } 5000)
+    }
+    AddRows $K 5 | Out-Null
+    AssertRows "every confirmed row is there on the released version" $K
+    # Up: the followers first, the writer last.
+    foreach ($n in "f", "t") {
+        Assert "$n is upgraded" (Recreate $n $Image)
+        Assert "it follows the released writer" (WaitUntil 180 { (Role $n) -eq "follower" } 2000)
+    }
+    Assert "w is upgraded" (Recreate "w" $Image)
+    if (-not (WaitUntil 180 { (Role "w") -eq "writer" } 2000)) { ClusterCli "w" @("resume", "--yes") | Out-Null }
+    Assert "it writes" (WaitUntil 180 { (Role "w") -eq "writer" } 2000) "role $(Role 'w')"
+    $st = WaitStatus $K @("running")
+    Assert "the project runs" ($st.status -eq "running") "$($st.status): $($st.message)"
+    # A database gets the replication settings at its project's next start.
+    Api $K "POST" "/containers/restart" | Out-Null
+    Assert "f and t replicate again" (WaitReplicating $K.id @("f", "t") 900) "f=$(DbState $K.id 'f') t=$(DbState $K.id 't')"
+    AssertRows "every confirmed row is there" $K
+    return $true
+}
+
+function Step31 {
+    if (-not (Calm "removing a node changes the instance secret and the CA")) { return $false }
+    $K = $S.K
+    # While a member runs a version that knows nothing of a new CA, the CA stays.
+    # Once that member is updated, the writer replaces it by itself.
+    $sec = SecretSum "w"; $ca = CaSum "w"
+    JoinNode "x" $ReleasedImage
+    Assert "a fourth node joins with the released version" (Follows "x")
+    JoinNode "y"
+    Assert "and a fifth with this one" (Follows "y")
+    $tok = Token
+    $r = ClusterCli "w" @("remove", "y", "--keep-secret")
+    Assert "y is removed, every node has confirmed it" ($r.code -eq 0 -and $r.out.StartsWith("removed y") -and -not $r.out.Contains("have not confirmed")) $r.out
+    Assert "the output says that the CA stays because of x" ($r.out.Contains("CA key was NOT replaced: these nodes run an earlier version of Sitebin, which cannot go on with a new CA key: x;")) $r.out
+    Assert "nobody lists y any more" (-not (Lists "w" "y") -and -not (Lists "f" "y") -and -not (Lists "t" "y") -and -not (Lists "x" "y"))
+    Start-Sleep -Seconds 20
+    Assert "the CA and the secret are as before" ((CaSum "w") -eq $ca -and (CaSum "f") -eq $ca -and (CaSum "x") -eq $ca -and (SecretSum "w") -eq $sec)
+    Out { docker rm -f $Nodes.y.c $Nodes.x.c } | Out-Null
+    StartNode "x" $Image @("SITEBIN_CONTAINERS=off") | Out-Null
+    Assert "x is updated" (Follows "x")
+    $new = WaitUntil 120 { $n = CaSum "w"; $n -and $n -ne $ca -and (CaSum "f") -eq $n -and (CaSum "t") -eq $n -and (CaSum "x") -eq $n } 2000
+    Assert "then every node has a new CA" $new "old $ca w $(CaSum 'w') f $(CaSum 'f') t $(CaSum 't') x $(CaSum 'x')"
+    Assert "the secret stays (--keep-secret)" ((SecretSum "w") -eq $sec)
+    $since = Stamp
+    JoinNode "y" $Image $tok
+    Start-Sleep -Seconds 30
+    Assert "a token from before the new CA lets nobody join" ((Role "y") -ne "follower" -and -not (Lists "w" "y")) (Logs "y" $since)
+    Out { docker rm -f $Nodes.y.c } | Out-Null
+    JoinNode "y" $ReleasedImage
+    Start-Sleep -Seconds 30
+    Assert "nor does the released version, and its log says why" (-not (Lists "w" "y") -and (Logs "y").Contains("cannot join it; install the version the writer runs")) (Logs "y")
+    Out { docker rm -f $Nodes.y.c } | Out-Null
+    $r = Upload $S.A "after-the-new-ca.txt" "synced"
+    Assert "the nodes go on syncing" ($r.code -eq 200 -and (WaitEqual @("sites/$($S.A.id)") 60)) $script:lastDiff
+
+    # A member that is away has not confirmed the removal: no new secret then,
+    # and the member has the new list and the new CA once it is back.
+    JoinNode "y"
+    Assert "a node joins with a new token" (Follows "y")
+    $ca = CaSum "w"
+    Out { docker stop $Nodes.x.c } | Out-Null
+    $r = ClusterCli "w" @("remove", "y")
+    Assert "the removal names x, which is away" ($r.code -eq 0 -and $r.out.Contains("have not confirmed that y is removed: x.")) $r.out
+    Assert "and keeps the secret" ($r.out.Contains("The instance secret was NOT replaced") -and (SecretSum "w") -eq $sec) $r.out
+    Out { docker rm -f $Nodes.y.c } | Out-Null
+    Out { docker start $Nodes.x.c } | Out-Null
+    Assert "x takes the new list and the new CA when it is back" (WaitUntil 180 { $n = CaSum "w"; $n -ne $ca -and (CaSum "x") -eq $n -and (CaSum "f") -eq $n -and -not (Lists "x" "y") } 2000) "old $ca w $(CaSum 'w') x $(CaSum 'x')"
+    Assert "the database has an event switched on" ((EventState $K) -eq "event=ENABLED")
+    if (-not (Calm "removing a node")) { return $false }
+    $since = Stamp
+    $old = SecretSum "w"; $at = DbStartedAt $K; $ca = CaSum "w"
+    $r = ClusterCli "w" @("remove", "x")
+    Assert "x is removed, and every node has confirmed it" ($r.code -eq 0 -and $r.out.StartsWith("removed x") -and -not $r.out.Contains("have not confirmed")) $r.out
+    Assert "f and t do not list it when the command ends" (-not (Lists "f" "x") -and -not (Lists "t" "x"))
+    Assert "the output names the new CA key and the new instance secret" ($r.out.Contains("has a new CA key") -and $r.out.Contains("gets a new instance secret")) $r.out
+    Assert "w, f and t hold a new secret" (WaitUntil 180 { $n = SecretSum "w"; $n -ne "" -and $n -ne $old -and (SecretSum "f") -eq $n -and (SecretSum "t") -eq $n } 2000) "w $(SecretSum 'w') f $(SecretSum 'f') t $(SecretSum 't') old $old"
+    Assert "and a new CA" (WaitUntil 60 { $n = CaSum "w"; $n -ne "" -and $n -ne $ca -and (CaSum "f") -eq $n -and (CaSum "t") -eq $n } 2000) "w $(CaSum 'w') f $(CaSum 'f') t $(CaSum 't') old $ca"
+    Assert "x still has the old ones" ((SecretSum "x") -in @($old, "") -and (CaSum "x") -in @($ca, "")) "$(SecretSum 'x') $(CaSum 'x')"
+    Assert "w and f serve again, t follows" (WaitUntil 180 { (Health "w") -eq 200 -and (Health "f") -eq 200 -and (HaState "f") -eq "UP" -and (Role "t") -eq "follower" } 2000) "w $(Health 'w') f $(Health 'f') $(HaState 'f') t $(Role 't')"
+    Assert "the project is started once more" (WaitUntil 600 { $now = DbStartedAt $K; $now -and $now -ne $at } 5000)
+    $again = DbStartedAt $K
+    Start-Sleep -Seconds 300
+    Assert "and only once" ((DbStartedAt $K) -eq $again) "started $again, then $(DbStartedAt $K)"
+    Assert "f and t replicate again" (WaitReplicating $K.id @("f", "t") 900)
+    Assert "without a new copy" ((Clones "f" $K.id $since) -eq 0 -and (Clones "t" $K.id $since) -eq 0)
+    AddRows $K 5 | Out-Null
+    AssertRows "every confirmed row is there" $K
+
+    # The same, with the writer killed right after it.
+    JoinNode "x"
+    Assert "a fourth node joins again" (Follows "x")
+    if (-not (Calm "removing a node, then losing the writer")) { return $false }
+    AddRows $K 5 | Out-Null
+    Start-Sleep -Seconds 5
+    $since = Stamp
+    $old = SecretSum "f"
+    ClusterCli "w" @("remove", "x") | Out-Null
+    Assert "f gets the new secret" (WaitUntil 180 { $n = SecretSum "f"; $n -and $n -ne $old } 200)
+    # The command ends only once f and t have confirmed the removal. Promoted
+    # without it, f would list x again.
+    Assert "and does not list x" (-not (Lists "f" "x"))
+    $p = Emergency "w" "f" $true
+    Assert "f is promoted" $p.ok $p.out
+    $st = WaitStatus $K @("running", "error") 180
+    Assert "the take-over is through within 3 minutes" ($st.status -eq "running") "$($st.status): $($st.message)"
+    Measure-Note "take-over after a new secret" "password of before: $(LogHas 'f' "still has the password of the instance's secret before" $since)"
+    AssertRows "every confirmed row is there" $K
+    Assert "the event is still switched on" ((EventState $K) -eq "event=ENABLED") (EventState $K)
+    $named = @($Three | Where-Object { (Logs $_).Contains("Sb1-") })
+    Assert "no node's log holds a database password" ($named.Count -eq 0) ($named -join ",")
+    # The database's own folder is left out: MySQL keeps the replication login
+    # in a table of its own, and old pages of it stay in the undo files.
+    $o = Dx $Nodes.f.c "mkdir /tmp/b && sitebin backup /tmp/b.tar.gz >/dev/null 2>&1 && tar -xzf /tmp/b.tar.gz -C /tmp/b && echo files `$(find /tmp/b -type f | wc -l) && grep -rl Sb1- /tmp/b | grep -v /files/db/; rm -rf /tmp/b /tmp/b.tar.gz"
+    Assert "nor does a backup of f outside the database's own files" ($o -match '^files [1-9][0-9]*$') $o
+    $left = "ls /data/cluster/node/replicas/*/*/account/replaced 2>/dev/null"
+    Assert "no replaced password is left on f" (WaitUntil 300 { -not (Dx $Nodes.f.c $left) } 5000)
+    Assert "w is back as a follower" (Rejoin "w" $true)
+    Assert "t replicates, without a replaced password" ((WaitReplicating $K.id @("t") 900) -and (WaitUntil 300 { -not (Dx $Nodes.t.c $left) } 5000))
+    Out { docker rm -f $Nodes.x.c } | Out-Null
+    Assert "w is the writer again" (SwitchHome)
+    return $true
+}
+
+function Step32 {
+    if (-not (Calm "leaving the cluster")) { return $false }
+    $K = $S.K
+    # A node that was removed: leave takes its replicas away, and needs
+    # --delete-copies because nobody answers for them any more.
+    $old = SecretSum "w"
+    $r = ClusterCli "w" @("remove", "f")
+    Assert "f is removed" ($r.code -eq 0) $r.out
+    Assert "w and t start again with a new secret" (WaitUntil 180 { $n = SecretSum "w"; $n -ne "" -and $n -ne $old -and (SecretSum "t") -eq $n } 2000)
+    Assert "t replicates again" (WaitReplicating $K.id @("t") 900) (DbState $K.id "t")
+    Start-Sleep -Seconds 20
+    # Removed, f does not start any more.
+    $r = ClusterCliOnce "f" @("leave")
+    Assert "leave on the removed node wants --delete-copies" ($r.code -ne 0 -and $r.out.Contains("delete-copies")) $r.out
+    $r = ClusterCliOnce "f" @("leave", "--delete-copies")
+    Assert "with it, the node leaves" ($r.code -eq 0) $r.out
+    Assert "its replicas are gone" (WaitUntil 120 { @(ReplicaContainers $K.id $S.ids.f).Count -eq 0 } 3000)
+
+    # A follower that leaves does not take the database along.
+    # It refuses while it keeps copies out of use (step 29 leaves one on t).
+    $r = ClusterCli "t" @("leave")
+    if ($r.code -ne 0 -and $r.out.Contains("/kept-") -and -not $r.out.Contains("a complete copy")) {
+        $r = ClusterCli "t" @("leave", "--delete-copies")
+    }
+    Assert "t leaves and names the database that is not in its folder" ($r.code -eq 0 -and $r.out.Contains("$($K.id)/db")) $r.out
+    Assert "its replicas are gone" (WaitUntil 120 { @(ReplicaContainers $K.id $S.ids.t).Count -eq 0 } 3000)
+
+    # The folder on its own. The nodes share one engine, so w and its
+    # projects go first: a single instance would take their names.
+    Out { docker stop $Nodes.w.c } | Out-Null
+    $own = @((Out { docker ps -aq --filter label=io.sitebin.managed=true }) -split "`n" | Where-Object { $_ })
+    if ($own.Count) { Out { docker rm -f $own } | Out-Null }
+    Out { docker rm -f $Nodes.t.c } | Out-Null
+    Out { docker run --rm --user 0 -v sbc-host:/host --entrypoint rm $Image -f /host/t/cluster/left } | Out-Null
+    Assert "t starts as a single instance" (StartNode "t" $Image)
+    Assert "it answers" (WaitUntil 180 { (Api $K "GET" "" "" @() "t").code -eq 200 } 3000) (Logs "t")
+    Start-Sleep -Seconds 90
+    $st = ContainerState $K "t"
+    Measure-Note "the folder on its own" "$($st.status): $($st.message)"
+    Assert "the project does not start on an empty database" ($st.status -ne "running") "$($st.status): $($st.message)"
+    $d = "/data/sites/$($K.id)/files/db"
+    Assert "the place of the database is kept by an empty file" ((Dx $Nodes.t.c "[ -f $d ] && [ ! -s $d ] && echo yes || echo no") -eq "yes")
+
+    # Its instance restore keeps what it knows about that database, and a new
+    # cluster holds the project until a person decides.
+    Out { docker run --rm --user 0 -v sbc-backups:/backups --entrypoint sh $Image -c "mkdir -p /backups/t && chown sitebin:sitebin /backups/t" } | Out-Null
+    $agentT = @("run", "-d", "--name", "sbc-agent-t", "--network", "none", "--user", "0", "-v", "sbc-host:/host", "-v", "sbc-sock-t:/run/sitebin-agent",
+        "-v", "sbc-backups:/backups", "-v", "${workD}:/cfg:ro", "-v", "/var/run/docker.sock:/var/run/docker.sock", "--entrypoint", "/usr/bin/sitebin", $Image,
+        "agent", "-data", "/host/t", "-source", "dir", "-dir", "/backups/t", "-backup-now", "sh /cfg/backup-now-t.sh", "-container", $Nodes.t.c, "-state", "/host/agent-state-t")
+    Out { docker @agentT } | Out-Null
+    Assert "an agent runs beside t" (WaitUntil 30 { (Out { docker logs sbc-agent-t }).Contains("sitebin agent up") })
+    $b = Out { docker exec sbc-agent-t sh /cfg/backup-now-t.sh }
+    Assert "t is backed up" ($LASTEXITCODE -eq 0) $b
+    Assert "the operator signs in again" (SignIn $Admin "admin" "t")
+    $script:snap = ""
+    WaitUntil 150 {
+        $x = Req "GET" "https://$base/account/api/admin/backups" @("-b", (Jar "admin")) "t"
+        if ($x.body -match '"(hourly-\d{8}T\d{6})"') { $script:snap = $Matches[1]; return $true }
+        return $false
+    } 5000 | Out-Null
+    $csrf = Csrf "admin" "t"
+    $r = Req "POST" "https://$base/account/admin/backups/restore" @("-b", (Jar "admin"), "-H", "X-Sitebin-UI: json", "--data-urlencode", "csrf=$csrf", "--data-urlencode", "snapshot=$($script:snap)", "--data-urlencode", "confirm=restore") "t"
+    Assert "t's instance restore is accepted" ($r.code -eq 202) "got $(Got $r): $($r.body)"
+    $script:rs = ""
+    WaitUntil 400 {
+        $x = Req "GET" "https://$base/account/api/admin/backups" @("-b", (Jar "admin")) "t" 20
+        try { $script:rs = ($x.body | ConvertFrom-Json).status.restore.state } catch { $script:rs = "" }
+        return ($script:rs -in "done", "failed", "rolled-back")
+    } 5000 | Out-Null
+    Assert "the restore is done" ($script:rs -eq "done") "state $($script:rs)"
+    $note = "/data/cluster/not-here/$($K.id)/db"
+    Assert "the restored folder still knows which database it does not have" (HasFile "t" "cluster/not-here/$($K.id)/db")
+    Assert "and is no cluster node" (-not (HasFile "t" "cluster/cluster.json"))
+    Start-Sleep -Seconds 90
+    Assert "the project is still held" ((ContainerState $K "t").status -ne "running" -and (Dx $Nodes.t.c "[ -f $d ] && [ ! -s $d ] && echo yes || echo no") -eq "yes")
+    $r = ClusterCli "t" @("init", "--name", "t", "--address", "cluster-t:7443")
+    Assert "t founds a cluster" ($r.code -eq 0) $r.out
+    Out { docker restart $Nodes.t.c } | Out-Null
+    Assert "it writes" (WaitUntil 180 { (Role "t") -eq "writer" } 2000) "role $(Role 't')"
+    Start-Sleep -Seconds 60
+    $held = @((Status "t").held | Where-Object { $_.site -eq $K.id })
+    Assert "the project is held, and status names the database with no-copy" ((ContainerState $K "t").status -ne "running" -and $held.Count -eq 1 -and $held[0].reason -eq "no-copy") (ClusterCli "t" @("status")).out
+    $r = ClusterCli "t" @("replica", "forget", $K.id)
+    Assert "replica forget does nothing without a yes" ($r.code -ne 0 -and $r.out.Contains("nothing changed")) $r.out
+    $o = Out { docker exec $Nodes.t.c sh -c "echo yes | sitebin cluster replica forget $($K.id)" }
+    Assert "with it, the site may start" ($LASTEXITCODE -eq 0) $o
+    $st = WaitStatus $K @("running") 900 "t"
+    Assert "the project starts with an empty database" ($st.status -eq "running") "$($st.status): $($st.message)"
+    Assert "and the note is gone" (-not (HasFile "t" "cluster/not-here/$($K.id)"))
+    Out { docker rm -f sbc-agent-t } | Out-Null
+    Assert "no container with io.sitebin.replica is left" (-not (Out { docker ps -aq --filter label=io.sitebin.replica=true })) (Out { docker ps -a --filter label=io.sitebin.replica=true --format "{{.Names}}" })
     return $true
 }
 
@@ -1830,12 +2974,12 @@ function Step17 {
 
 $t0 = Get-Date
 if ($Build) {
-    Write-Host "== building $Image (1.2.0) and $OldImage (1.1.0)" -ForegroundColor Cyan
-    docker build --build-arg EDITION=enterprise --build-arg VERSION=1.2.0 -t $Image $repo
+    Write-Host "== building $Image (1.4.0) and $OldImage (1.1.0)" -ForegroundColor Cyan
+    docker build --build-arg EDITION=enterprise --build-arg VERSION=1.4.0 -t $Image $repo
     if ($LASTEXITCODE -ne 0) { Write-Host "build of $Image failed" -ForegroundColor Red; exit 1 }
     docker build --build-arg EDITION=enterprise --build-arg VERSION=1.1.0 -t $OldImage $repo
     if ($LASTEXITCODE -ne 0) { Write-Host "build of $OldImage failed" -ForegroundColor Red; exit 1 }
-    $script:stepTimes["build"] = "{0:F0} s" -f ((Get-Date) - $t0).TotalSeconds
+    $script:stepRows["build"] = "{0:F0} s" -f ((Get-Date) - $t0).TotalSeconds
 }
 foreach ($img in $Image, $OldImage) {
     Out { docker image inspect $img } | Out-Null
@@ -1854,6 +2998,7 @@ $inner = "tcp://127.0.0.1:$DindPort"
 if ($From -gt 1) {
     if (-not (Test-Path $stateFile)) { Write-Host "no kept run to continue ($stateFile)" -ForegroundColor Red; exit 1 }
     LoadState
+    $lost = $From -gt 16 -and $S.K -and (Api $S.K "GET" "").code -eq 404
     $env:DOCKER_HOST = $inner
 } else {
     RemoveEngine
@@ -1880,14 +3025,14 @@ if ($From -gt 1) {
     $o2 = Out { docker load -i $tar }
     Remove-Item $tar -ErrorAction SilentlyContinue
     $o3 = ""
-    foreach ($img in $Pebble, $Challtestsrv, $HAProxy, $Curl, $Mailpit) { $o3 += Out { docker pull -q $img } }
-    $have = @($Image, $OldImage, $Pebble, $Challtestsrv, $HAProxy, $Curl, $Mailpit | Where-Object { Out { docker image inspect $_ } | Out-Null; $LASTEXITCODE -eq 0 })
-    Assert "the engine holds both Sitebin images and the pinned ones" ($have.Count -eq 7) "$o $o2 $o3"
-    if ($have.Count -ne 7) { RemoveEngine; exit 1 }
+    foreach ($img in $Pebble, $Challtestsrv, $HAProxy, $Curl, $Mailpit, $ReleasedImage) { $o3 += Out { docker pull -q $img } }
+    $have = @($Image, $OldImage, $ReleasedImage, $Pebble, $Challtestsrv, $HAProxy, $Curl, $Mailpit | Where-Object { Out { docker image inspect $_ } | Out-Null; $LASTEXITCODE -eq 0 })
+    Assert "the engine holds the three Sitebin images and the pinned ones" ($have.Count -eq 8) "$o $o2 $o3"
+    if ($have.Count -ne 8) { RemoveEngine; exit 1 }
 
     # Configuration the nodes share.
     Copy-Item (Join-Path $cfgSrc "pebble-config.json") (Join-Path $work "pebble-config.json") -Force
-    $tiers = '[{"id":"pro","label":"Pro","max_site_bytes":1073741824,"max_files":20000,"max_sites":200,"max_account_bytes":21474836480,"webdav":true,"git":true,"analytics":true,"custom_domains":20,"max_expiry_days":0,"max_containers":3,"trusted":false,"admin":true}]'
+    $tiers = '[{"id":"pro","label":"Pro","max_site_bytes":1073741824,"max_files":20000,"max_sites":200,"max_account_bytes":21474836480,"webdav":true,"git":true,"analytics":true,"custom_domains":20,"max_expiry_days":0,"max_containers":6,"trusted":false,"admin":true}]'
     [IO.File]::WriteAllText((Join-Path $cfg "tiers.json"), $tiers)
     $envLines = @(
         "SITEBIN_BASE_DOMAIN=$base",
@@ -1921,7 +3066,7 @@ if ($From -gt 1) {
     Out { docker network create --subnet "$PublicNet.0/24" sbc-public } | Out-Null
     Out { docker network create --subnet "$ClusterNet.0/24" sbc-cluster } | Out-Null
     foreach ($v in $Volumes) { Out { docker volume create $v } | Out-Null }
-    Out { docker run --rm --user 0 -v sbc-host:/host --entrypoint sh $Image -c "mkdir -p /host/w /host/f /host/t /host/x && chown sitebin:sitebin /host/w /host/f /host/t /host/x" } | Out-Null
+    Out { docker run --rm --user 0 -v sbc-host:/host --entrypoint sh $Image -c "mkdir -p /host/w /host/f /host/t /host/x /host/y && chown sitebin:sitebin /host/w /host/f /host/t /host/x /host/y" } | Out-Null
     Out { docker run -d --name sbc-challtestsrv --network sbc-public --ip "$PublicNet.11" $Challtestsrv "-defaultIPv4=$PublicNet.10" "-defaultIPv6=" "-dnsserver=:8053" "-http01=" "-https01=" "-tlsalpn01=" "-doh=" "-management=:8055" } | Out-Null
     Out { docker run -d --name sbc-pebble --network sbc-public --ip "$PublicNet.12" --network-alias pebble -e PEBBLE_VA_SLEEPTIME=3 -e PEBBLE_WFE_NONCEREJECT=0 -v "${workD}/pebble-config.json:/cfg/pebble-config.json:ro" $Pebble -config /cfg/pebble-config.json -dnsserver "$PublicNet.11:8053" } | Out-Null
     Out { docker run -d --name sbc-mailpit --network sbc-public --ip "$PublicNet.13" --network-alias mailpit -p "${MailPort}:8025" $Mailpit } | Out-Null
@@ -1940,34 +3085,73 @@ $titles = @("",
     "rotation and refusals", "forwarding", "a container site", "the planned switchover",
     "kill -9 during each switchover step", "kill -9 during an apply", "the staleness limit",
     "emergency promotion and the returning writer", "the returning writer that reaches nobody",
-    "the version rule", "an instance restore", "planned restarts")
+    "the version rule", "an instance restore", "planned restarts",
+    "a paused replica", "a restarted follower and a killed database", "a compose file that does not parse, then a switchover",
+    "the database out of the compose file at a promotion", "one node with files, two with replicas",
+    "a released node on a follower for a while", "a released node in the middle of a take-over",
+    "a released node cannot take over", "a follower with containers off",
+    "deleting a container site", "changes received and not applied, and what the old writer took alone",
+    "a writer whose sites are missing", "back to the released version and up again",
+    "removing a node changes the instance secret and the CA", "leave, remove, restore and init")
 $stopped = $false
-foreach ($n in 1..17) {
+# A step that was cut short may have left a node of the kept cluster on another
+# image or setting, or stopped, or cost it its container site; and step 31
+# ended the sessions.
+if ($From -ge 16) {
+    foreach ($n in $Three) {
+        $is = "$(Out { docker inspect -f '{{.Config.Image}} {{.Config.Env}}' $Nodes[$n].c })"
+        if ($is.StartsWith("$Image ") -and -not $is.Contains("SITEBIN_CONTAINERS=off")) { Out { docker start $Nodes[$n].c } | Out-Null; continue }
+        Say "$n is started anew on $Image"
+        Out { docker rm -f $Nodes[$n].c } | Out-Null
+        StartNode $n $Image | Out-Null
+    }
+    WaitUntil 180 { (WriterNode) -ne "" -and (SignIn $Admin "admin") } 3000 | Out-Null
+    # Step 32 removes f: an f that left joins again with an empty folder.
+    if ((Out { docker run --rm --user 0 -v sbc-host:/host --entrypoint sh $Image -c "[ -e /host/f/cluster/left ] && echo left" }) -match "left") {
+        Say "f joins again"
+        Out { docker rm -f $Nodes.f.c } | Out-Null
+        Out { docker run --rm --user 0 -v sbc-host:/host --entrypoint sh $Image -c "mv /host/f /host/f-left-$(Get-Random) && mkdir /host/f && chown sitebin:sitebin /host/f" } | Out-Null
+        $t = ClusterCli "w" @("token")
+        if ($t.out -match "(sbj_[A-Za-z0-9_\-]+)") {
+            StartNode "f" $Image @("SITEBIN_CLUSTER_JOIN=cluster-w:7443", "SITEBIN_CLUSTER_JOIN_TOKEN=$($Matches[1])") | Out-Null
+            WaitUntil 180 { (Role "f") -eq "follower" } 2000 | Out-Null; ClusterCli "w" @("serve", "on", "f") | Out-Null
+            $S.ids.f = NodeId "f"; SaveState
+        }
+    }
+}
+if ($lost) { Say "the container site is gone: a new one"; FreshApp | Out-Null }
+foreach ($n in 1..32) {
     if ($n -lt $From -or $n -gt $Until) { continue }
-    Write-Host "== step $n of 18: $($titles[$n])" -ForegroundColor Cyan
+    Write-Host "== step $n of 33: $($titles[$n])" -ForegroundColor Cyan
     $ts = Get-Date
+    $p0 = $script:pass; $f0 = $script:fail
     $ok = & "Step$n" | Select-Object -Last 1
-    $script:stepTimes["step $n"] = "{0:F0} s" -f ((Get-Date) - $ts).TotalSeconds
+    $script:stepRows["step $n"] = "{0}: passed {1}, failed {2}, {3:F0} s" -f $titles[$n], ($script:pass - $p0), ($script:fail - $f0), ((Get-Date) - $ts).TotalSeconds
     SaveState
     if ($ok -ne $true) { Write-Host "step $n could not go on" -ForegroundColor Red; $stopped = $true; break }
+}
+
+if ($Keep) {
+    Write-Host "kept running: https://${base}:$HttpsPort/ through HAProxy ($Admin / $Password)"
+    Write-Host "continue with -From $([Math]::Min($Until + 1, 33)); remove everything with -From 33"
+} else {
+    Write-Host "== step 33 of 33: cleanup" -ForegroundColor Cyan
+    # Everything the script made, the nodes' containers, networks and volumes
+    # included, is inside sbc-dind.
+    RemoveEngine
+    Assert "nothing of the script is left on this host's engine" (-not (HostDocker @("ps", "-aq", "--filter", "name=^/sbc-dind$")))
+    Remove-Item $stateFile -ErrorAction SilentlyContinue
 }
 
 Write-Host ""
 Write-Host "== measured" -ForegroundColor Cyan
 foreach ($k in $script:measured.Keys) { Write-Host "  ${k}: $($script:measured[$k])" }
 Write-Host "  the writer's digest walks: not counted here; no log line or status field shows them (the in-process tests count them)"
-foreach ($k in $script:stepTimes.Keys) { Write-Host "  ${k}: $($script:stepTimes[$k])" }
+Write-Host ""
+Write-Host "== steps" -ForegroundColor Cyan
+foreach ($k in $script:stepRows.Keys) { Write-Host "  ${k}: $($script:stepRows[$k])" }
 $wall = (Get-Date) - $t0
 Write-Host ("  wall time: {0:F0} min {1:F0} s" -f [Math]::Floor($wall.TotalMinutes), $wall.Seconds)
 Write-Host ""
 Write-Host "passed $($script:pass), failed $($script:fail)" -ForegroundColor $(if ($script:fail) { "Red" } else { "Green" })
-
-if ($Keep) {
-    Write-Host "kept running: https://${base}:$HttpsPort/ through HAProxy ($Admin / $Password)"
-    Write-Host "continue with -From $([Math]::Min($Until + 1, 18)); remove everything with -From 18"
-} else {
-    Write-Host "== step 18 of 18: cleanup" -ForegroundColor Cyan
-    RemoveEngine
-    Remove-Item $stateFile -ErrorAction SilentlyContinue
-}
 if ($script:fail -or $stopped) { exit 1 }

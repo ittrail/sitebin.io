@@ -251,6 +251,7 @@ func TestReadsMarkNothing(t *testing.T) {
 	}, nil); err != nil {
 		t.Fatal(err)
 	}
+	volume := newVolumeSite(t, s)
 	r.take()
 
 	calls := map[string]func(){
@@ -294,8 +295,13 @@ func TestReadsMarkNothing(t *testing.T) {
 				root.Close()
 			}
 		},
-		"OperatorOwns":     func() { s.OperatorOwns("acct") },
-		"Preview":          func() { s.Preview(site, nil) },
+		"OperatorOwns": func() { s.OperatorOwns("acct") },
+		"Preview":      func() { s.Preview(site, nil) },
+		"CheckVolumeCopy": func() {
+			if err := s.CheckVolumeCopy(volume.Site, "db", volume.from); err != nil {
+				t.Error(err)
+			}
+		},
 		"PendingDatabases": func() { s.PendingDatabases(site) },
 		"Provenance":       func() { s.Provenance(site) },
 		"ReadCompose":      func() { s.ReadCompose(site) },

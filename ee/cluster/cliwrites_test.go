@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ittrail/sitebin.io/ee/cluster/dbreplica"
 	"github.com/ittrail/sitebin.io/ee/cluster/journal"
 	"github.com/ittrail/sitebin.io/ee/cluster/repl"
 	"github.com/ittrail/sitebin.io/ee/cluster/units"
@@ -517,7 +518,10 @@ func TestClusterPathsAreTheStores(t *testing.T) {
 		{RestoredFile, store.ClusterRestoredFile},
 		{units.JournalDir, store.ClusterJournalDir},
 		{units.StagingDir, store.ClusterStagingDir},
+		{NodeFile, store.ClusterNodeFile},
 		{CLILockFile, store.ClusterCLILockFile},
+		{NodeDir + "/replicas", store.ClusterReplicasDir},
+		{dbreplica.NotHereDir, store.ClusterNotHereDir},
 	} {
 		if c[0] != c[1] {
 			t.Errorf("cluster path %q, store's %q", c[0], c[1])

@@ -71,6 +71,10 @@ type PollRequest struct {
 	UID         *int              `json:"uid,omitempty"`
 	GID         *int              `json:"gid,omitempty"`
 	Ready       bool              `json:"ready,omitempty"`
+	NewCA       bool              `json:"new_ca,omitempty"` // NodeEntry.NewCA
+	// Fetch is the writer's, after a removal: a member with an older revision than
+	// this one fetches the state now, and not with its next round.
+	Fetch bool `json:"fetch,omitempty"`
 }
 
 // PollResponse answers a poll with the answering node's state, its
@@ -87,18 +91,18 @@ type PollResponse struct {
 
 var errUnchanged = errors.New("cluster: nothing to change")
 
-// recordReported lets the writer take over the version, and a non-empty
-// address, a member reports about itself: one Update, only on a change. On a
-// node that is not the writer it does nothing, and while a switchover holds
-// the state frozen (ErrHandover) there is nothing to record: the
+// recordReported lets the writer take over what a member reports about itself: the
+// version, a non-empty address and whether it goes on with another CA. One Update,
+// only on a change. On a node that is not the writer it does nothing, and while a
+// switchover holds the state frozen (ErrHandover) there is nothing to record: the
 // member reports again in its next poll.
-func (n *Node) recordReported(id, version, address string) error {
+func (n *Node) recordReported(id, version, address string, newCA bool) error {
 	st, err := n.store.Current()
 	if err != nil || st.Writer != n.id.NodeID {
 		return err
 	}
 	e, ok := st.Node(id)
-	if !ok || (e.Version == version && (address == "" || e.Address == address)) {
+	if !ok || (e.Version == version && e.NewCA == newCA && (address == "" || e.Address == address)) {
 		return nil
 	}
 	_, err = n.store.Update(n.id.NodeID, func(s *State) error {
@@ -109,6 +113,9 @@ func (n *Node) recordReported(id, version, address string) error {
 			changed := false
 			if s.Nodes[i].Version != version {
 				s.Nodes[i].Version, changed = version, true
+			}
+			if s.Nodes[i].NewCA != newCA {
+				s.Nodes[i].NewCA, changed = newCA, true
 			}
 			if address != "" && s.Nodes[i].Address != address {
 				s.Nodes[i].Address, changed = address, true
@@ -168,6 +175,7 @@ func checkReport(req *PollRequest) error {
 	}
 	if c := req.Currency; c != nil {
 		c.Role = cleanText(c.Role)
+		checkDatabaseReport(c)
 		for _, l := range [][]string{c.Reasons, c.Warnings, c.ConfigDiffers} {
 			for i := range l {
 				l[i] = cleanText(l[i])
@@ -211,7 +219,7 @@ func (n *Node) servePoll(w http.ResponseWriter, r *http.Request, heard func(peer
 	if readOnly {
 		heard(peer.ID, req) // a pending node records nothing in the state
 	} else {
-		if err := n.recordReported(peer.ID, req.Version, req.Address); err != nil {
+		if err := n.recordReported(peer.ID, req.Version, req.Address, req.NewCA); err != nil {
 			n.o.Logger.Error("cluster poll: cannot record a peer's report", "peer", peer.Name, "error", err)
 			writeError(w, http.StatusInternalServerError, "INTERNAL", "the report could not be recorded")
 			return
@@ -222,7 +230,8 @@ func (n *Node) servePoll(w http.ResponseWriter, r *http.Request, heard func(peer
 		n.refuse(w, r, http.StatusServiceUnavailable, "STATE_UNAVAILABLE", "the cluster state cannot be read")
 		return
 	}
-	if req.Epoch > st.Epoch && !readOnly {
+	fetch := req.Fetch && peer.ID == st.Writer && req.Epoch == st.Epoch && req.Revision > st.Revision
+	if (req.Epoch > st.Epoch || fetch) && !readOnly {
 		n.pollBack(peer.ID) // in the background: the answer never waits
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -243,17 +252,20 @@ func (n *Node) pollRequest(st State, c Currency) PollRequest {
 	}
 	aside = slices.Clone(aside)
 	n.report.mu.Unlock()
-	return PollRequest{Protocol: Protocol, Version: n.o.Version, Address: n.cfg.Address, Epoch: st.Epoch,
+	req := PollRequest{Protocol: Protocol, Version: n.o.Version, Address: n.cfg.Address, Epoch: st.Epoch,
 		Revision: st.Revision, Writer: st.Writer, Currency: &c, Fingerprint: n.fp, Unreachable: n.lastUnreachable(),
-		SetAside: aside, UID: n.uid, GID: n.gid, Ready: n.Ready()}
+		SetAside: aside, UID: n.uid, GID: n.gid, Ready: n.Ready(), NewCA: true,
+		Fetch: n.telling.Load()}
+	fitReport(&req)
+	return req
 }
 
 // pollBack polls the member id at once, in the background, because its poll
-// carried a higher epoch than this node holds: a new writer is learned, and
-// a writer the cluster replaced stops, without waiting for this node's next
-// round. At most once every pollBackGap per member, by the node's
-// clock (a clock that went back allows it); nothing before Start or once
-// the node ends.
+// carried a higher epoch than this node holds, or it is the writer and asked for it
+// after a removal (PollRequest.Fetch): a new writer or the new list is learned, and
+// a writer the cluster replaced stops, without waiting for this node's next round.
+// At most once every pollBackGap per member, by the node's clock (a clock that went
+// back allows it); nothing before Start or once the node ends.
 func (n *Node) pollBack(id string) {
 	now := n.o.Now()
 	n.report.mu.Lock()
@@ -320,6 +332,8 @@ type roundResult struct {
 	// and are no split: a higher state that was not taken (one that drops
 	// this node, or one that is not valid).
 	blocked int
+	// adopted: this node took the state of an answer.
+	adopted bool
 	// epochOf is the epoch each member that answered with a valid state of
 	// this cluster gave, by node id.
 	epochOf map[string]uint64
@@ -342,6 +356,7 @@ func (r *roundResult) classify(st State, id string, p peerPoll) {
 	if !p.answered {
 		return
 	}
+	r.adopted = r.adopted || p.adopted
 	rs := p.state
 	if rs.Validate() != nil {
 		// A higher epoch that is not valid is not taken, and no writer
@@ -459,7 +474,9 @@ type peerPoll struct {
 	refused, failed bool
 	// answered: a poll answer of this protocol came back, with state; and
 	// offerErr is what offering that state gave (nil: taken, or not newer).
+	// adopted: it was taken.
 	answered bool
+	adopted  bool
 	state    State
 	offerErr error
 }
@@ -480,6 +497,7 @@ func (n *Node) pollPeer(ctx context.Context, e NodeEntry, body []byte) (peerPoll
 		n.noteFailed(e.ID, err.Error(), false)
 		return peerPoll{failed: true}, nil
 	}
+	n.noteClockDate(e.ID, resp.Header.Get("Date"))
 	if resp.StatusCode != http.StatusOK {
 		var pe *PeerError
 		perr := decodePeerError(resp)
@@ -500,7 +518,7 @@ func (n *Node) pollPeer(ctx context.Context, e NodeEntry, body []byte) (peerPoll
 	n.noteReached(e.ID, version, pr.State.Epoch, pr.State.Revision)
 	out := peerPoll{answered: true, state: pr.State}
 	adopted, removed, err := n.store.offer(pr.State, e.ID)
-	out.offerErr = err
+	out.adopted, out.offerErr = adopted, err
 	switch {
 	case errors.Is(err, ErrLeft), errors.Is(err, ErrNotMember):
 		return out, err

@@ -3,10 +3,12 @@
 package cluster
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"os"
@@ -94,7 +96,12 @@ func saveIdentity(dataDir string, id Identity) error {
 	return writeDurable(abs(dataDir, NodeFile), append(meta, '\n'))
 }
 
-// LoadCA reads the CA; Key is nil when ca.key is absent.
+// errCAPair: ca.key holds the key of another CA than ca.crt names.
+var errCAPair = errors.New("cluster: the CA key does not match the CA certificate")
+
+// LoadCA reads the CA; Key is nil when ca.key is absent. ca.key also holds the
+// certificate of its key (saveCA), which counts: ca.crt may still be that of the
+// CA before. In the ca.key of an earlier version there is none.
 func LoadCA(dataDir string) (*pki.CA, error) {
 	certPEM, err := os.ReadFile(abs(dataDir, CACertFile))
 	if errors.Is(err, os.ErrNotExist) {
@@ -117,21 +124,28 @@ func LoadCA(dataDir string) (*pki.CA, error) {
 	if ca.Key, err = pki.ParseKey(keyPEM); err != nil {
 		return nil, err
 	}
+	if _, rest := pem.Decode(keyPEM); len(bytes.TrimSpace(rest)) > 0 {
+		if ca.Cert, err = pki.ParseCert(rest); err != nil {
+			return nil, err
+		}
+	}
 	pub, ok := ca.Cert.PublicKey.(*ecdsa.PublicKey)
 	if !ok || !pub.Equal(&ca.Key.PublicKey) {
-		return nil, errors.New("cluster: the CA key does not match the CA certificate")
+		return nil, errCAPair
 	}
 	return ca, nil
 }
 
-// saveCA writes the CA certificate, and its key only when ca.Key is set.
+// saveCA writes the CA certificate, and its key only when ca.Key is set. The key's
+// file comes first and holds the certificate too, so that the one write of it
+// replaces a CA: whatever ends the process, key and certificate belong together.
 func saveCA(dataDir string, ca *pki.CA) error {
 	if ca.Key != nil {
 		keyPEM, err := pki.EncodeKey(ca.Key)
 		if err != nil {
 			return err
 		}
-		if err := writeDurable(abs(dataDir, CAKeyFile), keyPEM); err != nil {
+		if err := writeDurable(abs(dataDir, CAKeyFile), append(keyPEM, pki.EncodeCert(ca.Cert)...)); err != nil {
 			return err
 		}
 	}

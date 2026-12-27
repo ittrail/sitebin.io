@@ -61,6 +61,22 @@ type Config struct {
 	// node may still take once it was asked to stop (stopping.go). Unset it
 	// is DefaultStopGrace; 0 ends the node at once.
 	StopGrace time.Duration
+	// ReplicasOff is SITEBIN_CLUSTER_DATABASE_REPLICAS=off (DatabaseReplicasOff).
+	ReplicasOff bool
+}
+
+// DatabaseReplicasOff reads SITEBIN_CLUSTER_DATABASE_REPLICAS: whether this node
+// turns running replicas of the projects' databases off. They are on by default;
+// anything but "on" and "off" is an error, because a node on which somebody
+// mistyped it would take part in what they meant to end.
+func DatabaseReplicasOff(getenv func(string) string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(getenv("SITEBIN_CLUSTER_DATABASE_REPLICAS"))) {
+	case "", "on":
+		return false, nil
+	case "off":
+		return true, nil
+	}
+	return false, errors.New("SITEBIN_CLUSTER_DATABASE_REPLICAS: neither on nor off (on is the default)")
 }
 
 // DefaultName is the lowercased host name with every character outside
@@ -165,8 +181,8 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 
 // loadServing reads what a node needs to serve behind a distributor, the
 // same for a joining node and a member: the health listener, on a port of
-// its own, the staleness limit and the stop grace. c.Listen is already
-// valid.
+// its own, the staleness limit and the stop grace; and whether it has database
+// replicas. c.Listen is already valid.
 func loadServing(getenv func(string) string, c *Config) error {
 	c.HealthListen = strings.TrimSpace(getenv("SITEBIN_CLUSTER_HEALTH_LISTEN"))
 	if c.HealthListen != "" {
@@ -208,7 +224,9 @@ func loadServing(getenv func(string) string, c *Config) error {
 		}
 		c.StopGrace = d
 	}
-	return nil
+	var err error
+	c.ReplicasOff, err = DatabaseReplicasOff(getenv)
+	return err
 }
 
 // shortDuration writes d without its trailing zero units: 24h, 1m, 1h30m.

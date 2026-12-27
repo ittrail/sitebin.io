@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -15,6 +17,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/ittrail/sitebin.io/ee/cluster/dbreplica"
 	"github.com/ittrail/sitebin.io/internal/ext"
 	"github.com/ittrail/sitebin.io/internal/snapshots"
 	"github.com/ittrail/sitebin.io/internal/store"
@@ -228,6 +231,44 @@ func TestAFollowerKeepsNoLimits(t *testing.T) {
 	r := newRigCfg(t, func(c *Config) { c.Quotas, c.KeepQuotas, c.Writer = b, true, writer.Load })
 	r.sites.add(siteA, "acct", example)
 	r.runUntil(t, func() bool { return b.of(siteA) == fileQuota{} })
+}
+
+// A node's copy of a database is put among the site's files whatever the limit
+// is. Nothing runs before that, and the start after it sets the limit again.
+func TestADatabaseIsTakenOverWithoutALimit(t *testing.T) {
+	b := &quotaBook{set: map[string]fileQuota{}}
+	dir := t.TempDir()
+	r := newRigCfg(t, func(c *Config) { c.Quotas, c.KeepQuotas, c.Node = b, true, "n1" })
+	r.m.dataDir = dir
+	if err := os.MkdirAll(filepath.Join(dir, "cluster", "node"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	r.sites.add(siteA, "acct", example)
+	set := func(want bool) {
+		t.Helper()
+		if err := r.m.setQuota(t.Context(), siteA, false); err != nil {
+			t.Fatal(err)
+		}
+		if got := b.of(siteA); (got != fileQuota{}) != want {
+			t.Errorf("limit %+v, want one: %v", got, want)
+		}
+	}
+	set(true)
+	rec := dbreplica.Record{Folder: "db", Service: "db", Data: "d-0123abcd", Use: dbreplica.UseReplica, Exclude: true,
+		State: dbreplica.Replicating, Since: time.Now()}
+	if _, err := dbreplica.Save(dir, siteA, rec); err != nil {
+		t.Fatal(err)
+	}
+	set(false)
+	if err := dbreplica.RemoveRecord(dir, siteA, "db"); err != nil {
+		t.Fatal(err)
+	}
+	set(true)
+	// What cannot be read decides nothing.
+	if err := os.WriteFile(filepath.Join(dir, filepath.FromSlash(dbreplica.Dir), siteA, "db", "state.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	set(true)
 }
 
 // The agent of a follower may start after Sitebin.

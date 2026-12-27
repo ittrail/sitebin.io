@@ -58,7 +58,7 @@ type ContainerMeta struct {
 	AppliedSeq  int        `json:"applied_seq,omitempty"`
 	AppliedAt   *time.Time `json:"applied_at,omitempty"`
 	// RanHash is the compose file the project last ran with, by its whole
-	// SHA-256, or a word that is no hash when nobody knows the file. A later
+	// SHA-256, or RanUnknown when nobody knows the file. A later
 	// one that was refused or failed leaves it as it is, unlike AppliedHash.
 	// See RanWith.
 	RanHash    string             `json:"ran_hash,omitempty"`
@@ -71,7 +71,14 @@ type ContainerMeta struct {
 	// (dbdump.PendingDir), so on any other this is all that is left of it.
 	// The store alone writes it, not the runtime with its state.
 	Restoring map[string]time.Time `json:"restoring,omitempty"`
+	// Notes are words for the owner from a fixed list, whose texts the edit
+	// page has.
+	Notes []string `json:"notes,omitempty"`
 }
+
+// RanUnknown is the RanHash of a project that ran with a file nobody knows. It
+// is no hash, so no file is ever taken for that one.
+const RanUnknown = "unknown"
 
 // ContainerService is one service as it was last applied.
 type ContainerService struct {
@@ -92,6 +99,17 @@ type ContainerService struct {
 	// Limits are what was last applied to its container; absent on one
 	// created before they were recorded.
 	Limits ContainerLimits `json:"limits,omitzero"`
+	// Unbroken says of a database on a cluster node that everything it ever
+	// wrote is in the history its replicas follow. It is between a cluster's
+	// nodes, and in no API answer.
+	Unbroken bool `json:"unbroken,omitempty"`
+	// NoReplica is why the database is started without the settings for a
+	// replica, for the node that becomes the writer. In no API answer.
+	NoReplica string `json:"no_replica,omitempty"`
+	// Checkpoint is a digest of a database's history at its last orderly
+	// stop, by which a cluster's nodes tell whether a copy is complete. It is
+	// between them, and in no API answer.
+	Checkpoint string `json:"checkpoint,omitempty"`
 }
 
 // ContainerLimits are one container's memory, CPU and process limits. A zero
@@ -244,6 +262,10 @@ func (s *Store) PrepareVolume(site *Site, name string) (string, error) {
 	fi, err := root.Lstat(name)
 	if err != nil {
 		return "", err
+	}
+	if reserved(fi) {
+		return "", fmt.Errorf("%w: %q is not a folder but an empty file, which keeps the place of a database that this server does not have; "+
+			"restore the site from a backup, or delete the file to start without the data", ErrBadPath, name)
 	}
 	if !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
 		return "", fmt.Errorf("%w: %q is not a folder", ErrBadPath, name)

@@ -692,3 +692,43 @@ func TestTakeMarkerInto(t *testing.T) {
 		t.Fatal("a request with a bad time was left")
 	}
 }
+
+// However often a writer has resumed, the history says how it took over: which
+// databases it lacks, and which it has started, goes by that.
+func TestTheHistoryKeepsHowTheWriterTookOver(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	st := goodState()
+	st.Epoch, st.Revision, st.Writer = 1, 1, idF
+	st.History = []EpochEntry{{Epoch: 1, Writer: idF, Kind: KindInit, At: t0}}
+	seed(t, dir, st)
+	s := newStore(dir)
+	cur, err := s.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Promote(idW, PromoteOptions{From: journal.Position{Epoch: 1, Seq: 3}, Kind: KindPromote, Now: t1, Checked: cur.Mark()}); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 * maxHistory {
+		if cur, err = s.Current(); err != nil {
+			t.Fatal(err)
+		}
+		if cur, err = s.BumpEpoch(idW, KindResume, t1, journal.Position{Epoch: cur.Epoch, Seq: uint64(i)}); err != nil {
+			t.Fatalf("resume %d: %v", i, err)
+		}
+		if took, ok := tookOver(cur, idW); !ok || took.Kind != KindPromote || took.Epoch != 2 {
+			t.Fatalf("after %d resumes the writer took over by %+v, %v", i+1, took, ok)
+		}
+	}
+	if len(cur.History) != maxHistory || cur.History[maxHistory-1].Epoch != cur.Epoch || cur.History[1].Epoch != cur.Epoch-2*(maxHistory-2) {
+		t.Errorf("the history is %+v", cur.History)
+	}
+	// The next writer's own counts from then on.
+	if cur, err = s.Promote(idF, PromoteOptions{From: journal.Position{Epoch: cur.Epoch, Seq: 1}, Kind: KindSwitchover, Now: t1, Checked: cur.Mark()}); err != nil {
+		t.Fatal(err)
+	}
+	if len(cur.History) != maxHistory || cur.History[0].Kind != KindResume {
+		t.Errorf("after a switchover the history is %+v", cur.History)
+	}
+}

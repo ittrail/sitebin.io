@@ -48,6 +48,16 @@ type Peers struct {
 	Fingerprint  Fingerprint  `json:"fingerprint,omitempty"`
 	ListenError  string       `json:"listen_error,omitempty"`
 	Peers        []PeerStatus `json:"peers"`
+	// ContainersOff is Options.ContainersOff of the running node.
+	ContainersOff bool `json:"containers_off,omitempty"`
+
+	// Databases says that this version of Sitebin wrote the file, or a newer one,
+	// and that it trusts what the node says of its database replicas: an older one
+	// does not know them, and writes the file without the field (olderversion.go).
+	// Until this one went over them all, the field stays out as well, and
+	// DatabasesLeft are the sites it has still to go over: none means every site.
+	Databases     bool     `json:"databases,omitempty"`
+	DatabasesLeft []string `json:"databases_left,omitempty"`
 
 	// Run names the process run (one Open) that wrote the file, a new one
 	// at every start. Starting: a writer start's check wrote it, before it
@@ -236,9 +246,11 @@ func (n *Node) writePeers() error {
 	if err != nil {
 		return err
 	}
+	databases, left := n.trust.field()
 	n.peers.mu.Lock()
 	out := Peers{UpdatedAt: n.o.Now(), Self: n.id.NodeID, SelfCurrency: n.peers.self, Fingerprint: n.fp,
-		ListenError: n.peers.listenErr, Peers: []PeerStatus{}, Run: n.run, Starting: n.starting.Load()}
+		ListenError: n.peers.listenErr, Peers: []PeerStatus{}, Run: n.run, Starting: n.starting.Load(),
+		ContainersOff: n.o.ContainersOff, Databases: databases, DatabasesLeft: left}
 	for _, e := range st.Nodes {
 		if p, ok := n.peers.m[e.ID]; ok && e.ID != n.id.NodeID {
 			out.Peers = append(out.Peers, p.clone())

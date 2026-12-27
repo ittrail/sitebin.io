@@ -464,6 +464,50 @@ func TestRestoreOfAContainerSiteStopsTheProjectAndStartsItAgain(t *testing.T) {
 	}
 }
 
+// A restore puts other data under a database, from before or from after a gap
+// in its history: the word that it has none is not of that data. That holds
+// for a project that stands still, too, which no restore starts.
+func TestARestoreTakesTheWordOfAHistory(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		enabled bool
+	}{{"running", true}, {"stopped", false}} {
+		t.Run(c.name, func(t *testing.T) {
+			rt := &fakeRuntime{}
+			withContainers(t, rt)
+			b := newBackupEnv(t)
+			if err := b.st.Update(b.site, func(m *store.Meta) error {
+				m.Mode = store.ModeContainer
+				m.OwnerAccountID = "acct-1"
+				m.Container = &store.ContainerMeta{Enabled: c.enabled, Services: []store.ContainerService{
+					{Name: "db", Image: "mysql-8.4", Unbroken: true, NoReplica: "not-innodb"}, {Name: "db2", Image: "mysql-8.4", Unbroken: true}}}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			writeSnapshotOf(t, b.dir, "nightly-app", tOld.Add(3*time.Hour), b.site.ViewID, snapMeta("container", "acct-1"), []snapFile{
+				{path: store.ComposeFile, body: "services: {}", mtime: tOld}, {path: "data/ibdata1", body: "rows", mtime: tOld},
+			})
+			b.agent.IndexNow(context.Background())
+			if w := b.restore(t, "nightly-app"); w.Code != 200 {
+				t.Fatalf("restore: %d %s", w.Code, w.Body)
+			}
+			s, err := b.st.ByViewID(b.site.ViewID)
+			if err != nil || len(s.Meta.Container.Services) != 2 || s.Meta.Container.Enabled != c.enabled {
+				t.Fatalf("after the restore: %+v, %v", s.Meta.Container, err)
+			}
+			for _, sv := range s.Meta.Container.Services {
+				if sv.Unbroken {
+					t.Errorf("%s still has the word", sv.Name)
+				}
+			}
+			if s.Meta.Container.Services[0].NoReplica == "" {
+				t.Error("and lost why it has no replica")
+			}
+		})
+	}
+}
+
 // addToSnapshot writes the snapshot id again with the files of extra, by
 // their path in the archive, in front.
 func addToSnapshot(t *testing.T, dir, id string, at time.Time, extra map[string]string) {

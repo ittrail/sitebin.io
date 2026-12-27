@@ -24,7 +24,9 @@ import (
 func runCLI(t *testing.T, dir string, env map[string]string, args ...string) (string, error) {
 	t.Helper()
 	var out, errb bytes.Buffer
-	err := Command("test", CommandDeps{}).Run(context.Background(), ext.CommandEnv{
+	waits := defaultWaits
+	waits.removal = 5 * time.Second
+	err := command("test", CommandDeps{}, waits).Run(context.Background(), ext.CommandEnv{
 		DataDir: dir,
 		Getenv:  func(k string) string { return env[k] },
 		Stdin:   strings.NewReader(""),
@@ -362,9 +364,11 @@ func TestCLIRemoveAndLeave(t *testing.T) {
 	ce, _ := cst.Find("node-c")
 
 	pollOnce(t, w.node)
+	w.node.spawn(w.node.watchRemovals)
 	out := mustCLI(t, w.dir, nil, "remove", "node-c")
 	if !strings.HasPrefix(out, "removed node-c ("+ce.ID+"); its certificate is refused from now on.\n"+removedKeeps("node-c")) ||
-		!strings.Contains(out, "gets a new instance secret") || strings.Contains(out, "NOT replaced") {
+		!strings.Contains(out, "gets a new instance secret") || strings.Contains(out, "NOT replaced") ||
+		!strings.Contains(out, "sitebin cluster leave") {
 		t.Fatalf("remove: %q", out)
 	}
 	if ok, err := takeMarker(w.dir, NewSecretFile); !ok || err != nil {
@@ -373,7 +377,7 @@ func TestCLIRemoveAndLeave(t *testing.T) {
 	listMember(t, w, "node-d", "127.0.0.1:1") // nothing listens there
 	listMember(t, w, "node-e", "")
 	pollOnce(t, w.node)
-	if out := mustCLI(t, w.dir, nil, "remove", "node-e"); !strings.Contains(out, "node-d was not reached") || strings.Contains(out, "node-b was not") ||
+	if out := mustCLI(t, w.dir, nil, "remove", "node-e"); !strings.Contains(out, "have not confirmed that node-e is removed: node-d.") ||
 		!strings.Contains(out, "NOT replaced: node-d could not be reached") || !strings.Contains(out, "delete the file .secret") {
 		t.Fatalf("remove with a member out of reach: %q", out)
 	}
@@ -1421,7 +1425,7 @@ func TestStatusShowsReportsAndReasons(t *testing.T) {
 	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
 	f := statusFixture(t, now)
 	dir := f.dir["node-a"]
-	rep, err := Status(dir)
+	rep, err := Status(dir, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1445,7 +1449,7 @@ func TestStatusShowsReportsAndReasons(t *testing.T) {
 	if err := writeMarker(dir, PendingFile, pendingMarker{Since: now.Add(-time.Minute)}); err != nil {
 		t.Fatal(err)
 	}
-	if rep, err = Status(dir); err != nil {
+	if rep, err = Status(dir, nil); err != nil {
 		t.Fatal(err)
 	}
 	out.Reset()
@@ -1475,7 +1479,7 @@ func TestStatusPrintsWarnings(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
 	f := statusFixture(t, now)
-	rep, err := Status(f.dir["node-a"])
+	rep, err := Status(f.dir["node-a"], nil)
 	if err != nil {
 		t.Fatal(err)
 	}

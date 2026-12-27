@@ -17,6 +17,9 @@ type RemovedNode struct {
 	ID          string    `json:"id"`
 	Fingerprint string    `json:"fingerprint"`
 	RemovedAt   time.Time `json:"removed_at"`
+	// CA is the fingerprint of the CA whose key the node had a copy of, when it was
+	// removed by the command or the console. The writer replaces that CA (ca.go).
+	CA string `json:"ca,omitempty"`
 }
 
 // maxRemoved bounds the list; the oldest go first.
@@ -46,19 +49,26 @@ func (s State) gone(next State, at time.Time) []RemovedNode {
 }
 
 // keepRemoved joins lists for the state st: each certificate once, none that
-// st lists, nothing that is no node, the newest maxRemoved.
+// st lists, nothing that is no node, the newest maxRemoved. The CA a node knew
+// counts from whichever list names it: an earlier version keeps none.
 func keepRemoved(st State, lists ...[]RemovedNode) []RemovedNode {
 	var out []RemovedNode
-	seen := map[string]bool{}
+	at := map[string]int{} // by fingerprint, in out; -1 for one that st lists
 	for _, n := range st.Nodes {
-		seen[n.Fingerprint] = true
+		at[n.Fingerprint] = -1
 	}
 	for _, l := range lists {
 		for _, r := range l {
-			if seen[r.Fingerprint] || !ids.ValidID(r.ID) || !fpPattern.MatchString(r.Fingerprint) {
+			if i, seen := at[r.Fingerprint]; seen {
+				if i >= 0 && out[i].CA == "" {
+					out[i].CA = r.CA
+				}
 				continue
 			}
-			seen[r.Fingerprint] = true
+			if !ids.ValidID(r.ID) || !fpPattern.MatchString(r.Fingerprint) {
+				continue
+			}
+			at[r.Fingerprint] = len(out)
 			out = append(out, r)
 		}
 	}

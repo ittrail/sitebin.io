@@ -30,10 +30,12 @@ import (
 // side only", never queued, and the reconciliation is then not clean. The
 // one exception is a site's own unit the writer could not list: it is
 // queued all the same, so that its apply meets the writer's WALK_FAILED, a
-// persistent cause, and the unit enters the failing state, in which this node does not serve the site. That apply
+// persistent cause, and the unit enters the failing state, in which this node
+// leaves the site's visitors to the writer. That apply
 // deletes nothing (a failed manifest changes nothing), and settles the run
 // as unknown. Any error of the writer's digests or this node's walk ends it
-// with nothing queued.
+// with nothing queued. A site with folders left out is compared with
+// the writer's manifest without them (sameUnit).
 //
 // Runs: one at the start (from the first accepted answer's head,
 // keeping the cursor) and after a continuity into a switchover's epoch,
@@ -264,8 +266,14 @@ func (f *Follower) reconcileOnce(ctx context.Context, h journal.Position, gen ui
 		}
 		wd, inW := digests[n]
 		lm, inL := res.Units[n]
-		if inW && inL && wd == lm.Digest() {
-			continue
+		if inW && inL {
+			same, err := f.sameUnit(ctx, n, wd, lm)
+			if err != nil {
+				return nil, err
+			}
+			if same {
+				continue
+			}
 		}
 		u, err := units.Parse(n)
 		if err != nil {

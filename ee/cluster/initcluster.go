@@ -73,7 +73,7 @@ func Init(dataDir string, o InitOptions) (State, error) {
 			Format: StateFormat, ClusterID: clusterID, Epoch: 1, Revision: 1, Writer: nodeID,
 			Nodes: []NodeEntry{{
 				ID: nodeID, Name: o.Name, Address: o.Address, Serving: true,
-				Fingerprint: pki.Fingerprint(cert), JoinedAt: o.Now, Version: o.Version,
+				Fingerprint: pki.Fingerprint(cert), JoinedAt: o.Now, Version: o.Version, NewCA: true,
 			}},
 			UpdatedAt: o.Now,
 			History:   []EpochEntry{{Epoch: 1, Writer: nodeID, Kind: KindInit, At: o.Now}},

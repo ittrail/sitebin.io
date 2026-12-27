@@ -207,7 +207,7 @@ func listMember(t *testing.T, w *testNode, name, address string) (dir string, id
 	}
 	st, err := w.node.store.Update(wst.Writer, func(s *State) error {
 		s.Nodes = append(s.Nodes, NodeEntry{ID: id.NodeID, Name: name, Address: address,
-			Fingerprint: pki.Fingerprint(id.Cert), JoinedAt: time.Now()})
+			Fingerprint: pki.Fingerprint(id.Cert), JoinedAt: time.Now(), NewCA: true})
 		return nil
 	})
 	if err != nil {

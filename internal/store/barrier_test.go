@@ -48,12 +48,13 @@ var barrierWrites = map[string]bool{
 
 // changeEntries run their function literal as a change: Type.method.
 var changeEntries = map[string]string{
-	"op.change":          "the store's own change",
-	"op.changeIf":        "the store's own change",
-	"fileGuard.commit":   "a change on a live site (liveGuard); node-local staging below tmp/ for a replacement (stagedGuard)",
-	"siteFS.change":      "Store.ChangeContent, with the request's site lock lent when it holds one",
-	"quotaFs.change":     "Guard.Change = Store.ChangeContent; without a guard only in the quota unit tests (FTPAuth always sets one)",
-	"quotaFs.makeFolder": "Guard.MakeFolder = Store.MakeFolder, a ChangeContent under the site lock; without a guard only in the quota unit tests",
+	"op.change":                "the store's own change",
+	"op.changeIf":              "the store's own change",
+	"Store.endPendingDatabase": "runs its function inside the op's change",
+	"fileGuard.commit":         "a change on a live site (liveGuard); node-local staging below tmp/ for a replacement (stagedGuard)",
+	"siteFS.change":            "Store.ChangeContent, with the request's site lock lent when it holds one",
+	"quotaFs.change":           "Guard.Change = Store.ChangeContent; without a guard only in the quota unit tests (FTPAuth always sets one)",
+	"quotaFs.makeFolder":       "Guard.MakeFolder = Store.MakeFolder, a ChangeContent under the site lock; without a guard only in the quota unit tests",
 }
 
 // changeContent is the store's entry for the other packages' changes.
@@ -94,6 +95,22 @@ var barrierHelpers = map[string]string{
 	"closeFolders":          "closes it again, under the site lock",
 	"renameBeside":          "a rename within one folder of a site's files, the change of a guarded write, a staged one or a rename",
 	"moveEntry":             "a rename to another folder of a site's files, RenameChecked's change",
+	"dropWaitingDatabases":  "removes what waits below db-restore/, node-local, inside the commit's change",
+	"removeDumps":           "removes dumps below db-restore/, node-local",
+	// a volume as a whole
+	"replaceVolume":   "puts a prepared database folder in the place of a project's, under the site lock",
+	"settleVolume":    "ends what an earlier replaceVolume left to do",
+	"setAside":        "moves what stood at the volume's place to this node's copies, for replaceVolume",
+	"putInPlace":      "moves the prepared folder there, for replaceVolume",
+	"reserveVolume":   "puts an empty file there, under the site lock",
+	"reserve":         "the same for replaceVolume and reserveVolume; removes an empty folder there",
+	"makeEmpty":       "makes that file, for these",
+	"removeEmpty":     "removes it, for these",
+	"moveVolume":      "one rename between a site's files and this node's copies, for these and TakeVolumeAt",
+	"swapVolume":      "one swap between the two, for these",
+	"openVolumeFiles": "makes a site's missing folder of files, or opens a closed one, for these",
+	"checkCopy":       "looks at the prepared folder, with checkDatabase, for replaceVolume",
+	"checkDatabase":   "opens a database's closed folder for a look",
 }
 
 // barrierExceptions write outside any change, each for its reason. A key is
@@ -120,9 +137,9 @@ var barrierExceptions = map[string]string{
 	"replace.go:removeCommitLeftovers:RemoveAll":           "a killed commit's leftovers (.replace-*), which units.IsTemp hides; the caller holds the site's one-replace claim",
 	"replace.go:Replacement.SaveDump:OpenFile":             "into that folder below tmp/, node-local",
 	"databases.go:Store.pruneLeftDumps:RemoveAll":          "what a backup that ended left behind: node-local",
-	"databases.go:Store.PruneLocalDumps:removeUnlocked":    "a follower's own dumps that nothing needs: node-local",
-	"databases.go:Store.PruneLocalDumps:Remove":            "the empty folder of them: node-local",
 	"databases.go:recordRestored:setRestoring":             "the names of a restore's dumps, written by a restore while no server runs on the folder: sitebin restore behind the CLI's gate, the agent into the tree it swaps in",
+	"databases.go:Store.PruneFollowerDumps:removeUnlocked": "a follower's own dumps of a site that runs no containers, or is gone: node-local",
+	"databases.go:Store.PruneFollowerDumps:removeDumps":    "a follower's own dumps that nothing needs: node-local",
 	"databases.go:Store.PruneDatabaseDumps:removeUnlocked": "the waiting dumps of a site that is gone: node-local",
 	"staged.go:Store.OpenStaged:MkdirAll":                  "tmp/, node-local staging",
 	"staged.go:Store.SweepTmp:RemoveAll":                   "crashed uploads' temp files and staging folders below tmp/, node-local",
@@ -141,6 +158,15 @@ var barrierExceptions = map[string]string{
 	"container.go:PurgeRestored:purgeSpecials": "links and special files in a site a restore wrote, while no server runs on the folder: sitebin restore behind the CLI's gate, the agent into the tree it swaps in",
 	"store.go:New:MkdirAll":                    "the store's folders, made when a writer's store opens, before any op",
 	"follower.go:Store.openContent:MkdirAll":   "a writer's missing content folder, made by the open every surface reads through; empty, and made again wherever it is missing",
+	// a store's op that needs one calls it inside a change
+	"volumes.go:takeVolumeAt:openVolumeFiles":    volumeAt,
+	"volumes.go:takeVolumeAt:checkDatabase":      volumeAt,
+	"volumes.go:takeVolumeAt:moveVolume":         volumeAt,
+	"volumes.go:CheckVolumeCopy:openVolumeFiles": volumeLook,
+	"volumes.go:CheckVolumeCopy:checkCopy":       volumeLook,
+	"volumes.go:ReserveVolumeAt:reserveVolume":   volumeAt,
+	"volumes.go:ReleaseVolumeAt:openVolumeFiles": volumeAt,
+	"volumes.go:ReleaseVolumeAt:Remove":          volumeAt,
 
 	// the HTTP API: store ops of the same names, and what is not the tree
 	"httpapi/sites.go:API.createSiteWith:Create":         "store.Create: a store op",
@@ -169,6 +195,10 @@ var barrierExceptions = map[string]string{
 	"ftp/rootfs.go:rootFs.Chown:Chown":         "the confinement layer under quotaFs, reached only through it",
 	"ftp/rootfs.go:rootFs.Chtimes:Chtimes":     "the confinement layer under quotaFs, reached only through it",
 }
+
+const volumeAt = "a database's folder, moved, or its place kept or released, on a node that does not serve yet, or by the command line"
+
+const volumeLook = "opens a closed folder for a look and closes it again, under the site lock on a node that serves"
 
 // barrierApplier: the replication applier is the follower's only writer and
 // is not a store op.

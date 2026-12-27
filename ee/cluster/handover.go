@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -282,6 +284,9 @@ func notPromotableWhy(reasons []string) string {
 			pending = true
 		case r == servingOff || r == edgeNotReady || r == switchoverOut:
 		default:
+			if slices.ContainsFunc(reasons, func(r string) bool { return strings.HasPrefix(r, replicaReason) }) {
+				why += "; on that node, " + replicaWayOut
+			}
 			return why
 		}
 	}
@@ -289,6 +294,47 @@ func notPromotableWhy(reasons []string) string {
 		why += "; try again once writes calm down"
 	}
 	return why
+}
+
+// unitOfSite finds the site units a follower's reasons name.
+var unitOfSite = regexp.MustCompile(`site/[a-z0-9]+`)
+
+// pastHeldSites is what the refusal of a switch adds when a site that the
+// target's reasons name is one this node holds back (SetSiteReady): that lasts
+// until the site is ready, which may need an operator, and no force changes it.
+func (n *Node) pastHeldSites(reasons []string) string {
+	if n.replWriter == nil {
+		return ""
+	}
+	var held []string
+	for _, r := range reasons {
+		for _, unit := range unitOfSite.FindAllString(r, -1) {
+			id := strings.TrimPrefix(unit, "site/")
+			if ids.ValidID(id) && !slices.Contains(held, unit) && n.replWriter.HeldBack(id) {
+				held = append(held, unit)
+			}
+		}
+	}
+	return heldSitesWay(held)
+}
+
+// heldSitesWay is what an operator can do about the sites held back here. Their
+// databases are not complete on this node, so another node may have the last
+// good copy: what takes it from there is named last, for the case that no node
+// has one, and with what it loses. Deleting the site takes it, too, and so
+// does leaving container mode, which is refused for these sites. The target is
+// not named as the node to promote: it may lack the site.
+func heldSitesWay(held []string) string {
+	if len(held) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("; this node holds %s back because the database is not known to be complete here, and --force does not change that: "+
+		"wait for it, or do what `sitebin cluster status` on this node says ends it. "+
+		"Only if it cannot be completed here, and another node still has it: "+
+		"stop this node and run `sitebin cluster promote --accept-loss` on the node that has it. "+
+		"Everything written here since that node's last copy is then lost, on every site. "+
+		"Only if no node has it any more: `sitebin cluster replica forget <site>` on this node. "+
+		"The site's project then starts without its data, and the other nodes then copy that", strings.Join(held, ", "))
 }
 
 // switchRun is one switchover, owned by its goroutine.
@@ -500,7 +546,7 @@ func (n *Node) switchChecks(target string, o SwitchOptions) (NodeEntry, error) {
 	case rep.Currency == nil:
 		return NodeEntry{}, refuseSwitch("%s reported no currency", t.Name)
 	case !rep.Currency.Promotable:
-		return NodeEntry{}, refuseSwitch("%s is not promotable: %s", t.Name, notPromotableWhy(rep.Currency.Reasons))
+		return NodeEntry{}, refuseSwitch("%s is not promotable: %s%s", t.Name, notPromotableWhy(rep.Currency.Reasons), n.pastHeldSites(rep.Currency.Reasons))
 	}
 	switch cmp, ok := compareVersions(rep.Version, n.o.Version); {
 	case !ok:
@@ -539,7 +585,7 @@ func (n *Node) switchChecks(target string, o SwitchOptions) (NodeEntry, error) {
 			return NodeEntry{}, refuseSwitch("%s reports that it cannot reach %s", name, t.Name)
 		}
 	}
-	if !o.Force && NoRotationLeft(st, n.Currency(), reports, n.id.NodeID, t.ID) {
+	if !o.Force && NoRotationLeftBySwitch(st, n.Currency(), reports, n.id.NodeID, t.ID) {
 		return NodeEntry{}, &switchRefusal{
 			reason:     fmt.Sprintf("while %s and %s restart, no other node serves visitors; pass --force", n.id.Name, t.Name),
 			needsForce: true,
@@ -553,6 +599,18 @@ func (n *Node) switchChecks(target string, o SwitchOptions) (NodeEntry, error) {
 // nobody, is judged by self: only the writer asks, and self is its own
 // Currency. A member without a report counts as out of rotation.
 func NoRotationLeft(st State, self Currency, reports map[string]PeerStatus, leaving ...string) bool {
+	return noneLeft(st, self, reports, leaving, func(c *Currency) bool { return c.InRotation })
+}
+
+// NoRotationLeftBySwitch is NoRotationLeft for a change of the writer. A
+// member that still compares its copy with the writer is in rotation without
+// being serving-current, and does not count: the new epoch takes it out until
+// it has compared with the new writer, just as the two others start again.
+func NoRotationLeftBySwitch(st State, self Currency, reports map[string]PeerStatus, leaving ...string) bool {
+	return noneLeft(st, self, reports, leaving, func(c *Currency) bool { return c.InRotation && c.ServingCurrent })
+}
+
+func noneLeft(st State, self Currency, reports map[string]PeerStatus, leaving []string, serves func(*Currency) bool) bool {
 	for _, e := range st.Nodes {
 		if !e.Serving || containsString(leaving, e.ID) {
 			continue
@@ -563,7 +621,7 @@ func NoRotationLeft(st State, self Currency, reports map[string]PeerStatus, leav
 		} else if e.ID == st.Writer {
 			c = &self
 		}
-		if c != nil && c.InRotation {
+		if c != nil && serves(c) {
 			return false
 		}
 	}
@@ -585,8 +643,9 @@ func containsString(list []string, s string) bool {
 func (n *Node) runSwitch(ctx context.Context, r *switchRun) {
 	// 1. holding: HandoverFile written, and the frozen state S read, in one
 	// hold of the node lock. From here on the state is frozen (Update
-	// and the join refuse), AdmitWrite holds, /serve answers 404 while
-	// the serving switch is on, and Writer is false.
+	// and the join refuse), AdmitWrite holds, T's own forwards are refused
+	// (serveForward), /serve answers 404 while the serving switch is on,
+	// and Writer is false.
 	if err := n.swHolding(r); err != nil {
 		n.swAbort(r, err.Error())
 		return

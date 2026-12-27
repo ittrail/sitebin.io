@@ -131,6 +131,22 @@ func (n *Node) switchDefersRole() bool {
 	return n.sw.phase.defersRole()
 }
 
+// holdingFor reports whether this node's running switchover holds writes
+// and goes to the node id.
+func (n *Node) holdingFor(id string) bool {
+	n.sw.mu.Lock()
+	defer n.sw.mu.Unlock()
+	return n.sw.phase.holds() && n.sw.status.Target == id
+}
+
+// handingTo reports whether this node's switchover goes to the node id, from
+// its holding until this node ends, or the switchover aborts.
+func (n *Node) handingTo(id string) bool {
+	n.sw.mu.Lock()
+	defer n.sw.mu.Unlock()
+	return n.sw.phase >= swHolding && n.sw.phase != swAborted && n.sw.status.Target == id
+}
+
 // Writer reports whether this node is the writer of the current epoch and
 // takes writes now (ext.ClusterWriter): the writer the state in memory
 // names, unless a switchover of its own is past holding and not aborted.

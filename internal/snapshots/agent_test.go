@@ -10,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -92,6 +93,7 @@ func extractForTest(dst string, r io.Reader) ([]string, error) {
 type fakeDocker struct {
 	mu        sync.Mutex
 	calls     []string
+	nodes     []string // whose containers were removed, call by call
 	health    func() string
 	removeErr error
 	// onCall, when set, runs after each call is noted: what the instance
@@ -113,7 +115,10 @@ func (d *fakeDocker) Start(_ context.Context, n string) error { d.note("start " 
 func (d *fakeDocker) Health(context.Context, string) (string, error) {
 	return d.health(), nil
 }
-func (d *fakeDocker) RemoveManaged(context.Context) (int, error) {
+func (d *fakeDocker) RemoveManaged(_ context.Context, node string) (int, error) {
+	d.mu.Lock()
+	d.nodes = append(d.nodes, node)
+	d.mu.Unlock()
 	d.note("remove-managed")
 	return 2, d.removeErr
 }
@@ -717,6 +722,45 @@ func TestInstanceRestoreStopsWhenTheSiteContainersCannotBeRemoved(t *testing.T) 
 	}
 }
 
+// A cluster's node removes its own containers alone, also when it switches back; a
+// single instance knows no node. When a node cannot tell which it is, it removes
+// nothing and swaps nothing.
+func TestInstanceRestoreRemovesTheContainersOfThisNode(t *testing.T) {
+	for name, c := range map[string]struct {
+		identity, health string
+		state            string
+		want             []string
+	}{
+		"a node":                        {`{"node_id":"node1"}`, "healthy", "done", []string{"node1"}},
+		"a node that switches back":     {`{"node_id":"node1"}`, "unhealthy", "failed", []string{"node1", "node1"}},
+		"a single instance":             {"", "healthy", "done", []string{""}},
+		"a node that is not known":      {`{"node_id":`, "healthy", "failed", nil},
+		"a node with an empty identity": {`{}`, "healthy", "failed", nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newAgentFixture(t, c.health)
+			if c.identity != "" {
+				if err := errors.Join(os.MkdirAll(filepath.Join(f.data, "cluster", "node"), 0o700),
+					os.WriteFile(filepath.Join(f.data, "cluster", "node", "node.json"), []byte(c.identity), 0o600)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.post(t, "/v1/instance/restore", `{"snapshot":"sitebin-2026-11-06"}`)
+			if st := waitRestore(t, f.a); st.State != c.state {
+				t.Fatalf("state = %+v", st)
+			}
+			if !slices.Equal(f.docker.nodes, c.want) {
+				t.Errorf("the containers removed of %q, want %q", f.docker.nodes, c.want)
+			}
+			if c.state == "failed" {
+				if b, _ := os.ReadFile(filepath.Join(f.data, "old.txt")); string(b) != "before" {
+					t.Error("the data was swapped")
+				}
+			}
+		})
+	}
+}
+
 // Restores waiting behind one backup run share the next one: each gets a
 // snapshot taken after it asked, without a run each.
 func TestBackupNowSharesARunAmongWaiters(t *testing.T) {
@@ -1094,6 +1138,101 @@ func TestInstanceRestoreOfASingleInstanceKeepsOnlyTheID(t *testing.T) {
 	}
 	if diff := storetest.Diff(pre, storetest.Take(t, incoming, storetest.Options{})); len(diff) > 0 {
 		t.Fatalf("the undo did not put the incoming tree back:\n%s", strings.Join(diff, "\n"))
+	}
+	if w := carryWorks(t, filepath.Dir(incoming)); len(w) > 0 {
+		t.Errorf("work folders left: %v", w)
+	}
+}
+
+// A node that left its cluster keeps the list of the databases that did not stay
+// with it (store.ClusterNotHereDir): without it their projects would start on
+// empty ones. The snapshot has no list, a kept copy may have its own.
+func TestInstanceRestoreKeepsTheListOfDatabasesThatAreNotHere(t *testing.T) {
+	const list = "cluster/not-here/"
+	f := newAgentFixture(t, "healthy")
+	writeTree(t, f.data, map[string]string{"cluster/id": "live-id\n", "cluster/lock": "", list + siteA + "/db": "", list + siteA + "/mysql data": ""})
+	f.memberSnapshot(t)
+	f.post(t, "/v1/instance/restore", `{"snapshot":"sitebin-2026-11-08"}`)
+	if st := waitRestore(t, f.a); st.State != "done" {
+		t.Fatalf("state = %+v", st)
+	}
+	want := map[string]string{"id": "other-id\n", "not-here/" + siteA + "/db": "", "not-here/" + siteA + "/mysql data": ""}
+	if got := readTree(t, filepath.Join(f.data, "cluster")); !maps.Equal(got, want) {
+		t.Errorf("after a snapshot the cluster folder holds %q, want %q", got, want)
+	}
+
+	name := f.keptCopy(t, map[string]string{"id": "copy-id\n", "node/node.key": "an old membership", "not-here/" + siteA + "/db": "", "not-here/" + siteB + "/db": ""})
+	f.post(t, "/v1/instance/restore", `{"copy":"`+name+`"}`)
+	if st := waitRestore(t, f.a); st.State != "done" {
+		t.Fatalf("state = %+v", st)
+	}
+	want["id"], want["not-here/"+siteB+"/db"] = "copy-id\n", ""
+	if got := readTree(t, filepath.Join(f.data, "cluster")); !maps.Equal(got, want) {
+		t.Errorf("after a kept copy the cluster folder holds %q, want %q", got, want)
+	}
+	if left := leftovers(t, f.base); len(left) > 0 {
+		t.Errorf("left beside the data: %v", left)
+	}
+}
+
+// Only what is an entry of the list is taken, and nothing is followed. A list
+// that cannot be read stops the restore: nobody knows what it says.
+func TestCarryClusterTakesOnlyEntriesOfTheList(t *testing.T) {
+	const list = "cluster/not-here/"
+	live, incoming := t.TempDir(), t.TempDir()
+	writeTree(t, live, map[string]string{
+		"cluster/id": "live-id\n", list + siteA + "/db": "", list + siteA + "/full": "text", list + siteA + "/.hidden": "",
+		list + siteA + "/sub/db": "", list + "no-site/db": "", list + "file": "", "elsewhere/db": "",
+	})
+	links := os.Symlink(filepath.Join(live, "elsewhere"), filepath.Join(live, filepath.FromSlash(list+siteB))) == nil &&
+		os.Symlink(filepath.Join(live, "elsewhere", "db"), filepath.Join(live, filepath.FromSlash(list+siteA+"/linked"))) == nil
+	if !links && runtime.GOOS != "windows" {
+		t.Fatal("no links")
+	}
+	if os.Geteuid() == 0 {
+		for _, p := range []string{"cluster", "cluster/not-here", list + siteA, list + siteA + "/db"} {
+			if err := os.Lchown(filepath.Join(live, filepath.FromSlash(p)), 4321, 4322); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// The incoming tree has no cluster folder at all.
+	c, err := carryCluster(live, incoming, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := readTree(t, filepath.Join(incoming, "cluster")); !maps.Equal(got, map[string]string{"not-here/" + siteA + "/db": ""}) {
+		t.Errorf("the incoming cluster folder holds %q", got)
+	}
+	if os.Geteuid() == 0 {
+		for _, p := range []string{"cluster", "cluster/not-here", list + siteA, list + siteA + "/db"} {
+			fi, err := os.Lstat(filepath.Join(incoming, filepath.FromSlash(p)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if uid, gid, ok := fileOwner(fi); !ok || uid != 4321 || gid != 4322 {
+				t.Errorf("%s is owned by %d:%d (%v)", p, uid, gid, ok)
+			}
+		}
+	}
+	if err := c.undo(incoming); err != nil {
+		t.Fatal(err)
+	}
+	if got := readTree(t, incoming); len(got) != 0 {
+		t.Errorf("after the undo the tree holds %q", got)
+	}
+
+	if runtime.GOOS == "windows" {
+		return // a path below a file is "not there" on Windows, not an error
+	}
+	broken := t.TempDir()
+	writeTree(t, broken, map[string]string{"cluster/id": "live-id\n", "cluster/not-here": "no folder"})
+	writeTree(t, incoming, map[string]string{"cluster/id": "incoming-id\n"})
+	if _, err := carryCluster(broken, incoming, nil); err == nil {
+		t.Error("a list that cannot be read was passed over")
+	}
+	if got := readTree(t, incoming); !maps.Equal(got, map[string]string{"cluster/id": "incoming-id\n"}) {
+		t.Errorf("the incoming tree was changed: %q", got)
 	}
 	if w := carryWorks(t, filepath.Dir(incoming)); len(w) > 0 {
 		t.Errorf("work folders left: %v", w)

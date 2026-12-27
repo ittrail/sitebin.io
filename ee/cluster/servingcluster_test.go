@@ -25,11 +25,13 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/ittrail/sitebin.io/ee/cluster/internal/edge"
 	"github.com/ittrail/sitebin.io/ee/cluster/internal/featured"
+	"github.com/ittrail/sitebin.io/ee/cluster/repl"
 	"github.com/ittrail/sitebin.io/internal/config"
 	"github.com/ittrail/sitebin.io/internal/httpapi"
 	"github.com/ittrail/sitebin.io/internal/store"
@@ -1144,4 +1146,183 @@ func TestEdgeSetsTheHeadersOfTheTrustState(t *testing.T) {
 
 	setAPI(t, w, w.st, oneDomain)
 	check("a trusted site's path view", rigBase, "/v/"+id("trusted")+"/", "frame-ancestors 'self'", "strict-origin-when-cross-origin")
+}
+
+// A follower that lacks a site the writer has, here because the writer is not
+// ready to have it copied, stays in rotation for the others. Each address of
+// that site is answered by the writer, from the first request until the copy
+// is in, and its domains get their certificates here. Never "not found": the
+// site is not gone. With the writer out of reach the answer is the gate's 503,
+// and a site that is gone is not found.
+func TestAnAddressOfASiteThatIsNotHereIsNeverNotFound(t *testing.T) {
+	t.Parallel()
+	var slow, ready atomic.Bool
+	w, fs, root := bootCluster(t, 1, func(r *rig) { r.version = "1.2.3" }, quietRuns, func(r *rig) {
+		digests := r.writer
+		slowChunks(&slow)(r)
+		chunks := r.writer
+		r.writer = func(o *repl.WriterOptions) { digests(o); chunks(o) }
+	})
+	f, st := fs[0], root.Store
+	c, app := runApp(t, w, root)
+	plain, _ := newSite(t, st, "<!doctype html><title>beside</title>")
+	files, _ := newSite(t, st, "<!doctype html><title>files</title>")
+	for _, a := range []struct {
+		s    *store.Site
+		addr string
+	}{{c, "app.example"}, {plain, "shared.example"}, {c, "shared.example/app"}, {files, "files.example"}} {
+		if err := errors.Join(st.AddDomain(a.s, a.addr), st.DefaultDomainTarget(a.s, a.addr)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c, err := st.ByViewID(c.ViewID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := slices.IndexFunc(c.Meta.Addresses, func(a store.Address) bool { return a.Endpoint == "admin:9090" })
+	if i < 0 || c.Meta.Addresses[i].Label == c.ViewID {
+		t.Fatalf("no address of its own for the second port: %+v", c.Meta.Addresses)
+	}
+	waitSynced(t, w, f, 2*time.Minute)
+	serveOn(t, w, w, f)
+
+	addresses := []struct{ name, host, target string }{
+		{"the generated address", viewHost(w, c.ViewID), "/"},
+		{"the second port's address", viewHost(w, c.Meta.Addresses[i].Label), "/"},
+		{"the custom domain", "app.example", "/"},
+		{"the custom domain with a path", "shared.example", "/app/x"},
+	}
+	certificate := func(domain string) int {
+		rec := httptest.NewRecorder()
+		f.internal.ServeHTTP(rec, httptest.NewRequest("GET", "/internal/tls-check?domain="+domain, nil))
+		return rec.Code
+	}
+	certificates := func(when string, want int) {
+		t.Helper()
+		if code := certificate("app.example"); code != want {
+			t.Errorf("%s: a certificate for the custom domain = %d, want %d", when, code, want)
+		}
+		if code := certificate("shared.example"); code != http.StatusOK { // also another site's
+			t.Errorf("%s: a certificate for the shared domain = %d", when, code)
+		}
+		if code := certificate("unknown.example"); code != http.StatusNotFound {
+			t.Errorf("%s: a certificate for a domain nobody attached = %d", when, code)
+		}
+	}
+	byTheWriter := func(when string) {
+		t.Helper()
+		for _, a := range addresses {
+			before := len(app.requests())
+			row := routeRow{name: when + ": " + a.name, want: http.StatusOK, read: true, twice: []string{"X-Content-Type-Options"}}
+			sameAnswer(t, row, visit(t, w, "GET", a.host, a.target, "", navigation), visit(t, f, "GET", a.host, a.target, "", navigation))
+			if n := len(app.requests()) - before; n != 2 {
+				t.Errorf("%s: %s: the app saw %d of the two requests", when, a.name, n)
+			}
+		}
+		for _, r := range []routeRow{
+			{name: "the opt-out page", method: "GET", target: "/_sitebin/analytics/opt-out", want: http.StatusOK},
+			{name: "the opt-out", method: "POST", target: "/_sitebin/analytics/opt-out", body: "action=out", want: http.StatusOK},
+			{name: "the tracker", method: "GET", target: "/_sitebin/analytics.js", want: http.StatusOK},
+			{name: "going on past the warning page", method: "POST", target: "/_sitebin/continue", body: "redirect=%2Fx", want: http.StatusSeeOther},
+		} {
+			r.name, r.read = when+": "+r.name, true
+			r.hdr = merged(navigation, map[string]string{"Sec-Fetch-Site": "same-origin", "Content-Type": "application/x-www-form-urlencoded"})
+			sameAnswer(t, r, visit(t, w, r.method, "app.example", r.target, r.body, r.hdr), visit(t, f, r.method, "app.example", r.target, r.body, r.hdr))
+		}
+		// What is beside it on the same host is still answered here.
+		served := w.intake.served.Load()
+		if rec := visit(t, f, "GET", "shared.example", "/", "", navigation); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "beside") {
+			t.Errorf("%s: the other site on the shared domain = %d: %.200s", when, rec.Code, rec.Body)
+		}
+		if w.intake.served.Load() != served {
+			t.Errorf("%s: the other site on the shared domain went to the writer", when)
+		}
+	}
+	byTheWriter("the site is here") // the control
+	certificates("the site is here", http.StatusOK)
+
+	unit := store.SiteUnit(c.ViewID)
+	w.node.SetSiteReady(func(site string) (bool, error) { return site != c.ViewID || ready.Load(), nil })
+	lose := func() {
+		t.Helper()
+		if err := os.RemoveAll(filepath.Join(f.dir, "sites", c.ViewID)); err != nil {
+			t.Fatal(err)
+		}
+		w.node.Journal().Mark(unit, true)
+		waitFor(t, time.Minute, "the site being held back", func() bool { return !f.node.Serves(c.ViewID) })
+	}
+	lose()
+	byTheWriter("held back")
+	certificates("held back", http.StatusOK)
+
+	// The writer is out of reach.
+	e := w.intake.e.Swap(nil)
+	for _, a := range addresses {
+		rec := visit(t, f, "GET", a.host, a.target, "", navigation)
+		isGate503(t, a.name+" without the writer", rec.Code, rec.Header())
+	}
+	w.intake.e.Store(e)
+	certificates("without the writer", http.StatusOK)
+
+	time.Sleep(ServingLag + time.Second) // past it, a change that is not applied makes a node late
+	if cur := f.node.Currency(); !cur.InRotation {
+		t.Fatalf("the follower left the rotation: %+v", cur)
+	}
+	byTheWriter("held back for longer")
+
+	// The writer is ready, and the copy takes its time.
+	slow.Store(true)
+	ready.Store(true)
+	w.node.Journal().Mark(unit, true)
+	looks := 0
+	waitFor(t, 2*time.Minute, "the copy", func() bool {
+		here := f.node.Serves(c.ViewID)
+		for _, a := range addresses {
+			if code := visit(t, f, "GET", a.host, a.target, "", navigation).Code; code != http.StatusOK && code != http.StatusServiceUnavailable {
+				t.Fatalf("%s while the copy runs = %d", a.name, code)
+			}
+		}
+		certificates("while the copy runs", http.StatusOK)
+		looks++
+		return here || t.Failed()
+	})
+	slow.Store(false)
+	if looks < 3 {
+		t.Errorf("only %d looks at the running copy", looks)
+	}
+	waitSynced(t, w, f, 2*time.Minute)
+	byTheWriter("the copy is in")
+
+	// A file site this node lost: the writer serves its files.
+	if err := os.RemoveAll(filepath.Join(f.dir, "sites", files.ViewID)); err != nil {
+		t.Fatal(err)
+	}
+	served := w.intake.served.Load()
+	sameAnswer(t, routeRow{name: "a file site", want: http.StatusOK, read: true},
+		visit(t, w, "GET", "files.example", "/", "", navigation), visit(t, f, "GET", "files.example", "/", "", navigation))
+	if n := w.intake.served.Load() - served; n != 1 {
+		t.Errorf("the file site's page went to the writer %d times, want once", n)
+	}
+	w.node.Journal().Mark(store.SiteUnit(files.ViewID), true)
+	waitSynced(t, w, f, 2*time.Minute)
+
+	// The site is gone, and nobody has it.
+	ready.Store(false)
+	lose()
+	if err := st.Delete(c); err != nil {
+		t.Fatal(err)
+	}
+	waitSynced(t, w, f, 2*time.Minute)
+	for _, a := range addresses {
+		if a.host == "shared.example" {
+			continue // the other site's again
+		}
+		if rec := visit(t, f, "GET", a.host, a.target, "", navigation); rec.Code != http.StatusNotFound {
+			t.Errorf("%s of a deleted site = %d, want 404", a.name, rec.Code)
+		}
+	}
+	certificates("the site is gone", http.StatusNotFound)
+	if !f.node.InRotation() {
+		t.Error("the follower left the rotation")
+	}
 }

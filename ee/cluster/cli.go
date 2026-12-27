@@ -18,7 +18,9 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/ittrail/sitebin.io/ee/cluster/dbreplica"
 	"github.com/ittrail/sitebin.io/internal/ext"
+	"github.com/ittrail/sitebin.io/internal/store"
 )
 
 // Usage is what `sitebin cluster` prints on stderr for a wrong call.
@@ -36,10 +38,21 @@ const Usage = `usage: sitebin cluster <command>
   promote --accept-loss [--confirm <old writer>]
                                       make this node the writer while the writer is gone (on the target)
   resume [--yes]                      resume as the writer: a node that waits after a restart, or after a switchover whose outcome is unknown
+  replica off <site>                  no database replicas of a site on this node; its files are copied again (on a follower)
+  replica on <site>                   replicas of the site again; for one that is not off: try again now (on a follower)
+  replica use <site> <copy>           start a site's database from a copy that is out of use; what it has now is kept
+                                      for 30 days (on the writer)
+  replica forget <site> [--force]     let a site start without its database, of which this node has no complete copy (on the writer; --force: a locked site)
+  replica forget <site> <copy> [--force]
+                                      delete a copy of a site's database on this node that is out of use
   remove <node>               remove a node; its certificate is refused from now on (on the writer).
-                              The cluster gets a new instance secret: every node starts again and
-                              everybody signs in again. --keep-secret leaves it as it is.
-  leave [--force]             leave the cluster (--force: without asking the writer)`
+                              The cluster gets a new CA key, and a new instance secret: every node
+                              starts again and everybody signs in again. --keep-secret leaves the
+                              instance secret as it is.
+  leave [--force] [--delete-copies]
+                              leave the cluster (--force: without asking the writer; --delete-copies: also when this node
+                              has copies of databases that wait for a decision, or the only complete copy of one; they
+                              are deleted); on a node that was removed: take away what is left of the cluster`
 
 // CommandDeps are what the cluster commands need from the rest of the
 // enterprise edition, which this package does not import. Each field is
@@ -49,6 +62,11 @@ type CommandDeps struct {
 	// the data folder dataDir whose projects run a database, reading the
 	// folder only. nil: no list.
 	DatabaseSites func(dataDir string) ([]string, error)
+	// ComposeServices is Options.ComposeServices, which the server has: the
+	// commands must see the same sites held back.
+	ComposeServices ComposeServices
+	// RemoveReplicas is LeaveOptions.RemoveReplicas. nil: leave leaves them.
+	RemoveReplicas func(ctx context.Context, node string) error
 
 	// selfVersion is the binary's own version, which promote checks against
 	// the writer's; Command sets it.
@@ -59,13 +77,13 @@ type CommandDeps struct {
 // its outcome, resume for the server to take it; poll is how often
 // they look.
 type cliWaits struct {
-	switchMax, resumeMax, poll time.Duration
+	switchMax, resumeMax, poll, removal time.Duration
 }
 
 // defaultWaits are the waits of the real command: a switch as long as its
 // request may wait for the watcher, a resume as long as a confirm is resent
-// before its outcome is unknown.
-var defaultWaits = cliWaits{switchMax: requestMaxAge, resumeMax: unknownWait, poll: 200 * time.Millisecond}
+// before its outcome is unknown, a removal for the other members.
+var defaultWaits = cliWaits{switchMax: requestMaxAge, resumeMax: unknownWait, poll: 200 * time.Millisecond, removal: removalWait}
 
 // Command is the `sitebin cluster` group. version is the binary's own, reported
 // to the cluster by a joining or leaving node; deps are the provider's
@@ -161,7 +179,7 @@ func dispatch(ctx context.Context, version string, deps CommandDeps, waits cliWa
 	case "join":
 		return cliJoin(ctx, version, env.DataDir, getenv, out, rest)
 	case "status":
-		return cliStatus(env.DataDir, out, rest)
+		return cliStatus(env.DataDir, deps.ComposeServices, out, rest)
 	case "role":
 		if len(rest) != 0 {
 			return usageErr("role takes no arguments")
@@ -180,6 +198,8 @@ func dispatch(ctx context.Context, version string, deps CommandDeps, waits cliWa
 		return cliPromote(env.DataDir, deps, env, out, rest)
 	case "resume":
 		return cliResume(ctx, env.DataDir, waits, env, out, rest)
+	case "replica":
+		return cliReplica(env.DataDir, deps.ComposeServices, env, out, rest)
 	case "remove":
 		keep := slices.Contains(rest, "--keep-secret")
 		rest = slices.DeleteFunc(rest, func(a string) bool { return a == "--keep-secret" })
@@ -191,23 +211,29 @@ func dispatch(ctx context.Context, version string, deps CommandDeps, waits cliWa
 			return mapNotWriter(env.DataDir, err)
 		}
 		fmt.Fprintf(out, "removed %s (%s); its certificate is refused from now on.\n", gone.Name, gone.ID)
-		away, _ := unreachedMembers(env.DataDir) // AskNewSecret says why it cannot tell
-		for _, name := range away {
-			fmt.Fprintf(out, "%s was not reached at the last contact: until it is, it does not know that %s is removed.\n", name, gone.Name)
-		}
 		fmt.Fprint(out, removedKeeps(gone.Name))
-		if keep {
+		defer fmt.Fprintln(out, "Is that folder to go on alone, run `sitebin cluster leave` on that node: it takes away what is left of the cluster, its database replicas included.")
+		rest := finishRemoval(ctx, env.DataDir, gone.Name, keep, waits.removal)
+		if rest.Unconfirmed != "" {
+			fmt.Fprintln(out, rest.Unconfirmed)
+		}
+		if rest.CA != "" {
+			fmt.Fprintln(out, rest.CA)
+		} else {
+			fmt.Fprintln(out, "the cluster has a new CA key; join tokens made before this do not work any more.")
+		}
+		switch {
+		case keep:
 			fmt.Fprintln(out, "the instance secret stays as it is (--keep-secret): erase that folder.")
 			return nil
-		}
-		if unreached, err := AskNewSecret(env.DataDir); err != nil || len(unreached) > 0 {
-			fmt.Fprintln(out, SecretNotReplaced(gone.Name, unreached, err))
+		case rest.Secret != "":
+			fmt.Fprintln(out, rest.Secret)
 			return nil
 		}
 		fmt.Fprintln(out, "so this cluster gets a new instance secret: Sitebin on this node ends now and starts again with it, the other nodes follow, and everybody signs in again. Form webhooks are signed with other secrets from then on: their owners make new ones.")
 		return nil
 	case "leave":
-		return cliLeave(ctx, version, env.DataDir, out, rest)
+		return cliLeave(ctx, version, env.DataDir, deps, out, rest)
 	}
 	return usageErr("unknown command %q", cmd)
 }
@@ -402,32 +428,50 @@ func SetServing(dataDir, self, nameOrID string, on bool) (State, NodeEntry, erro
 	return next, target, nil
 }
 
-func cliLeave(ctx context.Context, version, dataDir string, out io.Writer, args []string) error {
-	var force bool
-	rest, err := parseFlags("leave", args, func(fs *flag.FlagSet) { fs.BoolVar(&force, "force", false, "") })
+func cliLeave(ctx context.Context, version, dataDir string, deps CommandDeps, out io.Writer, args []string) error {
+	lo := LeaveOptions{RemoveReplicas: deps.RemoveReplicas}
+	rest, err := parseFlags("leave", args, func(fs *flag.FlagSet) {
+		fs.BoolVar(&lo.Force, "force", false, "")
+		fs.BoolVar(&lo.DeleteCopies, "delete-copies", false, "")
+	})
 	if err != nil {
 		return err
 	}
 	if len(rest) != 0 {
 		return usageErr("leave takes no arguments")
 	}
-	clusterID := ""
-	if st, err := NewStateStore(dataDir).Current(); err == nil {
-		clusterID = st.ClusterID
-	}
-	res, err := Leave(ctx, dataDir, Options{Version: version}, LeaveOptions{Force: force})
+	res, err := Leave(ctx, dataDir, Options{Version: version}, lo)
 	if err != nil {
 		return err
 	}
+	if res.ReplicasLeft != nil {
+		filter := "--filter label=io.sitebin.replica=true --filter label=io.sitebin.node=" + res.Node
+		why := "the servers of this node's database replicas could not all be removed: " + res.ReplicasLeft.Error()
+		if errors.Is(res.ReplicasLeft, ErrContainersOff) {
+			why = res.ReplicasLeft.Error()
+		}
+		fmt.Fprintf(out, "%s\nnobody uses them any more; remove them with\n  docker rm -f $(docker ps -aq %s)\n  docker network prune -f %s\n",
+			why, filter, filter)
+	}
+	if res.Unkept != nil {
+		fmt.Fprintf(out, "warning: which databases are not in this folder could not all be told, or their places not kept, so a project may start here with an empty one: %s\n", oneLine(res.Unkept.Error()))
+	}
 	if res.ClusterOff {
 		fmt.Fprintln(out, "cluster mode is off; this instance runs on its own again. The running node closes the cluster listener by itself.")
+		if lacks := lacksDatabases(res.NotHere); lacks != "" {
+			fmt.Fprintln(out, lacks)
+		}
 		return nil
 	}
-	fmt.Fprintf(out, "this node left cluster %s. %s\n", clusterID, leftAdvice(dataDir))
+	m, err := ReadLeft(dataDir)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "this node left cluster %s. %s\n", m.ClusterID, leftAdvice(dataDir))
 	return nil
 }
 
-func cliStatus(dataDir string, out io.Writer, args []string) error {
+func cliStatus(dataDir string, read ComposeServices, out io.Writer, args []string) error {
 	var asJSON bool
 	rest, err := parseFlags("status", args, func(fs *flag.FlagSet) { fs.BoolVar(&asJSON, "json", false, "") })
 	if err != nil {
@@ -436,7 +480,7 @@ func cliStatus(dataDir string, out io.Writer, args []string) error {
 	if len(rest) != 0 {
 		return usageErr("status takes no arguments")
 	}
-	rep, err := Status(dataDir)
+	rep, err := Status(dataDir, read)
 	if err != nil {
 		return mapNoCluster(err)
 	}
@@ -533,6 +577,9 @@ func printStatus(out io.Writer, rep StatusReport, now time.Time) error {
 		for _, r := range c.Reasons {
 			fmt.Fprintf(out, "  %s\n", oneLine(r))
 		}
+		if slices.ContainsFunc(c.Reasons, func(r string) bool { return strings.HasPrefix(r, replicaReason) }) {
+			fmt.Fprintf(out, "  (on %s, %s)\n", n.Name, replicaWayOut)
+		}
 	}
 	// Warnings cost nothing (a node is promotable with them), and --json and
 	// the console show them too.
@@ -550,6 +597,7 @@ func printStatus(out io.Writer, rep StatusReport, now time.Time) error {
 			fmt.Fprintf(out, "  %s: %s\n", n.Name, oneLine(w))
 		}
 	}
+	printDatabases(out, rep, currency)
 	if h := rep.Handover; h != nil {
 		if h.ID == "" {
 			fmt.Fprintf(out, "\n%s\n", oneLine(h.Message))
@@ -585,6 +633,57 @@ func printStatus(out io.Writer, rep StatusReport, now time.Time) error {
 			fmt.Fprintf(out, "  %s: %s/%s: epoch %d after %d, %d units, %s\n", a.node, DivergedDir, oneLine(a.s.Dir),
 				a.s.Epoch, a.s.AfterSeq, a.s.Units, stampOrNever(a.s.At))
 		}
+	}
+	if len(rep.Held) > 0 {
+		fmt.Fprint(out, "\nheld back from the other nodes, because the database is not known to be complete in the site's files here:\n")
+		for _, h := range rep.Held {
+			fmt.Fprintf(out, "  %s: %s", oneLine(h.name()), oneLine(h.why()))
+			if h.Error != "" {
+				fmt.Fprintf(out, ": %s", oneLine(h.Error))
+			}
+			if !h.Since.IsZero() {
+				fmt.Fprintf(out, " (since %s)", stampOrNever(h.Since))
+			}
+			if h.Files > 0 {
+				fmt.Fprintf(out, "; the folder has %s%s", content{files: h.Files, bytes: h.Bytes}.count(), lastWritten(h.Written))
+			}
+			for _, c := range h.Copies {
+				fmt.Fprintf(out, "; beside it lies %s, %s%s", oneLine(c.Name), store.HumanBytes(c.Bytes), lastWritten(c.Written))
+			}
+			fmt.Fprintln(out)
+		}
+		sayWaysOut(out, rep.Held)
+	}
+	if rep.HeldError != "" {
+		fmt.Fprintf(out, "\nwhich sites are held back from the other nodes cannot be told: %s\n", oneLine(rep.HeldError))
+	}
+	if len(rep.Copies) > 0 {
+		fmt.Fprint(out, "\ncopies of databases that are out of use:\n")
+		for _, c := range rep.Copies {
+			fmt.Fprintf(out, "  %s\n", c.line(now))
+		}
+		// It takes kept copies only.
+		if slices.ContainsFunc(rep.Copies, func(c KeptCopy) bool { return !c.RecordOnly }) {
+			if rep.Role == "writer" {
+				fmt.Fprintln(out, "sitebin cluster replica use <site> <copy> starts the database from one")
+			}
+			fmt.Fprintln(out, "sitebin cluster replica forget <site> <copy> deletes one now")
+		}
+	}
+	if len(rep.Uses) > 0 {
+		fmt.Fprint(out, "\ndatabases that were to start from a copy that is out of use:\n")
+		for _, u := range rep.Uses {
+			fmt.Fprintf(out, "  %s\n", u.line())
+		}
+	}
+	if rep.UsesError != "" {
+		fmt.Fprintf(out, "\nwhich databases are to start from a copy that is out of use cannot all be told: %s\n", oneLine(rep.UsesError))
+	}
+	for _, name := range rep.UnknownCopies {
+		fmt.Fprintf(out, "\n%s: Sitebin does not know this name, and does not delete it\n", name)
+	}
+	if rep.CopiesError != "" {
+		fmt.Fprintf(out, "\nwhich copies of databases are out of use cannot all be told: %s\n", oneLine(rep.CopiesError))
 	}
 	if rep.PeersUpdatedAt.IsZero() || now.Sub(rep.PeersUpdatedAt) > PeersStaleAfter {
 		fmt.Fprintf(out, "\ncontact data is from %s: the sitebin server on this node is not running or not polling\n", stampOrNever(rep.PeersUpdatedAt))
@@ -641,6 +740,52 @@ func contactText(p PeerStatus, now time.Time) string {
 	default:
 		return fmt.Sprintf("polls us, last %ds ago", secs(latest))
 	}
+}
+
+// sayWaysOut says what ends each hold, the way that can lose a database last.
+func sayWaysOut(out io.Writer, held []HeldSite) {
+	var broken []string // forget refuses these sites
+	for _, h := range held {
+		if h.Folder == "" && h.Reason == dbreplica.ReasonUnreadable {
+			broken = append(broken, h.Site)
+		}
+	}
+	say := func(format string, is func(HeldSite) bool) {
+		var names []string
+		for _, h := range held {
+			if is(h) && !slices.Contains(names, h.name()) {
+				names = append(names, h.name())
+			}
+		}
+		if len(names) > 0 {
+			fmt.Fprintf(out, "- "+format+"\n", strings.Join(names, ", "))
+		}
+	}
+	noCopy := func(h HeldSite) bool { return h.noCopy() && !slices.Contains(broken, h.Site) }
+	const forget = "`sitebin cluster replica forget <site>` on this node lets "
+
+	fmt.Fprintln(out, "a site is handed out when nothing of it is left in this list. What takes it off:")
+	say("repair on this node first what cannot be read of %s.", func(h HeldSite) bool { return h.Folder == "" && h.Reason == dbreplica.ReasonUnreadable })
+	say("moved into the site's files by itself: %s.", func(h HeldSite) bool { return h.Reason == dbreplica.ReasonTakingOver })
+	say("with SITEBIN_CONTAINERS on, this node moves its complete replica into the site's files by itself: %s. Or "+forget+"the site start with what the folder has, and keeps the replica as a copy.",
+		func(h HeldSite) bool {
+			return h.Reason == dbreplica.ReasonContainersOff && !slices.Contains(broken, h.Site)
+		})
+	say("without containers: %s. With SITEBIN_CONTAINERS on, this node takes such a site off by itself. "+forget+"it go out at once. Either way it keeps the replica as a copy.",
+		func(h HeldSite) bool { return h.Reason == dbreplica.ReasonNoContainerSite })
+	say("taken off as soon as its folder has a file, whole or not: %s. So to put it back, copy all of it to another folder on the same disk, remove the empty one and then rename the copy, or stop Sitebin on this node meanwhile.",
+		func(h HeldSite) bool { return noCopy(h) && !h.NeedsForget })
+	say("repair its "+store.ComposeFile+" so that it names every database of the site: %s. It is then taken off if they were here when this node became the writer. If the file is right as it is and the site has no database, "+forget+"it start.",
+		func(h HeldSite) bool { return h.Reason == dbreplica.ReasonUnknown })
+	say("not taken off by itself, also not once its files are put back by hand: %s. After putting them back, run `sitebin cluster replica forget <site>` on this node.",
+		func(h HeldSite) bool { return noCopy(h) && h.NeedsForget && h.Files == 0 })
+	say("the folder of %s has files, and only you can tell whether they are the whole database. If they are, "+forget+"the site start from them.",
+		func(h HeldSite) bool { return noCopy(h) && h.NeedsForget && h.Files > 0 && len(h.Copies) == 0 })
+	say("this node has more than one copy of %s, and only you can tell which one counts: the one in the site's folder, or what lies beside it, in "+dbreplica.Dir+"/<site>/<folder>. "+
+		forget+"the site start from the one in its folder, and keeps the others. `sitebin cluster replica use <site> <copy>` starts it from one whose name begins with kept-.",
+		func(h HeldSite) bool { return noCopy(h) && h.NeedsForget && h.Files > 0 && len(h.Copies) > 0 })
+	say("if no node has it any more, "+forget+"a site (%s) start without it.",
+		func(h HeldSite) bool { return noCopy(h) && h.Files == 0 })
 }
 
 // oneLine keeps a peer-reported message from breaking the table.

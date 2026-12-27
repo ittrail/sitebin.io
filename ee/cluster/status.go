@@ -48,6 +48,26 @@ type StatusReport struct {
 	Handover *HandoverStatus `json:"handover,omitempty"`
 	// SetAside are this node's own set-asides.
 	SetAside []SetAsideSummary `json:"set_aside"`
+	// Held are the databases for which this node, the writer, holds a site back
+	// from the followers, and why. HeldError says that they cannot be listed.
+	Held      []HeldSite `json:"held,omitempty"`
+	HeldError string     `json:"held_error,omitempty"`
+	// Copies are the copies of databases on this node that are out of use, and
+	// until when they stay. CopiesError says that they cannot all be listed.
+	Copies      []KeptCopy `json:"copies,omitempty"`
+	CopiesError string     `json:"copies_error,omitempty"`
+	// UnknownCopies lie beside them under names that no copy has; nothing
+	// deletes one.
+	UnknownCopies []string `json:"unknown_copies,omitempty"`
+	// Uses are the databases that are to start from such a copy, because somebody
+	// asked for it, and those that could not. UsesError says that they cannot all
+	// be listed.
+	Uses      []DatabaseUse `json:"uses,omitempty"`
+	UsesError string        `json:"uses_error,omitempty"`
+	// UnknownReplicas are the sites of which this node cannot read a record of
+	// a database replica; ReplicasError says that none can be listed.
+	UnknownReplicas []string `json:"unknown_replicas,omitempty"`
+	ReplicasError   string   `json:"replicas_error,omitempty"`
 }
 
 // RoleOf says what this data folder is in its cluster: "writer" (also for an
@@ -86,7 +106,7 @@ func RoleOf(dataDir string) (string, error) {
 // and switchover markers and the set-asides. Contact data is whatever the
 // running node last wrote; Status itself contacts nobody and writes
 // nothing.
-func Status(dataDir string) (StatusReport, error) {
+func Status(dataDir string, read ComposeServices) (StatusReport, error) {
 	if _, err := os.Stat(abs(dataDir, LeftFile)); err == nil {
 		return StatusReport{}, ErrLeft
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -191,5 +211,36 @@ func Status(dataDir string) (StatusReport, error) {
 		return StatusReport{}, err
 	}
 	rep.SetAside = asideSummaries(list, names)
+
+	if st.Writer == id.NodeID {
+		// From the disk, as the writer decides it: the node may not run.
+		if rep.Held, err = listHeld(dataDir, read, peers.ContainersOff, writerSince(st, id.NodeID), time.Now()); err != nil {
+			rep.HeldError = err.Error()
+		}
+		for i, h := range rep.Held {
+			if h.Folder != "" {
+				// What cannot be counted, forget says.
+				c, _ := inFolder(dataDir, h.Site, h.Folder)
+				rep.Held[i].Files, rep.Held[i].Bytes, rep.Held[i].Written = c.files, c.bytes, c.written
+				if h.noCopy() {
+					rep.Held[i].Copies = heldCopies(dataDir, h)
+				}
+			}
+		}
+	}
+
+	if _, unknown, err := planReplicas(dataDir, nil); err != nil {
+		rep.ReplicasError = err.Error()
+	} else {
+		rep.UnknownReplicas = unknown
+	}
+
+	if rep.Copies, err = listKeptCopies(dataDir); err != nil {
+		rep.CopiesError = err.Error()
+	}
+	rep.UnknownCopies, _ = listUnknownCopies(dataDir) // the same errors as above
+	if rep.Uses, err = listUses(dataDir, time.Now()); err != nil {
+		rep.UsesError = err.Error()
+	}
 	return rep, nil
 }

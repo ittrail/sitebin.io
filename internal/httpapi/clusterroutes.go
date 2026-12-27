@@ -22,7 +22,8 @@ import (
 // (clustergate.go) asks nothing else:
 //
 //   - routeLocal: a follower answers it from its own copy, writing nothing,
-//     exactly as a single instance does.
+//     exactly as a single instance does; for a site it does not serve, or
+//     that is not here, it forwards it, or refuses it (refuseUnserved).
 //   - routeForward: the writer's. A follower hands it to the writer through
 //     ext.ClusterRouter and relays the answer.
 //   - routeRefuse: the writer's, and never forwarded: a follower refuses it.
@@ -34,9 +35,9 @@ import (
 
 // ForwardBackend is this node's forward listener: authz names it on a
 // follower, and on a writer that handed over, as the upstream of a request
-// the writer of the epoch answers (a path view, a container site), and Caddy
-// proxies it there unstripped. caddygen's forwardBackend is the same
-// address.
+// the writer of the epoch answers (a path view, a container site, a site the
+// follower does not have or does not serve), and Caddy proxies it there
+// unstripped. caddygen's forwardBackend is the same address.
 const ForwardBackend = "127.0.0.1:8081" // this node's forward listener; authz names it on a follower and a writer that handed over
 
 // routeClass is what a follower does with a route.
@@ -362,12 +363,12 @@ func (w *wroteWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 func (w *wroteWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 // EnableForwarding makes a follower's authz name ForwardBackend as the
-// upstream of a path view and a container site, and a writer's that handed
-// over. Call only when this node's Caddy runs the cluster Caddyfile and the
-// forward listener serves ForwardHandler: the single-instance Caddyfile
-// ignores that upstream on a path view and would serve the site's files
-// after a 200. Until then — and on a node without a router — both refuse
-// them.
+// upstream of a path view, a container site and a site that is not here, and a
+// writer's that handed over. Call only when this node's Caddy runs the cluster
+// Caddyfile and the forward listener serves ForwardHandler: the
+// single-instance Caddyfile ignores that upstream on a path view and would
+// serve the site's files after a 200. Until then — and on a node without a
+// router — both refuse them.
 func (a *API) EnableForwarding() { a.forwarding.Store(true) }
 
 // forwardingLive reports whether authz may name ForwardBackend: a
@@ -376,8 +377,9 @@ func (a *API) forwardingLive() bool { return a.router != nil && a.forwarding.Loa
 
 // ForwardHandler is the forward listener's handler (ForwardBackend): Caddy
 // sends it what authz named that upstream for — a path view, a container
-// site — after authz decided it. Caddy strips nothing on that route, so the
-// request goes on as it came. A follower forwards while it is in rotation.
+// site, a site that is not here — after authz decided it. Caddy strips
+// nothing on that route, so the request goes on as it came. A follower
+// forwards while it is in rotation.
 // A writer forwards only with the writer gate, which it asks again:
 // a forward goes on whatever the rotation, which authz
 // checked already; here or a refusal is the gate's refusal, since authz

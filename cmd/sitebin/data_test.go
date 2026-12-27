@@ -253,7 +253,8 @@ func TestPrepareDataWriterHooksStore(t *testing.T) {
 }
 
 // The writer and a single instance run the three loops serve() has always
-// run; a follower runs the salts prune and its hits queue, which must run:
+// run; a follower runs the salts prune, that of the database dumps it has of its
+// time as the writer, and its hits queue, which must run:
 // a follower queues its views and hits only while RunHits runs.
 func TestLoopsFor(t *testing.T) {
 	for _, c := range []struct {
@@ -263,8 +264,8 @@ func TestLoopsFor(t *testing.T) {
 	}{
 		{"writer or single instance, FTP off", false, false, loops{Sweep: true, Recorder: true}},
 		{"writer or single instance, FTP on", true, false, loops{Sweep: true, FTP: true, Recorder: true}},
-		{"follower, FTP off", false, true, loops{SaltsPrune: true, DumpsPrune: true, Hits: true}},
-		{"follower, FTP on", true, true, loops{SaltsPrune: true, DumpsPrune: true, Hits: true}},
+		{"follower, FTP off", false, true, loops{SaltsPrune: true, Dumps: true, Hits: true}},
+		{"follower, FTP on", true, true, loops{SaltsPrune: true, Dumps: true, Hits: true}},
 	} {
 		if got := loopsFor(config.Config{FTPEnabled: c.ftp}, c.follower); got != c.want {
 			t.Errorf("%s: loopsFor = %+v, want %+v", c.name, got, c.want)

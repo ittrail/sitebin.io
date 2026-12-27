@@ -102,3 +102,56 @@ func TestUserTimeoutRefusedStillDials(t *testing.T) {
 		}
 	}
 }
+
+// A side of a database's stream that is gone without a word is found by
+// probes, also on an idle stream: about 30 s after its last sign of life, and
+// the writer's two sides after 2 minutes. The writer gives them that much
+// longer than a call between members gets, because a server that is busy may
+// read nothing for a while, and the kernel has one bound for both.
+func TestDatabaseStreamConnectionsAreProbed(t *testing.T) {
+	w, f := linkPair(t, Options{})
+	db := newTestDatabase(t, echo)
+	dialled := make(chan net.Conn, 1)
+	w.node.SetDatabaseSource(func(ctx context.Context, site, service string) (net.Conn, string, error) {
+		c, server, err := db.source(ctx, site, service)
+		dialled <- c
+		return c, server, err
+	})
+	atFollower := mustDial(t, f, StreamReplication).(*databaseConn).Conn
+	echoes(t, atFollower, "it runs")
+	for _, c := range []struct {
+		name        string
+		conn        net.Conn
+		userTimeout int
+	}{
+		{"the follower's end", atFollower, 30000},
+		{"the writer's end", servedStream(t, w).raw, 120000},
+		{"the database's", <-dialled, 120000},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			raw, err := tcpOf(c.conn).SyscallConn()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, o := range []struct {
+				name              string
+				level, opt, value int
+			}{
+				{"SO_KEEPALIVE", unix.SOL_SOCKET, unix.SO_KEEPALIVE, 1},
+				{"TCP_KEEPIDLE", unix.IPPROTO_TCP, unix.TCP_KEEPIDLE, 15},
+				{"TCP_KEEPINTVL", unix.IPPROTO_TCP, unix.TCP_KEEPINTVL, 5},
+				{"TCP_KEEPCNT", unix.IPPROTO_TCP, unix.TCP_KEEPCNT, 3},
+				{"TCP_USER_TIMEOUT", unix.IPPROTO_TCP, unix.TCP_USER_TIMEOUT, c.userTimeout},
+			} {
+				var got int
+				var gerr error
+				if err := raw.Control(func(fd uintptr) { got, gerr = unix.GetsockoptInt(int(fd), o.level, o.opt) }); err != nil || gerr != nil {
+					t.Fatal(err, gerr)
+				}
+				if got != o.value {
+					t.Errorf("%s is %d, want %d", o.name, got, o.value)
+				}
+			}
+		})
+	}
+}

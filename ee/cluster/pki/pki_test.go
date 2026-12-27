@@ -307,3 +307,25 @@ func TestPEMRoundTrip(t *testing.T) {
 		t.Fatal("ParseKey accepted P-384")
 	}
 }
+
+// A listed certificate is good whoever issued it, but not out of its dates, and a CA
+// is no node.
+func TestVerifyListed(t *testing.T) {
+	ca := newCA(t)
+	cert, _ := issue(t, ca, ids.New(), t0)
+	if err := VerifyListed(cert, t0); err != nil {
+		t.Errorf("a listed certificate is refused: %v", err)
+	}
+	if err := VerifyListed(cert, t0.Add(-2*time.Hour)); err == nil {
+		t.Error("a certificate that is not valid yet passes")
+	}
+	if err := VerifyListed(cert, cert.NotAfter.Add(time.Hour)); err == nil {
+		t.Error("an expired certificate passes")
+	}
+	if err := VerifyListed(ca.Cert, t0); err == nil {
+		t.Error("a CA passes for a node")
+	}
+	if err := VerifyListed(nil, t0); err == nil {
+		t.Error("no certificate passes")
+	}
+}

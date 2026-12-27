@@ -153,6 +153,8 @@ func sameEntry(a, b fs.FileInfo) bool { return os.SameFile(a, b) }
 // what an access list refuses is known only once it is tried.
 func owns(fs.FileInfo) bool { return true }
 
+func sameFileSystem(a, b fs.FileInfo) bool { return true } // the rename itself says so
+
 func mayWrite(*os.Root, string) bool { return true }
 
 // GiveFolders: see fsx.go.

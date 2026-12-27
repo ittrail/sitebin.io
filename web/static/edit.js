@@ -950,6 +950,17 @@ function recheckNote() {
 
 // ---- containers ----
 
+// What a project's owner is told about its databases. The server sends only
+// the words; one this page does not know is not shown.
+const DB_NOTES = {
+  "persisted-settings": "Variables saved with SET PERSIST are not loaded. Put each setting into the service's command or into a file in /etc/mysql/conf.d.",
+  "own-replication": "This project replicates a database by itself. Sitebin leaves its MySQL databases as they are and keeps no live copy of them on the other servers; their files are copied. If your replica stands still with \"Cannot replicate GTID-transaction when @@GLOBAL.GTID_MODE = OFF\", run SET GLOBAL gtid_mode=OFF_PERMISSIVE; on your replica, then START REPLICA; No row is lost.",
+  "not-innodb": "A database has tables that are not InnoDB, so it has no live copy on the other servers. Change those tables to InnoDB; the settings for a live copy go with the project's next start.",
+  "no-account": "The database did not accept the account for its live copy. If it has a password policy, allow long random passwords, then restart the project.",
+  "init-connect": "The database's init_connect statement fails for the account of its live copy. Change the statement so that every account can run it.",
+  "events-off": "Some scheduled events stayed switched off when another server took over. Check them and switch on the ones you need with ALTER EVENT ... ENABLE.",
+};
+
 let ctPoll;
 function renderContainer() {
   const ct = site.container;
@@ -967,6 +978,13 @@ function renderContainer() {
 
   const box = $("ct-services");
   box.innerHTML = "";
+  for (const word of ct.notes || []) {
+    if (!Object.hasOwn(DB_NOTES, word)) continue;
+    const note = document.createElement("div");
+    note.className = "ctmsg note";
+    note.textContent = DB_NOTES[word];
+    box.appendChild(note);
+  }
   if (!ct.services.length) {
     const empty = document.createElement("div");
     empty.className = "ctsvc";

@@ -24,7 +24,7 @@ import (
 type restoringSites struct {
 	*fakeSites
 	pending map[string][]ext.PendingDatabase
-	log     []string // "new db", "swap db", "drop db", in order
+	log     []string // "new db", "swap db", "drop db", "keep db", in order
 	folders []ext.DatabaseFolder
 	swapErr error
 	dropErr error
@@ -70,6 +70,17 @@ func (s *restoringSites) GiveUpDatabase(id, service, note string) error {
 	s.forget(id, service)
 	s.pending[id] = append(s.pending[id], ext.PendingDatabase{Service: service, Note: note, At: time.Now()})
 	return nil
+}
+func (s *restoringSites) SetAsideDatabase(id, service, note string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.dropErr != nil {
+		return "", s.dropErr
+	}
+	s.log = append(s.log, "keep "+service)
+	s.forget(id, service)
+	s.pending[id] = append(s.pending[id], ext.PendingDatabase{Service: service, Note: note, At: time.Now()})
+	return "db-restore/" + id + "/" + service + ".unused", nil
 }
 func (s *restoringSites) ForgetDatabaseNotes(id string) error {
 	s.mu.Lock()
@@ -370,7 +381,6 @@ func TestProjectNeverStartsBesideAWaitingDump(t *testing.T) {
 }
 
 func TestRebuildGivesUpADumpThatFitsNothing(t *testing.T) {
-	later := time.Now().Add(time.Hour)
 	for name, c := range map[string]struct {
 		compose string
 		set     func(*restoreRig)
@@ -379,10 +389,6 @@ func TestRebuildGivesUpADumpThatFitsNothing(t *testing.T) {
 		"it is another engine's":           {compose: pgProject},
 		"its data is in no folder":         {compose: "services:\n  db:\n    image: mysql-8.4\n"},
 		"there is no room":                 {compose: mysqlProject, set: func(r *restoreRig) { r.m.dataFree = func() (uint64, error) { return 1 << 30, nil } }},
-		// An older Sitebin ran the project since: its files are newer.
-		"the project ran since": {compose: mysqlProject, set: func(r *restoreRig) {
-			r.rig.sites.update(siteA, func(cs *ext.ContainerSite) { cs.Observed.AppliedAt = later })
-		}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newRestoreRig(t, c.compose, "mysql")
@@ -403,6 +409,60 @@ func TestRebuildGivesUpADumpThatFitsNothing(t *testing.T) {
 	}
 }
 
+// A dump that is older than the database in the folder is not loaded, but it may
+// hold what that one lost: it is kept, and the log and the site's owner say so.
+func TestADumpThatTheDatabaseOvertookIsKept(t *testing.T) {
+	for name, c := range map[string]struct {
+		set        func(*testing.T, *restoreRig)
+		steps, why string
+	}{
+		// An older Sitebin ran it, or a run was found by its files.
+		"the project ran": {steps: "keep db", why: "has already run on the database that is there", set: func(_ *testing.T, r *restoreRig) {
+			r.rig.sites.update(siteA, func(cs *ext.ContainerSite) { cs.Observed.AppliedAt = time.Now().Add(time.Hour) })
+		}},
+		"its files changed": {steps: "new db, keep db", why: "changed after they were restored", set: func(t *testing.T, r *restoreRig) {
+			r.dbFile(t, "t.ibd", 5, time.Now().Add(time.Minute))
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRestoreRig(t, mysqlProject, "mysql")
+			c.set(t, r)
+			restored := time.Now().Add(-3 * 24 * time.Hour)
+			r.sites.pending[siteA][0].At = restored
+			// What cannot be set aside waits, and the project with it.
+			r.sites.dropErr = errors.New("disk")
+			r.reconcile(t, siteA, true)
+			if st := r.state(); st.Status != store.ContainerError || len(r.eng.containers) != 0 {
+				t.Errorf("while it cannot be kept: %+v", st)
+			}
+			r.sites.dropErr, r.sites.log = nil, nil
+			log := logged(func() { r.reconcile(t, siteA, true) })
+			if got := r.sites.steps(); got != c.steps || len(r.imports) != 0 {
+				t.Errorf("steps = %q, %d imports", got, len(r.imports))
+			}
+			st := r.state()
+			if st.Status != store.ContainerRunning {
+				t.Errorf("state = %+v", st)
+			}
+			day := restored.UTC().Format("2006-01-02")
+			for _, want := range []string{"database of db", day, c.why, "30 days"} {
+				if !strings.Contains(st.Message, want) {
+					t.Errorf("the site does not say %q: %s", want, st.Message)
+				}
+			}
+			lines := warnings(log, siteA)
+			if len(lines) != 1 {
+				t.Fatalf("logged:\n%s", log)
+			}
+			for _, want := range []string{"service=db", "restored=" + day, c.why, "kept=db-restore/" + siteA + "/db.unused"} {
+				if !strings.Contains(lines[0], want) {
+					t.Errorf("the log does not say %q: %s", want, lines[0])
+				}
+			}
+		})
+	}
+}
+
 // Neither does a start that fails before it comes to the dump change that, where
 // nothing says with which file the project ran.
 func TestAFailedStartMakesNoOldDumpNew(t *testing.T) {
@@ -418,7 +478,7 @@ func TestAFailedStartMakesNoOldDumpNew(t *testing.T) {
 	}
 	r.capErr = nil
 	r.reconcile(t, siteA, true)
-	if got := r.sites.steps(); got != "drop db" || len(r.imports) != 0 {
+	if got := r.sites.steps(); got != "keep db" || len(r.imports) != 0 {
 		t.Errorf("steps = %q, %d imports", got, len(r.imports))
 	}
 }
@@ -740,10 +800,10 @@ func TestADumpIsNotLoadedOverFilesThatChanged(t *testing.T) {
 		loads          int
 	}{
 		"they are as restored": {steps: "new db, swap db", loads: 1},
-		"a server without a record wrote": {steps: "new db, drop db", before: func(t *testing.T, r *restoreRig) {
+		"a server without a record wrote": {steps: "new db, keep db", before: func(t *testing.T, r *restoreRig) {
 			r.dbFile(t, "deep/t.ibd", 5, time.Now().Add(time.Minute))
 		}},
-		"an upload came while it was loaded": {steps: "new db, drop db", loads: 1, during: func(t *testing.T, r *restoreRig) {
+		"an upload came while it was loaded": {steps: "new db, keep db", loads: 1, during: func(t *testing.T, r *restoreRig) {
 			r.dbFile(t, "t.ibd", 5, time.Now().Add(time.Minute))
 		}},
 	} {
@@ -767,7 +827,7 @@ func TestADumpIsNotLoadedOverFilesThatChanged(t *testing.T) {
 			if got := r.sites.steps(); got != c.steps || loads != c.loads {
 				t.Errorf("steps = %q, want %q; loaded %d times", got, c.steps, loads)
 			}
-			if st := r.state(); st.Status != store.ContainerRunning || strings.Contains(st.Message, "changed after they were restored") != strings.Contains(c.steps, "drop") {
+			if st := r.state(); st.Status != store.ContainerRunning || strings.Contains(st.Message, "changed after they were restored") != strings.Contains(c.steps, "keep") {
 				t.Errorf("state = %+v", st)
 			}
 		})

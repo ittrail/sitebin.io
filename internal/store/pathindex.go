@@ -42,7 +42,9 @@ func (s *Store) addrLink(addr string) string {
 // unreadable or corrupt, an I/O or permission fault): the caller must not
 // answer it as a deleted site. A path address whose site cannot be read is
 // that error, never a fall back to a shorter path or the host, which would
-// serve another site's files there.
+// serve another site's files there. On a follower that also holds for an
+// address whose site is not here: ErrNotHere (follower.go), an ErrNotFound the
+// writer has the answer to.
 func (s *Store) ResolveAddress(host, reqPath string) (*Site, string, error) {
 	h, err := normalizeDomain(host)
 	if err != nil {
@@ -64,7 +66,7 @@ func (s *Store) ResolveAddress(host, reqPath string) (*Site, string, error) {
 		if err == nil {
 			return site, addr, nil
 		}
-		if !errors.Is(err, ErrNotFound) {
+		if !errors.Is(err, ErrNotFound) || errors.Is(err, ErrNotHere) {
 			return nil, "", fmt.Errorf("address %s: %w", addr, err)
 		}
 		// A dangling path link (its site is gone, or its meta.json no longer
@@ -78,6 +80,8 @@ func (s *Store) ResolveAddress(host, reqPath string) (*Site, string, error) {
 	switch {
 	case err == nil && slices.Contains(site.Meta.CustomDomains, h):
 		return site, h, nil
+	case (err == nil || errors.Is(err, ErrNotFound)) && s.notHere(link, ErrNotFound) == ErrNotHere:
+		return nil, "", fmt.Errorf("address %s: %w", h, ErrNotHere)
 	case err == nil:
 		// The site is there and only the link is stale: a crash between the
 		// link and the meta.json of an attach or a detach.
@@ -147,8 +151,12 @@ func (s *Store) HostAddressesStrict(host string) ([]HostAddress, error) {
 }
 
 // HostKnown reports whether any address on host is served: its index link
-// exists AND its site's meta.json lists it.
-func (s *Store) HostKnown(host string) bool { return s.servedOn(host) != nil }
+// exists AND its site's meta.json lists it. On a follower the link is enough:
+// it is the writer's, and an address whose site is not here (ErrNotHere) needs
+// its certificate to be answered at all (CertificateAllowed).
+func (s *Store) HostKnown(host string) bool {
+	return s.servedOn(host) != nil || s.linkedElsewhere(host)
+}
 
 // servedOn is the site of the first address served on host, or nil.
 func (s *Store) servedOn(host string) *Site {
@@ -158,6 +166,24 @@ func (s *Store) servedOn(host string) *Site {
 		}
 	}
 	return nil
+}
+
+// linkedElsewhere reports, on a follower, whether the index holds a link for
+// host or for a path under it, whatever it leads to. Anywhere else such a link
+// alone is what a crash left behind.
+func (s *Store) linkedElsewhere(host string) bool {
+	if !s.follower.Load() {
+		return false
+	}
+	h, err := normalizeDomain(host)
+	if err != nil {
+		return false
+	}
+	if linkExists(s.addrLink(h)) {
+		return true
+	}
+	paths, err := os.ReadDir(filepath.Join(s.pathIndexDir(), h))
+	return err == nil && len(paths) > 0
 }
 
 // pathLinks lists every link in the path index, for counting and pruning.

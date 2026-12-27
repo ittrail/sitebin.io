@@ -31,6 +31,15 @@ import (
 //     <node id>:setaside:<folder>).
 //   - The writer mails a switchover whose outcome is unknown, once per
 //     switchover in this process (key handover:<switchover id>).
+//   - The node that has a copy of a database that is out of use and waits for a
+//     decision mails when it begins to wait, and seven days before it is deleted,
+//     or instead of that, and every 30 days, that it stays because no node serves
+//     the database (keptcopies.go). The note beside the copy says what was mailed
+//     (keys <node id>:kept:<copy>:begin and :end).
+//   - The writer mails a member's database replicas that are broken, without
+//     a connection or behind for 10 minutes, and again when all are well; a
+//     replica given up at its memory limit; and the sites it holds back for
+//     10 minutes (dbmail.go).
 //
 // A condition is mailed once per episode: the next mail of its kind waits
 // until it ended and began again. Episodes live in memory, so a node that
@@ -67,6 +76,9 @@ type mailState struct {
 	open       map[string]bool
 	notCurrent map[string]time.Time
 	handovers  map[string]bool
+	// databases holds, per member, the replicas that are in trouble or not
+	// well since they were: since when the trouble is, zero while there is none.
+	databases map[string]map[string]time.Time
 }
 
 // opMail is one mail to the operator.
@@ -202,7 +214,7 @@ func (n *Node) writerMails(now time.Time, st *State) []opMail {
 			delete(n.mail.notCurrent, id)
 		}
 	}
-	return out
+	return append(out, n.databaseMails(now, st, reports)...)
 }
 
 // followerMails is a follower's condition that holds at now: no answer

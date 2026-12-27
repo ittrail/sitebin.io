@@ -20,6 +20,12 @@ const (
 	// ClusterIDFile is the installation's cluster id, which a licence binds
 	// to.
 	ClusterIDFile = "cluster/id"
+	// ClusterNodeFile is a cluster node's identity: it is there on a node alone.
+	ClusterNodeFile = "cluster/node/node.json"
+	// ClusterNotHereDir lists the databases that did not stay in this folder when
+	// its node left a cluster: an empty file <view id>/<folder> for each. Without
+	// its entry such a database counts as one that was never there.
+	ClusterNotHereDir = "cluster/not-here"
 	// ClusterRestoredFile marks a data folder restored from a backup.
 	ClusterRestoredFile = "cluster/restored"
 	// ClusterPendingFile marks a writer that waits in its start check.
@@ -29,6 +35,9 @@ const (
 	// writes the restored data does not hold.
 	ClusterJournalDir = "cluster/node/journal"
 	ClusterStagingDir = "cluster/node/staging"
+	// ClusterReplicasDir holds the node's copies of container sites'
+	// databases, <view id>/<folder>/<copy>.
+	ClusterReplicasDir = "cluster/node/replicas"
 	// ClusterCLILockFile is the lock every writing CLI command holds shared
 	// and a switchover exclusively.
 	ClusterCLILockFile = "cluster/node/cli.lock"

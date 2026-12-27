@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -261,6 +262,39 @@ func TestCheckSitesWhileTheOnlySiteComesAndGoes(t *testing.T) {
 	}
 }
 
+// One site is told apart from a deleted one by the edit index, too, also when
+// others are there: a follower that copies its sites again has some of them.
+func TestASiteThatTheIndexNamesIsNotDeleted(t *testing.T) {
+	s := newTestStore(t)
+	var sites []*Site
+	for range 3 {
+		site, _, err := s.Create()
+		if err != nil {
+			t.Fatal(err)
+		}
+		sites = append(sites, site)
+	}
+	lost, gone := sites[0], sites[1]
+	if err := s.Delete(gone); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(lost.Dir()); err != nil {
+		t.Fatal(err)
+	}
+	// Neither says anything about a site.
+	put(t, s.editIndexDir(), map[string]string{ids.NewEditID(): "", "README": "x"})
+	if err := CheckDeleted(s.Root(), gone.ViewID); err != nil {
+		t.Errorf("a deleted site: %v", err)
+	}
+	if err := CheckDeleted(s.Root(), lost.ViewID); err == nil || !strings.Contains(err.Error(), lost.EditID) || !strings.Contains(err.Error(), lost.ViewID) {
+		t.Errorf("a site whose folder is missing: %v", err)
+	}
+	unmountSites(t, s)
+	if err := CheckDeleted(s.Root(), gone.ViewID); !errors.Is(err, ErrSitesLost) {
+		t.Errorf("while all are missing: %v, want ErrSitesLost", err)
+	}
+}
+
 // A follower's dumps are whole databases that nobody else has: they stay while
 // the disk of its sites is not there.
 func TestAFollowersDumpsStayWhileItsSitesAreMissing(t *testing.T) {
@@ -276,8 +310,8 @@ func TestAFollowersDumpsStayWhileItsSitesAreMissing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.PruneLocalDumps(time.Now()); !errors.Is(err, ErrSitesLost) {
-		t.Errorf("PruneLocalDumps = %v, want ErrSitesLost", err)
+	if err := s.PruneFollowerDumps(time.Now()); !errors.Is(err, ErrSitesLost) {
+		t.Errorf("PruneFollowerDumps = %v, want ErrSitesLost", err)
 	}
 	if _, err := os.Lstat(dump); err != nil {
 		t.Errorf("the dump: %v", err)

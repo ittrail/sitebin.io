@@ -102,6 +102,9 @@ type provider struct {
 	// puller keeps the enabled projects' images on a cluster follower's
 	// Docker Engine (startFollowerContainers); nil elsewhere.
 	puller *containers.Puller
+	// replicasDone is closed once a cluster follower's replica manager came to
+	// its end (startFollowerContainers); nil where none runs.
+	replicasDone <-chan struct{}
 	// containerLimits is the runtime's book of default container limits,
 	// which the console's Containers tab reads and changes; nil when
 	// containers are off.
@@ -213,6 +216,9 @@ func (p *provider) Init(h ext.Host) error {
 	// old writer stopped. A follower runs none: it removes its own
 	// leftovers and pulls the projects' images ahead (containers.go).
 	if !follower {
+		if p.cluster != nil {
+			p.cluster.NoteLostRuns(h.Sites()) // before the runtime reads a record
+		}
 		if err := p.initContainers(); err != nil {
 			return fmt.Errorf("containers: %w", err)
 		}

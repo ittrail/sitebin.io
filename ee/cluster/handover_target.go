@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ittrail/sitebin.io/ee/cluster/dbreplica"
 	"github.com/ittrail/sitebin.io/ee/cluster/journal"
 	"github.com/ittrail/sitebin.io/ee/cluster/repl"
 	"github.com/ittrail/sitebin.io/internal/ids"
@@ -302,8 +303,8 @@ func (n *Node) serveHandover(w http.ResponseWriter, r *http.Request) {
 	to := journal.Position{Epoch: req.Epoch, Seq: req.Seq}
 	bound := n.prepareMax()
 	ctx, cancel := context.WithTimeout(r.Context(), bound)
+	defer cancel() // what the catch-up leaves of it is the database check's
 	err = n.replica.CatchUp(ctx, to)
-	cancel()
 	var nc *repl.NotCaughtUpError
 	switch {
 	case err == nil:
@@ -324,6 +325,40 @@ func (n *Node) serveHandover(w http.ResponseWriter, r *http.Request) {
 		n.o.Logger.Warn("cluster: a handover's catch-up failed", "from", caller.Name, "position", to.String(), "error", err)
 		writeError(w, http.StatusInternalServerError, codeInternal, "the catch-up failed: "+err.Error())
 		return
+	}
+	// The primaries are stopped by now: each replica has to hold what its
+	// primary had then.
+	check := n.databaseCheck()
+	if check == nil && n.needsReplicas() {
+		n.refuse(w, r, http.StatusConflict, codeNotPromotable, noDatabaseCheck+" (on "+n.id.Name+"; see its log)")
+		return
+	}
+	if check != nil {
+		if err := check(ctx); err != nil {
+			if errors.Is(err, ErrDatabasesNotReady) {
+				n.refuse(w, r, http.StatusServiceUnavailable, codeNotReady, ErrDatabasesNotReady.Error())
+				return
+			}
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				n.refuse(w, r, http.StatusGatewayTimeout, codeTimeout,
+					n.refusedByDatabases("the database replicas were not compared within "+shortDuration(bound), err))
+				return
+			}
+			n.refuse(w, r, http.StatusConflict, codeNotPromotable, n.refusedByDatabases("the database replicas are not ready", err))
+			return
+		}
+	}
+	if check == nil {
+		missing, err := n.settleWithoutCheck(dbreplica.List)
+		if err != nil {
+			n.o.Logger.Error("cluster: a handover is refused: whether this node's databases are complete cannot be told or noted", "from", caller.Name, "error", err)
+			writeError(w, http.StatusInternalServerError, codeInternal, "whether this node's databases are complete cannot be told or noted: "+err.Error())
+			return
+		}
+		if why := notCopied(missing); why != "" {
+			n.refuse(w, r, http.StatusConflict, codeNotPromotable, why+" (on "+n.id.Name+")")
+			return
+		}
 	}
 	applied := n.replica.Progress().Applied
 	now := n.o.Now()

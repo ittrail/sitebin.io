@@ -230,6 +230,21 @@ func TestFingerprintDiffersByGroup(t *testing.T) {
 	}
 }
 
+// A node that turns database replicas off agrees with the others.
+func TestTheSettingIsNodeLocal(t *testing.T) {
+	id := ids.New()
+	on := ConfigFingerprint(id, envOf(nil), os.ReadFile)
+	for _, v := range []string{"on", "off"} {
+		env := envOf(map[string]string{"SITEBIN_CLUSTER_DATABASE_REPLICAS": v})
+		if d := on.Differs(ConfigFingerprint(id, env, os.ReadFile)); d != nil {
+			t.Errorf("a node with database replicas %s has another configuration, in %v", v, d)
+		}
+	}
+	if !slices.Contains(nodeLocalVars, "SITEBIN_CLUSTER_DATABASE_REPLICAS") {
+		t.Error("the setting is not listed as the node's own")
+	}
+}
+
 // The fingerprint is the only thing that leaves the node, and it holds
 // no value, and no hex of one, of any variable.
 func TestFingerprintNeverHoldsAValue(t *testing.T) {

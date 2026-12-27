@@ -6,6 +6,114 @@ All notable changes to Sitebin are listed here. The format follows
 the images `X.Y.Z` and `X.Y` (and `X.Y.Z-ee` / `X.Y-ee` for the Enterprise
 edition) and a GitHub release carrying this section as its notes.
 
+## [1.4.0] - 2026-12-27
+
+Replicas of the MySQL databases of container projects in a cluster, so that a
+switchover or a promotion starts from a running copy instead of copied files.
+
+### Before you update
+
+- *(Enterprise)* **In a cluster with container projects**, read
+  [Database replicas in cluster mode](docs/cluster-databases.md) before you
+  update or go back. After the update a follower copies every MySQL database
+  whose project has restarted since, and runs a server for each: check free
+  memory and disk. A MySQL database gets new settings at its project's next
+  start, and its binary logs are deleted once then. Database copies left over
+  from an emergency or a downgrade are deleted after 30 days, counted from the
+  first start of this version that finds them; `sitebin cluster status` shows
+  the day.
+
+### Added
+
+- *(Enterprise)* **Followers run a replica of each container project's MySQL
+  database**, and a switchover or promotion starts from it instead of from
+  copied files. A planned switchover loses no committed transaction and ends
+  before anything changed if a replica cannot be brought up to date; an
+  emergency promotion can lose the last transactions, and events stay off where
+  nobody can tell which ones ran. PostgreSQL has no replica. On by default;
+  `SITEBIN_CLUSTER_DATABASE_REPLICAS=off` turns it off on a node.
+- *(Enterprise)* **`sitebin cluster status` says how each database replica
+  is**, why one is missing and whether a node is promotable with it;
+  `sitebin cluster replica off|on <site>` switches a site's replicas on a
+  follower. The writer mails replicas in trouble, and the console and the
+  project's edit page show them.
+- *(Enterprise)* **A site whose database is not complete on the new writer is
+  held back** from the other nodes, so that none deletes the last good copy.
+  `sitebin cluster status` names what ends it, and
+  `sitebin cluster replica forget <site>` lets it start without a database that
+  no node has.
+- *(Enterprise)* **Database copies that are out of use are kept for a
+  decision.** `sitebin cluster replica use <site> <copy>` starts a database
+  from one, `replica forget <site> <copy>` deletes it. One that waits is
+  deleted after 30 days, with a mail when it begins to wait and 7 days before;
+  one that the owner's restore or import replaced after 7 days, without mail.
+- *(Enterprise)* A backup names the databases that its node does not have in the
+  sites' files.
+
+### Changed
+
+- *(Enterprise)* The console asks the operator to sign in again before it makes
+  a join token, removes a node or switches the writer: with the password, or at
+  the sign-in provider. That counts for ten minutes. The `sitebin cluster`
+  command is unchanged.
+- *(Enterprise)* `sitebin cluster remove` and the console wait until every other
+  node has confirmed the removal, for up to 15 seconds, and name a node that has
+  not. The cluster also gets a new CA key, and join tokens made before do not
+  work any more. While a node runs an earlier version the old key stays; it is
+  replaced once that node is updated. After that no node can go back to an
+  earlier version, and none with one can join.
+- *(Enterprise)* Removing a node, which replaces the cluster's instance secret,
+  starts container projects with a MySQL database that has a replica again once:
+  the replicas' passwords come from that secret.
+- *(Enterprise)* **A cluster changes what a MySQL project can rely on:**
+  durable commits and a GTID binary log are forced, `SET PERSIST` settings are
+  not loaded, and no transaction can span InnoDB and MyISAM. A command that
+  does not begin with `mysqld` opts out.
+- *(Enterprise)* `sitebin cluster leave` also removes the node's database
+  replicas, and needs `--delete-copies` while it has database copies that
+  nobody decided about. It names the databases that are not in the folder, and
+  no project starts with an empty one there. It also works on a node that was
+  removed.
+- *(Enterprise)* A follower with `SITEBIN_CONTAINERS=off` copies the databases
+  as files. As before it cannot become the writer while the writer runs
+  containers. Where they are off on all nodes, a switchover is refused until
+  the files are complete.
+- *(Enterprise)* A restored consistent copy of a database that the database has
+  overtaken is not loaded and stays out of the next backup, but is kept for up
+  to 30 days, the newest two per service.
+- The Backups tab says that backups with the same files share one entry, and
+  since when every backup holds them.
+
+### Fixed
+
+- *(Enterprise)* A project whose start fails keeps its services on the edit
+  page.
+- *(Enterprise)* The console shows a switch of the writer from its first moment
+  on, and updates by itself until the nodes are back.
+- *(Enterprise)* Restoring an instance also removes the containers of database
+  replicas, and in a cluster only those of this node.
+- *(Enterprise)* In a cluster, a database that writes all the time no longer
+  keeps a follower from being promotable for ever.
+- *(Enterprise)* A node that does not have a site yet, or cannot take over its
+  changes, passes its visitors on to the writer instead of answering that the
+  site is not found or unavailable.
+- *(Enterprise)* A visitor who writes through the node a switchover goes to,
+  just as the switchover begins, is told to try again instead of having the
+  connection cut without an answer.
+- *(Enterprise)* During a switchover the former writer goes on answering until
+  it ends. For the seconds its successor needs to start, it refused every
+  request that still reached it, pages too, instead of answering pages and
+  holding writes for the new writer.
+- *(Enterprise)* When the writer starts again, after an update for example, the
+  other nodes go on answering visitors while they compare their copies with it,
+  unless a change has waited for more than 5 seconds. They left the rotation
+  until that was done, and as the writer may not answer yet at that moment,
+  visitors could get "Temporarily unavailable".
+- On a phone, the versions on the Backups tab stand below each other, with both
+  buttons on the screen.
+- On a phone, the DNS records of a domain that waits for its proof stay inside
+  their box instead of widening the page.
+
 ## [1.3.0] - 2026-12-26
 
 A/B tests between two sites, webhooks for forms, and consistent copies of the

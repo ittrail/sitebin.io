@@ -283,7 +283,7 @@ func (p *provider) handleAdminContainers(w http.ResponseWriter, r *http.Request)
 }
 
 // projectServices are the services a project has: its compose file's when
-// the file parses — a project whose last start failed has recorded none —
+// the file parses — a project that has not started yet has recorded none —
 // with what was last recorded of each, else the ones last recorded.
 func projectServices(cs ext.ContainerSite) []ext.ContainerService {
 	spec, err := containers.Parse(cs.Compose)

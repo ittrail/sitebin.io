@@ -101,6 +101,20 @@ func unlockAt(t *testing.T, e *env, host, password, ip string, hdr map[string]st
 	return e.public(t, req)
 }
 
+// isLeftToTheWriter fails the test unless w, an answer of authz, names the
+// forward listener and nothing of the site.
+func isLeftToTheWriter(t *testing.T, what string, w *httptest.ResponseRecorder) {
+	t.Helper()
+	if w.Code != 200 || hdr(w, upstreamHeader) != ForwardBackend {
+		t.Errorf("%s = %d upstream %q, want 200 to the forward listener", what, w.Code, hdr(w, upstreamHeader))
+	}
+	for _, h := range []string{siteHeader, stripHeader, mountHeader, cacheHeader, notFoundHeader, typeHeader} {
+		if v, ok := w.Header()[h]; ok {
+			t.Errorf("%s names %s %q", what, h, v)
+		}
+	}
+}
+
 // clusterEnv is an instance with a view domain of its own (so it has an
 // apex) and an abuse contact (so security.txt answers), a protected file
 // site attached at m.at/demos/k1 and an open one at m.at.
@@ -543,12 +557,14 @@ func TestSwitchedOffWriterAnswersForwarded(t *testing.T) {
 	check(t, "a single instance, none", nil, 200)
 }
 
-// A follower whose copy of a site keeps failing to apply serves
-// that site at no address, with the gate's 503; every other site serves on.
-// Its unlock is the writer's, forwarded whatever the follower's copy holds.
-// The writer, which serves its own data, never asks; nor does a single
-// instance, which has no node.
-func TestFollowerRefusesASiteItCannotApply(t *testing.T) {
+// A follower whose copy of a site keeps failing to apply answers that
+// site at none of its addresses: authz names the forward listener, with nothing
+// of the copy, whatever that says of the site (here a password), so the writer
+// answers. Until forwarding is live it is the gate's 503. Every other site
+// serves on. The site's unlock is the writer's like any other's. The writer,
+// which serves its own data, never asks; nor does a single instance, which has
+// no node.
+func TestFollowerLeavesASiteItCannotApplyToTheWriter(t *testing.T) {
 	e, open, prot := clusterEnv(t)
 	openHost := open.ViewID + "." + e.cfg.ViewDomain
 	protHost := prot.ViewID + "." + e.cfg.ViewDomain
@@ -564,9 +580,19 @@ func TestFollowerRefusesASiteItCannotApply(t *testing.T) {
 		})
 	}
 
-	isUnavailable(t, "authz of the site's own address", e.internal(t, authzReq(protHost, "/", "")))
-	isUnavailable(t, "authz of the site's custom domain", e.internal(t, authzReq("m.at", "/demos/k1/", "")))
-	isUnavailable(t, "authz of a mounted route of the site", e.internal(t, authzReq("m.at", "/demos/k1/_sitebin/unlock", "")))
+	addresses := []struct{ name, host, uri string }{
+		{"the site's own address", protHost, "/"},
+		{"the site's custom domain", "m.at", "/demos/k1/"},
+		{"a mounted route of the site", "m.at", "/demos/k1/_sitebin/unlock"},
+	}
+	for _, a := range addresses {
+		isUnavailable(t, "authz of "+a.name+" before forwarding is live", e.internal(t, authzReq(a.host, a.uri, "")))
+	}
+	e.api.EnableForwarding()
+	for _, a := range addresses {
+		isLeftToTheWriter(t, "authz of "+a.name, e.internal(t, authzReq(a.host, a.uri, "")))
+	}
+	isUnavailable(t, "authz of the site's beacon under its path", e.internal(t, authzReq("m.at", "/demos/k1/_sitebin/analytics/send", "")))
 	unlock(protHost, nil, "password=sesame&redirect=%2F", "/_sitebin/unlock")
 	unlock("m.at", map[string]string{stripHeader: "/demos/k1", mountHeader: "/demos/k1"}, "password=sesame&redirect=%2Fdemos%2Fk1%2F", "/demos/k1/_sitebin/unlock")
 	for _, req := range []*http.Request{authzReq(openHost, "/", ""), authzReq("m.at", "/", "")} {
@@ -599,10 +625,12 @@ func TestFollowerRefusesASiteItCannotApply(t *testing.T) {
 
 // The local routes that answer for a site — the
 // tracker, the beacon and the opt-out — answer as authz does for a site this
-// follower does not serve: the gate's 503, never cached, at every address
+// follower does not serve: they are the writer's to answer, at every address
 // of the site, whatever this node's copy says about its analytics or its
-// addresses. Nothing is recorded and no cookie is set. Every other site
-// answers as before; the writer never asks, nor does a single instance.
+// addresses; without the writer they are the gate's 503, never cached. The
+// beacon is never forwarded, and always that 503. Nothing is recorded and no
+// cookie is set here. Every other site answers as before; the writer never
+// asks, nor does a single instance.
 func TestFollowerAnalyticsHonourServes(t *testing.T) {
 	since := time.Now()
 	e, site := scriptEnv(t)
@@ -611,8 +639,9 @@ func TestFollowerAnalyticsHonourServes(t *testing.T) {
 	quiet := e.ownedSite(t, "", map[string]string{"index.html": "quiet"}) // collects nothing
 	form := map[string]string{"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"}
 	at := func(r *http.Request, mount string) *http.Request {
-		if mount != "" {
+		if mount != "" { // as authz names them, and Caddy strips the path
 			r.Header.Set(mountHeader, mount)
+			r.Header.Set(stripHeader, mount)
 		}
 		return r
 	}
@@ -640,19 +669,34 @@ func TestFollowerAnalyticsHonourServes(t *testing.T) {
 	node.refuse(site.ViewID, true)
 	node.refuse(quiet.ViewID, true)
 	before := storetest.Take(t, e.st.Root(), storetest.Options{})
-	for _, addr := range []struct{ name, host, mount string }{
-		{"its own address", viewHost(site), ""},
-		{"its custom domain", "example.org", ""},
-		{"its custom domain with a path", "example.org", "/blog"},
-		{"its redirecting domain", "www.example.org", ""},
-		// A site whose copy says it collects nothing gets no stub either.
-		{"a site that collects nothing", viewHost(quiet), ""},
-	} {
-		for what, r := range routes(addr.host, addr.mount) {
-			w := e.public(t, r)
-			isUnavailable(t, what+" on "+addr.name, w)
-			if c := optOutCookieOf(w); c != nil {
-				t.Errorf("%s on %s set the opt-out cookie", what, addr.name)
+	for _, unreachable := range []bool{false, true} {
+		node.unreachable.Store(unreachable)
+		for _, addr := range []struct{ name, host, mount string }{
+			{"its own address", viewHost(site), ""},
+			{"its custom domain", "example.org", ""},
+			{"its custom domain with a path", "example.org", "/blog"},
+			{"its redirecting domain", "www.example.org", ""},
+			// A site whose copy says it collects nothing gets no stub either.
+			{"a site that collects nothing", viewHost(quiet), ""},
+		} {
+			for what, r := range routes(addr.host, addr.mount) {
+				want := forwardCall{method: r.Method, fw: ext.Forwarded{ClientIP: "192.0.2.1", Host: addr.host, URI: addr.mount + r.URL.Path}}
+				if r.Method == "POST" {
+					want.body = "action=out"
+				}
+				w := e.public(t, r)
+				switch {
+				case what == "the beacon":
+					isUnavailable(t, what+" on "+addr.name, w)
+				case unreachable:
+					isUnavailable(t, what+" without the writer on "+addr.name, w)
+					node.take()
+				default:
+					isForwarded(t, what+" on "+addr.name, w, node, want)
+				}
+				if c := optOutCookieOf(w); c != nil {
+					t.Errorf("%s on %s set the opt-out cookie", what, addr.name)
+				}
 			}
 		}
 	}
@@ -663,7 +707,7 @@ func TestFollowerAnalyticsHonourServes(t *testing.T) {
 		t.Errorf("the refused routes changed the data dir:\n%s", strings.Join(diff, "\n"))
 	}
 	if calls := node.take(); len(calls) != 0 {
-		t.Errorf("the refused routes went to the router: %+v", calls)
+		t.Errorf("a beacon went to the router: %+v", calls)
 	}
 
 	// Another site on the same follower answers as on a single instance.
@@ -766,6 +810,124 @@ func TestFollowerNeverAnswersAnUnreadableSiteNotFound(t *testing.T) {
 		if w := e.public(t, routes(viewHost(site), "")["the opt-out page"]); w.Code != http.StatusNotFound {
 			t.Errorf("the opt-out page of an unreadable site, node %v = %d, want main's 404", n, w.Code)
 		}
+	}
+}
+
+// A site the writer has and this follower does not is not "not found". authz
+// names the forward listener at each of its addresses, with nothing of a site
+// that is not here, and refuses them until forwarding is live. The local routes
+// that answer for a site forward, all but the beacon, whose visitor stays on
+// this node. tls-check knows its domains. A site that is here, and an address
+// of no site, answer as before; so do the writer and a single instance, where
+// such an address is a leftover.
+func TestFollowerLeavesASiteThatIsNotHereToTheWriter(t *testing.T) {
+	e, open, prot := clusterEnv(t)
+	app := e.ownedSite(t, "", nil, "app.at")
+	if err := e.st.Update(app, func(m *store.Meta) error {
+		m.Mode, m.Container = store.ModeContainer, &store.ContainerMeta{}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.SyncAddresses(app, []string{"web:80", "admin:90"}); err != nil {
+		t.Fatal(err)
+	}
+	label := app.Meta.Addresses[1].Label
+	for _, s := range []*store.Site{prot, app} {
+		if err := os.RemoveAll(s.Dir()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gone := []struct{ name, host, uri string }{
+		{"a file site's address", prot.ViewID + ".sites.example", "/x"},
+		{"a container's address", app.ViewID + ".sites.example", "/"},
+		{"a container's second address", label + ".sites.example", "/"},
+		{"a domain", "app.at", "/"},
+		{"a domain with a path", "m.at", "/demos/k1/x"},
+	}
+	ask := func(host, uri string) *httptest.ResponseRecorder {
+		t.Helper()
+		return e.internal(t, authzReq(host, uri, ""))
+	}
+	domains := func(who string, want int) {
+		t.Helper()
+		for host, code := range map[string]int{"app.at": want, "m.at": 200, "x.at": 404} {
+			if w := e.internal(t, httptest.NewRequest("GET", "/internal/tls-check?domain="+host, nil)); w.Code != code {
+				t.Errorf("%s: tls-check of %s = %d, want %d", who, host, w.Code, code)
+			}
+		}
+	}
+
+	node := newFakeRouterNode(true, true)
+	node.refuse(prot.ViewID, true)
+	node.refuse(app.ViewID, true)
+	e.api.SetCluster(node)
+	e.st.SetFollower(true)
+	for _, a := range gone {
+		isUnavailable(t, a.name+" before forwarding is live", ask(a.host, a.uri))
+	}
+	e.api.EnableForwarding()
+	for _, a := range gone {
+		isLeftToTheWriter(t, a.name, ask(a.host, a.uri))
+	}
+	isUnavailable(t, "the beacon under a path", ask("m.at", "/demos/k1/_sitebin/analytics/send"))
+	domains("a follower", 200)
+
+	form := map[string]string{"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"}
+	for _, host := range []string{gone[0].host, gone[2].host, "app.at"} {
+		for _, r := range []struct{ name, method, target, body string }{
+			{"the tracker", "GET", "/_sitebin/analytics.js", ""},
+			{"the opt-out page", "GET", "/_sitebin/analytics/opt-out", ""},
+			{"the opt-out", "POST", "/_sitebin/analytics/opt-out", "action=out"},
+			{"going on past the warning page", "POST", "/_sitebin/continue", "redirect=%2Fx"},
+		} {
+			w := e.public(t, routeReq(r.method, host, r.target, r.body, form))
+			isForwarded(t, r.name+" on "+host, w, node, forwardCall{
+				method: r.method,
+				fw:     ext.Forwarded{ClientIP: "192.0.2.1", Host: host, URI: r.target},
+				body:   r.body,
+			})
+		}
+		isUnavailable(t, "the beacon on "+host, e.public(t, sendReq(host, beacon("http://"+host+"/about.html", nil))))
+		if calls := node.take(); len(calls) != 0 {
+			t.Errorf("the beacon on %s went to the writer: %+v", host, calls)
+		}
+	}
+	node.unreachable.Store(true)
+	isUnavailable(t, "the opt-out page without the writer", e.public(t, routeReq("GET", "app.at", "/_sitebin/analytics/opt-out", "", nil)))
+	node.take()
+
+	// Beside it: a site that is here, and addresses of no site.
+	for _, a := range [][2]string{{open.ViewID + ".sites.example", "/"}, {"m.at", "/demos"}} {
+		if w := ask(a[0], a[1]); w.Code != 200 || hdr(w, upstreamHeader) != "" {
+			t.Errorf("%s%s, which is here = %d upstream %q", a[0], a[1], w.Code, hdr(w, upstreamHeader))
+		}
+	}
+	unknown := strings.Repeat("a", len(open.ViewID)) + ".sites.example"
+	for _, host := range []string{unknown, "x.at"} {
+		if w := ask(host, "/"); w.Code != 404 || !strings.Contains(w.Body.String(), "Site not found") {
+			t.Errorf("%s, an address of no site = %d", host, w.Code)
+		}
+		if w := e.public(t, routeReq("GET", host, "/_sitebin/analytics/opt-out", "", nil)); w.Code != 404 {
+			t.Errorf("the opt-out page on %s, an address of no site = %d", host, w.Code)
+		}
+	}
+	if calls := node.take(); len(calls) != 0 {
+		t.Errorf("an address of no site went to the writer: %+v", calls)
+	}
+
+	e.st.SetFollower(false)
+	for name, n := range map[string]ext.ClusterNode{"the writer": newFakeNode(false, true), "a single instance": nil} {
+		e.api.SetCluster(n)
+		for _, a := range gone[:4] {
+			if w := ask(a.host, a.uri); w.Code != 404 {
+				t.Errorf("%s: %s = %d, want 404", name, a.name, w.Code)
+			}
+		}
+		if w := ask("m.at", "/demos/k1/x"); w.Code != 200 || hdr(w, siteHeader) != open.ViewID {
+			t.Errorf("%s: a path whose site is gone = %d of %q, want the host's site", name, w.Code, hdr(w, siteHeader))
+		}
+		domains(name, 404)
 	}
 }
 

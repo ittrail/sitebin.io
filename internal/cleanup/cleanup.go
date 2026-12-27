@@ -615,20 +615,21 @@ func Run(ctx context.Context, st *store.Store, interval time.Duration, git *gitr
 	}
 }
 
-// RunLocalDumps removes on the given interval until ctx is cancelled what a
-// cluster's follower has left of its own dumps (store.PruneLocalDumps): it
-// runs no sweep, and nobody else knows them.
-func RunLocalDumps(ctx context.Context, st *store.Store, interval time.Duration) {
+// RunFollower removes the database dumps that a cluster follower still has of
+// its time as the writer (store.PruneFollowerDumps), at the start and then on
+// the given interval, until ctx is cancelled. Nothing else sweeps there. It
+// needs no contact with the writer.
+func RunFollower(ctx context.Context, st *store.Store, interval time.Duration) {
 	ticks, stop := newTicker(interval)
 	defer stop()
 	for {
+		if err := st.PruneFollowerDumps(time.Now()); err != nil {
+			slog.Error("cleanup: database dumps", "err", err)
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticks:
-			if err := st.PruneLocalDumps(time.Now()); err != nil {
-				slog.Error("cleanup: remove this node's own dumps nobody needs", "err", err)
-			}
 		}
 	}
 }

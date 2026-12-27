@@ -506,6 +506,10 @@ func (a *API) restoreBackup(w http.ResponseWriter, r *http.Request, site *store.
 				}
 				return nil
 			})
+			if err := a.st.Update(site, forgetHistories); err != nil {
+				respondErr(w, err)
+				return
+			}
 		}
 	}
 	if err := rep.Commit(); err != nil {
@@ -564,6 +568,17 @@ func sameInstant(a, b *time.Time) bool {
 		return a == b
 	}
 	return a.Equal(*b)
+}
+
+// forgetHistories takes the word of each of a project's databases that its
+// history has no gap: a restore puts other data in its place.
+func forgetHistories(m *store.Meta) error {
+	if m.Container != nil {
+		for i := range m.Container.Services {
+			m.Container.Services[i].Unbroken = false
+		}
+	}
+	return nil
 }
 
 // startAfterRestore runs a container project again, as Start does — unless

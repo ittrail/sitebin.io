@@ -51,15 +51,19 @@ func (a *API) authz(w http.ResponseWriter, r *http.Request) {
 		reqPath = requestPath(r.Header.Get("X-Forwarded-Uri"))
 		site, addr, mount, err = a.siteByRequest(host, reqPath)
 	}
+	if errors.Is(err, store.ErrNotHere) {
+		a.leaveToWriter(w, reqPath) // never "not found": the writer has the site
+		return
+	}
 	if err != nil {
 		a.authzLookupFailed(w, host, pathMode || a.onViewDomain(host), err)
 		return
 	}
-	// A follower serves no site its replication cannot apply:
-	// its copy may be looser than the writer's, so none of the site's
-	// addresses, routes or files are answered from it.
+	// A follower answers no site its replication cannot apply: its copy may
+	// be looser than the writer's, or older, so nothing in it decides anything
+	// here, neither the site's rules nor its addresses, routes or files.
 	if !a.followerServes(site.ViewID) {
-		a.unavailable(w)
+		a.leaveToWriter(w, reqPath)
 		return
 	}
 	// <mount>/_sitebin/* is Sitebin's own, as /_sitebin/* is at the root,
@@ -322,15 +326,33 @@ func leadsToSpecial(site *store.Site, p string) bool {
 	return false
 }
 
-// forwardListener answers authz for a path view (site nil) or a container
-// site that the writer of the epoch answers, not this node: a follower's,
-// or one a writer that handed over forwards. Once forwarding is live it
-// names this node's forward listener, which hands the request on; until then
-// (no router, or this node's Caddy may not run the cluster Caddyfile, which
-// alone proxies on the upstream) it is refused with no upstream.
-// A container's folder still decides the security headers
-// here, and its mount rides along as for an app. No view is counted and no
-// page view recorded: the writer counts the request it answers.
+// beaconRoute is where the analytics script sends its events, on every address
+// that serves a site.
+const beaconRoute = "/_sitebin/analytics/send"
+
+// leaveToWriter answers authz on a follower for a site it does not answer
+// itself, because the site is not here or its copy keeps failing to apply: the
+// visitor gets the writer's answer, by the writer's rules, and the gate's 503
+// while the writer cannot be reached. The writer never does the same with the
+// site (followerServes), so a request is passed on once. The analytics beacon
+// is never forwarded; under a path it comes through authz, too.
+func (a *API) leaveToWriter(w http.ResponseWriter, reqPath string) {
+	if strings.HasSuffix(reqPath, beaconRoute) {
+		a.unavailable(w)
+		return
+	}
+	a.forwardListener(w, nil, "")
+}
+
+// forwardListener answers authz for a path view or a site this node does not
+// answer (site nil), or a container site, that the writer of the epoch answers,
+// not this node: a follower's, or one a writer that handed over forwards. Once
+// forwarding is live it names this node's forward listener, which hands the
+// request on; until then (no router, or this node's Caddy may not run the
+// cluster Caddyfile, which alone proxies on the upstream) it is refused with
+// no upstream. A container's folder still decides the security headers here,
+// and its mount rides along as for an app. No view is counted and no page view
+// recorded: the writer counts the request it answers.
 func (a *API) forwardListener(w http.ResponseWriter, site *store.Site, mount string) {
 	if !a.forwardingLive() {
 		a.unavailable(w)
@@ -370,10 +392,11 @@ func namesCompose(p string) bool {
 }
 
 // tlsCheck is Caddy's on-demand TLS ask endpoint: 200 only for domains that
-// exist in the domain index. Mandatory — it prevents certificate-issuance
-// DoS via arbitrary domains pointed at this host, and one account from using
-// up the orders of all (store.CertificateAllowed). A cluster follower out of
-// rotation is refused before it (gateInternal).
+// exist in the domain index, on a follower also when their site is not here.
+// Mandatory — it prevents certificate-issuance DoS via arbitrary domains
+// pointed at this host, and one account from using up the orders of all
+// (store.CertificateAllowed). A cluster follower out of rotation is refused
+// before it (gateInternal).
 func (a *API) tlsCheck(w http.ResponseWriter, r *http.Request) {
 	domain := r.URL.Query().Get("domain")
 	if domain == "" {

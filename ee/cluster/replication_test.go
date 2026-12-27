@@ -2115,8 +2115,8 @@ func TestNodeNotInRotationAnswers503(t *testing.T) {
 // End to end: a site whose unit the follower can never apply
 // costs that site and promotability, never the node's rotation. Its writer
 // meta turns to garbage (and, on unix as a user other than root, its folder
-// unreadable): the follower stays in rotation, refuses that one site with
-// the gate's 503 at its every address and its unlock, serves the others, is
+// unreadable): the follower stays in rotation, leaves that one site's visitors
+// to the writer, or answers the gate's 503 without it, serves the others, is
 // not promotable with the unit named, and its reconciliation settles. Once
 // the cause is gone, the site serves again and the node is promotable.
 func TestFollowerFailingSiteCostsOnlyTheSite(t *testing.T) {
@@ -2180,14 +2180,23 @@ func TestFollowerFailingSiteCostsOnlyTheSite(t *testing.T) {
 			if p := f.node.Replica().Progress(); !p.Reconciled || p.ReconcileClean {
 				t.Fatalf("progress: %+v", p)
 			}
-			rec := httptest.NewRecorder()
-			f.internal.ServeHTTP(rec, authzReq(plainHost, "/", nil))
-			isGate503(t, "authz of the failing site", rec.Code, rec.Header())
-			// Its unlock is the writer's: forwarded, it is
-			// answered as the writer answers it, while authz above still
-			// refuses the site here.
-			form := map[string]string{"Content-Type": "application/x-www-form-urlencoded"}
+			// The site is not answered from the copy that is here, but as the
+			// writer answers, which cannot serve it either.
 			served := w.intake.served.Load()
+			fr := visit(t, f, "GET", plainHost, "/", "", navigation)
+			if n := w.intake.served.Load() - served; n != 1 {
+				t.Errorf("the failing site's page went to the writer %d times, want once", n)
+			}
+			if wr := visit(t, w, "GET", plainHost, "/", "", navigation); fr.Code != wr.Code || fr.Body.String() != wr.Body.String() || wr.Code == http.StatusOK {
+				t.Errorf("the failing site on the follower = %d: %.200s\non the writer = %d: %.200s", fr.Code, fr.Body, wr.Code, wr.Body)
+			}
+			e := w.intake.e.Swap(nil)
+			rec := visit(t, f, "GET", plainHost, "/", "", navigation)
+			isGate503(t, "the failing site without the writer", rec.Code, rec.Header())
+			w.intake.e.Store(e)
+			// So is its unlock.
+			form := map[string]string{"Content-Type": "application/x-www-form-urlencoded"}
+			served = w.intake.served.Load()
 			un := publicAt(f, "POST", plainHost, "/_sitebin/unlock", "password=x&redirect=%2F", form)
 			if w.intake.served.Load() == served {
 				t.Errorf("the failing site's unlock was not forwarded: %d", un.Code)

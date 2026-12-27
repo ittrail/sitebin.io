@@ -20,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ittrail/sitebin.io/internal/dbdump"
 	"github.com/ittrail/sitebin.io/internal/fsx"
 	"github.com/ittrail/sitebin.io/internal/ids"
 )
@@ -855,6 +856,15 @@ func (st *Staged) run(p Plan, between func(string) error) error {
 	if p.Final != nil {
 		if err := st.writeMeta(p.Final); err != nil {
 			return fmt.Errorf("apply %s: final meta: %w", st.unit, err)
+		}
+		if p.Final.Absent {
+			// What this node wrote of its databases while it was the writer is
+			// the site's too, as in Store.Delete.
+			for _, d := range []string{dbdump.Dir, dbdump.PendingDir} {
+				if err := a.removeTree(d + "/" + st.site); err != nil {
+					return fmt.Errorf("apply %s: %w", st.unit, err)
+				}
+			}
 		}
 	}
 	if p.Trust != nil {

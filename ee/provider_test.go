@@ -24,6 +24,8 @@ import (
 // --- fakes ---
 
 type fakeSites struct {
+	// stateSet is told what SetContainerState is asked to write.
+	stateSet  func(id string, st ext.ContainerState)
 	infos     map[string]ext.SiteInfo
 	linkOwner map[string]string
 	// ownerErrs fails SiteOwner for the listed site ids.
@@ -197,12 +199,24 @@ func (s *fakeSites) ContainerSite(id string) (ext.ContainerSite, error) {
 	return ext.ContainerSite{}, fmt.Errorf("%w: %s", ext.ErrSiteGone, id)
 }
 func (s *fakeSites) SetAsideLinks(string) (int, error) { return 0, nil }
+
+var errNoVolumes = errors.New("no volumes")
+
 func (s *fakeSites) PrepareVolume(string, string) (string, error) {
-	return "", errors.New("no volumes")
+	return "", errNoVolumes
 }
-func (s *fakeSites) PrepareMountPoint(string, string, string) error     { return nil }
-func (s *fakeSites) SetContainerState(string, ext.ContainerState) error { return nil }
-func (s *fakeSites) SyncContainerEndpoints(string, []string) error      { return nil }
+func (s *fakeSites) ReplaceVolume(string, string, string, string) error { return errNoVolumes }
+func (s *fakeSites) CheckVolumeCopy(string, string, string) error       { return errNoVolumes }
+func (s *fakeSites) ReserveVolume(string, string) error                 { return errNoVolumes }
+func (s *fakeSites) TakeVolume(string, string, string) error            { return errNoVolumes }
+func (s *fakeSites) SetContainerState(id string, st ext.ContainerState) error {
+	if s.stateSet != nil {
+		s.stateSet(id, st)
+	}
+	return nil
+}
+func (s *fakeSites) PrepareMountPoint(string, string, string) error { return nil }
+func (s *fakeSites) SyncContainerEndpoints(string, []string) error  { return nil }
 func (s *fakeSites) SetContainerLimits(id string, l map[string]ext.ContainerLimits) error {
 	for i := range s.containers {
 		if s.containers[i].ViewID == id {

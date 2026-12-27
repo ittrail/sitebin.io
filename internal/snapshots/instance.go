@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/ittrail/sitebin.io/internal/analytics"
+	"github.com/ittrail/sitebin.io/internal/ids"
 	"github.com/ittrail/sitebin.io/internal/store"
 )
 
@@ -342,12 +343,38 @@ func (a *Agent) WaitRestore(max time.Duration) {
 	}
 }
 
-// removeManaged removes every site container, trying a few times: a
-// survivor would keep its mounts into the tree being swapped out.
-func (a *Agent) removeManaged(ctx context.Context) error {
-	var err error
+// nodeOf is the id of the cluster node whose data directory tree is, "" for a
+// single instance's.
+func nodeOf(tree string) (string, error) {
+	b, err := os.ReadFile(filepath.Join(tree, filepath.FromSlash(store.ClusterNodeFile)))
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", nil
+	}
+	var id struct {
+		NodeID string `json:"node_id"`
+	}
+	if err == nil {
+		err = json.Unmarshal(b, &id)
+	}
+	if err == nil && id.NodeID == "" {
+		err = errors.New("it names no node")
+	}
+	if err != nil {
+		return "", fmt.Errorf("which cluster node this is cannot be told: %s: %w", store.ClusterNodeFile, err)
+	}
+	return id.NodeID, nil
+}
+
+// removeManaged removes every site container of the node whose data was in tree
+// before the restore, trying a few times: a survivor would keep its mounts into
+// the tree being swapped out. Another node may run on the same Engine.
+func (a *Agent) removeManaged(ctx context.Context, tree string) error {
+	node, err := nodeOf(tree)
+	if err != nil {
+		return err
+	}
 	for i := 0; i < 3; i++ {
-		if _, err = a.cfg.Docker.RemoveManaged(ctx); err == nil {
+		if _, err = a.cfg.Docker.RemoveManaged(ctx, node); err == nil {
 			return nil
 		}
 		time.Sleep(time.Duration(i+1) * 500 * time.Millisecond)
@@ -450,7 +477,7 @@ func (a *Agent) runRestore(ctx context.Context, src Snapshot, cp Copy) {
 		a.step("failed", "The instance could not be stopped: "+err.Error()+". Nothing was changed.")
 		return
 	}
-	if err := a.removeManaged(ctx); err != nil {
+	if err := a.removeManaged(ctx, a.cfg.DataDir); err != nil {
 		dropIncoming()
 		a.cfg.Docker.Start(ctx, a.cfg.Container)
 		a.step("failed", "The site containers could not be removed ("+err.Error()+"), so the data was not swapped. Nothing was changed; the instance runs again.")
@@ -536,7 +563,7 @@ func (a *Agent) rollBack(ctx context.Context, why string, settle func(tree strin
 	st := a.restoreState()
 	a.cfg.Docker.Stop(ctx, a.cfg.Container)
 	note := ""
-	if err := a.removeManaged(ctx); err != nil {
+	if err := a.removeManaged(ctx, filepath.Join(dir, st.Previous)); err != nil {
 		note = " Some site containers could not be removed (" + err.Error() + "); restart their projects."
 	}
 	failed := freeName(dir, base, "failed-restore", a.cfg.Now())
@@ -599,7 +626,7 @@ func (a *Agent) Recover(ctx context.Context) {
 	case st.State == "swapping" && data && exists(st.Previous):
 		// both renames done, never started: the data from before goes back
 		a.cfg.Docker.Stop(ctx, a.cfg.Container)
-		a.removeManaged(ctx)
+		a.removeManaged(ctx, filepath.Join(dir, st.Previous))
 		failed := freeName(dir, filepath.Base(a.cfg.DataDir), "failed-restore", a.cfg.Now())
 		if err := os.Rename(a.cfg.DataDir, filepath.Join(dir, failed)); err == nil {
 			a.setOrigin(failed, st.IncomingOrigin)
@@ -792,7 +819,11 @@ func present(p string) (bool, error) {
 // incoming cluster/ that holds more than cluster/id gives way to one with
 // only that id: a copy kept from before the node left its cluster must not
 // bring that membership back (an archive's extraction already leaves it
-// out). An incoming tree with nothing more is left exactly as it is. On a
+// out). Beside the id goes the list of the databases that did not stay in this
+// folder when it left (store.ClusterNotHereDir), the live one's entries and the
+// incoming ones: without it a project would start on an empty database. An entry
+// too many does no harm, as it ends once its database is there. An incoming tree
+// with nothing more, and no live list, is left exactly as it is. On a
 // node that is no member, the incoming tree's cluster/id becomes the
 // installation's id, so a tree whose cluster/ is no folder, or whose
 // cluster/id is no regular file (a link, a folder), is refused with nothing
@@ -811,11 +842,19 @@ func carryCluster(live, incoming string, record func(work string)) (carried, err
 	if err != nil {
 		return carried{}, err
 	}
+	var list []string
 	if !member {
 		if err := checkIncomingCluster(incoming); err != nil {
 			return carried{}, err
 		}
-		if more, err := holdsMoreThanTheID(incoming); err != nil || !more {
+		for _, tree := range []string{live, incoming} {
+			entries, err := notHere(tree)
+			if err != nil {
+				return carried{}, fmt.Errorf("the list of the databases that are not in this folder cannot be read: %w", err)
+			}
+			list = append(list, entries...)
+		}
+		if more, err := holdsMoreThanTheID(incoming); err != nil || !more && len(list) == 0 {
 			return carried{}, err
 		}
 	}
@@ -852,7 +891,7 @@ func carryCluster(live, incoming string, record func(work string)) (carried, err
 		if err := keepAttributes(staged, folder); err != nil {
 			return carried{}, err
 		}
-	} else if err := onlyTheID(filepath.Join(incoming, store.ClusterDir), staged); err != nil {
+	} else if err := idAndList(live, incoming, staged, list); err != nil {
 		return carried{}, err
 	}
 	if err := os.WriteFile(filepath.Join(work, carryPlacing), nil, 0o600); err != nil {
@@ -921,15 +960,62 @@ func holdsMoreThanTheID(tree string) (bool, error) {
 	return false, nil
 }
 
-// onlyTheID makes dst a cluster folder like src (mode, time, owner) that
-// holds only src's cluster/id, if it has one. A src that is no folder, or
-// whose id is no regular file, is an error (checkIncomingCluster): the id
-// is never dropped and nothing is followed.
-func onlyTheID(src, dst string) error {
-	if err := checkIncomingCluster(filepath.Dir(src)); err != nil {
+// notHere are the entries, <view id>/<folder>, of a tree's list of databases
+// that are not in it (store.ClusterNotHereDir). What is no entry is passed over,
+// and no link is followed. A list that cannot be read is an error.
+func notHere(tree string) ([]string, error) {
+	dir := filepath.Join(tree, filepath.FromSlash(store.ClusterNotHereDir))
+	sites, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if fi, lerr := os.Lstat(dir); err == nil && lerr == nil && !fi.IsDir() {
+		err = fmt.Errorf("%s is not a folder", dir)
+	} else if err == nil {
+		err = lerr
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, s := range sites {
+		if !s.IsDir() || !ids.ValidID(s.Name()) {
+			continue
+		}
+		entries, err := os.ReadDir(filepath.Join(dir, s.Name()))
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range entries {
+			if !e.Type().IsRegular() || !store.ValidVolumeFolder(e.Name()) {
+				continue
+			}
+			fi, err := e.Info()
+			if err != nil {
+				return nil, err
+			}
+			if fi.Size() == 0 {
+				out = append(out, s.Name()+"/"+e.Name())
+			}
+		}
+	}
+	return out, nil
+}
+
+// idAndList makes dst a cluster folder like incoming's (mode, time, owner), or
+// like live's when there is none, that holds only incoming's cluster/id, if it
+// has one, and list as store.ClusterNotHereDir. An incoming cluster/ that is no
+// folder, or whose id is no regular file, is an error (checkIncomingCluster):
+// the id is never dropped and nothing is followed.
+func idAndList(live, incoming, dst string, list []string) error {
+	if err := checkIncomingCluster(incoming); err != nil {
 		return err
 	}
+	src := filepath.Join(incoming, store.ClusterDir)
 	folder, err := os.Lstat(src)
+	if errors.Is(err, fs.ErrNotExist) {
+		folder, err = os.Lstat(filepath.Join(live, store.ClusterDir))
+	}
 	if err != nil {
 		return err
 	}
@@ -944,7 +1030,33 @@ func onlyTheID(src, dst string) error {
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
+	for _, entry := range list {
+		if err := addNotHere(dst, entry, folder); err != nil {
+			return err
+		}
+	}
 	return keepAttributes(dst, folder)
+}
+
+// addNotHere adds one entry to the list in the cluster folder dst, with the
+// owner that folder describes.
+func addNotHere(dst, entry string, folder fs.FileInfo) error {
+	top := filepath.Join(dst, path.Base(store.ClusterNotHereDir))
+	file := filepath.Join(top, filepath.FromSlash(entry))
+	for _, dir := range []string{top, filepath.Dir(file)} {
+		if err := os.Mkdir(dir, 0o700); errors.Is(err, fs.ErrExist) {
+			continue
+		} else if err != nil {
+			return err
+		}
+		if err := keepOwner(dir, folder); err != nil {
+			return err
+		}
+	}
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		return err
+	}
+	return keepOwner(file, folder)
 }
 
 // walkCarried calls fn for every entry of the cluster folder src that a

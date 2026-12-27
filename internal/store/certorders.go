@@ -51,6 +51,10 @@ type certTry struct {
 // (SetZoneNamesPerHour). Whether the name resolves to this instance is not
 // asked: behind a CDN it does not, and works.
 //
+// On a cluster's follower a name whose site is not here is allowed, too
+// (HostKnown). Its order counts for the name's registered domain, because the
+// account is in the site's settings.
+//
 // It returns ErrNotFound for a host no site is served on and ErrCertOrders
 // over the limit.
 func (s *Store) CertificateAllowed(host string, now time.Time) error {
@@ -59,7 +63,7 @@ func (s *Store) CertificateAllowed(host string, now time.Time) error {
 		return ErrNotFound
 	}
 	site := s.servedOn(h)
-	if site == nil {
+	if site == nil && !s.linkedElsewhere(h) {
 		return ErrNotFound
 	}
 	if s.zones.perHour <= 0 || s.hasCertificate(h, now) {
@@ -90,11 +94,12 @@ func (c *certOrders) tell(key string, now time.Time) bool {
 }
 
 // orderKey is whose share an order for h is: the site's account, or the
-// registered domain where the site has none. Sites without an account cost
-// nothing to make, so a share for each would be no limit.
+// registered domain where the site has none, or is not here (nil). Sites
+// without an account cost nothing to make, so a share for each would be no
+// limit.
 func orderKey(site *Site, h string) string {
-	if a := site.Meta.OwnerAccountID; a != "" {
-		return "account " + a
+	if site != nil && site.Meta.OwnerAccountID != "" {
+		return "account " + site.Meta.OwnerAccountID
 	}
 	if d, err := publicsuffix.EffectiveTLDPlusOne(h); err == nil {
 		return "domain " + d

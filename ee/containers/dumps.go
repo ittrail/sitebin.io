@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ittrail/sitebin.io/ee/cluster/dbreplica"
 	"github.com/ittrail/sitebin.io/ee/dbexec"
 	"github.com/ittrail/sitebin.io/internal/analytics"
 	"github.com/ittrail/sitebin.io/internal/dbdump"
@@ -44,6 +45,9 @@ const (
 	reasonNoRoom = "no-room"
 	// reasonTooSlow: the last dump was not whole after dumpTimeout.
 	reasonTooSlow = "too-slow"
+	// reasonNotHere: a cluster's node does not have the whole database in the
+	// site's files, so neither does the backup.
+	reasonNotHere = "not-here"
 )
 
 // Bounds. Vars so the tests can shorten them.
@@ -78,6 +82,8 @@ const (
 
 // DumpConfig is what a dump run needs of the instance.
 type DumpConfig struct {
+	// DockerHost "": no project runs here, and only the databases that are not in
+	// the backup are named.
 	DockerHost string
 	DataDir    string
 	// Node is this cluster node's id, "" on a single instance: only this
@@ -97,6 +103,20 @@ type DumpConfig struct {
 // log, a line each. An error means nothing could be written there; a
 // database that cannot be dumped is a marker and a line.
 func DumpDatabases(ctx context.Context, cfg DumpConfig, sites []ext.ContainerSite, into string, log io.Writer) error {
+	if cfg.DockerHost == "" {
+		dbs := slices.DeleteFunc(databasesOf(sites, cfg.DataDir), func(d database) bool { return d.notHere == "" })
+		if len(dbs) == 0 {
+			return nil
+		}
+		if err := os.MkdirAll(into, 0o700); err != nil {
+			return err
+		}
+		r := &dumpRunner{cfg: cfg, into: into, log: log}
+		for _, d := range dbs {
+			r.one(ctx, d)
+		}
+		return errors.Join(ctx.Err(), r.err)
+	}
 	c, err := NewClient(cfg.DockerHost)
 	if err != nil {
 		return err
@@ -118,6 +138,7 @@ type database struct {
 	dir           string // the data directory inside the container
 	size          int64  // of vol's folder
 	running       bool   // the project should run
+	notHere       string // why this node does not have all of it in the site's files, "" when it has
 	appliedAt     time.Time
 	restored      time.Time // of the restored dump no start has dealt with yet; zero for none
 }
@@ -149,33 +170,82 @@ func databaseOf(sv Service) (d database, ok bool) {
 	return d, ok
 }
 
-// databasesOf are the databases of the sites' projects.
-func databasesOf(sites []ext.ContainerSite) []database {
+// databasesOf are the databases of the sites' projects, and those that this node
+// does not have in a site's files while no service of the site names them.
+func databasesOf(sites []ext.ContainerSite, dataDir string) []database {
 	var out []database
 	for _, cs := range sites {
-		if !cs.Container || cs.ComposeErr != "" {
-			continue
+		var services []Service
+		if cs.Container && cs.ComposeErr == "" {
+			if spec, err := Parse(cs.Compose); err == nil {
+				services = spec.Services
+			}
 		}
-		spec, err := Parse(cs.Compose)
-		if err != nil {
-			continue
-		}
-		for _, sv := range spec.Services {
+		held, herr := dbreplica.Held(dataDir, cs.ViewID)
+		var taken, named []string // the services' names, and the folders of their databases
+		for _, sv := range services {
+			taken = append(taken, sv.Name)
 			if d, ok := databaseOf(sv); ok {
 				d.view, d.running, d.appliedAt = cs.ViewID, wanted(cs), cs.Observed.AppliedAt
 				d.restored = cs.Restoring[d.service]
-				out = append(out, d)
+				if herr != nil {
+					d.notHere = "whether this node has it cannot be told: " + herr.Error()
+				}
+				for _, h := range held {
+					if h.Folder == d.vol.Folder {
+						d.notHere = whyNotHere(h.Reason)
+					}
+				}
+				out, named = append(out, d), append(named, d.vol.Folder)
+			}
+		}
+		for _, h := range held {
+			if slices.Contains(named, h.Folder) {
+				continue
+			}
+			if d, ok := nobodysDatabase(dataDir, cs, h, taken); ok {
+				out, taken = append(out, d), append(taken, d.service)
 			}
 		}
 	}
 	return out
 }
 
+func whyNotHere(r dbreplica.Reason) string {
+	if r == dbreplica.ReasonTakingOver { // or a follower's replica that goes on
+		return "it is in this node's replica, and not in the site's files"
+	}
+	return r.Text()
+}
+
+// nobodysDatabase is the database of a folder that no service names: the project's
+// file is broken, names another folder, or is gone with its container mode. It goes
+// by the name of the service that had it, or of its folder when that service has
+// another database now.
+func nobodysDatabase(dataDir string, cs ext.ContainerSite, h dbreplica.HeldFolder, taken []string) (d database, ok bool) {
+	d = database{view: cs.ViewID, kind: dbexec.MySQL, vol: Volume{Folder: h.Folder}, appliedAt: cs.Observed.AppliedAt, notHere: whyNotHere(h.Reason)}
+	var names []string
+	if r, there, err := dbreplica.Load(dataDir, cs.ViewID, h.Folder); there && err == nil {
+		names = append(names, r.Service)
+	}
+	for _, s := range cs.Observed.Services {
+		if folder, ok := dbreplica.DataFolder(s.Image, s.Volumes); ok && folder == h.Folder {
+			names, d.kind = append(names, s.Name), catalog[s.Image].Database
+		}
+	}
+	for _, d.service = range append(names, h.Folder, "database") {
+		if _, valid := dbdump.ParseName(d.entry(reasonNotHere).Name()); valid && !slices.Contains(taken, d.service) {
+			return d, true
+		}
+	}
+	return d, false
+}
+
 func dumpAll(ctx context.Context, eng dumpEngineAPI, cfg DumpConfig, sites []ext.ContainerSite, into string, log io.Writer) error {
 	if err := os.MkdirAll(into, 0o700); err != nil {
 		return err
 	}
-	dbs := databasesOf(sites)
+	dbs := databasesOf(sites, cfg.DataDir)
 	if len(dbs) == 0 {
 		return nil
 	}
@@ -261,7 +331,9 @@ func (r *dumpRunner) one(ctx context.Context, d database) {
 			r.failed(dbdump.Sync(dir))
 			return
 		}
-		if cause != nil {
+		if reason == reasonNotHere {
+			r.say("%s/%s: not complete in this backup: %s", d.view, d.service, d.notHere)
+		} else if cause != nil {
 			r.say("%s/%s: no consistent copy, its files are copied as they are: %s (%v)", d.view, d.service, reason, cause)
 		} else {
 			r.say("%s/%s: no consistent copy, its files are copied as they are: %s", d.view, d.service, reason)
@@ -286,6 +358,9 @@ func (r *dumpRunner) dump(ctx context.Context, d database, dir string) (n int64,
 		return 0, string(dbexec.ReasonFailed), err
 	} else if waits {
 		return n, "", nil
+	}
+	if d.notHere != "" {
+		return 0, reasonNotHere, nil
 	}
 	if !d.running {
 		if !d.restored.IsZero() && !d.appliedAt.After(d.restored) {
@@ -418,7 +493,7 @@ func (r *dumpRunner) carry(d database, dir string) (n int64, waits bool, err err
 	if _, err := os.Lstat(filepath.Join(pending, d.entry("").NoteName())); err == nil {
 		return 0, false, nil // it was given up
 	}
-	changed, err := changedSince(siteFiles(r.cfg.DataDir, d.view), d, d.appliedAt, fi.ModTime())
+	changed, err := changedSince(r.cfg.DataDir, d.view, d, d.appliedAt, fi.ModTime())
 	if err != nil {
 		return 0, false, err
 	}
@@ -441,13 +516,18 @@ func siteFiles(dataDir, view string) string { return filepath.Join(dataDir, "sit
 // is no longer what d's files stand for: the project started since (a Sitebin
 // that knows no dumps starts it on its files), or a file of the database was
 // written since. A folder that cannot be looked through counts as changed:
-// nobody can say that the two belong together. files is the site's files/,
-// and the project may be writing in it.
-func changedSince(files string, d database, applied, at time.Time) (bool, error) {
+// nobody can say that the two belong together. The project may be writing in it.
+//
+// A folder that a take-over has put there since, and that no project ran on, is no
+// change: its replica is older than the restore.
+func changedSince(dataDir, view string, d database, applied, at time.Time) (bool, error) {
 	if applied.After(at) {
 		return true, nil
 	}
-	root, err := os.OpenRoot(files)
+	if _, _, same, err := takenOver(dataDir, view, d.folder().Folder); err != nil || same {
+		return false, err
+	}
+	root, err := os.OpenRoot(siteFiles(dataDir, view))
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
 	}

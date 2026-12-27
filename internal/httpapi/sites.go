@@ -171,6 +171,9 @@ func (a *API) applySettings(site *store.Site, set updateSet) (err error) {
 	}
 	var stopped *stoppedProject
 	if leaving {
+		if err := a.refuseHeld(site); err != nil {
+			return err
+		}
 		// Before the mode is written: the containers must be gone and their
 		// links purged before Caddy starts serving the tree as files.
 		if stopped, err = a.leaveContainerMode(site); err != nil {

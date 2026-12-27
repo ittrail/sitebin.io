@@ -157,6 +157,36 @@ func TestLoadConfigHealthAndStale(t *testing.T) {
 	}
 }
 
+// Database replicas are on unless a node turns them off, and a value that is
+// neither ends the start with the variable's name.
+func TestAWrongSettingRefusesTheStart(t *testing.T) {
+	const name = "SITEBIN_CLUSTER_DATABASE_REPLICAS"
+	for kind, load := range map[string]func(func(string) string) (Config, error){
+		"a node that joins": LoadConfig, "a member": LoadMemberConfig,
+	} {
+		for v, off := range map[string]bool{"": false, "on": false, " On ": false, "off": true, "OFF": true} {
+			if c, err := load(envOf(map[string]string{name: v})); err != nil || c.ReplicasOff != off {
+				t.Errorf("%s with %q: off %v, err %v, want off %v", kind, v, c.ReplicasOff, err, off)
+			}
+		}
+		for _, v := range []string{"0", "1", "false", "true", "no", "of", "on,off"} {
+			if _, err := load(envOf(map[string]string{name: v})); err == nil || !strings.Contains(err.Error(), name) {
+				t.Errorf("%s with %q: err = %v, want one that names %s", kind, v, err, name)
+			}
+		}
+	}
+
+	dir := t.TempDir()
+	addr := freeAddr(t)
+	if _, err := Init(dir, InitOptions{Name: "node-a", Address: addr, Now: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	n, err := Boot(t.Context(), dir, envOf(map[string]string{"SITEBIN_CLUSTER_LISTEN": addr, name: "disabled"}), Options{Logger: quietLogger()})
+	if n != nil || err == nil || !strings.Contains(err.Error(), name) {
+		t.Fatalf("Boot = %v, %v, want it refused, with the variable's name", n, err)
+	}
+}
+
 // The ports the health listener may not take are the ones the node's other
 // listeners do take.
 func TestOwnPortsAreTheListeners(t *testing.T) {

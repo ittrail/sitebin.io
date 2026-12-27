@@ -500,6 +500,15 @@ input::placeholder { color: var(--ink-faint); }
 .filetable .dirlink .icon { color: var(--amber); margin-right: 7px; }
 .filetable .dirlink:hover { color: var(--amber); }
 .filetable .dirrow .fsize { font-style: italic; }
+.versions .vacts { text-align: right; white-space: nowrap; }
+.versions .vsize { white-space: nowrap; }
+/* On a phone a version is a block: when, how much, and its two buttons. */
+@media (max-width: 640px) {
+  .versions, .versions tbody, .versions tr, .versions td { display: block; }
+  .versions tr { padding: 12px 0; border-top: 1px solid var(--line-soft); }
+  .versions td, .versions tr:first-child td { padding: 3px 0; border-top: 0; }
+  .versions .vacts { text-align: left; padding-top: 8px; }
+}
 
 /* folder browser: Back + breadcrumbs above the file table */
 .crumbs { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: -4px 0 10px; }
@@ -566,7 +575,7 @@ input::placeholder { color: var(--ink-faint); }
 .dnshint {
   margin-top: 14px; padding: 12px 14px; border-radius: 10px;
   background: rgba(16, 23, 39, .8); border: 1px solid var(--line-soft);
-  font-size: 13px; color: var(--ink-dim);
+  font-size: 13px; color: var(--ink-dim); overflow-wrap: anywhere;
 }
 .dnshint code { font: 12px var(--mono); color: var(--ink); background: var(--bg); padding: 2px 6px; border-radius: 5px; }
 

@@ -17,6 +17,8 @@
 //   - serving: every node answers visitors from its own copy and forwards
 //     what is the writer's to it (package forward); Caddy's certificates
 //     are the cluster's (package certstore);
+//   - databases: a follower reaches a project's database on the writer over
+//     the same listener (dbstream.go, dbdial.go);
 //   - roles: a switchover hands the writer's role to another node, and
 //     promotion and resume recover from a writer that is gone;
 //   - the `sitebin cluster` command group and Boot, which `sitebin run` calls

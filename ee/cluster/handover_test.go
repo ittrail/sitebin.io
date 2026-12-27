@@ -13,6 +13,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -515,6 +516,19 @@ func TestNoRotationLeft(t *testing.T) {
 	if !NoRotationLeft(State{Writer: "w", Nodes: []NodeEntry{{ID: "w", Serving: true}}}, out, nil) {
 		t.Error("the writer out of rotation by self: NoRotationLeft = false")
 	}
+	// A member that still compares its copy serves now, but not through a
+	// change of the writer.
+	current, comparing := Currency{InRotation: true, ServingCurrent: true}, in
+	for _, c := range []struct {
+		name string
+		f    Currency
+		want bool
+	}{{"F current", current, false}, {"F comparing", comparing, true}, {"F out", out, true}} {
+		reports := map[string]PeerStatus{"t": {Currency: &current}, "f": {Currency: &c.f}}
+		if got := NoRotationLeftBySwitch(withF(true), current, reports, "w", "t"); got != c.want {
+			t.Errorf("%s: NoRotationLeftBySwitch = %v, want %v", c.name, got, c.want)
+		}
+	}
 }
 
 // Every check refuses with its reason, and then nothing ran: no hook, no
@@ -774,6 +788,8 @@ func TestSwitchRefusalSaysToTryAgainWhileChangesAreStillToApply(t *testing.T) {
 			"1 changes not applied for more than 5 s; 1 changes not applied" + hint},
 		{[]string{"records not received yet"}, "records not received yet" + hint},
 		{[]string{"2 changes not applied", "serving switch is off"}, "2 changes not applied; serving switch is off" + hint},
+		{[]string{"1 changes not applied", "site/x is not here yet", "2 more not here yet"},
+			"1 changes not applied; site/x is not here yet; 2 more not here yet" + hint},
 		{[]string{"2 changes not applied", "version unknown"}, "2 changes not applied; version unknown"},
 		{[]string{"site/x cannot be applied: no space"}, "site/x cannot be applied: no space"},
 		{[]string{"serving switch is off"}, "serving switch is off"},
@@ -783,6 +799,54 @@ func TestSwitchRefusalSaysToTryAgainWhileChangesAreStillToApply(t *testing.T) {
 		if got := notPromotableWhy(c.reasons); got != c.want {
 			t.Errorf("notPromotableWhy(%q) = %q, want %q", c.reasons, got, c.want)
 		}
+	}
+}
+
+// requireTheLosingWayLast: text, what a refused switch to target says of a site
+// this node holds back, tells what helps, and nothing that takes the site's
+// database from the nodes that still have it. Deleting the site does, and so
+// does leaving container mode, which also serves the database's files. The one
+// way that can is the last, for the case that no node has it, with what it
+// loses. The target may be a node without it, so it is not named as the one to
+// promote.
+func requireTheLosingWayLast(t *testing.T, text, target string) {
+	t.Helper()
+	low := strings.ToLower(text)
+	keeps, loses, _ := strings.Cut(low, "only if no node has it any more: ")
+	for part, wants := range map[string][]string{
+		keeps: {"--force does not change that", "wait", "`sitebin cluster status`", "promote --accept-loss` on the node that has it", "is then lost"},
+		loses: {"`sitebin cluster replica forget <site>` on this node", "without its data", "the other nodes then copy that"},
+	} {
+		for _, want := range wants {
+			if !strings.Contains(part, want) {
+				t.Errorf("%q does not say %q", text, want)
+			}
+		}
+	}
+	if strings.Contains(keeps, "forget") {
+		t.Errorf("%q names a way that can lose the last copy before the others", text)
+	}
+	for _, losing := range []string{"delete", "remove", "mode", "empty", "leave the cluster"} {
+		if strings.Contains(low, losing) {
+			t.Errorf("%q names a way that can lose the last copy: %q", text, losing)
+		}
+	}
+	if target != "" && strings.Contains(text, target) {
+		t.Errorf("%q names %s, which may not have the database", text, target)
+	}
+}
+
+func TestTheRefusalForAHeldSiteNamesTheLosingWayLast(t *testing.T) {
+	t.Parallel()
+	for _, held := range [][]string{{"site/a"}, {"site/a", "site/b"}} {
+		got := heldSitesWay(held)
+		if !strings.HasPrefix(got, "; this node holds "+strings.Join(held, ", ")+" back ") {
+			t.Errorf("%q does not name %q", got, held)
+		}
+		requireTheLosingWayLast(t, got, "")
+	}
+	if got := heldSitesWay(nil); got != "" {
+		t.Errorf("nothing is held back: %q", got)
 	}
 }
 
@@ -1909,27 +1973,45 @@ func TestHeldWriteWaitsForTheTargetToStartAsTheWriter(t *testing.T) {
 		t.Errorf("T's process that opened as a follower answers epoch %d naming %s and ready %v, want E + 1 naming T and not ready",
 			pr.State.Epoch, pr.State.Writer, pr.Ready)
 	}
+	// The confirmed step is recorded just before the Offer writes W's state.
+	// From then on that state names T, and W goes on answering visitors: a
+	// page at once, and a write that comes only now is held like the first.
+	waitFor(t, handoverBound, "a state on W that names T", func() bool { return !w.node.writerNow() })
+	if got := visit(t, w, "GET", viewHost(w, c.site.ViewID), "/", "", nil).Code; got != http.StatusOK {
+		t.Errorf("W answered a page %d after its Offer, want 200", got)
+	}
+	late := make(chan int, 1)
+	go func() { late <- uploadVia(w, c.site.EditID, c.pw, "late.txt", writeBody("late.txt")) }()
 	select {
 	case got := <-code:
 		t.Fatalf("W answered the held write %d while T ran as the follower it opened as", got)
+	case got := <-late:
+		t.Fatalf("W answered a write that came after its Offer %d while T ran as the follower it opened as", got)
 	case <-time.After(time.Second):
 	}
 	writeHold(t, old.dir, "")
-	select {
-	case got := <-code:
-		if got != http.StatusOK {
-			t.Fatalf("the held write = %d, want 200", got)
+	for _, x := range []struct {
+		name string
+		code chan int
+	}{{"the held write", code}, {"the write after the Offer", late}} {
+		select {
+		case got := <-x.code:
+			if got != http.StatusOK {
+				t.Fatalf("%s = %d, want 200", x.name, got)
+			}
+		case <-time.After(visitBound):
+			t.Fatal(x.name + " was never answered")
 		}
-	case <-time.After(visitBound):
-		t.Fatal("the held write was never answered")
 	}
 	st := s.done(t, ch)
 	if !slices.ContainsFunc(st.Steps, func(x HandoverStep) bool { return x.Step == "ready" }) {
 		t.Errorf("W's steps %+v have no ready", st.Steps)
 	}
 	c.settle(t, time.Minute, func() string { return c.settled("node-f1", e+1) })
-	if got, ok := siteFile(c.node("node-f1").dir, c.site.ViewID, "held.txt"); !ok || got != writeBody("held.txt") {
-		t.Errorf("T holds held.txt %q (%v), want the held write", got, ok)
+	for _, name := range []string{"held.txt", "late.txt"} {
+		if got, ok := siteFile(c.node("node-f1").dir, c.site.ViewID, name); !ok || got != writeBody(name) {
+			t.Errorf("T holds %s %q (%v), want the held write", name, got, ok)
+		}
 	}
 	if strings.Contains(c.kitOf("node-f1").spec.logs.String(), "a forward reached a node that is not the writer") {
 		t.Error("a forward reached T's process that opened as a follower")
@@ -2032,6 +2114,123 @@ func TestForwardReachingTheWriterAfterItsOfferWaitsForTheTarget(t *testing.T) {
 	}
 	if strings.Contains(c.kitOf("node-w").spec.logs.String(), "a forward reached a node that is not the writer") {
 		t.Error("W's intake refused the forward")
+	}
+}
+
+// forwardSoon is forwardUpload from from to to, failing the test unless it is
+// answered within a second.
+func forwardSoon(t *testing.T, from, to *testNode, editID, pw, name string) (int, string) {
+	t.Helper()
+	got := make(chan func() (int, string), 1)
+	go func() {
+		code, body := forwardUpload(from, to, editID, pw, name, writeBody(name))
+		got <- func() (int, string) { return code, body }
+	}()
+	select {
+	case a := <-got:
+		return a()
+	case <-time.After(time.Second):
+		t.Fatalf("%s's forward was held, want it answered at once", from.node.Self().Name)
+		return 0, ""
+	}
+}
+
+// From holding on, W refuses the target's own forwards at once: T's notice
+// is lost here, so T does not drain yet and still sends them. T's core
+// answers its visitor 503 from that. Another follower's forward is held as
+// before and reaches the new writer.
+func TestForwardFromTheTargetIsRefusedWhileTheWriterHandsOver(t *testing.T) {
+	t.Parallel()
+	c := bootRoles(t, 2, holdLong, func(r *rig) {
+		on := r.followerOpts
+		r.followerOpts = func(o *Options) {
+			on(o)
+			o.noticeServe = func(w http.ResponseWriter, _ *http.Request) bool {
+				writeError(w, http.StatusInternalServerError, codeInternal, "the notice failed here")
+				return true
+			}
+		}
+	})
+	w, tn, f := c.node("node-w"), c.node("node-f1"), c.node("node-f2")
+	writeHold(t, w.dir, "paused")
+	s, ch := c.switchTo(t, "node-f1", nil)
+	skipDrain(t, s)
+	s.held(t, ch, "paused")
+
+	code, body := forwardSoon(t, tn, w, c.site.EditID, c.pw, "from-target.txt")
+	if code != http.StatusServiceUnavailable || !strings.Contains(body, codeNotReady) {
+		t.Errorf("T's forwarded write = %d %s, want 503 %s", code, body, codeNotReady)
+	}
+	// What T's core is told, for a write and for a read.
+	for _, method := range []string{http.MethodPost, http.MethodGet} {
+		uri := "/api/sites/" + c.site.EditID
+		req := httptest.NewRequest(method, "http://"+rigBase+uri, strings.NewReader("x"))
+		rec := httptest.NewRecorder()
+		err := tn.node.Forward(rec, req, ext.Forwarded{ClientIP: visitorIP, Host: rigBase, URI: uri})
+		if !errors.Is(err, ext.ErrWriterUnreachable) || errors.Is(err, errDrainingForward) || rec.Body.Len() != 0 {
+			t.Errorf("T's Forward of a %s = %v, wrote %q; want ErrWriterUnreachable from W", method, err, rec.Body)
+		}
+	}
+
+	held := make(chan string, 1)
+	go func() {
+		code, body := forwardUpload(f, w, c.site.EditID, c.pw, "from-other.txt", writeBody("from-other.txt"))
+		held <- fmt.Sprintf("%d %s", code, body)
+	}()
+	select {
+	case a := <-held:
+		t.Fatalf("W answered the other follower's forward during the hold: %s", a)
+	case <-time.After(time.Second):
+	}
+	writeHold(t, w.dir, "")
+	select {
+	case a := <-held:
+		if !strings.HasPrefix(a, "200 ") {
+			t.Fatalf("the other follower's forward = %s, want 200", a)
+		}
+	case <-time.After(visitBound):
+		t.Fatal("the other follower's forward was never answered")
+	}
+	s.done(t, ch)
+	c.settle(t, time.Minute, func() string { return c.settled("node-f1", c.epoch+1) })
+	dir := c.node("node-f1").dir
+	if got, ok := siteFile(dir, c.site.ViewID, "from-other.txt"); !ok || got != writeBody("from-other.txt") {
+		t.Errorf("T holds from-other.txt %q (%v), want the forwarded write", got, ok)
+	}
+	if _, ok := siteFile(dir, c.site.ViewID, "from-target.txt"); ok {
+		t.Error("the refused write was applied")
+	}
+}
+
+// Once a switchover aborted, the target's forwards go through again.
+func TestForwardFromTheTargetGoesThroughAfterAnAbortedHandover(t *testing.T) {
+	t.Parallel()
+	c := bootRoles(t, 1, holdLong)
+	w, tn := c.node("node-w"), c.node("node-f1")
+	paused, fail := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(fail) })
+	defer release()
+	w.node.SetHandoverHooks(HandoverHooks{Pause: func(context.Context) error {
+		close(paused)
+		<-fail
+		return errors.New("the projects stay up here")
+	}})
+	s, ch := c.switchTo(t, "node-f1", nil)
+	select {
+	case <-paused:
+	case <-time.After(handoverBound):
+		t.Fatal("the switch never paused the projects")
+	}
+	if code, body := forwardSoon(t, tn, w, c.site.EditID, c.pw, "during.txt"); code != http.StatusServiceUnavailable {
+		t.Errorf("T's forward during the hold = %d %s, want 503", code, body)
+	}
+	release()
+	if out := s.outcome(t, ch); !errors.Is(out.err, ErrSwitchAborted) {
+		t.Fatalf("the switch = %+v, %v", out.st, out.err)
+	}
+	code, body := forwardUpload(tn, w, c.site.EditID, c.pw, "after.txt", writeBody("after.txt"))
+	if code != http.StatusOK {
+		t.Fatalf("T's forward after the abort = %d %s, want 200", code, body)
 	}
 }
 

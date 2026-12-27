@@ -131,7 +131,8 @@ func (n *Node) HealthHandler() http.Handler {
 //     was asked to stop while /serve did not answer 503, until it ends
 //     (Stopping).
 //   - 503 for every other reason it is out: its edge does not run, its
-//     serving switch is off, it is stale or not current. A drain at the
+//     serving switch is off, it is stale or not current (one that compares
+//     its copy with a writer that started again still serves). A drain at the
 //     same time changes nothing: the distributor marks such a node down,
 //     and closes what is open on it if it is told to. Nor does a drain
 //     that began while /serve did not answer 200 (drainWaits): such a node

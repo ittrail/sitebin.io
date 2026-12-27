@@ -67,6 +67,15 @@ func TestProviderBootUnsetsJoinToken(t *testing.T) {
 	}
 }
 
+// A project's databases refuse their replicas while a switchover stops them,
+// and that refusal ends by itself. It must outlast the stop: a replica that
+// comes back in the middle of it would keep the database from ending.
+func TestTheRefusalOfReplicasOutlastsThePause(t *testing.T) {
+	if cluster.DatabaseRefusal < 2*pauseMax {
+		t.Errorf("a refusal lasts %v, too short for a pause of up to %v", cluster.DatabaseRefusal, pauseMax)
+	}
+}
+
 // A single instance has no cluster node, and its seams are inert: Cluster
 // is a nil interface, never a typed nil.
 func TestProviderClusterNilOnSingleInstance(t *testing.T) {
@@ -156,7 +165,20 @@ func writerFolder(t *testing.T) string {
 // is set for Boot. It returns the follower's folder and the writer's.
 func followerFolder(t *testing.T) (dir, wdir string) {
 	t.Helper()
-	wdir = t.TempDir()
+	dir, w := followerOfNode(t)
+	return dir, w.dir
+}
+
+// bareWriter is a cluster's writer without a provider.
+type bareWriter struct {
+	*cluster.Node
+	dir string
+}
+
+// followerOfNode is followerFolder, with the writer itself.
+func followerOfNode(t *testing.T) (dir string, _ bareWriter) {
+	t.Helper()
+	wdir := t.TempDir()
 	waddr := freeClusterAddr(t)
 	if _, err := cluster.Init(wdir, cluster.InitOptions{Name: "node-a", Address: waddr, Now: time.Now()}); err != nil {
 		t.Fatal(err)
@@ -185,7 +207,7 @@ func followerFolder(t *testing.T) (dir, wdir string) {
 		t.Fatal(err)
 	}
 	t.Setenv("SITEBIN_CLUSTER_LISTEN", freeClusterAddr(t))
-	return dir, wdir
+	return dir, bareWriter{w, wdir}
 }
 
 // bootProvider boots a provider on dir with a fast, quiet cluster node, and
@@ -204,7 +226,7 @@ func bootProvider(t *testing.T, dir string) *provider {
 		t.Fatal("Boot started no cluster node")
 	}
 	node := p.cluster
-	t.Cleanup(func() { cancel(); <-node.Done() })
+	t.Cleanup(func() { cancel(); <-node.Done(); p.Drain(30 * time.Second) })
 	return p
 }
 
@@ -776,8 +798,8 @@ func TestProviderDemoteStopsEveryWriter(t *testing.T) {
 // fakeDocker is a Docker Engine endpoint for the provider's container
 // wiring, never the host's: it lists the containers and networks a test
 // gives it, records what is removed, detached and pulled, and answers
-// _ping 404, so a runtime's setup fails and it stays idle (it would retry
-// every 30 s). An image check answers 404 (missing) and a pull 500.
+// _ping 404 unless answers says otherwise, so a runtime's setup fails and it stays
+// idle (it would retry every 30 s). An image check answers 404 (missing) and a pull 500.
 type fakeDocker struct {
 	srv        *httptest.Server
 	mu         sync.Mutex
@@ -788,6 +810,8 @@ type fakeDocker struct {
 	detached   []string // "<network> <container>"
 	checks     int
 	pulls      []string
+	up         bool          // _ping is answered
+	mounted    string        // set: Sitebin's container has this data folder, so the runtime's setup works
 	hang       chan struct{} // set: the container list answers only when its request or the test ends
 }
 
@@ -819,6 +843,23 @@ func objectLabels(node string) map[string]string {
 		l["io.sitebin.node"] = node
 	}
 	return l
+}
+
+// answers has the endpoint answer _ping.
+func (d *fakeDocker) answers() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.up = true
+}
+
+// replica lists the container and the network of a database's replica on node.
+func (d *fakeDocker) replica(id, node, site string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	l := map[string]string{"io.sitebin.replica": "true", "io.sitebin.site": site, "io.sitebin.node": node,
+		"io.sitebin.service": "db", "io.sitebin.folder": "db"}
+	d.containers = append(d.containers, map[string]any{"Id": id, "Names": []string{"/" + id}, "State": "running", "Labels": l})
+	d.networks = append(d.networks, map[string]any{"Id": "id-net-" + id, "Name": "net-" + id, "Labels": l})
 }
 
 // container lists a managed container of node ("" = no node's).
@@ -874,16 +915,27 @@ func (d *fakeDocker) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	var filters struct{ Label []string }
+	json.Unmarshal([]byte(r.URL.Query().Get("filters")), &filters)
 	listed := func(all []map[string]any, key string, gone []string) []map[string]any {
 		out := []map[string]any{}
 		for _, o := range all {
-			if !slices.Contains(gone, o[key].(string)) {
+			labels := o["Labels"].(map[string]string)
+			if !slices.Contains(gone, o[key].(string)) && !slices.ContainsFunc(filters.Label, func(l string) bool {
+				k, v, valued := strings.Cut(l, "=")
+				has, ok := labels[k]
+				return !ok || valued && has != v
+			}) {
 				out = append(out, o)
 			}
 		}
 		return out
 	}
 	switch {
+	case path == "/_ping" && d.up:
+	case d.mounted != "" && path == "/containers/selfcontainer/json":
+		json.NewEncoder(w).Encode(map[string]any{"Id": "selfcontainer", "Name": "/sitebin",
+			"Mounts": []map[string]any{{"Type": "bind", "Source": "/srv/data", "Destination": d.mounted}}})
 	case r.Method == http.MethodGet && path == "/containers/json":
 		json.NewEncoder(w).Encode(listed(d.containers, "Id", d.removed))
 	case r.Method == http.MethodPost && strings.HasPrefix(path, "/containers/") && strings.HasSuffix(path, "/stop"):
@@ -957,7 +1009,7 @@ func bootStoppable(t *testing.T, dir string) (*provider, func()) {
 		t.Fatalf("Boot = %v, node %v", err, p.cluster)
 	}
 	node := p.cluster
-	stop := func() { cancel(); <-node.Done() }
+	stop := func() { cancel(); <-node.Done(); p.Drain(30 * time.Second) }
 	t.Cleanup(stop)
 	return p, stop
 }
@@ -1306,6 +1358,17 @@ func TestBootContainerSteps(t *testing.T) {
 		t.Error("BeforeSetAside without an Engine = nil, want an error")
 	}
 
+	if o.ContainersOff {
+		t.Error("the node says that containers are off, and they are on")
+	}
+	t.Setenv("SITEBIN_CONTAINERS", "off")
+	if !newProvider().bootOptions(dir).ContainersOff {
+		t.Error("the node does not say that containers are off")
+	}
+	t.Setenv("SITEBIN_CONTAINERS", "podman") // unknown: the start fails for it, and nothing is claimed
+	if newProvider().bootOptions(dir).ContainersOff {
+		t.Error("a setting that cannot be read counts as off")
+	}
 	t.Setenv("SITEBIN_CONTAINERS", "off")
 	if err := os.Remove(filepath.Join(dir, filepath.FromSlash(cluster.StartContainersFile))); err != nil {
 		t.Fatal(err)
@@ -1582,6 +1645,64 @@ func TestOwnershipTickIdleWhileNotWriter(t *testing.T) {
 	}
 }
 
+// A project that has run, and of which meta.json does not say with what, is asked
+// by its compose file: by the node, which else holds the site back from the
+// others for good, and by the commands, which must see what the node sees.
+func TestTheNodeAndTheCommandsReadAComposeFile(t *testing.T) {
+	dir := writerFolder(t)
+	st, err := store.New(dir, "sitebin.example", 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, _, err := st.Create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().Add(-time.Hour).UTC()
+	if err := st.Update(s, func(m *store.Meta) error {
+		m.Mode, m.Container = store.ModeContainer, &store.ContainerMeta{Enabled: true, Status: store.ContainerError, AppliedAt: &at}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	compose := []byte("services:\n  db:\n    image: mysql-8.4\n    environment:\n      MYSQL_ROOT_PASSWORD: x\n    volumes: ['db:/var/lib/mysql']\n")
+	if err := os.WriteFile(filepath.Join(s.FilesDir(), store.ComposeFile), compose, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	status := func() string {
+		t.Helper()
+		c, ok := newProvider().Command("cluster")
+		if !ok {
+			t.Fatal("no cluster command")
+		}
+		var out strings.Builder
+		if err := c.Run(context.Background(), ext.CommandEnv{DataDir: dir, Getenv: func(string) string { return "" },
+			Stdin: strings.NewReader(""), Stdout: &out, Stderr: io.Discard}, []string{"status"}); err != nil {
+			t.Fatal(err)
+		}
+		return out.String()
+	}
+	if out := status(); !strings.Contains(out, s.ViewID+"/db: ") {
+		t.Errorf("without its database:\n%s", out)
+	}
+	if err := os.Mkdir(filepath.Join(s.FilesDir(), "db"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(s.FilesDir(), "db", "ibdata1"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out := status(); strings.Contains(out, s.ViewID) {
+		t.Errorf("with its database:\n%s", out)
+	}
+	read := newProvider().bootOptions(dir).ComposeServices
+	if read == nil {
+		t.Fatal("the node reads no compose file")
+	}
+	if got, err := read(compose); err != nil || len(got) != 1 || got[0].Name != "db" || !slices.Equal(got[0].Volumes, []string{"db:/var/lib/mysql"}) {
+		t.Errorf("the node reads %+v, %v", got, err)
+	}
+}
+
 // The cluster commands' database list names the enabled container
 // sites whose projects run a database, from any node's folder, and changes
 // nothing there.
@@ -1671,6 +1792,66 @@ func TestSingleInstanceInitUnchanged(t *testing.T) {
 	}
 	if s := d.seen(); len(s.removed) != 0 || len(s.netRemoved) != 0 {
 		t.Errorf("a single instance's start removed %v and %v", s.removed, s.netRemoved)
+	}
+}
+
+// A cluster's writer writes down again that a project ran, which an older version
+// has lost, before its runtime reads a record: a start that fails writes back what
+// it has read. A single instance has nobody who would go by it.
+func TestAWriterNotesLostRunsBeforeItsRuntimeStarts(t *testing.T) {
+	const site = "aaaaaaaaaaaaaaaaaaaaaaaaaa"
+	fill := func(dir string) string {
+		files := filepath.Join(dir, "sites", site, "files")
+		if err := os.MkdirAll(filepath.Join(files, "data"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for name, text := range map[string]string{
+			"../meta.json":                   `{"id":"` + site + `","mode":"container","container":{"enabled":true,"status":"error","message":"no space left on device"}}`,
+			"sitebin-container-compose.yaml": "services:\n  db:\n    image: mysql-8.4\n    environment:\n      MYSQL_ROOT_PASSWORD: x\n    volumes: ['data:/var/lib/mysql']\n",
+			"data/ibdata1":                   "the database",
+		} {
+			if err := os.WriteFile(filepath.Join(files, filepath.FromSlash(name)), []byte(text), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return dir
+	}
+	withContainersEnv(t, newFakeDocker(t), "selfcontainer")
+	start := func(p *provider, host func(*fakeSites) ext.Host) (told []ext.ContainerState) {
+		sites := &fakeSites{infos: map[string]ext.SiteInfo{}, containers: []ext.ContainerSite{{ViewID: site, Container: true}}}
+		var mu sync.Mutex
+		sites.stateSet = func(id string, st ext.ContainerState) {
+			mu.Lock()
+			defer mu.Unlock()
+			if id == site && st.RanHash != "" {
+				if told = append(told, st); p.containers != nil {
+					t.Error("the runtime was there already")
+				}
+			}
+		}
+		if err := initT(t, p, host(sites)); err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+		p.stopContainers()
+		mu.Lock()
+		defer mu.Unlock()
+		return told
+	}
+
+	alone := newProvider()
+	dir := fill(t.TempDir())
+	if err := alone.Boot(context.Background(), dir); err != nil {
+		t.Fatal(err)
+	}
+	if told := start(alone, func(s *fakeSites) ext.Host { return &fakeHost{dir: dir, sites: s} }); len(told) != 0 {
+		t.Errorf("a single instance wrote %+v", told)
+	}
+
+	dir = fill(writerFolder(t))
+	p := bootProvider(t, dir)
+	told := start(p, func(s *fakeSites) ext.Host { return writerHost(dir, s) })
+	if len(told) != 1 || told[0].AppliedAt.IsZero() || told[0].RanHash != store.RanUnknown {
+		t.Errorf("the writer wrote %+v", told)
 	}
 }
 

@@ -48,10 +48,11 @@ func (a *API) analyticsTarget(r *http.Request) (site *store.Site, addr, mount st
 // analyticsScript is GET /_sitebin/analytics.js: the tracker where the site
 // collects on this address, else a stub whose umami.track and
 // umami.identify do nothing, so a page calling them never throws. Both are
-// cached for an hour, so for a site a cluster follower does not serve it
-// answers neither, only the gate's uncached 503 (refuseUnserved).
+// cached for an hour, so for a site a cluster follower does not serve, or
+// does not have, it answers neither, only what the writer answers
+// (refuseUnserved).
 func (a *API) analyticsScript(w http.ResponseWriter, r *http.Request) {
-	if a.refuseUnserved(w, r) {
+	if a.refuseUnserved(w, r, true) {
 		return
 	}
 	name := "static/analytics-stub.js"
@@ -83,11 +84,11 @@ type sendBody struct {
 // analyticsSend is POST /_sitebin/analytics/send. It answers 204 with no
 // body whatever became of the beacon, so a sender learns nothing: not
 // whether the site exists, collects, or kept the record. The one exception
-// is a cluster follower's site it does not serve, which authz already
-// answers 503 at every address: the beacon gets the same, and nothing is
-// recorded (refuseUnserved).
+// is a site a cluster follower does not serve, or does not have: a beacon is
+// never forwarded, so it gets the gate's 503, and nothing is recorded
+// (refuseUnserved).
 func (a *API) analyticsSend(w http.ResponseWriter, r *http.Request) {
-	if a.refuseUnserved(w, r) {
+	if a.refuseUnserved(w, r, false) {
 		return
 	}
 	a.collectBeacon(w, r)
@@ -187,10 +188,10 @@ func withinMount(p, mount string) bool {
 // "don't count me", on every address that serves a site, whether or not the
 // site collects (the page never says which).
 func (a *API) analyticsOptOutPage(w http.ResponseWriter, r *http.Request) {
-	noFraming(w)
-	if a.refuseUnserved(w, r) {
+	if a.refuseUnserved(w, r, true) { // first: a forwarded answer has its headers
 		return
 	}
+	noFraming(w)
 	_, mount, err := a.servingSiteByAddress(r)
 	if err != nil {
 		a.msgPage(w, 404, "Site not found", "There is no site at this address.")
@@ -215,10 +216,10 @@ func (a *API) analyticsOptOutPage(w http.ResponseWriter, r *http.Request) {
 // from the script's own fetch, which mirrors that flag into the cookie, it
 // answers 204. Only the site's own pages may post here.
 func (a *API) analyticsOptOut(w http.ResponseWriter, r *http.Request) {
-	noFraming(w)
-	if a.refuseUnserved(w, r) {
+	if a.refuseUnserved(w, r, true) { // first: a forwarded answer has its headers
 		return
 	}
+	noFraming(w)
 	_, mount, err := a.servingSiteByAddress(r)
 	if err != nil {
 		a.msgPage(w, 404, "Site not found", "There is no site at this address.")

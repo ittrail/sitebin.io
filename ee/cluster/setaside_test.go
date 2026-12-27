@@ -380,7 +380,7 @@ func TestSetAsideWholeTreeWhenRecordsAreMissing(t *testing.T) {
 	newSite(t, st, "<p>b</p>")
 	now := time.Now()
 	salt := "analytics/salts/" + now.UTC().Format("2006-01-02")
-	putFile(t, dir, salt, strings.Repeat("s", 32))
+	putBelow(t, dir, salt, strings.Repeat("s", 32))
 	at := func(s uint64) time.Time { return now.Add(-time.Hour + time.Duration(s)*time.Second) }
 	writeSegment(t, dir, 3, 60, recs(at, 60, store.SiteUnit(a.ViewID), 61, store.SiteUnit(a.ViewID), 62, store.SiteUnit(a.ViewID)))
 	r, err := os.OpenRoot(dir)
@@ -428,7 +428,7 @@ func noSalts(t *testing.T, dir string) {
 	}
 }
 
-func putFile(t *testing.T, dir, rel, body string) {
+func putBelow(t *testing.T, dir, rel, body string) {
 	t.Helper()
 	p := abs(dir, rel)
 	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
@@ -446,7 +446,7 @@ func TestSetAsideHoldsNoSalts(t *testing.T) {
 	dir, st := asideStore(t)
 	a, _ := newSite(t, st, "<p>a</p>")
 	now := time.Now()
-	putFile(t, dir, "analytics/salts/"+now.UTC().Format("2006-01-02"), strings.Repeat("s", 32))
+	putBelow(t, dir, "analytics/salts/"+now.UTC().Format("2006-01-02"), strings.Repeat("s", 32))
 	at := func(s uint64) time.Time { return now.Add(-time.Hour + time.Duration(s)*time.Second) }
 	writeSegment(t, dir, 3, 40, recs(at, 40, store.SiteUnit(a.ViewID), 43, store.UnitSalts, 44, store.SiteUnit(a.ViewID)))
 	if _, err := setAside(dir, takenFrom(4, 3, 42), "node-w-id", now, quietLogger(), nil); err != nil {
@@ -458,8 +458,8 @@ func TestSetAsideHoldsNoSalts(t *testing.T) {
 	}
 	noSalts(t, dir)
 	units := DivergedDir + "/" + name + "/units/"
-	putFile(t, dir, units+"analytics/salts/2026-12-01", "salt")
-	putFile(t, dir, units+"analytics/other", "kept")
+	putBelow(t, dir, units+"analytics/salts/2026-12-01", "salt")
+	putBelow(t, dir, units+"analytics/other", "kept")
 	if err := pruneDiverged(dir, now, quietLogger()); err != nil {
 		t.Fatal(err)
 	}
@@ -477,7 +477,7 @@ func TestSetAsideNothingForSaltsAlone(t *testing.T) {
 	dir, st := asideStore(t)
 	a, _ := newSite(t, st, "<p>a</p>")
 	now := time.Now()
-	putFile(t, dir, "analytics/salts/"+now.UTC().Format("2006-01-02"), strings.Repeat("s", 32))
+	putBelow(t, dir, "analytics/salts/"+now.UTC().Format("2006-01-02"), strings.Repeat("s", 32))
 	at := func(s uint64) time.Time { return now.Add(-time.Hour + time.Duration(s)*time.Second) }
 	writeSegment(t, dir, 3, 40, recs(at, 40, store.SiteUnit(a.ViewID), 43, store.UnitSalts))
 	sums, err := setAside(dir, takenFrom(4, 3, 42), "node-w-id", now, quietLogger(), nil)

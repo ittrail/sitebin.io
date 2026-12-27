@@ -32,21 +32,40 @@ func RemoveNodeContainers(ctx context.Context, dockerHost, node string, unlabell
 	if err != nil {
 		return 0, err
 	}
-	return removeNode(ctx, c, node, unlabelled, selfOrDetect(self))
+	return removeLabelled(ctx, c, labelManaged, node, unlabelled, selfOrDetect(self))
 }
 
-// removeNode is RemoveNodeContainers on an engine. self is Sitebin's own
-// container, which stays attached to the project networks it served: it is
+// RemoveNodeReplicas is RemoveNodeContainers for the replicas of the projects'
+// databases, which the node keeps when it stops being the writer, waits for a start
+// or starts as a follower. Only one that leaves its cluster has them removed. They
+// are not stopped in order first: their files go too.
+func RemoveNodeReplicas(ctx context.Context, dockerHost, node, self string) (int, error) {
+	if node == "" {
+		return 0, errors.New("containers: removing a node's replicas needs the node's id")
+	}
+	c, err := NewClient(dockerHost)
+	if err != nil {
+		return 0, err
+	}
+	return removeLabelled(ctx, c, labelReplica, node, false, selfOrDetect(self))
+}
+
+// removeLabelled removes the node's objects with the label from an engine. self is
+// Sitebin's own container, which stays attached to the networks it served: it is
 // detached first, or the Engine refuses to remove a network.
-func removeNode(ctx context.Context, eng engine, node string, unlabelled bool, self string) (int, error) {
-	list, err := eng.ContainerList(ctx, labelManaged+"=true")
+func removeLabelled(ctx context.Context, eng engine, label, node string, unlabelled bool, self string) (int, error) {
+	mine := func(labels map[string]string) bool {
+		n := labels[labelNode]
+		return labels[label] == "true" && (n == node || unlabelled && n == "")
+	}
+	list, err := eng.ContainerList(ctx, label+"=true")
 	if err != nil {
 		return 0, fmt.Errorf("containers: list containers: %w", err)
 	}
 	n := 0
 	var errs []error
 	for _, c := range list {
-		if !ownObject(c.Labels, node, unlabelled) {
+		if !mine(c.Labels) {
 			continue
 		}
 		if err := removeContainer(ctx, eng, c, func() bool { return false }); err != nil {
@@ -55,12 +74,12 @@ func removeNode(ctx context.Context, eng engine, node string, unlabelled bool, s
 		}
 		n++
 	}
-	nets, err := eng.NetworkList(ctx, labelManaged+"=true")
+	nets, err := eng.NetworkList(ctx, label+"=true")
 	if err != nil {
 		return n, errors.Join(append(errs, fmt.Errorf("containers: list networks: %w", err))...)
 	}
 	for _, nw := range nets {
-		if !ownObject(nw.Labels, node, unlabelled) {
+		if !mine(nw.Labels) {
 			continue
 		}
 		if self != "" {

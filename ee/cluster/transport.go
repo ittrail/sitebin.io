@@ -80,15 +80,7 @@ func (n *Node) newClient(co clientOptions) *Client {
 		MaxIdleConnsPerHost: co.maxIdlePerHost,
 		DisableCompression:  co.disableCompression,
 		IdleConnTimeout:     co.idleTimeout,
-		TLSClientConfig: &tls.Config{
-			MinVersion:   tls.VersionTLS13,
-			Certificates: []tls.Certificate{n.id.TLSCertificate(n.ca.Cert)},
-			RootCAs:      n.ca.Pool(),
-			Time:         n.o.Now,
-			VerifyConnection: func(cs tls.ConnectionState) error {
-				return n.checkListed(cs.ServerName, cs.PeerCertificates)
-			},
-		},
+		TLSClientConfig:     n.peerTLS(),
 		TLSHandshakeTimeout: dialTimeout,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			host, _, err := net.SplitHostPort(addr)
@@ -99,15 +91,11 @@ func (n *Node) newClient(co clientOptions) *Client {
 			if !ok {
 				return nil, ErrNoAddress
 			}
-			st, err := n.store.Current()
+			address, err := n.nodeAddress(id)
 			if err != nil {
 				return nil, err
 			}
-			e, ok := st.Node(id)
-			if !ok || e.Address == "" {
-				return nil, ErrNoAddress
-			}
-			return dialer.DialContext(ctx, network, e.Address)
+			return dialer.DialContext(ctx, network, address)
 		},
 	}
 	return &Client{n: n, dialer: dialer, http: &http.Client{
@@ -116,12 +104,42 @@ func (n *Node) newClient(co clientOptions) *Client {
 	}}
 }
 
+// nodeAddress is the address the state lists for the node with that id.
+func (n *Node) nodeAddress(id string) (string, error) {
+	st, err := n.store.Current()
+	if err != nil {
+		return "", err
+	}
+	e, ok := st.Node(id)
+	if !ok || e.Address == "" {
+		return "", ErrNoAddress
+	}
+	return e.Address, nil
+}
+
+// peerTLS is how this node opens a connection to another member: with its
+// own certificate, and only to the one the state lists for the node that the
+// server name names.
+func (n *Node) peerTLS() *tls.Config {
+	return &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{n.id.TLSCertificate(n.ca.Load().Cert)},
+		// Only the search for an issuer is skipped: the state lists the one
+		// certificate the member may show, and checkListed requires it.
+		InsecureSkipVerify: true,
+		Time:               n.o.Now,
+		VerifyConnection: func(cs tls.ConnectionState) error {
+			return n.checkListed(cs.ServerName, cs.PeerCertificates)
+		},
+	}
+}
+
 // CloseIdleConnections closes the connections the client keeps idle: Boot
 // calls it on a node it drops for another Open of the same folder.
 func (c *Client) CloseIdleConnections() { c.http.CloseIdleConnections() }
 
 // checkListed requires the leaf to be the certificate the state lists for the
-// node that serverName names.
+// node that serverName names, and to be good for it now.
 func (n *Node) checkListed(serverName string, certs []*x509.Certificate) error {
 	id, ok := nodeIDFromHost(serverName)
 	if !ok || len(certs) == 0 {
@@ -135,7 +153,10 @@ func (n *Node) checkListed(serverName string, certs []*x509.Certificate) error {
 	if !ok || e.Fingerprint != pki.Fingerprint(certs[0]) {
 		return ErrNotListed
 	}
-	return nil
+	if name, _ := pki.NodeIDOf(certs[0]); name != id {
+		return ErrNotListed
+	}
+	return pki.VerifyListed(certs[0], n.o.Now())
 }
 
 // errNotHTTPS refuses a request that would not use TLS.

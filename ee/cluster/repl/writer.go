@@ -76,6 +76,9 @@ type Writer struct {
 	peerOf  func(*http.Request) string // peerKey; tests name peers themselves
 	perPeer int                        // stream slots one peer may hold
 
+	// ready is SetSiteReady's question; nil: every site is ready.
+	ready atomic.Pointer[func(site string) (bool, error)]
+
 	streamMu    sync.Mutex
 	streams     int            // stream slots held, of MaxStreams
 	peerStreams map[string]int // stream slots held, by peer
@@ -214,6 +217,106 @@ func (w *Writer) Attach(l Locks) {
 	if l != nil {
 		w.locks.Store(&lockBox{l})
 	}
+}
+
+// SetSiteReady sets the question whether a container site is ready to be
+// copied; nil: every site is. A new writer needs it while it still has to
+// move a site's database in from its own replica: its files lack the
+// database until then, and a follower that copied them would delete its own.
+//
+// While the answer is no, or an error, the site's manifest is 503
+// SITE_NOT_READY, which a follower tries again and changes no file for, and its
+// digest is NotReadyDigest, so no follower takes itself for equal. The site's
+// state (its lock, its passwords) is answered as ever. A follower that does not
+// have the site serves the others meanwhile, names this one in its currency and
+// is not promotable. The answer does not count for a site that is gone, or that
+// never was in container mode: it has no database to wait for. It does for one
+// that has left the mode: its files here lack the database all the same, and
+// the last copy may be a follower's. That one keeps its copy and leaves the
+// site's visitors to this node until the answer is yes, so whoever answers must
+// come to a yes for such a site too.
+//
+// Set it before Attach: until then no site is answered, so none slips
+// through. The answer must be quick, and a site that was ready must stay so.
+// Mark the site's unit in the journal once it is ready: the followers then
+// ask at once, and not only when their retry (up to maxBackoff) is due.
+func (w *Writer) SetSiteReady(ready func(site string) (bool, error)) {
+	if ready == nil {
+		w.ready.Store(nil)
+		return
+	}
+	w.ready.Store(&ready)
+}
+
+// errSiteNotReady: the site is not ready to be copied (SetSiteReady).
+var errSiteNotReady = errors.New("repl: the site is not ready to be copied")
+
+// siteReady asks SetSiteReady's question: nil, or why the site is not ready,
+// an errSiteNotReady.
+func (w *Writer) siteReady(id string) error {
+	ready := w.ready.Load()
+	if ready == nil {
+		return nil
+	}
+	switch ok, err := (*ready)(id); {
+	case err != nil:
+		return fmt.Errorf("%w, because nobody knows whether it is: %w", errSiteNotReady, err)
+	case !ok:
+		return errSiteNotReady
+	}
+	return nil
+}
+
+// heldBack reads whether the site, which is not ready for the reason why, is
+// held back for that: only one that is, or was, in container mode has a
+// database to wait for. Meta.Container stays when a site leaves the mode.
+func (w *Writer) heldBack(root *os.Root, id string, why error) (bool, error) {
+	s, err := readSite(root, id)
+	if err != nil {
+		return false, err
+	}
+	if kind, m := classify(&s, id); kind != metaKnown || m.Mode != store.ModeContainer && m.Container == nil {
+		return false, nil
+	}
+	if why != errSiteNotReady { // a plain no is what a take-over looks like
+		w.log.Warn("repl: a site is held back from the followers", "unit", store.SiteUnit(id), "err", why)
+	}
+	return true, nil
+}
+
+// HeldBack reports whether the site is held back from the followers now: a
+// site that is, or was, in container mode and is not ready to be copied, or one
+// whose state cannot be read meanwhile.
+func (w *Writer) HeldBack(site string) bool {
+	why := w.siteReady(site)
+	if why == nil {
+		return false
+	}
+	root, err := os.OpenRoot(w.o.DataDir)
+	if err != nil {
+		return true
+	}
+	defer root.Close()
+	held, err := w.heldBack(root, site, why)
+	return held || err != nil
+}
+
+// digestNow is the digest of the unit name as it is answered: the walk's, or
+// NotReadyDigest. It is asked now and not in the walk, which may be older than
+// the answer. A site that is not ready and whose state cannot be read is no
+// follower's equal either: its manifest says what is wrong.
+func (w *Writer) digestNow(name, digest string) string {
+	if w.ready.Load() == nil {
+		return digest
+	}
+	u, err := units.Parse(name)
+	if err != nil || u.Kind != units.Site {
+		return digest
+	}
+	if !w.HeldBack(u.Key) {
+		return digest
+	}
+	return NotReadyDigest
 }
 
 // locksFor returns the locks to read u under, or false while the Writer is
@@ -724,7 +827,7 @@ func (w *Writer) handleDigests(rw http.ResponseWriter, r *http.Request) {
 		if e.failed {
 			a.Failed = append(a.Failed, e.name)
 		} else {
-			a.Units = append(a.Units, UnitDigest{Unit: e.name, Digest: e.digest})
+			a.Units = append(a.Units, UnitDigest{Unit: e.name, Digest: w.digestNow(e.name, e.digest)})
 		}
 	}
 	if end < len(entries) {
@@ -915,6 +1018,10 @@ func (w *Writer) handleManifest(rw http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	var why error // why the site is not ready
+	if u.Kind == units.Site {
+		why = w.siteReady(u.Key)
+	}
 	var a ManifestAnswer
 	large := false
 	defer func() {
@@ -926,6 +1033,13 @@ func (w *Writer) handleManifest(rw http.ResponseWriter, r *http.Request) {
 		if siteKind(u) {
 			if err := sitesPresent(root); err != nil {
 				return err
+			}
+		}
+		if why != nil {
+			if held, err := w.heldBack(root, u.Key, why); err != nil {
+				return err
+			} else if held {
+				return why
 			}
 		}
 		list := func(max int) (store.Manifest, error) { return w.list(r.Context(), root, u, int64(max)) }
@@ -956,6 +1070,10 @@ func (w *Writer) handleManifest(rw http.ResponseWriter, r *http.Request) {
 	}
 	if errors.Is(err, errLargeBusy) {
 		busy(rw, false)
+		return
+	}
+	if errors.Is(err, errSiteNotReady) {
+		fail(rw, http.StatusServiceUnavailable, CodeSiteNotReady, "the site is not ready to be copied yet")
 		return
 	}
 	if err != nil {

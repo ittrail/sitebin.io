@@ -127,9 +127,9 @@ func removeContainer(ctx context.Context, eng engine, c ContainerSummary, siteGo
 	return nil
 }
 
-// siteGone reports whether the site was deleted. One that cannot be read may
+// siteDeleted reports whether the site was deleted. One that cannot be read may
 // still be there.
-func (m *Manager) siteGone(id string) bool {
+func (m *Manager) siteDeleted(id string) bool {
 	_, err := m.sites.ContainerSite(id)
 	return errors.Is(err, ext.ErrSiteGone)
 }

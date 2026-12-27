@@ -50,6 +50,9 @@ func serial() (*big.Int, error) {
 	return rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
 }
 
+// CAName is the common name of every CA of the cluster.
+func CAName(clusterID string) string { return "Sitebin cluster " + clusterID }
+
 // NewCA creates a self-signed CA for the cluster.
 func NewCA(clusterID string, now time.Time) (*CA, error) {
 	key, err := NewKey()
@@ -62,7 +65,7 @@ func NewCA(clusterID string, now time.Time) (*CA, error) {
 	}
 	tmpl := &x509.Certificate{
 		SerialNumber:          sn,
-		Subject:               pkix.Name{CommonName: "Sitebin cluster " + clusterID},
+		Subject:               pkix.Name{CommonName: CAName(clusterID)},
 		NotBefore:             now.Add(-Backdate),
 		NotAfter:              now.Add(CAValidity),
 		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
@@ -183,6 +186,11 @@ func VerifyNode(cert, caCert *x509.Certificate, now time.Time) error {
 	}
 	return nil
 }
+
+// VerifyListed is VerifyNode for a certificate that the cluster state lists by its
+// fingerprint, which stands for all of it, the signature included: whoever issued
+// it, it is its own anchor. Its name, its uses and its dates are checked all the same.
+func VerifyListed(cert *x509.Certificate, now time.Time) error { return VerifyNode(cert, cert, now) }
 
 func pemBlock(typ string, der []byte) []byte {
 	return pem.EncodeToMemory(&pem.Block{Type: typ, Bytes: der})

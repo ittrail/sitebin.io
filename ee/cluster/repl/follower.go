@@ -5,6 +5,7 @@ package repl
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -71,11 +72,14 @@ type FollowerOptions struct {
 	ClusterID     string        // a cluster-id unit naming another id is refused
 	CAFingerprint string        // a cluster-ca unit with another certificate is refused
 	Reconcile     time.Duration // 10 min
-	Now           func() time.Time
-	Logger        *slog.Logger
-	SiteWorkers   int                           // 2
-	BulkWorkers   int                           // 1
-	Between       func(unit, step string) error // tests only: passed to every Commit
+	// NewCA, when set, says of another certificate in a cluster-ca unit whether the
+	// cluster has replaced its CA with it.
+	NewCA       func(*x509.Certificate) bool
+	Now         func() time.Time
+	Logger      *slog.Logger
+	SiteWorkers int                           // 2
+	BulkWorkers int                           // 1
+	Between     func(unit, step string) error // tests only: passed to every Commit
 	// SecretChanged, when set, is called after a round of the secret unit
 	// that leaves this node's .secret other than LoadedSecret's:
 	// the core read it at its start, so the node ends to start
@@ -84,6 +88,28 @@ type FollowerOptions struct {
 	// nothing is compared.
 	SecretChanged func()
 	LoadedSecret  func() (secret []byte, ok bool)
+	// ExcludeFolders names the root folders of a site's files this node does
+	// not copy; asked at every apply and digest comparison, also for a site
+	// that is not in container mode, where the answer does not count. An
+	// error leaves the unit of a container site for a retry and changes
+	// nothing. Nil: nothing is left out. It must be quick and must not wait
+	// for the follower: it is asked under the site's mutex too, where it
+	// keeps a lock or a password change of the site waiting.
+	ExcludeFolders func(site string) ([]string, error)
+	// SiteApplied is called after all of a site's files were applied once,
+	// also when none differed. An apply that failed, one that had to leave a
+	// file for the next round, one during which the writer changed (it applies
+	// nothing), and one of a site that is gone call nothing.
+	//
+	// It runs outside every lock of the follower, so it may call it, in the
+	// goroutine that made the copy: a lane's worker, or whoever waits in
+	// CatchUp, ReconcileNow or SyncUnits; for several sites at once. So it
+	// must return quickly: a slow one holds up the lane's other sites, a
+	// switchover that waits for this node, and the stop.
+	//
+	// With it set, a container site's file that grew since the manifest is
+	// taken as it is, not left for the next round.
+	SiteApplied func(site string, c SiteCopy)
 }
 
 const (
@@ -121,6 +147,9 @@ const (
 	// backoff after that.
 	tightenRetry           = time.Second
 	defaultTightenRetryFor = time.Minute
+	// defaultRecheckPause is how long after a report of a site's copy a
+	// Recheck of that site waits.
+	defaultRecheckPause = 10 * time.Second
 )
 
 var (
@@ -161,6 +190,14 @@ type lane struct {
 type siteState struct {
 	mu  sync.Mutex
 	gen uint64
+	// told is when SiteApplied was last told of a copy of the site, by the
+	// real clock; under the follower's mu.
+	told time.Time
+	// recheck asks for the site again once the pause after that report is
+	// over (Recheck); nil while nobody did. asked is when somebody last did, by
+	// the follower's clock. Both under the follower's mu.
+	recheck *time.Timer
+	asked   time.Time
 }
 
 // Follower applies the writer's units to this node's data folder.
@@ -179,6 +216,8 @@ type Follower struct {
 	resetH         journal.Position // the newest reset's H: only a walk at or past it settles that reset
 	hold           bool             // the last journal answer may not be applied from
 	contact        time.Time
+	heard          time.Time // the last answer whose records were taken, of the boot the cursor belongs to
+	knownTo        time.Time // heard as it was when the writer started again since the last reconciliation (Progress.KnownTo)
 	head           journal.Position
 	writerBoot     string
 	writerFormat   int
@@ -197,6 +236,8 @@ type Follower struct {
 	// notServed is the set of sites whose unit keeps failing, copied
 	// on write under mu; Serves reads it without a lock.
 	notServed atomic.Pointer[map[string]struct{}]
+	// folders is ExcludeFolders and SiteApplied; never nil (SetFolders).
+	folders atomic.Pointer[folderHooks]
 
 	reconMu sync.Mutex // one reconciliation at a time
 	running atomic.Bool
@@ -208,6 +249,7 @@ type Follower struct {
 	// tightenRetryFor bounds the fixed retries of a tighten that keeps
 	// failing for a transient cause (tightenFailedLocked); tests shrink it.
 	tightenRetryFor time.Duration
+	recheckPause    time.Duration // defaultRecheckPause; under mu
 	// testBeforeSiteLock runs in a site apply right before it takes the
 	// site's meta mutex. Tests only.
 	testBeforeSiteLock func(id string)
@@ -262,8 +304,9 @@ func NewFollower(o FollowerOptions) (*Follower, error) {
 		pending: map[string]*pend{}, held: map[string]uint64{}, runs: map[*reconRun]bool{},
 		changed: make(chan struct{}), sites: map[string]*siteState{}, logged: map[string]time.Time{},
 		streamIdle: defaultStreamIdle, streamMax: defaultStreamMax, busyWarn: defaultBusyWarn,
-		tightenRetryFor: defaultTightenRetryFor,
+		tightenRetryFor: defaultTightenRetryFor, recheckPause: defaultRecheckPause,
 	}
+	f.SetFolders(o.ExcludeFolders, o.SiteApplied)
 	for i := range f.lanes {
 		f.lanes[i] = &lane{queued: map[item]bool{}, wake: make(chan struct{}, 1)}
 	}
@@ -333,6 +376,7 @@ func (f *Follower) crossLocked(epoch uint64) (continued, changed bool) {
 		f.startDue = true
 		return true, true
 	}
+	f.knownTo = time.Time{} // the new epoch may be another history
 	if f.due && f.dueStored {
 		return false, false
 	}
@@ -586,10 +630,11 @@ var (
 )
 
 // persistentCause says why err, a unit's failure, will not go away by
-// trying again, or "" when it may: a network error, a timeout, a BUSY
-// answer, another 5xx, a cancelled context, an error of this node's own
-// tree (but not one that is too large to list). A persistent failure costs the unit's site and promotability, never
-// the node's rotation.
+// trying again, or may last until an operator acts (errNotReadyNotHere,
+// errNotReadyLeftMode); "" when it may go away: a network error, a timeout, a
+// BUSY answer, another 5xx, a cancelled context, an error of this node's own
+// tree (but not one that is too large to list). A persistent failure costs the
+// unit's site and promotability, never the node's rotation.
 func persistentCause(err error) string {
 	var pe *wire.PeerError
 	switch {
@@ -607,6 +652,10 @@ func persistentCause(err error) string {
 		return "the writer's copy is another cluster's"
 	case errors.Is(err, fsx.ErrTooLarge):
 		return "this node's copy lists more than a unit may"
+	case errors.Is(err, errNotReadyNotHere):
+		return "the writer is not ready to have it copied, and this node has no usable copy of it"
+	case errors.Is(err, errNotReadyLeftMode):
+		return "the writer is not ready to have it copied, and it is no longer in container mode there; this node keeps its copy"
 	case errors.As(err, &pe) && pe.Code == CodeWalkFailed:
 		return "the writer cannot read it"
 	case errors.As(err, &pe) && pe.Status == http.StatusBadRequest:
@@ -737,6 +786,7 @@ func (f *Follower) accept(a JournalAnswer, status int, consume bool) (reset, sta
 		// reconciliation runs.
 		f.hold, f.due = true, true
 		f.dueStored = true
+		f.knownTo = time.Time{}
 		f.mu.Unlock()
 		f.persist()
 		return false, false, h, fmt.Errorf("repl: the writer is at epoch %d, this node at %d", a.Epoch, epoch)
@@ -775,7 +825,7 @@ func (f *Follower) accept(a JournalAnswer, status int, consume bool) (reset, sta
 		// high, until those units apply. That is safe (they are queued, at
 		// that head), and brief: the node is not promotable meanwhile.
 		if continued, _ := f.crossLocked(a.Epoch); continued {
-			f.boot, f.startDue = a.Boot, false
+			f.boot, f.startDue, f.heard = a.Boot, false, f.contact
 			h = journal.Position{Epoch: a.Epoch, Seq: a.Head}
 			f.broadcastLocked()
 			f.mu.Unlock()
@@ -795,8 +845,16 @@ func (f *Follower) accept(a JournalAnswer, status int, consume bool) (reset, sta
 		f.due, f.startDue = false, false
 		f.dueStored = true
 		f.resetGen++
+		switch {
+		case f.cursor.Epoch != a.Epoch, a.Boot == f.boot && status == http.StatusGone:
+			// Another history, or changes the running writer made and this
+			// node will never hear of one by one: a lock may be among them.
+			f.knownTo = time.Time{}
+		case f.reconciled:
+			f.knownTo = f.heard
+		}
 		f.reconciled = false
-		f.boot = a.Boot
+		f.boot, f.heard = a.Boot, f.contact
 		f.cursor = journal.Position{Epoch: a.Epoch, Seq: a.Head}
 		f.resetH = f.cursor
 		// What was pending is part of the state at the head now; the
@@ -810,6 +868,7 @@ func (f *Follower) accept(a JournalAnswer, status int, consume bool) (reset, sta
 		f.persist()
 		return true, false, h, nil
 	}
+	f.heard = f.contact
 	now := f.now()
 	var bad []string
 	for _, r := range a.Records {
@@ -1017,8 +1076,8 @@ func (f *Follower) removeLocked(p *pend) {
 // longer counted against the serving lag, it settles the reconciliations
 // that wait for it as unknown, and it is still tried again on its backoff
 // and at every record. While a site's own unit is in that state, this node
-// does not serve the site at all (Serves): its copy may be looser than the
-// writer's. Entering the state is logged at ERROR, once.
+// does not answer for the site from its copy (Serves), which may be looser than
+// the writer's: the writer answers. Entering the state is logged at ERROR, once.
 //
 // Leaving it (cause "", reported as left) starts the unit afresh, as far as
 // it stays pending: its backoff is reset and it is
@@ -1035,12 +1094,12 @@ func (f *Follower) failingLocked(p *pend, cause string, err error) (left bool) {
 	case was == "":
 		what := "is not promotable until it applies"
 		if p.u.Kind == units.Site {
-			what = "does not serve the site, and is not promotable, until it applies"
+			what = "leaves the site's visitors to the writer, and is not promotable, until it applies"
 		}
 		f.log.Error("repl: a unit keeps failing, for a cause retrying cannot fix; it is tried again, and this node "+what,
 			"unit", p.u.Name, "cause", cause, "err", errText(err))
 	case cause == "":
-		f.log.Info("repl: a unit that kept failing applies again", "unit", p.u.Name)
+		f.log.Info("repl: a unit no longer keeps failing", "unit", p.u.Name)
 		p.failures, p.notBefore = 0, time.Time{}
 		if p.timer != nil {
 			p.timer.Stop()
@@ -1109,8 +1168,13 @@ type outcome struct {
 	// writerBusy says the writer was the busy one.
 	busyAfter  time.Duration
 	writerBusy bool
-	unequal    bool   // applied as far as this node may, still not the writer's (an expired salt it never writes)
-	failing    string // err is persistent, for this cause
+	unequal    bool      // applied as far as this node may, still not the writer's (an expired salt it never writes)
+	failing    string    // err is persistent, for this cause
+	copied     *siteCopy // a site's files were all applied once; nil when not
+	waits      bool      // err is that the writer holds a container site back that is here: only its files wait
+	// looked says that a tighten looked at this node's copy of the site, and
+	// missing that there is no usable one of a site the writer has.
+	looked, missing bool
 }
 
 // finish releases it and records what it came to.
@@ -1123,6 +1187,9 @@ func (f *Follower) finish(it item, ver uint64, out outcome) {
 	p := f.pending[it.unit]
 	if p == nil {
 		return
+	}
+	if out.looked {
+		p.missing = out.missing
 	}
 	if out.unequal && out.err == nil {
 		// Applied as far as this node may: the runs that wait for it end
@@ -1138,6 +1205,17 @@ func (f *Follower) finish(it item, ver uint64, out outcome) {
 		return
 	}
 	p.busySince = time.Time{}
+	if !it.tighten && out.err == nil {
+		p.missing = false // it is here now, or gone on the writer
+	}
+	if out.filesOnly && out.dirty && out.copied != nil && p.containerFiles() && out.copied.began.After(p.received) {
+		// A database that writes all the time changes a file during every
+		// copy, and stays pending. All of its files as of the begin of this
+		// copy are here: that is how late it is. Only while the site's own
+		// state is applied: a lock or a password that is still missing here
+		// is as late as its record, whatever the files are.
+		p.received = out.copied.began
+	}
 	left := false
 	switch {
 	case out.failing != "":
@@ -1147,6 +1225,13 @@ func (f *Follower) finish(it item, ver uint64, out outcome) {
 		f.unknownLocked(it.unit)
 	case !it.tighten && out.err == nil:
 		left = f.failingLocked(p, "", nil) // it applied
+	case out.waits && p.containerFiles():
+		// The site's state is applied, and its files wait for the writer, as
+		// they may: what kept the unit failing until now is over. Its files
+		// are as old as before: none came with this.
+		received := p.received
+		f.failingLocked(p, "", nil)
+		p.received = received
 	}
 	if it.tighten {
 		if out.err != nil {
@@ -1312,7 +1397,7 @@ func (f *Follower) process(ctx context.Context, it item, ver uint64) {
 	}
 	var be *busyError
 	if errors.As(out.err, &be) {
-		out = outcome{busy: true, busyAfter: be.after, writerBusy: true}
+		out = outcome{busy: true, busyAfter: be.after, writerBusy: true, looked: out.looked, missing: out.missing}
 	}
 	if out.err != nil && ctx.Err() == nil && !errors.Is(out.err, errHold) {
 		// A persistent failure is logged once, at ERROR, as it enters the
@@ -1329,10 +1414,12 @@ func (f *Follower) process(ctx context.Context, it item, ver uint64) {
 
 // apply applies a unit: a site through the site rules, anything else in full.
 func (f *Follower) apply(ctx context.Context, u units.Unit) outcome {
-	if u.Kind == units.Site {
-		return f.applySite(ctx, u)
+	if u.Kind != units.Site {
+		return f.applyUnit(ctx, u)
 	}
-	return f.applyUnit(ctx, u)
+	out := f.applySite(ctx, u)
+	f.tellApplied(u.Key, out.copied) // the site's mutex is released by now
+	return out
 }
 
 func (f *Follower) holding() bool {
@@ -1344,6 +1431,10 @@ func (f *Follower) holding() bool {
 func (f *Follower) siteState(id string) *siteState {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	return f.siteStateLocked(id)
+}
+
+func (f *Follower) siteStateLocked(id string) *siteState {
 	s := f.sites[id]
 	if s == nil {
 		s = &siteState{}

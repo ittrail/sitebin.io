@@ -51,6 +51,7 @@ const (
 	CodeWalkFailed    = "WALK_FAILED"    // 500: the unit or the data folder could not be read
 	CodeJournalFailed = "JOURNAL_FAILED" // 500: the journal could not be read
 	CodeNotReady      = "NOT_READY"      // 503: the stores are not attached yet
+	CodeSiteNotReady  = "SITE_NOT_READY" // 503: the site is held back until it is ready to be copied (Writer.SetSiteReady)
 	CodeBusy          = "BUSY"           // 503, Retry-After 1
 	CodeStalled       = "STALLED"        // 503: the journal cannot make marks durable
 	CodeClosed        = "CLOSED"         // 503: the journal is closed
@@ -76,7 +77,12 @@ type JournalAnswer struct {
 	Records       []journal.Record `json:"records"`
 }
 
-// UnitDigest is one unit's digest (store.Manifest.Digest).
+// NotReadyDigest stands for the digest of a site that is not ready to be
+// copied (Writer.SetSiteReady). It is no digest, so no follower's equals it:
+// each asks for the site, and is told so.
+const NotReadyDigest = "not-ready"
+
+// UnitDigest is one unit's digest (store.Manifest.Digest), or NotReadyDigest.
 type UnitDigest struct {
 	Unit   string `json:"u"`
 	Digest string `json:"d"`

@@ -93,19 +93,33 @@ func (p *provider) handleOAuthStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	state, nonce := ids.New(), ids.New()
-	// Bind state+nonce in a signed cookie to defeat CSRF/replay.
-	subject := string(prov) + "|" + state + "|" + nonce
+	purpose := ""
 	if r.URL.Query().Get("again") == "1" {
-		subject += "|again" // sent back once already, see askConsent
+		purpose = stateAgain // sent back once already, see askConsent
 	}
-	token := p.oauthSigner().Sign(subject, time.Now(), oauthStateTTL)
-	p.setCookie(w, oauthCookie, token, oauthStateTTL)
+	p.setOAuthState(w, prov, state, nonce, purpose)
 	url, err := p.oidc.AuthCodeURL(r.Context(), prov, state, nonce, r.URL.Query().Get("fresh") == "1")
 	if err != nil {
 		p.renderMessage(w, msgView{Title: "Sign-in unavailable", Body: "This provider is temporarily unavailable. Try again shortly.", Back: "/account/login?stay=1"})
 		return
 	}
 	http.Redirect(w, r, url, http.StatusSeeOther)
+}
+
+// What a started sign-in is for, when it is not the ordinary one.
+const (
+	stateAgain   = "again"   // the second try, after consent was missing
+	stateConfirm = "confirm" // a signed-in person confirms who they are
+)
+
+// setOAuthState binds state and nonce to this browser in a signed cookie, to
+// defeat CSRF and replay.
+func (p *provider) setOAuthState(w http.ResponseWriter, prov account.Provider, state, nonce, purpose string) {
+	subject := string(prov) + "|" + state + "|" + nonce
+	if purpose != "" {
+		subject += "|" + purpose
+	}
+	p.setCookie(w, oauthCookie, p.oauthSigner().Sign(subject, time.Now(), oauthStateTTL), oauthStateTTL)
 }
 
 func (p *provider) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
@@ -129,13 +143,25 @@ func (p *provider) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
 		p.oauthError(w, "Sign-in verification failed. Please try again.")
 		return
 	}
+	confirm := len(parts) == 4 && parts[3] == stateConfirm
 	if e := r.URL.Query().Get("error"); e != "" {
+		if confirm {
+			p.notConfirmed(w, "Your sign-in provider did not sign you in again, so nothing was changed.")
+			return
+		}
 		p.oauthError(w, "The provider reported an error: "+e)
 		return
 	}
-	again := len(parts) == 4
+	again := len(parts) == 4 && parts[3] == stateAgain
 	id, err := p.oidc.Exchange(r.Context(), prov, r.URL.Query().Get("code"), parts[2])
 	switch {
+	case confirm && err != nil:
+		slog.Warn("confirm: code exchange failed", "provider", prov, "err", err)
+		p.notConfirmed(w, "The sign-in could not be completed, so nothing was changed. Please try again.")
+		return
+	case confirm:
+		p.finishConfirm(w, r, id)
+		return
 	case errors.Is(err, authn.ErrConsentRequired):
 		p.askConsent(w, r, prov, again)
 		return

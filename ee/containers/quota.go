@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ittrail/sitebin.io/ee/cluster/dbreplica"
 	"github.com/ittrail/sitebin.io/internal/ext"
 	"github.com/ittrail/sitebin.io/internal/snapshots"
 )
@@ -95,7 +96,9 @@ func (m *Manager) beforeConfined(cs ext.ContainerSite, present []ContainerSummar
 // setQuota brings the file system's limit for a site's files in line with the
 // owner's plan, as both are now: one call at a time and site, each with the
 // site read anew, so that none sets what another one has replaced. A site that
-// runs no projects has no limit.
+// runs no projects has no limit, and neither has one while this node's copy of
+// a database is to be taken over: it must fit, and nothing runs before that is
+// done. The start after it sets the limit again.
 //
 // With start, all that is there is gone through, since files may have come by a
 // way that leaves them out. That happens once for each start: a running app
@@ -124,7 +127,13 @@ func (m *Manager) setQuota(ctx context.Context, id string, start bool) error {
 	if m.keepsQuotas() {
 		switch cs, err := m.sites.ContainerSite(id); {
 		case err == nil && cs.Container:
-			q = quotaOf(m.keptCaps(cs))
+			waits, err := m.takeOverWaits(id)
+			if err != nil {
+				return nil // as below
+			}
+			if !waits {
+				q = quotaOf(m.keptCaps(cs))
+			}
 		case err != nil && !errors.Is(err, ext.ErrSiteGone):
 			return nil // read again at the next measurement
 		}
@@ -163,6 +172,20 @@ func (m *Manager) setQuota(ctx context.Context, id string, start bool) error {
 		return err
 	}
 	return nil
+}
+
+// takeOverWaits reports whether a copy of a database that is on this node is
+// still to be put among the site's files.
+func (m *Manager) takeOverWaits(id string) (bool, error) {
+	if m.cfg.Node == "" {
+		return false, nil
+	}
+	recs := dbreplica.ListSite(m.dataDir, id)
+	if recs.Err != nil {
+		return false, recs.Err
+	}
+	asked, err := dbreplica.ListUses(m.dataDir, id)
+	return len(recs.Records)+len(asked) > 0, err
 }
 
 // quotaLoop keeps the limits in line with the plans, beside the scans: no

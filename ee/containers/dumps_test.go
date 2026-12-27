@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ittrail/sitebin.io/ee/cluster/dbreplica"
 	"github.com/ittrail/sitebin.io/ee/dbexec"
 	"github.com/ittrail/sitebin.io/internal/dbdump"
 	"github.com/ittrail/sitebin.io/internal/ext"
@@ -243,6 +244,100 @@ func TestDumpSaysWhyAProjectThatDoesNotRunHasNone(t *testing.T) {
 	r.want(t, "a/db.mysql.none-stopped", "b/db.mysql.none-unreachable")
 }
 
+// A node of a cluster may not have all of a database in the site's files: it is in a
+// replica here, or was never copied. The backup says so of that database, also when
+// its project is meant to rest and with containers off, and not that its files were
+// copied as they are.
+func TestDumpNamesADatabaseThatIsNotInTheFiles(t *testing.T) {
+	for _, off := range []bool{false, true} {
+		r := newDumpRun(t)
+		r.eng.add("c2", viewB, "db", "", &fakeDB{dataDir: "/var/lib/mysql/", dump: mysqlDump})
+		rests := containerSite(viewA, mysqlProject)
+		rests.Enabled = false
+		r.sites = []ext.ContainerSite{rests, containerSite(viewB, mysqlProject)}
+		record := func(site string, rec dbreplica.Record) {
+			t.Helper()
+			rec.Folder, rec.Service = "data", "db"
+			if err := os.MkdirAll(filepath.Join(r.cfg.DataDir, "cluster", "node"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := dbreplica.Save(r.cfg.DataDir, site, rec); err != nil {
+				t.Fatal(err)
+			}
+		}
+		record(viewA, dbreplica.Record{Use: dbreplica.UseReplica, Data: "d-0123abcd", Exclude: true, State: dbreplica.Broken, Reason: dbreplica.ReasonDiverged})
+		record(viewB, dbreplica.Record{Files: true, State: dbreplica.None})
+		want := []string{"a/db.mysql.none-not-here", "b/db.mysql.sql"}
+		if off {
+			want = want[:1]
+			if err := DumpDatabases(t.Context(), r.cfg, r.sites, r.into, &r.log); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			r.run(t)
+		}
+		r.want(t, want...)
+		if l := r.log.String(); !strings.Contains(l, viewA+"/db: not complete in this backup: ") || strings.Contains(l, "copied as they are") {
+			t.Errorf("the log says\n%s", l)
+		}
+		record(viewA, dbreplica.Record{Files: true, State: dbreplica.None})
+		r.again(t)
+		if off {
+			os.RemoveAll(r.into)
+			if err := DumpDatabases(t.Context(), r.cfg, r.sites, r.into, &r.log); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(r.into); !os.IsNotExist(err) {
+				t.Errorf("a folder for nothing: %v", err)
+			}
+		} else {
+			r.want(t, "a/db.mysql.none-stopped", "b/db.mysql.sql")
+		}
+	}
+}
+
+// What the project says of its services may be broken, or be about others: the
+// folders whose database is not here are named all the same.
+func TestDumpNamesADatabaseThatNoServiceHasAnyMore(t *testing.T) {
+	r := newDumpRun(t)
+	r.eng.add("c1", viewA, "db", "", &fakeDB{dataDir: "/var/lib/mysql/", dump: mysqlDump})
+	if err := os.MkdirAll(filepath.Join(r.cfg.DataDir, "cluster", "node"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for site, rec := range map[string]dbreplica.Record{
+		viewA: {Folder: "data", Service: "db", Use: dbreplica.UseReplica, Data: "d-0123abcd", Exclude: true, State: dbreplica.Waiting},
+		viewB: {Folder: "data", Service: "db", Files: true, State: dbreplica.None},
+	} {
+		if _, err := dbreplica.Save(r.cfg.DataDir, site, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	moved := strings.ReplaceAll(mysqlProject, "data:/", "data2:/")
+	ran := containerSite(viewA, "services: [")
+	ran.Observed.Services = []ext.ContainerService{{Name: "db", Image: "alpine-postgres-18", Volumes: []string{"data:/var/lib/postgresql"}}}
+	static := ext.ContainerSite{ViewID: viewA}
+	unreadable := containerSite(viewA, "")
+	unreadable.ComposeErr = "permission denied"
+	for name, c := range map[string]struct {
+		site ext.ContainerSite
+		want []string
+	}{
+		"one that cannot be parsed":   {containerSite(viewA, "services: ["), []string{"a/db.mysql.none-not-here"}},
+		"one that cannot be read":     {unreadable, []string{"a/db.mysql.none-not-here"}},
+		"one that ran PostgreSQL":     {ran, []string{"a/db.postgres.none-not-here"}},
+		"the service has another one": {containerSite(viewA, moved), []string{"a/data.mysql.none-not-here", "a/db.mysql.sql"}},
+		"no containers any more":      {static, []string{"a/db.mysql.none-not-here"}},
+		"as it was":                   {containerSite(viewA, mysqlProject), []string{"a/db.mysql.none-not-here"}},
+		"its files are here":          {containerSite(viewB, "services: ["), nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r.sites = []ext.ContainerSite{c.site}
+			r.again(t)
+			r.want(t, c.want...)
+		})
+	}
+}
+
 // A database that keeps its data in no folder of the site is in no backup at
 // all; nothing is said about it, as there is nothing it is a copy of.
 func TestDumpLeavesADatabaseWithoutAFolderAlone(t *testing.T) {
@@ -430,7 +525,22 @@ func TestDumpRunEndsWithItsFolder(t *testing.T) {
 		r.sites = append(r.sites, containerSite(view, mysqlProject))
 	}
 	var once sync.Once
-	r.cfg.Free = func() (uint64, error) { once.Do(func() { os.RemoveAll(r.into) }); return 100 << 30, nil }
+	r.cfg.Free = func() (uint64, error) {
+		once.Do(func() {
+			// The dump beside this one may make its folder while the removal
+			// goes on, which then leaves the run's folder. That dump comes
+			// here next and waits, so a removal soon finds it alone.
+			err := os.RemoveAll(r.into)
+			for try := 0; err != nil && try < 100; try++ {
+				time.Sleep(time.Millisecond)
+				err = os.RemoveAll(r.into)
+			}
+			if err != nil {
+				t.Errorf("clear the folder away: %v", err)
+			}
+		})
+		return 100 << 30, nil
+	}
 	if err := dumpAll(context.Background(), r.eng, r.cfg, r.sites, r.into, &r.log); err == nil {
 		t.Error("the run reports no error")
 	}
@@ -587,7 +697,7 @@ func TestEveryReasonHasItsWords(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, reason := range []string{string(dbexec.ReasonAccessDenied), string(dbexec.ReasonUnreachable), string(dbexec.ReasonTimeout), string(dbexec.ReasonTooLarge),
-			reasonNoRoom, reasonOtherFolder, reasonTooSlow, dbdump.ReasonOutdated, dbdump.ReasonIncomplete} {
+			reasonNoRoom, reasonOtherFolder, reasonTooSlow, reasonNotHere, dbdump.ReasonOutdated, dbdump.ReasonIncomplete} {
 			if !bytes.Contains(b, []byte(`"`+reason+`": "`)) {
 				t.Errorf("%s has no words for %q", p, reason)
 			}

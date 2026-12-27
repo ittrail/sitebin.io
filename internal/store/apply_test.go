@@ -433,6 +433,19 @@ func TestCommitSiteGone(t *testing.T) {
 	f.writeMeta(testMeta(nil))
 	f.write(siteFiles+"/index.html", "<h1>hi</h1>", applyT0, 0o644)
 	f.write(siteFiles+"/sub/a.txt", "a", applyT0, 0o644)
+	// What this node wrote of the site's databases while it was the writer.
+	const other = "someothersite"
+	for _, id := range []string{applySite, other} {
+		f.write("db-restore/"+id+"/db.mysql.sql", "waits", applyT0, 0o600)
+		f.write("db-restore/"+id+"/db.new/app/t.ibd", "half built", applyT0, 0o600)
+		f.write("db-dumps/"+id+"/db.mysql.sql", "a backup's", applyT0, 0o600)
+	}
+	if err := f.stage(SiteUnit(applySite)).Commit(Plan{Unit: SiteUnit(applySite), Site: applySite, Final: metaWrite(t, testMeta(nil), applyT0)}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !f.exists("db-restore/"+applySite+"/db.mysql.sql") || !f.exists("db-dumps/"+applySite+"/db.mysql.sql") {
+		t.Error("the dumps went while the site is there")
+	}
 
 	st := f.stage(SiteUnit(applySite))
 	p := sitePlan(nil, []string{siteFiles, siteFiles + "/index.html", siteFiles + "/sub", siteFiles + "/sub/a.txt"})
@@ -450,6 +463,11 @@ func TestCommitSiteGone(t *testing.T) {
 	}
 	if !f.exists(sitesDirName) {
 		t.Error("sites/ went with it")
+	}
+	for _, d := range []string{"db-restore/", "db-dumps/"} {
+		if f.exists(d+applySite) || !f.exists(d+other+"/db.mysql.sql") {
+			t.Errorf("%s: of the site that is gone %v, of another one %v", d, f.exists(d+applySite), f.exists(d+other))
+		}
 	}
 	if left := f.stagingLeft(); len(left) != 0 {
 		t.Errorf("staging left behind: %v", left)

@@ -91,8 +91,13 @@ func (a *API) hasContinued(r *http.Request, site *store.Site) bool {
 // continueToPage handles the warning page's form: it remembers the visitor's
 // choice in a signed cookie and sends them where they were going. A post that
 // does not come from the warning page itself — another page posting it for
-// its visitor — gets the warning page instead.
+// its visitor — gets the warning page instead. On a follower that does not have
+// or does not serve the site, the page came from the writer, and so does this
+// answer.
 func (a *API) continueToPage(w http.ResponseWriter, r *http.Request) {
+	if a.refuseUnserved(w, r, true) {
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	if err := r.ParseForm(); err != nil {
 		writeError(w, 400, "invalid form")

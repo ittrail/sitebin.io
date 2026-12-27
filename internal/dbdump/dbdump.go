@@ -136,6 +136,26 @@ func ParseNote(name string) (Entry, bool) {
 	return ParseName(base + ".sql")
 }
 
+// unusedMark stands in PendingDir between the name of a dump that is set aside,
+// because the database that is there is the newer one, and since when it is.
+const unusedMark = ".unused-"
+
+// UnusedName is the name e's dump gets when it is set aside at at.
+func (e Entry) UnusedName(at time.Time) string {
+	return e.Name() + unusedMark + strconv.FormatInt(at.Unix(), 10)
+}
+
+// ParseUnused is since when the dump of that file name is set aside.
+func ParseUnused(name string) (time.Time, bool) {
+	dump, digits, _ := strings.Cut(name, unusedMark)
+	e, ok := ParseName(dump)
+	n, err := strconv.ParseInt(digits, 10, 64)
+	if at := time.Unix(n, 0); ok && e.Reason == "" && err == nil && n > 0 && e.UnusedName(at) == name {
+		return at, true
+	}
+	return time.Time{}, false
+}
+
 // WriteNote leaves the note on e's dump in dir, whole or not at all.
 func WriteNote(dir string, e Entry, text string) error {
 	p := filepath.Join(dir, e.NoteName())

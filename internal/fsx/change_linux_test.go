@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/ittrail/sitebin.io/internal/fsx/fsxtest"
@@ -213,4 +214,143 @@ func TestSwappedPipesNeverBlockARemoval(t *testing.T) {
 	dir, root := tree(t, map[string]string{"d/f": ""})
 	d, pipe := filepath.Join(dir, "d"), fsxtest.Pipe(t, filepath.Join(dir, "pipe"))
 	fsxtest.Swapped(t, "CheckRemove", d, pipe, func() { CheckRemove(root, "d") })
+}
+
+// Whether a folder can change its parent folder is up to its own permissions
+// too: CheckRename says it before, and RenameUnlocked agrees.
+func TestCheckRename(t *testing.T) {
+	asRoot := fsxtest.AsUser(t)
+	theirs := map[string]fs.FileMode{"theirs": 0o755, "shut": 0o700, "open": 0o777}
+	for from, want := range map[string]string{
+		"mine": "", "closed": "", "f": "", "open": "", "theirs": "theirs", "shut": "shut",
+		"theirs/f": "theirs", "open/f": "", "missing": "missing",
+	} {
+		for to, wantTo := range map[string]string{"to/x": "", "locked/x": "", "theirsToo/x": "theirsToo"} {
+			dir, root := tree(t, map[string]string{"mine/f": "", "closed/f": "", "f": "", "to/f": "", "locked/f": ""})
+			if err := errors.Join(os.Chmod(filepath.Join(dir, "closed"), 0), os.Chmod(filepath.Join(dir, "locked"), 0o500)); err != nil {
+				t.Fatal(err)
+			}
+			asRoot(func() {
+				for p, perm := range theirs {
+					p = filepath.Join(dir, p)
+					if err := errors.Join(os.Mkdir(p, 0o755), os.WriteFile(filepath.Join(p, "f"), nil, 0o644), os.Chmod(p, perm)); err != nil {
+						t.Error(err)
+					}
+				}
+				if err := os.Mkdir(filepath.Join(dir, "theirsToo"), 0o755); err != nil {
+					t.Error(err)
+				}
+			})
+			t.Cleanup(func() { asRoot(func() { os.RemoveAll(dir) }) })
+			want := want
+			if want == "" {
+				want = wantTo
+			}
+			err := CheckRename(root, from, to)
+			var refused *fs.PathError
+			switch {
+			case want == "":
+				if err != nil {
+					t.Errorf("CheckRename(%s, %s) = %v", from, to, err)
+				}
+			case want == "missing":
+				if !errors.Is(err, fs.ErrNotExist) {
+					t.Errorf("CheckRename(%s, %s) = %v, want fs.ErrNotExist", from, to, err)
+				}
+			case !errors.Is(err, fs.ErrPermission) || !errors.As(err, &refused) || refused.Path != want:
+				t.Errorf("CheckRename(%s, %s) = %v, want a refusal that names %s", from, to, err, want)
+			}
+			moved := ChangeIn(root, to, func() error { return RenameUnlocked(root, from, to) })
+			if (moved == nil) != (err == nil) {
+				t.Errorf("CheckRename(%s, %s) = %v, and the move %v", from, to, err, moved)
+			}
+		}
+	}
+}
+
+// A folder its owner may not write to changes places too, and arrives as it
+// was; one of somebody else is refused.
+func TestSwapUnlockedOfAClosedFolder(t *testing.T) {
+	asRoot := fsxtest.AsUser(t)
+	dir, root := tree(t, map[string]string{"a/closed/f": "", "a/theirs/": "", "b/f": "file"})
+	t.Cleanup(func() { asRoot(func() { os.RemoveAll(dir) }) })
+	mode := func(p string) fs.FileMode {
+		fi, err := os.Lstat(filepath.Join(dir, p))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fi.Mode()
+	}
+	if err := os.Chmod(filepath.Join(dir, "a/closed"), 0); err != nil {
+		t.Fatal(err)
+	}
+	asRoot(func() {
+		if err := os.Lchown(filepath.Join(dir, "a/theirs"), 0, 0); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := SwapUnlocked(root, "a/theirs", "b/f"); errors.Is(err, errors.ErrUnsupported) {
+		t.Skip("not on this file system")
+	} else if !errors.Is(err, fs.ErrPermission) || !mode("a/theirs").IsDir() || !mode("b/f").IsRegular() {
+		t.Errorf("somebody else's folder: %v", err)
+	}
+	if err := SwapUnlocked(root, "a/closed", "b/f"); err != nil {
+		t.Fatal(err)
+	}
+	if got := mode("b/f"); got != fs.ModeDir {
+		t.Errorf("the folder is %v now", got)
+	}
+	if got := mode("a/closed"); !got.IsRegular() {
+		t.Errorf("the file is %v now", got)
+	}
+}
+
+// Between two file systems nothing is renamed. That is known before, too, and
+// a swap must not be taken for one the file system does not know.
+func TestCheckRenameBetweenFileSystems(t *testing.T) {
+	one, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := os.MkdirTemp("/dev/shm", "")
+	if err != nil {
+		t.Skip(err)
+	}
+	defer os.RemoveAll(other)
+	a, aerr := os.Stat(one)
+	b, berr := os.Stat(other)
+	root, err := os.OpenRoot("/")
+	if err := errors.Join(err, aerr, berr); err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if sameFileSystem(a, b) {
+		t.Skip("there is only one")
+	}
+	for _, p := range []string{one, other} {
+		if err := errors.Join(os.Mkdir(filepath.Join(p, "d"), 0o755), os.WriteFile(filepath.Join(p, "f"), nil, 0o644)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	in := func(dir, name string) string { return filepath.Join(dir, name)[1:] }
+	for _, name := range []string{"d", "f"} {
+		if err := CheckRename(root, in(one, name), in(one, "x")); err != nil {
+			t.Errorf("%s inside one: %v", name, err)
+		}
+		if err := CheckRename(root, in(one, name), in(other, "x")); !errors.Is(err, syscall.EXDEV) {
+			t.Errorf("CheckRename of %s to another = %v, want EXDEV", name, err)
+		}
+		if err := RenameUnlocked(root, in(one, name), in(other, "x")); !errors.Is(err, syscall.EXDEV) {
+			t.Errorf("RenameUnlocked of %s to another = %v, want EXDEV", name, err)
+		}
+		if err := SwapUnlocked(root, in(one, name), in(other, "f")); !errors.Is(err, syscall.EXDEV) {
+			t.Errorf("SwapUnlocked of %s with one there = %v, want EXDEV", name, err)
+		}
+	}
+	// A folder that is itself another file system stays where it is.
+	if os.Geteuid() == 0 {
+		if err := CheckRename(root, "dev/shm", "dev/x"); !errors.Is(err, syscall.EXDEV) {
+			t.Errorf("CheckRename of a mounted folder = %v, want EXDEV", err)
+		}
+	}
 }

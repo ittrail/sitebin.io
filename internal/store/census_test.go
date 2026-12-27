@@ -93,6 +93,10 @@ var writeCensus = map[string]string{
 	"internal/store/moving.go:Store.moving:WriteFile":             "the empty note below tmp/ that a site's files are being moved",
 	"internal/viewer/viewer.go:writePage:WriteFile":               "the viewer's own wrapper page, below tmp/",
 	"internal/viewer/viewer.go:writePage:Rename":                  "that page's rename into place",
+	"internal/store/databases.go:Store.SetAsideDatabase:Rename":   "a restore's dump below db-restore/, never served",
+	"internal/store/volumes.go:volume.moveVolume:RenameUnlocked":  "a container site's database folder, between its files and this node's copies of it: what a container writes is never held",
+	"internal/store/volumes.go:volume.swapVolume:SwapUnlocked":    "the same folder, which changes places with Sitebin's own empty file",
+	"internal/store/volumes.go:volume.makeEmpty:OpenFile":         "Sitebin's own empty file at a database folder's place",
 	// the replication applier, the only writer on a cluster follower
 	"internal/store/apply.go:Staged.File:OpenFile":         applierWrite,
 	"internal/store/apply.go:Staged.Adopt:applyRename":     applierWrite,
@@ -128,7 +132,7 @@ var writeCalls = map[string]bool{
 	"OpenFile": true, "Create": true, "WriteFile": true, "Rename": true,
 	"Symlink": true, "Link": true, "CreateTemp": true, "commitRename": true,
 	"applyRename": true, "Chmod": true, "Chown": true, "Chtimes": true,
-	"Truncate": true, "RenameUnlocked": true,
+	"Truncate": true, "RenameUnlocked": true, "SwapUnlocked": true,
 	"renameBeside": true, "moveEntry": true,
 }
 

@@ -234,3 +234,28 @@ func TestSync(t *testing.T) {
 		t.Errorf("Sync of what is not there = %v", err)
 	}
 }
+
+// The name of a dump that was set aside says since when, and nothing takes it for
+// one that waits, or for a note.
+func TestUnusedName(t *testing.T) {
+	at := time.Unix(1767225600, 5)
+	for _, e := range []Entry{{Service: "db", Kind: "mysql"}, {Service: "my-pg", Kind: "postgres"}} {
+		name := e.UnusedName(at)
+		if got, ok := ParseUnused(name); !ok || !got.Equal(time.Unix(1767225600, 0)) {
+			t.Errorf("%s was set aside at %v, %v", name, got, ok)
+		}
+		if _, ok := ParseName(name); ok {
+			t.Errorf("%s is a dump that waits", name)
+		}
+		if _, ok := ParseNote(name); ok {
+			t.Errorf("%s is a note", name)
+		}
+	}
+	good := Entry{Service: "db", Kind: "mysql"}.UnusedName(at)
+	for _, name := range []string{"", "db.mysql.sql", "db.mysql.note", "db.new", good + "0x", good + " ", strings.Replace(good, "-1", "-01", 1), strings.Replace(good, "-1", "--1", 1),
+		strings.Replace(good, "mysql", "oracle", 1), strings.Replace(good, ".sql", ".none-failed", 1), "x/" + good} {
+		if _, ok := ParseUnused(name); ok {
+			t.Errorf("%q was taken for one", name)
+		}
+	}
+}

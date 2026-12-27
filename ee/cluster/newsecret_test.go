@@ -34,9 +34,10 @@ func waitEnd(t *testing.T, n *testNode, want error) {
 	}
 }
 
-// Removing a node gives the cluster a new instance secret: the running writer
-// ends, has another one after its start, and the follower that stays ends with
-// it. The writer then runs on: one removal, one restart.
+// Removing a node gives the cluster a new CA key and a new instance secret: the
+// running writer replaces the CA and ends, has another secret after its start, and
+// the follower that stays ends with it. The writer then runs on: one removal, one
+// restart.
 func TestRemovingANodeReplacesTheSecret(t *testing.T) {
 	t.Parallel()
 	w, fs, root := bootCluster(t, 2, func(r *rig) {
@@ -54,6 +55,18 @@ func TestRemovingANodeReplacesTheSecret(t *testing.T) {
 	if !strings.Contains(out, "gets a new instance secret") {
 		t.Fatalf("remove: %q", out)
 	}
+	// The CA was replaced before that, and the follower that stays has the new one.
+	fresh := caOf(t, w.dir)
+	if sameCA(fresh, caOf(t, goes.dir)) {
+		t.Fatal("the CA is the one the removed node has")
+	}
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		if got := caOf(t, stays.dir); sameCA(got, fresh) && got.Key.Equal(fresh.Key) {
+			break
+		} else if time.Now().After(deadline) {
+			t.Fatalf("the follower that stays does not get the new CA\nlog:\n%s", tail(stays.logs.String()))
+		}
+	}
 	waitEnd(t, w, errNewSecret)
 	if !bytes.Equal(old, secretOf(t, w.dir)) {
 		t.Fatal("the secret on disk changed under the running writer")
@@ -62,15 +75,15 @@ func TestRemovingANodeReplacesTheSecret(t *testing.T) {
 
 	again := bootNodeAt(t, bootSpec{dir: w.dir, listen: w.listen, address: w.addr, health: w.health, logs: w.logs}, w.opts)
 	again.node.AttachLocks(repl.NewLocks(root.Store.ReadUnit, root.Accounts.WithLock, root.Owner.WithLock))
-	fresh := secretOf(t, w.dir)
-	if bytes.Equal(old, fresh) {
+	secret := secretOf(t, w.dir)
+	if bytes.Equal(old, secret) {
 		t.Fatal("the writer started with the old secret")
 	}
 	waitEnd(t, stays, errSecretChanged)
-	if !bytes.Equal(fresh, secretOf(t, stays.dir)) {
+	if !bytes.Equal(secret, secretOf(t, stays.dir)) {
 		t.Error("the follower that stays does not have the new secret")
 	}
-	if bytes.Equal(fresh, secretOf(t, goes.dir)) {
+	if bytes.Equal(secret, secretOf(t, goes.dir)) {
 		t.Error("the removed node got the new secret")
 	}
 	time.Sleep(2500 * time.Millisecond) // two looks of the watch

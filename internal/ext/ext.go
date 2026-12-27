@@ -46,6 +46,10 @@ var ErrSiteNotLocked = errors.New("ext: site is not locked")
 // ErrFindingsChanged refuses to dismiss findings other than those shown.
 var ErrFindingsChanged = errors.New("ext: the site's findings changed since they were shown")
 
+// ErrNotContainerSite reports that a site is not in container mode, or left
+// it, from the methods that work on a container site's folders as a whole.
+var ErrNotContainerSite = errors.New("ext: site is not in container mode")
+
 // ErrNotOwner: the account named as the site's current owner is not it (a
 // transfer), or the recipient is empty.
 var ErrNotOwner = errors.New("ext: account does not own the site")
@@ -548,6 +552,48 @@ type SiteService interface {
 	// The core lets none in, so one is left from an earlier version, and a
 	// container of the site may have been restarted into where it led.
 	SetAsideLinks(viewID string) (int, error)
+	// ReplaceVolume puts the folder from in the place of the site's root
+	// folder name. What stands there is renamed to keep; only an empty
+	// folder, or the empty file of ReserveVolume, is removed. from and keep
+	// are slash paths relative to the data directory, both directly in
+	// cluster/node/replicas/<viewID>/<name>. from must hold a MySQL database.
+	// fs.ErrExist: something is in the way of keep, or came to the site's
+	// folder in the meantime; try again, with another keep.
+	//
+	// Whatever error it answers, or crash it ends in: while anything is at
+	// from, even an empty file, it is not done, and the next call does all
+	// that is left. A from that is missing is fs.ErrNotExist, and no other
+	// error is. Nothing moves then, but what an earlier call moved is flushed.
+	// As a rule that one put the folder in place; the caller looks whether a
+	// database is there, since somebody may have removed it.
+	//
+	// Once its checks have passed, and until the folder is in place, the empty
+	// file of ReserveVolume, or what stood there before, holds the place. Only
+	// where the file system cannot make two entries change places in one step,
+	// an end of the process at the wrong moment leaves it free. A refusal
+	// before that changes nothing, so a free place stays free.
+	//
+	// This and the next three are for a site in container mode only
+	// (ErrNotContainerSite) and move a folder while nothing runs on it, which
+	// is the caller's to see to. A locked, expired or switched-off site keeps
+	// neither this nor ReserveVolume from its folder.
+	ReplaceVolume(viewID, name, from, keep string) error
+	// CheckVolumeCopy says whether ReplaceVolume would put the folder from in
+	// place: nil, or the error it would answer. It changes nothing, and it is
+	// to be asked before anything is noted that holds the site until the
+	// folder is in place. A name to keep is not asked for. ReplaceVolume can
+	// fail all the same, when something changes in the meantime.
+	CheckVolumeCopy(viewID, name, from string) error
+	// ReserveVolume puts an empty file where the root folder name is missing
+	// or empty. PrepareVolume refuses what is no folder, in every version, so
+	// no project makes a new database there. Whatever else stands there
+	// stays. The caller holds the site back from a cluster's other nodes
+	// meanwhile.
+	ReserveVolume(viewID, name string) error
+	// TakeVolume moves the site's root folder name, which must hold a MySQL
+	// database, to the path to (the same rule as for ReplaceVolume), where
+	// nothing may be. A locked site is ErrSiteLocked.
+	TakeVolume(viewID, name, to string) error
 	// SetContainerState records what the runtime observed. It never touches
 	// the desired half (enabled, restart_seq), which is the core's.
 	SetContainerState(viewID string, st ContainerState) error
@@ -832,6 +878,9 @@ type ContainerSite struct {
 	// Locked is the operator's hold (SiteLock): the project is stopped like
 	// an expired one and counts against nothing.
 	Locked bool
+	// Deleted says that the site was deleted, and is here only until the last
+	// of its files can be removed. Such a site is Locked, too.
+	Deleted bool
 	// Compose is the compose file, or nil with ComposeErr saying why not.
 	Compose    []byte
 	ComposeErr string
@@ -899,6 +948,10 @@ type ContainerState struct {
 	// carries it into every state it records.
 	RanHash  string
 	Services []ContainerService
+	// Notes are words for the owner, from a fixed list the edit page has the
+	// texts of. Like all of a state they are what is recorded last: a state
+	// without them takes them away.
+	Notes []string
 }
 
 // ContainerService is one service as last applied.
@@ -912,6 +965,17 @@ type ContainerService struct {
 	Host    string // where Caddy reaches it: its container, a dot, the project network
 	// Limits are what was last applied to its container.
 	Limits ContainerLimits
+	// Unbroken says of a database on a cluster node that everything it ever
+	// wrote is in the history its replicas follow. A state recorded by a
+	// version that does not know it takes it away. No API answers it.
+	Unbroken bool
+	// NoReplica is why a database on a cluster node is started without the
+	// settings for a replica, as the node that runs it found out; "" when
+	// nothing is known against it. No API answers it.
+	NoReplica string
+	// Checkpoint is a digest of a database's history at its last orderly
+	// stop; "" = none. No API answers it.
+	Checkpoint string
 }
 
 // SiteInfo is the dashboard's view of a site.

@@ -22,6 +22,7 @@ const backupsTab = (() => {
     "too-large": "its copy grew too large",
     "no-room": "the server had too little free disk space",
     "other-folder": "it keeps its data in another folder than its image does",
+    "not-here": "the server that made this version did not have all of it",
   };
   let data = null, loading = false, busy = "";
 
@@ -43,6 +44,7 @@ const backupsTab = (() => {
     const name = "Database “" + d.service + "”: ";
     if (!d.reason) return name + "consistent copy, " + fmtSize(d.bytes || 0);
     if (d.reason === "stopped") return name + "its files, copied while the project was stopped";
+    if (d.reason === "not-here") return name + "not complete, because " + FILES_ONLY[d.reason];
     return name + "no consistent copy (" + (FILES_ONLY[d.reason] || "it did not finish its copy") + "), only its files, copied while it was running";
   }
 
@@ -50,7 +52,8 @@ const backupsTab = (() => {
   function databaseWarning(dbs) {
     let s = "";
     if (dbs.some((d) => !d.reason)) s += " When it starts, " + (dbs.length > 1 ? "each database with a consistent copy" : "its database") + " is rebuilt from that copy: a large one takes several minutes.";
-    if (dbs.some((d) => d.reason && d.reason !== "stopped")) s += " This version holds " + (dbs.length > 1 ? "a database" : "the database") + " only as files copied while it was running: check the data afterwards.";
+    if (dbs.some((d) => d.reason === "not-here")) s += " This version does not hold all of " + (dbs.length > 1 ? "a database" : "the database") + ": restoring it loses that data.";
+    if (dbs.some((d) => d.reason && d.reason !== "stopped" && d.reason !== "not-here")) s += " This version holds " + (dbs.length > 1 ? "a database" : "the database") + " only as files copied while it was running: check the data afterwards.";
     return s;
   }
 
@@ -94,23 +97,24 @@ const backupsTab = (() => {
       card.append(el("p", { class: "sub", text: data.pending ? "The snapshots are still being read. Look again in a few minutes." : "No snapshot holds this site yet. The first one is taken within the hour." }));
       return;
     }
+    card.append(el("p", { class: "sub", text: "Backups that hold the same files share one entry, so a new entry appears only after a change." }));
     const tbody = el("tbody");
     for (const v of vs) {
       const label = el("div", null, el("b", { text: when(v.at) }));
       const sub = [KIND[v.kind] || v.kind];
-      if (v.first && when(v.first) !== when(v.at)) sub.push("unchanged since " + when(v.first));
       if (v.current) sub.push("the files now");
       label.append(el("div", { class: "sub", text: sub.join(" · ") }));
+      if (v.first && when(v.first) !== when(v.at)) label.append(el("div", { class: "sub", text: "The same files are in every backup since " + when(v.first) + "." }));
       for (const d of v.databases || []) label.append(el("div", { class: "sub", text: databaseLine(d) }));
-      const acts = el("td", { style: "text-align:right;white-space:nowrap" },
+      const acts = el("td", { class: "vacts" },
         el("button", { class: "btn small", type: "button", "data-backups": "download", "data-snapshot": v.snapshot, text: "Download ZIP" }), " ",
         el("button", { class: "btn small" + (v.current ? "" : " primary"), type: "button", "data-backups": "restore", "data-snapshot": v.snapshot, "data-at": v.at, "data-files": String(v.files), text: "Restore…" }));
       if (busy) acts.querySelectorAll("button").forEach((b) => { b.disabled = true; });
       tbody.append(el("tr", null, el("td", null, label),
-        el("td", { class: "sub", style: "white-space:nowrap", text: v.files.toLocaleString("en") + (v.files === 1 ? " file" : " files") + " · " + fmtSize(v.bytes) }),
+        el("td", { class: "sub vsize", text: v.files.toLocaleString("en") + (v.files === 1 ? " file" : " files") + " · " + fmtSize(v.bytes) }),
         acts));
     }
-    card.append(el("table", { class: "filetable" }, tbody));
+    card.append(el("table", { class: "filetable versions" }, tbody));
     if (data.pending) card.append(el("p", { class: "sub", text: "Some snapshots are still being read; more versions may appear." }));
     if (busy) card.append(el("p", { class: "sub", text: busy }));
   }

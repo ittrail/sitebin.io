@@ -7,6 +7,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -231,12 +232,13 @@ func TestOnlyWhatRunsIsCreatedAgain(t *testing.T) {
 
 // In a cluster only the writer looks and creates again.
 func TestOnlyTheWriterCreatesProjectsAgain(t *testing.T) {
-	writer := true
-	r := newRigCfg(t, func(c *Config) { c.Node, c.Writer = "n1", func() bool { return writer } })
+	var writer atomic.Bool
+	writer.Store(true)
+	r := newClusterRig(t, "n1", &writer)
 	r.running(t, map[string]string{siteA: webOnly})
 	r.m.fullScan(context.Background())
 	before, asked := r.ids(siteA), len(r.sites.asked)
-	writer = false
+	writer.Store(false)
 	r.m.fullScan(context.Background())
 	r.reconcile(t, siteA, false)
 	if !same(before, r.ids(siteA)) || len(r.sites.asked) != asked {

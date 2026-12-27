@@ -109,6 +109,7 @@ type API struct {
 	cluster    ext.ClusterNode   // nil: a single instance (SetCluster, clustergate.go)
 	router     ext.ClusterRouter // nil: no node, or one that does not forward
 	writerGate ext.ClusterWriter // nil: no node, a follower, or a writer without the gate (SetCluster)
+	holds      ext.ClusterHolds  // nil: no node, a follower, or a writer that holds no site back (SetCluster)
 	peerToken  string            // the router's PeerToken, read once; "" matches nothing
 	forwarding atomic.Bool       // EnableForwarding was called: Caddy proxies to ForwardBackend
 	// storageToken is what this process's Caddy sends to reach Caddy's
@@ -468,6 +469,9 @@ func hostWithoutPort(h string) string {
 }
 
 // siteByHost resolves a request Host (subdomain or custom domain) to a site.
+// On a follower a site the writer has and this node does not is
+// store.ErrNotHere: the index says so of a domain and of a container's further
+// addresses, and the node of a site's own address, which has no index link.
 func (a *API) siteByHost(host string) (*store.Site, error) {
 	h := strings.ToLower(hostWithoutPort(host))
 	if label, ok := strings.CutSuffix(h, "."+a.cfg.ViewDomain); ok {
@@ -478,7 +482,10 @@ func (a *API) siteByHost(host string) (*store.Site, error) {
 		// container site (one per HTTP port).
 		site, err := a.st.ByViewID(label)
 		if errors.Is(err, store.ErrNotFound) {
-			return a.st.ByAddress(label)
+			site, err = a.st.ByAddress(label)
+		}
+		if errors.Is(err, store.ErrNotFound) && !a.followerServes(label) {
+			err = store.ErrNotHere
 		}
 		return site, err
 	}

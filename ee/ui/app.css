@@ -297,6 +297,15 @@ body.ws::before, body.ws::after { display: none; }
 .ws-site .filetable tr:first-child td { border-top: 0; }
 .ws-site .filetable tr:hover td { background: rgba(91,140,255,.045); }
 .ws-site #card-files .filetable { border: 1px solid var(--line-soft); border-radius: 10px; background: rgba(10,14,24,.4); overflow: hidden; display: table; }
+.ws-site .versions .vacts { text-align: right; white-space: nowrap; }
+.ws-site .versions .vsize { white-space: nowrap; }
+/* On a phone a version is a block: when, how much, and its two buttons. */
+@media (max-width: 640px) {
+  .ws-site .versions, .ws-site .versions tbody, .ws-site .versions tr, .ws-site .versions td { display: block; }
+  .ws-site .versions tr { padding: 12px 0; border-top: 1px solid var(--line-soft); }
+  .ws-site .versions td, .ws-site .versions tr:first-child td { padding: 3px 0; border-top: 0; }
+  .ws-site .versions .vacts { text-align: left; padding-top: 8px; }
+}
 .ws-site .domainrow { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; padding: 10px 12px; border: 1px solid var(--line-soft); border-top-width: 0; background: rgba(10,14,24,.4); font-size: 13px; }
 .ws-site #domainrows .domainrow:first-child { border-top-width: 1px; border-radius: 10px 10px 0 0; }
 .ws-site #domainrows .domainrow:last-child { border-radius: 0 0 10px 10px; }

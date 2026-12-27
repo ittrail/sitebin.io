@@ -4,6 +4,7 @@ package containers
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -48,6 +49,7 @@ type fakeEngine struct {
 	pulled     []string
 	created    int
 	createErr  error
+	createErrs map[string]error // by container name
 	pingErr    error
 	mounts     []struct{ Type, Name, Source, Destination string }
 	hostMounts []Mount  // what an inspection names as HostConfig.Mounts
@@ -55,8 +57,9 @@ type fakeEngine struct {
 	updateErr  error
 	info       EngineInfo
 	infoErr    error
-	ifnames    map[string]string // "network|container" -> the interface name asked for
-	stats      map[string]Stats  // by container name
+	ifnames    map[string]string   // "network|container" -> the interface name asked for
+	aliases    map[string][]string // "network|container" -> the names it was attached under
+	stats      map[string]Stats    // by container name
 	statsErr   map[string]error
 	selfNets   map[string]Endpoint // what an inspection names as networks
 	selfName   string              // what an inspection names as the container
@@ -114,7 +117,7 @@ func newFakeEngine() *fakeEngine {
 	return &fakeEngine{
 		containers: map[string]*fakeContainer{}, networks: map[string]map[string]string{},
 		netOpts: map[string]map[string]string{}, internal: map[string]bool{},
-		attached: map[string][]string{}, images: map[string]bool{}, ifnames: map[string]string{},
+		attached: map[string][]string{}, images: map[string]bool{}, ifnames: map[string]string{}, aliases: map[string][]string{},
 		stats: map[string]Stats{}, statsErr: map[string]error{}, removeErr: map[string]error{},
 		mounts: []struct{ Type, Name, Source, Destination string }{{"bind", "", "/srv/sitebin/data", "/data"}},
 	}
@@ -182,8 +185,8 @@ func (f *fakeEngine) ContainerCreate(ctx context.Context, name string, body Crea
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if f.createErr != nil {
-		return "", f.createErr
+	if err := cmp.Or(f.createErr, f.createErrs[name]); err != nil {
+		return "", err
 	}
 	if _, ok := f.containers[name]; ok {
 		return "", &engineError{409, "name in use"}
@@ -230,22 +233,39 @@ func (f *fakeEngine) ContainerStats(_ context.Context, id string) (Stats, error)
 	}
 	return f.stats[c.name], nil
 }
+
+// ContainerWait looks every millisecond: a test sets a state without a word to
+// anyone. Every container ends with 0. One that is no service's and no
+// replica's, a helper, does so at once, or as waitHook says.
 func (f *fakeEngine) ContainerWait(ctx context.Context, id string) (int, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	c := f.byID(id)
-	if c == nil {
-		return 0, &engineError{404, "No such container: " + id}
+	for {
+		f.mu.Lock()
+		var seen fakeContainer
+		c, hook := f.byID(id), f.waitHook
+		if c != nil {
+			seen = *c
+		}
+		f.mu.Unlock()
+		running := seen.state == "running"
+		switch {
+		case c == nil:
+			return -1, &engineError{404, "No such container: " + id}
+		case seen.body.Labels[labelService] != "" && !running:
+			return 0, nil
+		case seen.body.Labels[labelService] != "":
+		case !running:
+			return -1, errors.New("waited for a container nobody started")
+		case hook != nil:
+			return hook(ctx, seen)
+		default:
+			return 0, nil
+		}
+		select {
+		case <-ctx.Done():
+			return -1, ctx.Err()
+		case <-time.After(time.Millisecond):
+		}
 	}
-	if c.state != "running" {
-		return 0, errors.New("waited for a container nobody started")
-	}
-	if hook, seen := f.waitHook, *c; hook != nil {
-		f.mu.Unlock() // the Engine goes on while somebody waits
-		defer f.mu.Lock()
-		return hook(ctx, seen)
-	}
-	return 0, nil
 }
 func (f *fakeEngine) ContainerStart(ctx context.Context, id string) error {
 	f.mu.Lock()
@@ -280,9 +300,11 @@ func (f *fakeEngine) ContainerStop(ctx context.Context, id string, grace time.Du
 	}
 	c := f.byID(id)
 	if c == nil {
-		return &engineError{404, "No such container: " + id}
+		return nil // as the client answers for one that is gone
 	}
-	c.state = "exited"
+	if alive(ContainerSummary{State: c.state}) {
+		c.state = "exited"
+	}
 	f.stops = append(f.stops, stopped{name, grace})
 	return nil
 }
@@ -321,6 +343,7 @@ func (f *fakeEngine) remove(ctx context.Context, id string, keep bool) error {
 		}
 		for n, on := range f.attached {
 			f.attached[n] = slices.DeleteFunc(on, func(x string) bool { return x == c.id })
+			delete(f.aliases, n+"|"+c.id)
 		}
 	}
 	return nil
@@ -448,10 +471,26 @@ func (f *fakeEngine) NetworkConnect(ctx context.Context, network, container stri
 	}
 	return nil
 }
+
+// NetworkConnectAs leaves one that has the names alone, and attaches one that
+// lacks a name again, as the client does.
+func (f *fakeEngine) NetworkConnectAs(ctx context.Context, network, container string, aliases ...string) error {
+	if err := f.NetworkConnect(ctx, network, container, ""); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	key := network + "|" + container
+	if slices.ContainsFunc(aliases, func(a string) bool { return !slices.Contains(f.aliases[key], a) }) {
+		f.aliases[key] = aliases
+	}
+	return nil
+}
 func (f *fakeEngine) NetworkDisconnect(_ context.Context, network, container string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.attached[network] = slices.DeleteFunc(f.attached[network], func(c string) bool { return c == container })
+	delete(f.aliases, network+"|"+container)
 	return nil
 }
 
@@ -471,7 +510,9 @@ type fakeSites struct {
 	listErr       error                                  // ContainerSites fails
 	onSet         func(id string, st ext.ContainerState) // after each recorded state, outside the lock
 	onGet         func(id string)                        // before ContainerSite answers, outside the lock
-	getErr        error                                  // ContainerSite fails
+	setErr        error                                  // SetContainerState fails
+	getErr        error                                  // ContainerSite fails for a site that is there
+	unlisted      map[string]bool                        // not in ContainerSites
 	onInfo        func(id string)                        // before Info answers, outside the lock
 	entries       map[string]int                         // how many files and folders Info counts, by site
 	infoGone      bool                                   // Info has no answer
@@ -513,6 +554,7 @@ func (s *fakeSites) get(id string) ext.ContainerSite {
 // record from its file for every answer, so nobody shares one.
 func asStored(cs ext.ContainerSite) ext.ContainerSite {
 	cs.Observed.Services = slices.Clone(cs.Observed.Services)
+	cs.Observed.Notes = slices.Clone(cs.Observed.Notes)
 	return cs
 }
 
@@ -525,8 +567,10 @@ func (s *fakeSites) ContainerSites() ([]ext.ContainerSite, error) {
 		return nil, s.listErr
 	}
 	var out []ext.ContainerSite
-	for _, cs := range s.sites {
-		out = append(out, asRead(*cs))
+	for id, cs := range s.sites {
+		if !s.unlisted[id] {
+			out = append(out, asRead(*cs))
+		}
 	}
 	if onList := s.onList; onList != nil {
 		s.mu.Unlock()
@@ -558,12 +602,12 @@ func (s *fakeSites) ContainerSite(id string) (ext.ContainerSite, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.getErr != nil {
-		return ext.ContainerSite{}, s.getErr
-	}
 	cs, ok := s.sites[id]
 	if !ok {
 		return ext.ContainerSite{}, fmt.Errorf("%w: %s", ext.ErrSiteGone, id)
+	}
+	if s.getErr != nil {
+		return ext.ContainerSite{}, s.getErr
 	}
 	return asRead(*cs), nil
 }
@@ -590,12 +634,23 @@ func (s *fakeSites) PrepareMountPoint(id, folder, sub string) error {
 	}
 	return nil
 }
+
+// The operations on a folder as a whole move nothing: there are no files here.
+func (s *fakeSites) ReplaceVolume(string, string, string, string) error { return nil }
+func (s *fakeSites) CheckVolumeCopy(string, string, string) error       { return nil }
+func (s *fakeSites) ReserveVolume(string, string) error                 { return nil }
+func (s *fakeSites) TakeVolume(string, string, string) error            { return nil }
+
 func (s *fakeSites) SetContainerState(id string, st ext.ContainerState) error {
 	s.mu.Lock()
 	cs, ok := s.sites[id]
 	if !ok {
 		s.mu.Unlock()
 		return ext.ErrSiteGone
+	}
+	if err := s.setErr; err != nil {
+		s.mu.Unlock()
+		return err
 	}
 	cs.Observed = st
 	*cs = asStored(*cs)
@@ -1538,6 +1593,83 @@ func TestTheLoopGoesOnDuringAFullScan(t *testing.T) {
 	close(release)
 	if !started {
 		t.Error("a project was not started while a scan waited for another one's app to end")
+	}
+}
+
+// A start that fails says nothing about what the project has run so far. What it
+// had recorded stays, down to the folder of its database: another node may know
+// from nowhere else that there is one.
+func TestAFailedStartKeepsTheServicesThatRan(t *testing.T) {
+	for what, fail := range map[string]func(r *rig){
+		"an unknown plan": func(r *rig) { r.capErr = errors.New("paygate down") },
+		"no compose file": func(r *rig) {
+			r.sites.update(siteA, func(cs *ext.ContainerSite) { cs.Compose, cs.ComposeErr = nil, store.ComposeFile+" is missing" })
+		},
+		"a broken one": func(r *rig) {
+			r.sites.update(siteA, func(cs *ext.ContainerSite) { cs.Compose = []byte("services: [") })
+		},
+		"the engine": func(r *rig) { r.eng.createErr = errors.New("no space left on device") },
+	} {
+		t.Run(what, func(t *testing.T) {
+			r := newRig(t)
+			r.sites.add(siteA, "acct", example)
+			r.reconcile(t, siteA, true)
+			ran := r.sites.get(siteA).Observed
+			fail(r)
+			r.sites.update(siteA, func(cs *ext.ContainerSite) { cs.RestartSeq++ })
+			for range 2 {
+				r.reconcile(t, siteA, true)
+				got := r.sites.get(siteA).Observed
+				if got.Status != store.ContainerError || got.Message == "" || !got.AppliedAt.Equal(ran.AppliedAt) {
+					t.Fatalf("state = %+v", got)
+				}
+				if len(got.Services) != len(ran.Services) {
+					t.Fatalf("services = %+v, want the %d that ran", got.Services, len(ran.Services))
+				}
+				for i, s := range got.Services {
+					want := ran.Services[i]
+					want.State = ""
+					if !reflect.DeepEqual(s, want) {
+						t.Errorf("service %+v, want %+v", s, want)
+					}
+				}
+			}
+		})
+	}
+}
+
+// A database that ran before the start failed has its files in the project's
+// folder, so it is recorded, also the first time. One that never ran is not.
+func TestAFailedStartRecordsWhatRan(t *testing.T) {
+	const cache = "\n  zcache:\n    image: alpine-node-22\n    volumes: ['zcache:/data']\n"
+	r := newRig(t)
+	r.caps["acct"] = 5
+	r.sites.add(siteA, "acct", "services:\n  app:\n    image: alpine-node-22\n    volumes: ['app:/app']\n")
+	r.reconcile(t, siteA, true)
+	before := r.sites.get(siteA).Observed
+	names := func() (out []string) {
+		for _, s := range r.sites.get(siteA).Observed.Services {
+			out = append(out, s.Name+"="+strings.Join(s.Volumes, ","))
+		}
+		return out
+	}
+
+	r.sites.update(siteA, func(cs *ext.ContainerSite) { cs.Compose = []byte(example + cache) })
+	for _, step := range []struct {
+		fails string
+		want  []string
+	}{
+		{"app", []string{"app=app:/app"}},
+		{"db", []string{"app=sitebin-rootfolder-1:/usr/src/app"}},
+		{"zcache", []string{"app=sitebin-rootfolder-1:/usr/src/app", "db=sitebin-rootfolder-2:/var/lib/mysql"}},
+	} {
+		r.eng.createErrs = map[string]error{containerName(siteA, step.fails): errors.New("no space left on device")}
+		r.sites.update(siteA, func(cs *ext.ContainerSite) { cs.RestartSeq++ })
+		r.reconcile(t, siteA, true)
+		got := r.sites.get(siteA).Observed
+		if got.Status != store.ContainerError || !got.AppliedAt.Equal(before.AppliedAt) || !slices.Equal(names(), step.want) {
+			t.Errorf("%s fails: %s, started at %s, with %v; want %v", step.fails, got.Status, got.AppliedAt, names(), step.want)
+		}
 	}
 }
 

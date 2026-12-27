@@ -73,8 +73,10 @@ var (
 // (hits.go), the writer's, which answer 503 NOT_READY until AttachHits;
 // and Caddy's storage: on the writer, the certstore Writer over its
 // caddy/ folder, journalled, whose cluster route answers the followers'
-// relays; on a follower, a cluster route that answers 409 NOT_WRITER; and
-// the handover routes of a switchover's target, on either role.
+// relays; on a follower, a cluster route that answers 409 NOT_WRITER; the
+// handover routes of a switchover's target, on either role; and the streams
+// to projects' databases, the writer's too, which answer 503 NOT_READY until
+// SetDatabaseSource.
 func (n *Node) prepareServing() error {
 	if n.intake != nil {
 		return errors.New("cluster: serving is already prepared")
@@ -123,6 +125,7 @@ func (n *Node) prepareServing() error {
 	n.Handle("POST "+HandoverNoticePath, http.HandlerFunc(n.serveHandoverNotice))
 	n.Handle("POST "+HandoverPath, http.HandlerFunc(n.serveHandover))
 	n.Handle("POST "+HandoverConfirmPath, http.HandlerFunc(n.serveHandoverConfirm))
+	n.Handle("GET "+DatabasePath+"{site}/{service}/{use}", http.HandlerFunc(n.serveDatabase))
 	n.storage.Store(&storageSide{n.localStorage()})
 	return nil
 }
@@ -204,7 +207,8 @@ func (n *Node) writerOnly(h http.Handler, refuse http.HandlerFunc) http.Handler 
 // holdMax, passed on to the new writer once that answers ready, applied
 // here after an abort, refused at done without ready. So the forwards
 // followers still send it between its Offer and the target's ready wait
-// instead of failing. Never a follower. One window stays: a follower that
+// instead of failing; the target's own are refused while it holds
+// (serveForward). Never a follower. One window stays: a follower that
 // adopted the new epoch forwards to the target, whose old process refuses
 // and whose restart takes no connection, so that follower answers 503 with
 // Retry-After until the target's new process listens.
@@ -233,7 +237,9 @@ func (n *Node) PeerToken() string { return n.peerToken }
 // one: the writer would hold it until the new writer answers, which waits
 // for this node's own restart, so the visitor's connection would be cut
 // with nothing answered. The core's 503 with Retry-After asks it to come
-// back instead.
+// back instead. A target that the notice has not reached yet does not drain
+// and sends the forward; the writer refuses it (serveForward), with the
+// same answer for the visitor.
 func (n *Node) Forward(w http.ResponseWriter, r *http.Request, f ext.Forwarded) error {
 	if n.draining.Load() {
 		return fmt.Errorf("%w: %w", ext.ErrWriterUnreachable, errDrainingForward)
@@ -261,10 +267,18 @@ func (n *Node) writerNow() bool {
 	return !n.follower && st != nil && st.Writer == n.id.NodeID
 }
 
-// serveForward is the forward route, behind the peer gate.
+// serveForward is the forward route, behind the peer gate. While a
+// switchover holds writes, the target's own forwards are refused at once,
+// which the target's Forwarder reports as ext.ErrWriterUnreachable: held
+// here, such a request would wait for the target's own restart, which cuts
+// the visitor's connection with nothing answered.
 func (n *Node) serveForward(w http.ResponseWriter, r *http.Request) {
 	if !n.forwardAttached.Load() {
 		n.refuse(w, r, http.StatusServiceUnavailable, codeNotReady, "this node does not take forwards yet")
+		return
+	}
+	if p, ok := PeerFrom(r.Context()); ok && n.holdingFor(p.ID) {
+		n.refuse(w, r, http.StatusServiceUnavailable, codeNotReady, "this node is handing over to the node that forwards")
 		return
 	}
 	n.intake.ServeHTTP(w, r)

@@ -18,6 +18,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/ittrail/sitebin.io/ee/cluster/dbreplica"
 	"github.com/ittrail/sitebin.io/ee/cluster/pki"
 	"github.com/ittrail/sitebin.io/internal/ids"
 )
@@ -26,7 +27,7 @@ var (
 	// ErrNotEmpty: a node joins only with an empty data folder.
 	ErrNotEmpty = errors.New("cluster: a node joins only with an empty data folder")
 	// ErrPinMismatch: the server is not signed by the CA the token names.
-	ErrPinMismatch = errors.New("cluster: the server is not signed by the CA the token names")
+	ErrPinMismatch = errors.New("cluster: the server is not signed by the CA the token names; removing a node replaces the CA, so make a new token on the writer if one was removed since")
 	// ErrBadJoinResponse: the writer's answer failed a check.
 	ErrBadJoinResponse = errors.New("cluster: the writer's join answer does not check out; treat the join token as exposed: mint a new one on the writer and check its node list for a node you do not know")
 )
@@ -43,15 +44,11 @@ const maxJoinResponse = 1 << 20
 // unless the whole answer checks out, and cluster.json is written last, so a
 // crash leaves a folder that can join again.
 //
-// Known limit: a node removed from the cluster that still holds a
-// valid key and answers at the address the joiner was given passes the pin, so
-// the joiner sends it the token. Sending it spends nothing: the token stays
-// live on the real writer for the rest of its hour, and whoever captured it
-// could join the real writer under a fresh identity. Two things limit this:
-// the impostor lacks the CA key, so its answer fails checkJoinAnswer
-// (ErrBadJoinResponse, nothing written, and the error tells the operator to
-// treat the token as exposed), and the token lives 1 h. This residual is
-// accepted.
+// Known limit: a member that answers at the address the joiner was given instead
+// of the writer passes the pin, so the joiner sends it the token, and whoever has
+// the token can join the real writer with it for the rest of its hour. A cluster
+// trusts its members. A node that was removed does not pass: the cluster's CA is
+// replaced then, and the tokens made before go with it (ca.go).
 func Join(ctx context.Context, dataDir string, cfg Config, version string) (State, error) {
 	if err := joinPreconditions(dataDir); err != nil {
 		return State{}, err
@@ -105,7 +102,7 @@ func Join(ctx context.Context, dataDir string, cfg Config, version string) (Stat
 	reqBody, err := json.Marshal(joinRequest{
 		Protocol: Protocol, Name: cfg.Name, Address: cfg.Address, Version: version,
 		CSR: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER})),
-		UID: uid, GID: gid,
+		UID: uid, GID: gid, NewCA: true,
 	})
 	if err != nil {
 		return State{}, err
@@ -160,6 +157,11 @@ func Join(ctx context.Context, dataDir string, cfg Config, version string) (Stat
 		}
 		if old, err := ReadID(dataDir); err == nil && old != ans.ClusterID {
 			slog.Warn("cluster: replacing this instance's cluster id with the cluster's", "old", old, "new", ans.ClusterID)
+		}
+		// The files come from the writer now. What this folder lacked when it
+		// left an earlier cluster must not count once it is the writer.
+		if err := dbreplica.ForgetNotHere(dataDir); err != nil {
+			return err
 		}
 		if err := writeDurable(abs(dataDir, IDFile), []byte(ans.ClusterID+"\n")); err != nil {
 			return err

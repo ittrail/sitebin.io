@@ -40,17 +40,20 @@ type Address struct {
 
 // ByAddress loads the site a random generated label belongs to. The index is
 // only the way there: a label its site no longer holds — a link a crash left
-// behind — answers nothing.
+// behind — answers nothing. On a follower it is ErrNotHere.
 func (s *Store) ByAddress(label string) (*Site, error) {
 	if !ids.ValidID(label) {
 		return nil, ErrNotFound
 	}
-	site, err := s.load(filepath.Join(s.addressIndexDir(), label))
-	if err != nil {
-		return nil, err
+	link := filepath.Join(s.addressIndexDir(), label)
+	site, err := s.load(link)
+	if err == nil {
+		if _, ok := site.Meta.AddressByLabel(label); !ok {
+			err = ErrNotFound
+		}
 	}
-	if _, ok := site.Meta.AddressByLabel(label); !ok {
-		return nil, ErrNotFound
+	if err != nil {
+		return nil, s.notHere(link, err)
 	}
 	return site, nil
 }

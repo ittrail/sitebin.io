@@ -160,6 +160,12 @@ func noOpen(err error) bool {
 // Rename: see fsx.go. Both parent folders are opened through their own
 // roots, and the rename is relative to the open folders.
 func Rename(src *os.Root, from string, dst *os.Root, to string) error {
+	return renameIn(src, from, dst, to, unix.Renameat)
+}
+
+// renameIn runs rename with the two folders from and to are in, both open, and
+// their names in there.
+func renameIn(src *os.Root, from string, dst *os.Root, to string, rename func(from int, name string, to int, newName string) error) error {
 	open := func(root *os.Root, name string) (*os.File, error) {
 		d, fi, err := Open(root, filepath.Dir(name))
 		if err == nil && !fi.IsDir() {
@@ -180,7 +186,7 @@ func Rename(src *os.Root, from string, dst *os.Root, to string) error {
 	defer dd.Close()
 	err = Into(src, from, dst, to, func() error {
 		return ignoringEINTR(func() error {
-			return unix.Renameat(int(sd.Fd()), filepath.Base(from), int(dd.Fd()), filepath.Base(to))
+			return rename(int(sd.Fd()), filepath.Base(from), int(dd.Fd()), filepath.Base(to))
 		})
 	})
 	if err != nil {
@@ -515,6 +521,23 @@ func sameEntry(a, b fs.FileInfo) bool {
 	adev, aino := id(a)
 	bdev, bino := id(b)
 	return aino != 0 && adev == bdev && aino == bino
+}
+
+// sameFileSystem reports whether the folders seen as a and b are on one; also
+// when nobody knows.
+func sameFileSystem(a, b fs.FileInfo) bool {
+	dev := func(fi fs.FileInfo) (uint64, bool) {
+		switch st := fi.Sys().(type) {
+		case *unix.Stat_t:
+			return uint64(st.Dev), true
+		case *syscall.Stat_t:
+			return uint64(st.Dev), true
+		}
+		return 0, false
+	}
+	adev, aok := dev(a)
+	bdev, bok := dev(b)
+	return !aok || !bok || adev == bdev
 }
 
 // owns reports whether the permissions of the entry seen as info are the

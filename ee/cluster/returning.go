@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"strconv"
 	"time"
 
+	"github.com/ittrail/sitebin.io/ee/cluster/dbreplica"
 	"github.com/ittrail/sitebin.io/ee/cluster/journal"
 	"github.com/ittrail/sitebin.io/ee/cluster/repl"
 	"github.com/ittrail/sitebin.io/ee/cluster/units"
@@ -425,7 +427,8 @@ func (n *Node) confirmAnswered(sw *handoverMarker, target string, rep peerReply)
 //   - an apply a follower left staged is finished, or the node does
 //     not start;
 //   - a restored data folder moves the cluster to a new epoch,
-//     so that every follower takes this copy again;
+//     so that every follower takes this copy again; which databases the
+//     node started before is forgotten;
 //   - a switchover record left is ended: the projects start again and the
 //     record goes (an abort's end), with refusedBy, when set, the target
 //     whose refusal decided it.
@@ -453,6 +456,13 @@ func (n *Node) takeWriterRole(refusedBy string) error {
 		return err
 	}
 	if restored {
+		n.trust.restored = true
+		// What this node started is not what the backup brought. It is forgotten
+		// first: the look for what is missing goes by it, and once the marker is
+		// gone nobody would know.
+		if err := dbreplica.ClearStarted(n.dir); err != nil {
+			return fmt.Errorf("cluster: this data folder was restored from a backup, and which databases this node started before cannot be forgotten: %w; it does not start, because it would take a database the backup does not have for an empty one", err)
+		}
 		st, err := n.store.BumpEpoch(n.id.NodeID, KindRestore, n.o.Now())
 		if err != nil {
 			return fmt.Errorf("cluster: this data folder was restored from a backup, and the new epoch cannot be taken: %w; it does not start", err)
@@ -494,8 +504,10 @@ func (n *Node) consumePromotion() {
 // followerStart is what a node does before it starts as a follower: the
 // markers only a writer acts on are removed, and what this node wrote as
 // the writer of an epoch the cluster did not keep is set aside,
-// with Options.BeforeSetAside first. formerWriter is set: the journal held
-// an epoch, or something was set aside.
+// with Options.BeforeSetAside first. Then it goes over its database replicas
+// (olderversion.go). That it started a database itself counts
+// for the epoch it was the writer of only, so it is forgotten. formerWriter is
+// set: the journal held an epoch, or something was set aside.
 func (n *Node) followerStart(ctx context.Context, st State) error {
 	log := n.o.Logger
 	epochs, err := journal.Epochs(abs(n.dir, units.JournalDir))
@@ -507,21 +519,83 @@ func (n *Node) followerStart(ctx context.Context, st State) error {
 			return fmt.Errorf("cluster: the marker %s cannot be removed: %w", m, err)
 		}
 	}
-	if took, err := takeMarker(n.dir, RestoredFile); err != nil {
+	restored, err := takeMarker(n.dir, RestoredFile)
+	if err != nil {
 		return fmt.Errorf("cluster: the restore marker cannot be removed: %w", err)
-	} else if took {
+	} else if restored {
 		log.Warn("cluster: this data folder was restored from a backup, but this node is a follower: it takes the writer's copy, and the restore marker is removed")
 	}
 	var before func() error
 	if n.o.BeforeSetAside != nil {
 		before = func() error { return n.o.BeforeSetAside(ctx) }
 	}
+	// The set-aside removes the journal, which says what this node wrote.
+	complete := !restored && handedOver(st, epochs)
 	sums, err := setAside(n.dir, st, n.id.NodeID, n.o.Now(), log, before)
 	if err != nil {
 		return fmt.Errorf("cluster: what this node wrote as the writer could not be set aside: %w; it does not start, so that nothing is overwritten", err)
 	}
+	// Now nothing of this node's own runs, and nothing is copied yet.
+	n.settleDatabases()
+	// Before ClearStarted, which removes what this node noted as the writer of
+	// the databases it may lack.
+	if complete && n.o.AfterHandover != nil && !n.o.ContainersOff {
+		n.afterHandover(ctx)
+	}
+	if err := dbreplica.ClearStarted(n.dir); err != nil {
+		return fmt.Errorf("cluster: which databases this node started as the writer cannot be forgotten: %w; it does not start, because the next time it is the writer it would take an empty database for a complete one", err)
+	}
 	n.formerWriter = len(epochs) > 0 || len(sums) > 0
 	return nil
+}
+
+// handedOver reports whether the last epoch this node wrote ended in a
+// switchover, and no later one began with a promotion or a restore: then what
+// the node has of its databases is complete, and the writer's history goes on
+// from it.
+func handedOver(st State, written []uint64) bool {
+	var last uint64
+	for _, e := range written {
+		// Written in an epoch the state has not passed: how that one ended is
+		// not known, and an older one decides nothing.
+		if e >= st.Epoch {
+			return false
+		}
+		last = max(last, e)
+	}
+	ended := false
+	for _, h := range st.History {
+		switch {
+		case last == 0 || h.Epoch <= last:
+		case !ended:
+			if h.Kind != KindSwitchover || h.FromEpoch != last {
+				return false
+			}
+			ended = true
+		case h.Kind == KindPromote || h.Kind == KindRestore:
+			return false
+		}
+	}
+	return ended
+}
+
+// afterHandover runs Options.AfterHandover.
+func (n *Node) afterHandover(ctx context.Context) {
+	err := n.o.AfterHandover(ctx, n.DatabasesKnown)
+	if err == nil {
+		return
+	}
+	n.o.Logger.Warn("cluster: not every database this node ran as the writer is kept as a replica; those are copied again", "error", err)
+	var held dbreplica.SiteErrors
+	if errors.As(err, &held) {
+		t := n.trust
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		if t.left == nil {
+			t.left = map[string]error{}
+		}
+		maps.Copy(t.left, held)
+	}
 }
 
 // reportSetAside puts the set-asides this node holds into its report.

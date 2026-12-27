@@ -271,6 +271,74 @@ func TestQuotaAndUploads(t *testing.T) {
 	}
 }
 
+// A cluster's node has databases of its own beside the site's files. One that
+// is put among them counts there, and the one it replaces does not any more.
+func TestQuotaAndANodesDatabases(t *testing.T) {
+	data := quotaDir(t)
+	st, err := store.New(data, "sitebin.test", 1<<30, 10000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	site, _, err := st.Create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Update(site, func(m *store.Meta) error { m.Mode = store.ModeContainer; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	copies := store.ClusterReplicasDir + "/" + site.ViewID + "/db/"
+	project := func(p string) uint32 {
+		t.Helper()
+		f, err := os.Open(filepath.Join(data, filepath.FromSlash(p)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		id, _ := fsx.Project(f)
+		return id
+	}
+	database := func(p string) {
+		t.Helper()
+		dir := filepath.Join(data, filepath.FromSlash(p))
+		if err := os.MkdirAll(filepath.Join(dir, "app"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range []string{"mysql.ibd", "app/t.ibd"} {
+			if err := os.WriteFile(filepath.Join(dir, f), make([]byte, 1<<20), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	files := "sites/" + site.ViewID + "/files"
+	database(files + "/db")
+	database(copies + "d-00000001")
+	if err := quotaAgent(t, data).SetQuota(context.Background(), site.ViewID, 20<<20, 1000, true); err != nil {
+		t.Fatal(err)
+	}
+	want := project(files)
+	check := func(in, out string) {
+		t.Helper()
+		for _, f := range []string{"", "/mysql.ibd", "/app", "/app/t.ibd"} {
+			if got := project(in + f); got != want || want == 0 {
+				t.Errorf("%s is in project %d, want %d", in+f, got, want)
+			}
+			if got := project(out + f); got != 0 {
+				t.Errorf("%s is in project %d still", out+f, got)
+			}
+		}
+	}
+	check(files+"/db", copies+"d-00000001")
+	if err := st.ReplaceVolume(site, "db", copies+"d-00000001", copies+"kept-1"); err != nil {
+		t.Fatal(err)
+	}
+	check(files+"/db", copies+"kept-1")
+	if err := st.TakeVolume(site, "db", copies+"d-00000002"); err != nil {
+		t.Fatal(err)
+	}
+	database(files + "/db")
+	check(files+"/db", copies+"d-00000002")
+}
+
 // TestQuotaUploader is TestQuotaAndUploads's other process, Sitebin as the
 // instance's user.
 func TestQuotaUploader(t *testing.T) {

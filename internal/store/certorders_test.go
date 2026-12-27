@@ -129,3 +129,40 @@ func TestCertificateOrdersWithoutAnAccount(t *testing.T) {
 		t.Errorf("another domain: %v", err)
 	}
 }
+
+// A cluster's follower may have a name's link before its site. The name needs a
+// certificate to be answered at all, and shares by registered domain.
+func TestCertificateOrdersForASiteThatIsNotHere(t *testing.T) {
+	s := newTestStore(t)
+	site := ownedSite(t, s, "acct-1")
+	for i := range 5 {
+		mustAdd(t, s, site, fmt.Sprintf("n%d.example.org", i))
+	}
+	if err := os.RemoveAll(site.Dir()); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if err := s.CertificateAllowed("n0.example.org", now); !errors.Is(err, ErrNotFound) {
+		t.Errorf("a link that leads nowhere: %v, want ErrNotFound", err)
+	}
+	f, err := NewFollower(s.root, "sitebin.example", 1<<30, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.SetZoneNamesPerHour(3)
+	n := 0
+	for i := range 5 {
+		switch err := f.CertificateAllowed(fmt.Sprintf("n%d.example.org", i), now); {
+		case err == nil:
+			n++
+		case !errors.Is(err, ErrCertOrders):
+			t.Errorf("a name whose site is not here: %v", err)
+		}
+	}
+	if n != 3 {
+		t.Errorf("%d orders below one domain, want 3", n)
+	}
+	if err := f.CertificateAllowed("nobody.example.org", now); !errors.Is(err, ErrNotFound) {
+		t.Errorf("a name without a link: %v, want ErrNotFound", err)
+	}
+}

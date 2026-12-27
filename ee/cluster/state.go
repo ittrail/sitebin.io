@@ -71,6 +71,9 @@ type NodeEntry struct {
 	Fingerprint string    `json:"fingerprint"`
 	JoinedAt    time.Time `json:"joined_at"`
 	Version     string    `json:"version,omitempty"`
+	// NewCA says that the node goes on when the cluster gets another CA (ca.go):
+	// its version said so when it joined or polled. An earlier one does not.
+	NewCA bool `json:"new_ca,omitempty"`
 }
 
 var (
@@ -379,7 +382,8 @@ func (s *StateStore) updateLocked(self string, fn func(*State) error) (State, er
 	}
 	next.Revision = st.Revision + 1
 	next.UpdatedAt = s.now()
-	next.Removed = keepRemoved(next, st.Removed, st.gone(next, next.UpdatedAt))
+	// fn may have noted what it removed, with more than gone can tell (Remove).
+	next.Removed = keepRemoved(next, next.Removed, st.Removed, st.gone(next, next.UpdatedAt))
 	if err := s.writeLocked(next); err != nil {
 		return State{}, err
 	}

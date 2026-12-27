@@ -6,15 +6,20 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/ittrail/sitebin.io/ee/cluster/dbreplica"
 	"github.com/ittrail/sitebin.io/ee/cluster/pki"
+	"github.com/ittrail/sitebin.io/internal/ext"
+	"github.com/ittrail/sitebin.io/internal/store"
 )
 
 func quietOpts() Options { return Options{Logger: quietLogger()} }
@@ -385,5 +390,259 @@ func TestLeaveRefusedDuringASwitchover(t *testing.T) {
 	}
 	if exists(t, b.dir, LeftFile) || !exists(t, b.dir, StateFile) {
 		t.Fatal("the refused leave took the node out of its cluster")
+	}
+}
+
+// A node that leaves takes the servers of its database replicas with it: nobody
+// looks after them any more. They go before their files, and again after them,
+// because the running node may have started one meanwhile. An Engine that does not
+// answer does not keep a node in its cluster, and the operator hears what is left.
+func TestLeavingRemovesReplicas(t *testing.T) {
+	for _, down := range []bool{false, true} {
+		w := newWriter(t, "node-a", Options{})
+		b := joinNode(t, w, "node-b", "auto", Options{})
+		site := strings.Repeat("a", 26)
+		saveRecord(t, b.dir, site, aReplica("db", time.Now()))
+		if err := dbreplica.SetStarted(b.dir, site, "db"); err != nil {
+			t.Fatal(err)
+		}
+		var files []bool // whether the replica's were there, each time
+		leave := func(args ...string) (string, error) {
+			var out strings.Builder
+			err := Command("test", CommandDeps{RemoveReplicas: func(_ context.Context, node string) error {
+				if node != b.node.id.NodeID {
+					t.Errorf("the replicas of node %s", node)
+				}
+				files = append(files, exists(t, b.dir, dbreplica.Dir))
+				if down {
+					return errors.New("the engine does not answer")
+				}
+				return nil
+			}}).Run(t.Context(), ext.CommandEnv{DataDir: b.dir, Getenv: func(string) string { return "" },
+				Stdin: strings.NewReader(""), Stdout: &out, Stderr: io.Discard}, append([]string{"leave"}, args...))
+			return out.String(), err
+		}
+		// The only complete copy, for all the writer says.
+		if out, err := leave(); err == nil || len(files) != 0 || !exists(t, b.dir, dbreplica.Dir) {
+			t.Fatalf("a leave that is refused: %q, %v, the replicas removed %d times", out, err, len(files))
+		}
+		out, err := leave("--delete-copies")
+		if err != nil || !slices.Equal(files, []bool{true, false}) {
+			t.Fatalf("leave: %v, the replicas removed with their files there %v", err, files)
+		}
+		for _, d := range []string{dbreplica.Dir, dbreplica.DatabasesDir} {
+			if exists(t, b.dir, d) {
+				t.Errorf("%s is left", d)
+			}
+		}
+		if says := strings.Contains(out, "the engine does not answer") && strings.Contains(out, "io.sitebin.node="+b.node.id.NodeID); says != down || !strings.Contains(out, "this node left cluster") {
+			t.Errorf("with an engine that is down %v it says\n%s", down, out)
+		}
+	}
+}
+
+// The same for the last node, which only turns cluster mode off.
+func TestTheLastNodeTakesItsReplicasWithIt(t *testing.T) {
+	w := newWriter(t, "node-a", Options{})
+	n := 0
+	res, err := Leave(t.Context(), w.dir, quietOpts(), LeaveOptions{RemoveReplicas: func(context.Context, string) error { n++; return nil }})
+	if err != nil || !res.ClusterOff || res.ReplicasLeft != nil || n == 0 {
+		t.Errorf("%+v, %v, the replicas removed %d times", res, err, n)
+	}
+}
+
+// leaveBy runs `sitebin cluster leave` on dir; remove is what asks the Engine.
+func leaveBy(t *testing.T, dir string, remove func(context.Context, string) error, args ...string) (string, error) {
+	t.Helper()
+	var out strings.Builder
+	err := Command("test", CommandDeps{RemoveReplicas: remove}).Run(t.Context(),
+		ext.CommandEnv{DataDir: dir, Getenv: func(string) string { return "" }, Stdin: strings.NewReader(""), Stdout: &out, Stderr: io.Discard},
+		append([]string{"leave"}, args...))
+	return out.String(), err
+}
+
+// What a node's replicas had is not in its folder after it left. The sites say so,
+// and none of their projects starts with an empty database.
+func TestLeavingNamesTheDatabasesThatAreNotInTheFolder(t *testing.T) {
+	for _, last := range []bool{false, true} {
+		dir := newWriter(t, "node-a", Options{}).dir
+		if !last {
+			w := newWriter(t, "node-w", Options{})
+			dir = joinNode(t, w, "node-b", "auto", Options{}).dir
+		}
+		files := func(r dbreplica.Record) dbreplica.Record {
+			r.Use, r.Data, r.Exclude, r.Files, r.State = dbreplica.UseFiles, "", false, true, dbreplica.None
+			return r
+		}
+		part := func(r dbreplica.Record) dbreplica.Record { r = files(r); r.Files = false; return r }
+		none := func(r dbreplica.Record) dbreplica.Record { r = part(r); r.Reason = dbreplica.ReasonEmpty; return r }
+		replica := aReplica("db", time.Now())
+		left, back, cut, whole, empty, gone, static := mysqlSite(t, dir), mysqlSite(t, dir), mysqlSite(t, dir), mysqlSite(t, dir), mysqlSite(t, dir),
+			strings.Repeat("a", 26), mysqlSite(t, dir, func(m *store.Meta) { m.Mode = store.ModeWebserver })
+		for site, r := range map[string]dbreplica.Record{left: replica, back: part(replica), cut: part(replica), whole: files(replica),
+			empty: none(replica), gone: replica, static: replica} {
+			saveRecord(t, dir, site, r)
+		}
+		putFile(t, inSite(dir, left, "app", "index.js"), "the app")
+		putFile(t, inSite(dir, cut, "db", "ibdata1"), "a part")
+		putFile(t, inSite(dir, whole, "db", "ibdata1"), "all of it")
+
+		out, err := leaveBy(t, dir, nil, "--delete-copies")
+		if err != nil {
+			t.Fatal(err)
+		}
+		says := map[string]string{"leave": out}
+		if !last {
+			_, err := Boot(t.Context(), dir, func(string) string { return "" }, quietOpts())
+			if !errors.Is(err, ErrLeft) {
+				t.Fatalf("a start: %v", err)
+			}
+			says["a start"] = err.Error()
+		}
+		for who, text := range says {
+			wantIn(t, who, text, left+"/db", back+"/db", cut+"/db", "empty database", "SITEBIN_CLUSTER_DATABASE_REPLICAS=off")
+			for _, site := range []string{whole, empty, gone, static} {
+				if strings.Contains(text, site) {
+					t.Errorf("%s names %s:\n%s", who, site, text)
+				}
+			}
+		}
+		st, err := store.New(dir, "sitebin.example", 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range []struct {
+			site   string
+			starts bool
+		}{{left, false}, {back, false}, {cut, true}, {whole, true}, {empty, true}} {
+			s, err := st.ByViewID(c.site)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.PrepareVolume(s, "db"); (err == nil) != c.starts {
+				t.Errorf("a project of %s has its database's folder: %v, want %v", c.site, err, c.starts)
+			}
+		}
+		if b, err := os.ReadFile(inSite(dir, cut, "db", "ibdata1")); err != nil || string(b) != "a part" {
+			t.Errorf("what was there: %q, %v", b, err)
+		}
+	}
+}
+
+// A folder that holds all of its databases says nothing about them.
+func TestLeavingWithEveryDatabaseInTheFolder(t *testing.T) {
+	w := newWriter(t, "node-a", Options{})
+	b := joinNode(t, w, "node-b", "auto", Options{})
+	mysqlSite(t, b.dir)
+	out, err := leaveBy(t, b.dir, nil)
+	if err != nil || !strings.Contains(out, "its data stays") || strings.Contains(out, "database") {
+		t.Errorf("%v\n%s", err, out)
+	}
+}
+
+// The writer removed a node, or a leave broke off after its marker: what is left of
+// the cluster in the folder, and on the Engine, goes with a leave all the same.
+func TestLeaveOnARemovedNode(t *testing.T) {
+	for _, how := range []string{"removed", "broken off", "a marker that cannot be read"} {
+		t.Run(how, func(t *testing.T) {
+			w := newWriter(t, "node-a", Options{})
+			b := joinNode(t, w, "node-b", "auto", Options{})
+			site := mysqlSite(t, b.dir)
+			saveRecord(t, b.dir, site, aReplica("db", time.Now()))
+			if _, err := Remove(w.dir, "node-b"); err != nil {
+				t.Fatal(err)
+			}
+			b.node.removed()
+			if how == "a marker that cannot be read" {
+				putFile(t, abs(b.dir, LeftFile), "{")
+			}
+			if how == "broken off" {
+				if err := os.Remove(abs(b.dir, StateFile)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			start := func() string {
+				_, err := Boot(t.Context(), b.dir, func(string) string { return "" }, quietOpts())
+				if !errors.Is(err, ErrLeft) {
+					t.Fatalf("a start: %v", err)
+				}
+				return err.Error()
+			}
+			wantIn(t, "a start", start(), "sitebin cluster leave", site+"/db")
+			var asked []string
+			remove := func(_ context.Context, node string) error { asked = append(asked, node); return nil }
+			// Nobody can be asked whether the writer has it.
+			if out, err := leaveBy(t, b.dir, remove); err == nil || !strings.Contains(err.Error(), "--delete-copies") || !strings.Contains(err.Error(), "the writer did not say") || len(asked) > 0 {
+				t.Fatalf("with a replica that may be the only copy: %v, %d times asked\n%s", err, len(asked), out)
+			}
+			out, err := leaveBy(t, b.dir, remove, "--delete-copies")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(asked) == 0 || slices.ContainsFunc(asked, func(n string) bool { return n != b.node.id.NodeID }) {
+				t.Errorf("the replicas removed of %v, want of %s", asked, b.node.id.NodeID)
+			}
+			wantIn(t, "leave", out, "this node left cluster "+b.node.id.ClusterID, site+"/db")
+			for _, f := range []string{StateFile, NodeDir, "cluster/ca"} {
+				if exists(t, b.dir, f) {
+					t.Errorf("%s is left", f)
+				}
+			}
+			if says := start(); strings.Contains(says, "sitebin cluster leave") || !strings.Contains(says, site+"/db") {
+				t.Errorf("a start afterwards: %s", says)
+			}
+			if _, err := leaveBy(t, b.dir, remove); !errors.Is(err, ErrLeft) {
+				t.Errorf("once more: %v", err)
+			}
+		})
+	}
+}
+
+// With containers off nobody looked for replicas on the Engine. That is said where
+// there were some.
+func TestLeavingWithContainersOffSaysThatNobodyLooked(t *testing.T) {
+	for _, had := range []bool{true, false} {
+		w := newWriter(t, "node-a", Options{})
+		b := joinNode(t, w, "node-b", "auto", Options{})
+		if had {
+			saveRecord(t, b.dir, mysqlSite(t, b.dir), aReplica("db", time.Now()))
+		}
+		out, err := leaveBy(t, b.dir, func(context.Context, string) error { return ErrContainersOff }, "--delete-copies")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if says := strings.Contains(out, "containers are off") && strings.Contains(out, "docker rm") && strings.Contains(out, "io.sitebin.node="+b.node.id.NodeID); says != had {
+			t.Errorf("with replicas %v it says\n%s", had, out)
+		}
+	}
+}
+
+// The Engine may take minutes, and nothing else of the node goes on without its lock.
+func TestLeavingAsksTheEngineWithoutTheLock(t *testing.T) {
+	w := newWriter(t, "node-a", Options{})
+	b := joinNode(t, w, "node-b", "auto", Options{})
+	for _, dir := range []string{b.dir, w.dir} { // the last one is the writer
+		asked := 0
+		_, err := leaveBy(t, dir, func(context.Context, string) error {
+			asked++
+			free := make(chan error, 1)
+			go func() { free <- withNodeLock(dir, func() error { return nil }) }()
+			select {
+			case err := <-free:
+				return err
+			case <-time.After(3 * time.Second):
+				t.Error("the node's lock is held")
+				return nil
+			}
+		})
+		if err != nil || asked != 2 {
+			t.Errorf("%v, the Engine asked %d times", err, asked)
+		}
+	}
+	// One that cannot leave keeps its replicas.
+	w = newWriter(t, "node-a", Options{})
+	joinNode(t, w, "node-b", "auto", Options{})
+	if _, err := leaveBy(t, w.dir, func(context.Context, string) error { t.Error("the replicas were removed"); return nil }); !errors.Is(err, ErrWriterCannotLeave) {
+		t.Errorf("%v", err)
 	}
 }

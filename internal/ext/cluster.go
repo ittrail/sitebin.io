@@ -58,9 +58,11 @@ type ClusterNode interface {
 	InRotation() bool
 	// Serves reports whether this node may serve the site viewID from its
 	// own copy: a follower answers false while the site's unit keeps
-	// failing to apply, and the gate then refuses the site's every address
-	// and its unlock. O(1), memory only: authz asks it on every request. The
-	// core asks it of a follower only.
+	// failing to apply, and the gate then leaves the site's every address
+	// to the writer. Asked for a generated address no site here has, false
+	// says that the writer has the site, and the gate does the same. O(1),
+	// memory only: authz asks it on every request. The core asks it of a
+	// follower only.
 	Serves(viewID string) bool
 }
 
@@ -93,6 +95,18 @@ type ClusterWriter interface {
 	// only: a container site admitted here is proxied to its app by Caddy
 	// after done ran, so done does not cover the app's answer.
 	AdmitWrite(ctx context.Context) (a Admission, done func())
+}
+
+// ClusterHolds is OPTIONAL on ClusterNode, asserted by API.SetCluster on a
+// node that booted as the writer. Without it no site is held back.
+type ClusterHolds interface {
+	// SiteHeld reports whether this writer holds the site back from the other
+	// nodes, because a database of it is not complete in its files here, or
+	// because that cannot be told. Such a site stays in container mode: as a
+	// file site it would be served without the database, of which another node
+	// may have the only copy. It reads the disk, and is asked only when a site is
+	// to leave container mode.
+	SiteHeld(viewID string) bool
 }
 
 // Admission is the writer gate's answer to a request (ClusterWriter.AdmitWrite).
