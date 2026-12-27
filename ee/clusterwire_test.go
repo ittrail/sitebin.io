@@ -852,14 +852,32 @@ func (d *fakeDocker) answers() {
 	d.up = true
 }
 
-// replica lists the container and the network of a database's replica on node.
+// replica lists the container and the network of a database's replica on node,
+// which have one name.
 func (d *fakeDocker) replica(id, node, site string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	l := map[string]string{"io.sitebin.replica": "true", "io.sitebin.site": site, "io.sitebin.node": node,
 		"io.sitebin.service": "db", "io.sitebin.folder": "db"}
 	d.containers = append(d.containers, map[string]any{"Id": id, "Names": []string{"/" + id}, "State": "running", "Labels": l})
-	d.networks = append(d.networks, map[string]any{"Id": "id-net-" + id, "Name": "net-" + id, "Labels": l})
+	d.networks = append(d.networks, map[string]any{"Id": "id-net-" + id, "Name": id, "Labels": l})
+}
+
+// inspect is what the endpoint knows of a listed replica: that it runs, on the
+// copy its record names. Without it a node that looks at its replicas takes the
+// container for one that is gone, and removes its network.
+func (d *fakeDocker) inspect(path string) map[string]any {
+	id, ok := strings.CutSuffix(strings.TrimPrefix(path, "/containers/"), "/json")
+	if !ok || slices.Contains(d.removed, id) {
+		return nil
+	}
+	for _, c := range d.containers {
+		if labels := c["Labels"].(map[string]string); c["Id"] == id && labels["io.sitebin.replica"] == "true" {
+			return map[string]any{"Id": id, "Name": "/" + id, "State": map[string]any{"Status": "running", "Running": true},
+				"HostConfig": map[string]any{"Mounts": []map[string]any{{"Type": "bind", "Source": "/srv/data/" + dbData, "Target": "/var/lib/mysql"}}}}
+		}
+	}
+	return nil
 }
 
 // container lists a managed container of node ("" = no node's).
@@ -936,6 +954,8 @@ func (d *fakeDocker) serve(w http.ResponseWriter, r *http.Request) {
 	case d.mounted != "" && path == "/containers/selfcontainer/json":
 		json.NewEncoder(w).Encode(map[string]any{"Id": "selfcontainer", "Name": "/sitebin",
 			"Mounts": []map[string]any{{"Type": "bind", "Source": "/srv/data", "Destination": d.mounted}}})
+	case r.Method == http.MethodGet && len(d.inspect(path)) > 0:
+		json.NewEncoder(w).Encode(d.inspect(path))
 	case r.Method == http.MethodGet && path == "/containers/json":
 		json.NewEncoder(w).Encode(listed(d.containers, "Id", d.removed))
 	case r.Method == http.MethodPost && strings.HasPrefix(path, "/containers/") && strings.HasSuffix(path, "/stop"):

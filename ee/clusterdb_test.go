@@ -766,6 +766,7 @@ func TestAFollowerStartKeepsReplicaContainers(t *testing.T) {
 		t.Fatalf("Init: %v", err)
 	}
 	within30s(t, "the projects' containers to go", func() bool { return len(d.seen().removed) > 0 && len(d.seen().netRemoved) > 0 })
+	within30s(t, "the node to have looked at its replicas", func() bool { return len(p.cluster.Currency().Databases) > 0 })
 	keptReplica(t, d, dir, site)
 }
 
@@ -816,7 +817,7 @@ func TestAPendingNodeKeepsItsReplicas(t *testing.T) {
 func keptReplica(t *testing.T, d *fakeDocker, dir, site string) {
 	t.Helper()
 	s := d.seen()
-	if slices.Contains(s.removed, "replica1") || slices.Contains(s.netRemoved, "net-replica1") {
+	if slices.Contains(s.removed, "replica1") || slices.Contains(s.netRemoved, "replica1") {
 		t.Errorf("the replica's container or network was removed: %v, %v", s.removed, s.netRemoved)
 	}
 	if r, ok, err := dbreplica.Load(dir, site, "db"); err != nil || !ok || r.Use != dbreplica.UseReplica || r.Data != dbData {
@@ -846,8 +847,8 @@ func TestLeavingTakesTheReplicasOffTheEngine(t *testing.T) {
 		[]string{"leave"}); err != nil {
 		t.Fatal(err)
 	}
-	if s := d.seen(); !slices.Equal(s.removed, []string{"replica1"}) || !slices.Equal(s.netRemoved, []string{"net-replica1"}) ||
-		!slices.Equal(s.detached, []string{"net-replica1 selfcontainer"}) {
+	if s := d.seen(); !slices.Equal(s.removed, []string{"replica1"}) || !slices.Equal(s.netRemoved, []string{"replica1"}) ||
+		!slices.Equal(s.detached, []string{"replica1 selfcontainer"}) {
 		t.Errorf("removed %v and %v, detached %v; want this node's replica alone", s.removed, s.netRemoved, s.detached)
 	}
 	if strings.Contains(out.String(), "docker") {
